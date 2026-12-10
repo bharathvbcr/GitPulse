@@ -8,13 +8,24 @@ vi.mock("../ipc/invoke", () => ({
 import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
+  forgeExternalCiLabel,
+  forgeExternalCiUrl,
   forgeKindLabel,
   forgePrNoun,
+  forgePrPlural,
+  forgePrPrefix,
+  forgeRunsHeading,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  isGitLabAuthError,
+  isUnrecognizedRemoteError,
   loadForgeContext,
+  loadGitLabSettings,
   postForgeNote,
+  removeGitLabToken,
+  saveGitLabHosts,
+  saveGitLabToken,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -30,6 +41,56 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrPlural("git_lab")).toBe("merge requests");
+    expect(forgePrPlural("git_hub")).toBe("pull requests");
+    expect(forgePrPrefix("git_lab")).toBe("!");
+    expect(forgePrPrefix("git_hub")).toBe("#");
+    expect(forgeRunsHeading("git_lab")).toBe("Pipelines");
+    expect(forgeRunsHeading("git_hub")).toBe("Workflow runs");
+    expect(forgeExternalCiLabel("git_lab")).toBe("Pipelines");
+    expect(forgeExternalCiLabel("git_hub")).toBe("Actions");
+    expect(forgeExternalCiUrl("https://gitlab.com/acme/core/app/", "git_lab")).toBe(
+      "https://gitlab.com/acme/core/app/-/pipelines",
+    );
+    expect(forgeExternalCiUrl("https://github.com/acme/app", "git_hub")).toBe(
+      "https://github.com/acme/app/actions",
+    );
+    expect(isGitLabAuthError("GitLab API returned HTTP 401 Unauthorized")).toBe(true);
+    expect(isGitLabAuthError("GitLab token missing for gitlab.com")).toBe(true);
+    expect(isGitLabAuthError("Network timeout")).toBe(false);
+    expect(isUnrecognizedRemoteError("No supported forge remote configured")).toBe(true);
+    expect(isUnrecognizedRemoteError("No GitHub remote configured")).toBe(true);
+    expect(isUnrecognizedRemoteError("rate limit exceeded")).toBe(false);
+  });
+
+  it("invokes write-only GitLab settings IPC commands with exact Rust arg names", async () => {
+    const view = {
+      default_host_token_configured: true,
+      hosts: [{ host: "git.corp.example", token_configured: true, from_env: false }],
+    };
+
+    invokeMock.mockResolvedValueOnce(view);
+    expect(await loadGitLabSettings()).toEqual(view);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_settings");
+
+    invokeMock.mockResolvedValueOnce(view);
+    await saveGitLabHosts(["git.corp.example"]);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_hosts_save", {
+      hosts: ["git.corp.example"],
+    });
+
+    invokeMock.mockResolvedValueOnce(view);
+    await saveGitLabToken("git.corp.example", "glpat-secret");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_token_save", {
+      host: "git.corp.example",
+      token: "glpat-secret",
+    });
+
+    invokeMock.mockResolvedValueOnce(view);
+    await removeGitLabToken("git.corp.example");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_token_remove", {
+      host: "git.corp.example",
+    });
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {

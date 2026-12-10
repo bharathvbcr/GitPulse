@@ -19,6 +19,17 @@ export interface ForgeNoteReceipt {
   body: string;
 }
 
+export interface GitLabHostStatus {
+  host: string;
+  token_configured: boolean;
+  from_env: boolean;
+}
+
+export interface GitLabSettingsView {
+  default_host_token_configured: boolean;
+  hosts: GitLabHostStatus[];
+}
+
 export type TrackerKind = "linear" | "jira";
 
 export interface WorkbenchOutboxSeed {
@@ -61,6 +72,60 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrPlural(kind: ForgeKind): string {
+  return kind === "git_lab" ? "merge requests" : "pull requests";
+}
+
+export function forgePrPrefix(kind: ForgeKind): string {
+  return kind === "git_lab" ? "!" : "#";
+}
+
+export function forgeRunsHeading(kind: ForgeKind): string {
+  return kind === "git_lab" ? "Pipelines" : "Workflow runs";
+}
+
+export function forgeExternalCiLabel(kind: ForgeKind): string {
+  return kind === "git_lab" ? "Pipelines" : "Actions";
+}
+
+export function forgeExternalCiUrl(htmlUrl: string, kind: ForgeKind): string {
+  const base = htmlUrl.replace(/\/+$/, "");
+  if (kind === "git_lab") return `${base}/-/pipelines`;
+  if (kind === "bitbucket") return `${base}/pipelines`;
+  return `${base}/actions`;
+}
+
+/**
+ * True when an error message indicates missing or rejected GitLab credentials,
+ * so the Remote panel can show the inline GitLabSetupCard directly.
+ */
+export function isGitLabAuthError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  const lower = error.toLowerCase();
+  return (
+    lower.includes("gitlab") &&
+    (lower.includes("token") ||
+      lower.includes("401") ||
+      lower.includes("403") ||
+      lower.includes("unauthorized") ||
+      lower.includes("authentication"))
+  );
+}
+
+/**
+ * True when the Remote panel could not recognize the repository's remote host
+ * (e.g. an unconfigured self-hosted GitLab domain).
+ */
+export function isUnrecognizedRemoteError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  const lower = error.toLowerCase();
+  return (
+    lower.includes("no supported forge remote") ||
+    lower.includes("no github remote") ||
+    lower.includes("self-hosted gitlab")
+  );
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
@@ -79,6 +144,22 @@ export function postForgeNote(
     prNumber,
     body,
   });
+}
+
+export function loadGitLabSettings(): Promise<GitLabSettingsView> {
+  return invoke<GitLabSettingsView>("cmd_gitlab_settings");
+}
+
+export function saveGitLabHosts(hosts: string[]): Promise<GitLabSettingsView> {
+  return invoke<GitLabSettingsView>("cmd_gitlab_hosts_save", { hosts });
+}
+
+export function saveGitLabToken(host: string, token: string): Promise<GitLabSettingsView> {
+  return invoke<GitLabSettingsView>("cmd_gitlab_token_save", { host, token });
+}
+
+export function removeGitLabToken(host: string): Promise<GitLabSettingsView> {
+  return invoke<GitLabSettingsView>("cmd_gitlab_token_remove", { host });
 }
 
 export function importLinearIssues(

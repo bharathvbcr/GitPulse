@@ -113,6 +113,7 @@
   import AppearanceSettings from "./AppearanceSettings.svelte";
   import FeatureSettings from "./FeatureSettings.svelte";
   import PermissionsSettings from "./PermissionsSettings.svelte";
+  import GitLabSetupCard from "./forge/GitLabSetupCard.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
@@ -2125,11 +2126,16 @@
                 </section>
                 </div>
               {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
+                <div class="flex flex-col gap-4">
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "permissions"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+                  {#if isOpen && activeSection === "permissions"}
+                    <GitLabSetupCard />
+                  {/if}
+                </div>
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>

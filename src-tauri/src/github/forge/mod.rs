@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PrMergeMethod, PullRequestDetail,
+    PullRequestDiff, PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -99,6 +100,10 @@ pub struct ForgePullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub author: String,
+    #[serde(default)]
+    pub review_decision: String,
+    #[serde(default)]
+    pub first_review_at: String,
 }
 
 impl From<ForgePullRequest> for PullRequestInfo {
@@ -114,8 +119,8 @@ impl From<ForgePullRequest> for PullRequestInfo {
             ci_status: pr.ci_status,
             created_at: pr.created_at,
             updated_at: pr.updated_at,
-            review_decision: String::new(),
-            first_review_at: String::new(),
+            review_decision: pr.review_decision,
+            first_review_at: pr.first_review_at,
             is_cross_repository: false,
             head_owner: pr.author,
         }
@@ -206,6 +211,109 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+
+    fn get_pull_request_detail(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support inline {} details",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn get_pull_request_diff(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support inline {} diffs",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn create_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _head_branch: &str,
+        _base_branch: &str,
+        _title: &str,
+        _body: &str,
+        _draft: bool,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support creating {}s here",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn approve_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+        _body: &str,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support approving {}s here",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn merge_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+        _method: PrMergeMethod,
+        _delete_branch: bool,
+        _head_oid: &str,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support merging {}s here",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn create_issue(
+        &self,
+        _repo: &ForgeRepoRef,
+        _title: &str,
+        _body: &str,
+        _labels: &[String],
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support creating issues here",
+            self.kind().label()
+        )))
+    }
+
+    fn retry_pipeline(
+        &self,
+        _repo: &ForgeRepoRef,
+        _pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support retrying pipelines here",
+            self.kind().label()
+        )))
+    }
+
+    fn cancel_pipeline(
+        &self,
+        _repo: &ForgeRepoRef,
+        _pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not yet support canceling pipelines here",
+            self.kind().label()
+        )))
+    }
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -362,8 +470,19 @@ pub fn pick_forge_remote(
     origin.or(first)
 }
 
-/// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
+/// Reads configured self-hosted GitLab hosts from persisted app settings (`tools.json`)
+/// merged with `WAYLODE_GITLAB_HOSTS` (comma-separated) environment fallback.
 pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
+    let mut hosts = crate::tool_config::gitlab_hosts();
+    for env_host in env_self_hosted_gitlab_hosts() {
+        if !hosts.iter().any(|existing| existing == &env_host) {
+            hosts.push(env_host);
+        }
+    }
+    hosts
+}
+
+fn env_self_hosted_gitlab_hosts() -> Vec<String> {
     std::env::var("WAYLODE_GITLAB_HOSTS")
         .unwrap_or_default()
         .split(',')
@@ -372,12 +491,121 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
         .collect()
 }
 
-/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
-pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+/// Write-only status for one configured self-hosted GitLab domain.
+/// Never carries the token itself — only whether one is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLabHostStatus {
+    pub host: String,
+    pub token_configured: bool,
+    pub from_env: bool,
+}
+
+/// Write-only GitLab host and credential status view for Settings and inline setup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLabSettingsView {
+    pub default_host_token_configured: bool,
+    pub hosts: Vec<GitLabHostStatus>,
+}
+
+fn normalize_gitlab_host_input(raw: &str) -> Result<String, CommandError> {
+    let host = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if !is_valid_forge_host(&host) {
+        return Err(CommandError::from(format!(
+            "Invalid GitLab hostname '{raw}'"
+        )));
+    }
+    validate_https_api_base(&format!("https://{host}/api/v4"))?;
+    Ok(host)
+}
+
+fn gitlab_host_has_token(host: &str) -> bool {
+    keychain::has_token(gitlab::GITLAB_KEYCHAIN_SERVICE, host)
+        || std::env::var("GITLAB_TOKEN")
+            .ok()
+            .and_then(|v| validate_forge_token(&v).ok().map(|_| ()))
+            .is_some()
+        || std::env::var("GL_TOKEN")
+            .ok()
+            .and_then(|v| validate_forge_token(&v).ok().map(|_| ()))
+            .is_some()
+}
+
+/// Returns the current GitLab hosts and write-only token configuration booleans.
+pub fn gitlab_settings_view() -> GitLabSettingsView {
+    let persisted = crate::tool_config::gitlab_hosts();
+    let env_hosts = env_self_hosted_gitlab_hosts();
+    let mut hosts = Vec::new();
+    for host in &persisted {
+        hosts.push(GitLabHostStatus {
+            token_configured: gitlab_host_has_token(host),
+            host: host.clone(),
+            from_env: false,
+        });
+    }
+    for host in env_hosts {
+        if host != "gitlab.com" && !hosts.iter().any(|item| item.host == host) {
+            hosts.push(GitLabHostStatus {
+                token_configured: gitlab_host_has_token(&host),
+                host,
+                from_env: true,
+            });
+        }
+    }
+    GitLabSettingsView {
+        default_host_token_configured: gitlab_host_has_token("gitlab.com"),
+        hosts,
+    }
+}
+
+/// Persists self-hosted GitLab hostnames in application settings and returns the updated view.
+pub fn save_gitlab_hosts(hosts: Vec<String>) -> Result<GitLabSettingsView, CommandError> {
+    crate::tool_config::set_gitlab_hosts(hosts).map_err(CommandError::from)?;
+    Ok(gitlab_settings_view())
+}
+
+/// Saves a GitLab personal access token to the OS Keychain for `host` (write-only).
+/// If `host` is a self-hosted domain not yet in persisted settings, persists it automatically.
+pub fn save_gitlab_token(host: &str, token: &str) -> Result<GitLabSettingsView, CommandError> {
+    let clean_host = normalize_gitlab_host_input(host)?;
+    let clean_token = validate_forge_token(token).map_err(CommandError::from)?;
+    keychain::save_non_interactive(gitlab::GITLAB_KEYCHAIN_SERVICE, &clean_host, clean_token)
+        .map_err(CommandError::from)?;
+    if clean_host != "gitlab.com" {
+        let mut persisted = crate::tool_config::gitlab_hosts();
+        if !persisted.iter().any(|h| h == &clean_host) {
+            persisted.push(clean_host);
+            crate::tool_config::set_gitlab_hosts(persisted).map_err(CommandError::from)?;
+        }
+    }
+    Ok(gitlab_settings_view())
+}
+
+/// Removes a stored GitLab personal access token from the OS Keychain for `host`.
+pub fn remove_gitlab_token(host: &str) -> Result<GitLabSettingsView, CommandError> {
+    let clean_host = normalize_gitlab_host_input(host)?;
+    keychain::remove_non_interactive(gitlab::GITLAB_KEYCHAIN_SERVICE, &clean_host)
+        .map_err(CommandError::from)?;
+    Ok(gitlab_settings_view())
+}
+
+/// Discovers the repository's configured Git forge remote (with its git remote name).
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
+}
+
+/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
+pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -536,7 +764,7 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
-fn is_valid_forge_host(host: &str) -> bool {
+pub(crate) fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')

@@ -113,7 +113,22 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import GitLabSetupCard from "./forge/GitLabSetupCard.svelte";
+  import { askConfirm } from "../stores/modalStore";
+  import {
+    discoverForgeRemote,
+    forgeExternalCiLabel,
+    forgeExternalCiUrl,
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPlural,
+    forgePrPrefix,
+    forgeRunsHeading,
+    isGitLabAuthError,
+    isUnrecognizedRemoteError,
+    type ForgeKind,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -122,19 +137,29 @@
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
-  $effect(() => {
-    const repo = $currentRepoPath;
-    if (!repo) {
-      discoveredForge = null;
-      return;
-    }
+  function refreshDiscoveredForge(repo: string) {
     void discoverForgeRemote(repo).then(
       (ref) => {
         if ($currentRepoPath === repo) discoveredForge = ref;
       },
       () => {},
     );
+  }
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) {
+      discoveredForge = null;
+      return;
+    }
+    refreshDiscoveredForge(repo);
   });
+
+  function handleGitLabConfigSaved() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    refreshDiscoveredForge(repo);
+    void loadAll();
+  }
 
   const BACKGROUND_REFRESH_MS = 60_000;
   const macos = isMacOS();
@@ -158,6 +183,28 @@
   /** Ticks the in-flight duration bars without refetching anything. */
   let timelineNow = $state(Date.now());
 
+  const activeForgeKind = $derived<ForgeKind>(
+    discoveredForge?.kind ??
+      (ctx?.host?.toLowerCase().includes("gitlab")
+        ? "git_lab"
+        : ctx?.host?.toLowerCase().includes("bitbucket")
+          ? "bitbucket"
+          : "git_hub"),
+  );
+  const forgeLabel = $derived(forgeKindLabel(activeForgeKind));
+  const prPrefix = $derived(forgePrPrefix(activeForgeKind));
+  const prNounLower = $derived(forgePrNoun(activeForgeKind).toLowerCase());
+  const prPlural = $derived(forgePrPlural(activeForgeKind));
+  const runsHeading = $derived(forgeRunsHeading(activeForgeKind));
+  const isGitHubForge = $derived(activeForgeKind === "git_hub");
+  const showInlineGitLabSetup = $derived(
+    isGitLabAuthError(ctx?.error) ||
+      isUnrecognizedRemoteError(ctx?.error) ||
+      isGitLabAuthError(ctx?.prs_error) ||
+      isGitLabAuthError(ctx?.runs_error) ||
+      isGitLabAuthError(ctx?.issues_error),
+  );
+
   // Read once per render pass: a fresh Date.now() per row would make two PRs
   // opened in the same second disagree about their age.
   let velocityNow = $state(Date.now());
@@ -167,6 +214,7 @@
       ctx?.html_url ?? "",
       $repoStore.defaultBranch ?? "main",
       $repoStore.currentBranch ?? "",
+      activeForgeKind,
     ),
   );
   let loading = $state(false);
@@ -517,7 +565,7 @@
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
       if (next.error) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        backgroundError = `Couldn't refresh ${forgeLabel} in the background. ${next.error}`;
         return;
       }
       backgroundError = null;
@@ -528,7 +576,7 @@
       ctxCache.set(repo, next);
     } catch (err) {
       if ($repoStore.currentPath === repo) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
+        backgroundError = `Couldn't refresh ${forgeLabel} in the background. ${formatError(err)}`;
       }
     } finally {
       quietRefreshing = false;
@@ -879,6 +927,14 @@
   async function cancelRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
+    const runNoun = activeForgeKind === "git_lab" ? "pipeline" : "workflow run";
+    const confirmed = await askConfirm({
+      title: `Cancel ${runNoun}`,
+      message: `Cancel ${runNoun} “${run.title || run.name}” on ${forgeLabel}?`,
+      confirmLabel: "Cancel run",
+      destructive: true,
+    });
+    if (!confirmed) return;
     busyRunAction = `cancel:${run.id}`;
     actionError = null;
     actionNotice = null;
@@ -894,7 +950,7 @@
       );
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("cancel", "the workflow run", err);
+      actionError = failure("cancel", `the ${runNoun}`, err);
     } finally {
       busyRunAction = null;
     }
@@ -934,7 +990,7 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -957,17 +1013,21 @@
           type="button"
           class="gp-btn"
           onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          title="Open {forgeLabel}'s new-{prNounLower} form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
-            New pull request
+            New {prNounLower}
           </span>
         </button>
       {/if}
       {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => ctx && openExternal(forgeExternalCiUrl(ctx.html_url, activeForgeKind))}
+        >
+          {forgeExternalCiLabel(activeForgeKind)}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,21 +1060,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1126,17 +1171,26 @@
       </div>
     </div>
   {:else if ctx?.error}
-    <div class="gp-notice" data-tone="unknown" role="status">
-      <div class="min-w-0 flex-1">
-        <div>Couldn't read the remote.</div>
-        <div>{ctx.error}</div>
-        {#if ctx.html_url}
-          <div class="mt-2">
-            <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
-          </div>
-        {/if}
+    <div class="space-y-3">
+      <div class="gp-notice" data-tone="unknown" role="status">
+        <div class="min-w-0 flex-1">
+          <div>Couldn't read the remote.</div>
+          <div>{ctx.error}</div>
+          {#if ctx.html_url}
+            <div class="mt-2">
+              <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
+            </div>
+          {/if}
+        </div>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
       </div>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
+      {#if showInlineGitLabSetup}
+        <GitLabSetupCard
+          compact
+          suggestedHost={discoveredForge?.host ?? ctx.host ?? null}
+          onSaved={handleGitLabConfigSaved}
+        />
+      {/if}
     </div>
   {:else if ctx}
     <!-- The snippet below runs after the branch is left behind in the type
@@ -1160,6 +1214,13 @@
         {/each}
       </div>
     {/if}
+    {#if showInlineGitLabSetup}
+      <GitLabSetupCard
+        compact
+        suggestedHost={discoveredForge?.host ?? ctx.host ?? null}
+        onSaved={handleGitLabConfigSaved}
+      />
+    {/if}
     <!-- Two columns rather than a five-cell grid. The old layout put the
          listings in one grid whose rows are as tall as their tallest cell, so
          a repository with twenty pull requests left a screen of white space
@@ -1171,20 +1232,22 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prPlural}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {ctx.pull_requests.length}
                 </span>
               {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              {#if activeForgeKind !== "bitbucket"}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  aria-expanded={creatingPr}
+                  onclick={() => (creatingPr = !creatingPr)}
+                ><Plus size={12} /> New {prNounLower}</button>
+              {/if}
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,18 +1256,19 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forgeKind={activeForgeKind}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
           {/if}
           {#if ctx.prs_error && ctx.pull_requests.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Pull request listing unavailable: {ctx.prs_error}
+              {forgePrNoun(activeForgeKind)} listing unavailable: {ctx.prs_error}
             </div>
           {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
+            <EmptyState icon={GitPullRequest} title="No open {prPlural}" compact />
           {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
+            <EmptyState icon={GitPullRequest} title="No open {prPlural} shown" compact />
           {:else}
             <!-- Median rather than mean: one PR left open for a year should not
                  become the headline number for the queue. Drafts are excluded
@@ -1282,7 +1346,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{prPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1338,8 +1402,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open ${prPrefix}${pr.number} on ${forgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1414,7 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeKind={activeForgeKind}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1426,8 +1491,8 @@
                       type="button"
                       onclick={() => openExternal(issue.url)}
                       class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
+                      title="Open on {forgeLabel}"
+                      aria-label={`Open issue #${issue.number} on ${forgeLabel}`}
                     >
                       <ExternalLink size={14} />
                     </button>
@@ -1447,6 +1512,7 @@
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
+        {#if isGitHubForge}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,6 +1584,7 @@
             {/if}
           {/if}
         </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1536,7 +1603,7 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <h3 class="gp-label">{runsHeading}</h3>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1601,10 +1668,10 @@
           {/if}
           {#if ctx.runs_error && runs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Run listing unavailable: {ctx.runs_error}
+              {activeForgeKind === "git_lab" ? "Pipeline" : "Run"} listing unavailable: {ctx.runs_error}
             </div>
           {:else if runs.length === 0}
-            <EmptyState icon={Play} title="No recent Actions runs" compact />
+            <EmptyState icon={Play} title={activeForgeKind === "git_lab" ? "No recent pipelines" : "No recent Actions runs"} compact />
           {:else if visibleRuns.length === 0}
             <EmptyState
               icon={Play}
@@ -1686,6 +1753,7 @@
           {/if}
         </section>
 
+        {#if isGitHubForge || (ctx.releases?.length ?? 0) > 0}
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
@@ -1768,12 +1836,15 @@
               <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
             {/if}
           {/if}
-          <ReleasePublish
-            releases={ctx.releases ?? []}
-            runs={runs}
-            onPublished={(message) => void reloadThenNotice(message)}
-          />
+          {#if isGitHubForge}
+            <ReleasePublish
+              releases={ctx.releases ?? []}
+              runs={runs}
+              onPublished={(message) => void reloadThenNotice(message)}
+            />
+          {/if}
         </section>
+        {/if}
       </div>
     </div>
   {/if}

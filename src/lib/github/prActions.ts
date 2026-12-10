@@ -1,4 +1,6 @@
 import type { PrAction, PullRequestDetail } from "./types";
+import type { ForgeKind } from "../forge/client";
+import { forgeKindLabel, forgePrNoun } from "../forge/client";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -94,12 +96,13 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; forgeKind?: ForgeKind },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const prefix = context.forgeKind === "git_lab" ? "!" : "#";
+  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} ${prefix}${action.number}`;
   try {
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
@@ -136,9 +139,9 @@ const METHOD_LABEL = {
 } as const;
 
 /**
- * The confirmation every pull-request action shows before it is sent.
+ * The confirmation every pull-request / merge-request action shows before it is sent.
  *
- * Each of these is published on GitHub under the person's account and is
+ * Each of these is published on the remote forge under the person's account and is
  * visible to everyone with access to the repository, which every message
  * says. `slug` names where it lands; `pr` is the detail the reader looked at
  * (for review and merge), so the message can name the exact head commit a
@@ -147,26 +150,32 @@ const METHOD_LABEL = {
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; forgeKind?: ForgeKind },
 ): PrActionConfirmation {
-  const published = `This is published on GitHub (${slug}) under your account.`;
+  const kind = context.forgeKind ?? "git_hub";
+  const forgeName = forgeKindLabel(kind);
+  const noun = forgePrNoun(kind);
+  const nounLower = noun.toLowerCase();
+  const prefix = kind === "git_lab" ? "!" : "#";
+  const actor = kind === "git_lab" ? "GitLab" : "gh";
+  const published = `This is published on ${forgeName} (${slug}) under your account.`;
   switch (action.kind) {
     case "create":
       return {
-        title: "Open Pull Request",
+        title: `Open ${noun}`,
         message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+          `Open ${action.draft ? "a draft" : "a"} ${nounLower} from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
           `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+          `Waylode does not push: the branch must already be on ${forgeName}, or ${actor} refuses.`,
           published,
         ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        confirmLabel: `Open ${noun}`,
         destructive: false,
       };
     case "review": {
-      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const subject = context.pr ? `${prefix}${action.number} ${context.pr.title}` : `${prefix}${action.number}`;
       return {
-        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        title: action.verdict === "approve" ? `Approve ${noun}` : "Submit Review",
         message: [
           `${VERDICT_LABEL[action.verdict]} ${subject}?`,
           action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
@@ -179,17 +188,19 @@ export function describePrAction(
     case "merge": {
       const pr = context.pr;
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
-        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
+        `Merge ${prefix}${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes ${actor} refuse rather than merge commits not shown here.`,
       ];
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          kind === "git_lab"
+            ? `The source branch${pr ? ` ${pr.head_ref}` : ""} will also be deleted on ${forgeName} after merge.`
+            : `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on ${forgeName} and locally; if you have it checked out, gh switches you to the base branch.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
-        title: "Merge Pull Request",
+        title: `Merge ${noun}`,
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,

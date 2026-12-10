@@ -180,6 +180,26 @@ fn fetchable_remote_name(name: &str) -> Result<(), PrWorktreeError> {
     Ok(())
 }
 
+/// Remote refspec path for a pull request / merge request head on a given forge.
+pub fn forge_pr_head_ref(kind: super::forge::ForgeKind, number: u64) -> String {
+    match kind {
+        super::forge::ForgeKind::GitLab => format!("merge-requests/{number}/head"),
+        super::forge::ForgeKind::GitHub | super::forge::ForgeKind::Bitbucket => {
+            format!("pull/{number}/head")
+        }
+    }
+}
+
+/// Local branch name used for a pull request / merge request worktree.
+pub fn forge_pr_worktree_branch(kind: super::forge::ForgeKind, number: u64) -> String {
+    match kind {
+        super::forge::ForgeKind::GitLab => format!("mr/{number}"),
+        super::forge::ForgeKind::GitHub | super::forge::ForgeKind::Bitbucket => {
+            format!("pr/{number}")
+        }
+    }
+}
+
 /// Opens pull request `number` in a new worktree of `repo_path`.
 ///
 /// `gate` judges every git and gh command this runs, in order, before it
@@ -198,6 +218,23 @@ pub fn open_pull_request_worktree(
             "Invalid pull request number",
         ));
     }
+
+    // Check if the repository is a GitLab remote before requiring the GitHub CLI.
+    // Non-GitLab (including GitHub and repos with no remotes) proceed straight to
+    // the existing GitHub flow so missing `gh` still refuses before any gated git call.
+    if let Ok(Some(named_forge)) = super::forge::discover_named_forge_remote(repo_path) {
+        if named_forge.repo.kind == super::forge::ForgeKind::GitLab {
+            return open_gitlab_mr_worktree(
+                repo_path,
+                named_forge,
+                number,
+                cow_caches,
+                run_hooks,
+                gate,
+            );
+        }
+    }
+
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(refused(PrWorktreeRefusalCode::GhMissing, reason));
     }
@@ -266,6 +303,88 @@ pub fn open_pull_request_worktree(
     create_worktree(
         &mut attempt,
         &named.name,
+        super::forge::ForgeKind::GitHub,
+        number,
+        &view,
+        cow_caches,
+        run_hooks,
+        gate,
+    )
+}
+
+fn open_gitlab_mr_worktree(
+    repo_path: &str,
+    named: super::forge::NamedForgeRemote,
+    number: u64,
+    cow_caches: bool,
+    run_hooks: bool,
+    gate: Gate<'_>,
+) -> Result<PrWorktreeOpened, PrWorktreeError> {
+    let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
+    let repo_key = utf8_path(&repo, "repository path")?;
+    fetchable_remote_name(&named.remote_name)?;
+
+    let branch = forge_pr_worktree_branch(super::forge::ForgeKind::GitLab, number);
+    validate_ref_name(&branch).map_err(PrWorktreeError::Command)?;
+    let target_buf = resolve_worktree_path_for_branch(&repo_key, &branch, None)
+        .map_err(PrWorktreeError::Command)?;
+    let target = utf8_path(&target_buf, "worktree path")?;
+
+    let main_checkout = list_entries(&repo, &repo_key, gate)?
+        .first()
+        .map(|entry| PathBuf::from(&entry.path))
+        .unwrap_or_else(|| repo.clone());
+    let open_lock = pull_request_open_lock(&main_checkout, number);
+    let _open_guard = open_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let entries = list_entries(&repo, &repo_key, gate)?;
+    let detail_opt = super::forge::ForgeProvider::get_pull_request_detail(
+        &super::forge::gitlab::GitLabProvider::new(),
+        &named.repo,
+        number,
+    )
+    .ok();
+    let view = GhPrWorktreeView {
+        number,
+        is_cross_repository: false,
+        head_ref_name: detail_opt
+            .as_ref()
+            .map(|d| d.head_ref.clone())
+            .unwrap_or_else(|| format!("mr/{number}")),
+        head_repository_owner: detail_opt.map(|d| GhPrHeadOwner { login: d.author }),
+    };
+
+    if let Plan::Reuse(path) = plan(&entries, &repo, &branch, &target_buf)? {
+        let update_error = update_in_worktree(
+            Path::new(&path),
+            &repo_key,
+            &named.remote_name,
+            super::forge::ForgeKind::GitLab,
+            number,
+            gate,
+        )?;
+        let head_oid = head_oid(&repo, &repo_key, &format!("refs/heads/{branch}"), gate)?;
+        let mut opened = opened_from(path, branch, true, head_oid, &view, None);
+        opened.update_error = update_error;
+        return Ok(opened);
+    }
+
+    let mut attempt = Attempt {
+        repo: repo.clone(),
+        repo_key: repo_key.clone(),
+        target: target.clone(),
+        branch: branch.clone(),
+        staging: staging_ref(number),
+        owns_worktree: false,
+        created_branch: false,
+        fetched_staging: false,
+    };
+    create_worktree(
+        &mut attempt,
+        &named.remote_name,
+        super::forge::ForgeKind::GitLab,
         number,
         &view,
         cow_caches,
@@ -301,9 +420,11 @@ fn pull_request_open_lock(main_checkout: &Path, number: u64) -> Arc<Mutex<()>> {
 /// pull request's open lock. Every exit after the staging fetch deletes this
 /// call's staging ref, and rolls back only what [`Attempt`] says this call
 /// made.
+#[allow(clippy::too_many_arguments)]
 fn create_worktree(
     attempt: &mut Attempt,
     remote_name: &str,
+    forge_kind: super::forge::ForgeKind,
     number: u64,
     view: &GhPrWorktreeView,
     cow_caches: bool,
@@ -319,7 +440,7 @@ fn create_worktree(
     let mut existed = ref_exists(&repo, &repo_key, &branch_ref, gate)?;
     if !existed {
         // `fetch_staging` rolls this call back itself when it fails.
-        fetch_staging(attempt, remote_name, number, gate)?;
+        fetch_staging(attempt, remote_name, forge_kind, number, gate)?;
         // Create the branch only if it is still absent. A branch somebody
         // else made in the meantime (GitHub's own `git fetch origin
         // pull/N/head:pr/N` recipe makes one at this very commit) is theirs:
@@ -373,7 +494,14 @@ fn create_worktree(
 
     let mut update_error = None;
     if existed {
-        match update_in_worktree(Path::new(&target), &repo_key, remote_name, number, gate) {
+        match update_in_worktree(
+            Path::new(&target),
+            &repo_key,
+            remote_name,
+            forge_kind,
+            number,
+            gate,
+        ) {
             Ok(outcome) => update_error = outcome,
             Err(error) => return Err(rollback(attempt, error, gate)),
         }
@@ -495,7 +623,14 @@ fn reuse_worktree(
     let view = view_pull_request(repo, repo_key, github, number, gate)?;
     // Update only this worktree. A gate refusal stops here; this worktree
     // already existed, so it is not removed.
-    let update_error = update_in_worktree(Path::new(&path), repo_key, remote_name, number, gate)?;
+    let update_error = update_in_worktree(
+        Path::new(&path),
+        repo_key,
+        remote_name,
+        super::forge::ForgeKind::GitHub,
+        number,
+        gate,
+    )?;
     let head_oid = head_oid(repo, repo_key, &format!("refs/heads/{branch}"), gate)?;
     let mut opened = opened_from(path, branch.to_string(), true, head_oid, &view, None);
     opened.update_error = update_error;
@@ -514,10 +649,11 @@ fn update_in_worktree(
     cwd: &Path,
     repo_key: &str,
     remote_name: &str,
+    forge_kind: super::forge::ForgeKind,
     number: u64,
     gate: Gate<'_>,
 ) -> Result<Option<String>, PrWorktreeError> {
-    let pull = format!("pull/{number}/head");
+    let pull = forge_pr_head_ref(forge_kind, number);
     match judged_git_network(
         cwd,
         repo_key,
@@ -549,10 +685,12 @@ fn update_in_worktree(
 fn fetch_staging(
     attempt: &mut Attempt,
     remote_name: &str,
+    forge_kind: super::forge::ForgeKind,
     number: u64,
     gate: Gate<'_>,
 ) -> Result<(), PrWorktreeError> {
-    let spec = format!("+pull/{number}/head:{}", attempt.staging);
+    let head_ref = forge_pr_head_ref(forge_kind, number);
+    let spec = format!("+{head_ref}:{}", attempt.staging);
     // Recorded before the fetch: a fetch that fails after creating the ref
     // must still be cleaned up, and deleting an absent ref is a no-op.
     attempt.fetched_staging = true;

@@ -259,6 +259,39 @@ fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
 }
 
 fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
+    if let Ok(Some(forge_ref)) = forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != forge::ForgeKind::GitHub {
+            let provider: Box<dyn forge::ForgeProvider> = match forge_ref.kind {
+                forge::ForgeKind::GitLab => Box::new(forge::gitlab::GitLabProvider::new()),
+                forge::ForgeKind::Bitbucket => Box::new(forge::bitbucket::BitbucketProvider::new()),
+                forge::ForgeKind::GitHub => unreachable!(),
+            };
+            return match provider.list_pipelines(&forge_ref) {
+                Ok(runs) => GitHubRunsReport {
+                    available: true,
+                    checked: true,
+                    cli_present: true,
+                    owner: forge_ref.owner,
+                    repo: forge_ref.name,
+                    runs: runs.into_iter().map(WorkflowRunInfo::from).collect(),
+                    truncated: false,
+                    error: None,
+                    went_red: Vec::new(),
+                },
+                Err(error) => GitHubRunsReport {
+                    available: false,
+                    checked: false,
+                    cli_present: true,
+                    owner: forge_ref.owner,
+                    repo: forge_ref.name,
+                    runs: Vec::new(),
+                    truncated: false,
+                    error: Some(error.into_message()),
+                    went_red: Vec::new(),
+                },
+            };
+        }
+    }
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -2910,10 +2943,20 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     })
 }
 
-/// Reads one pull request with `gh pr view`. Read-only, like the listings.
+/// Reads one pull request with `gh pr view` (GitHub) or `ForgeProvider` (GitLab). Read-only.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
+    }
+    if let Ok(Some(forge_ref)) = forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != forge::ForgeKind::GitHub {
+            let provider: Box<dyn forge::ForgeProvider> = match forge_ref.kind {
+                forge::ForgeKind::GitLab => Box::new(forge::gitlab::GitLabProvider::new()),
+                forge::ForgeKind::Bitbucket => Box::new(forge::bitbucket::BitbucketProvider::new()),
+                forge::ForgeKind::GitHub => unreachable!(),
+            };
+            return provider.get_pull_request_detail(&forge_ref, number);
+        }
     }
     let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
@@ -2972,13 +3015,23 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Fetches the unified diff for one pull request via `gh pr diff` (GitHub) or `ForgeProvider` (GitLab). Read-only.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
+    }
+    if let Ok(Some(forge_ref)) = forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != forge::ForgeKind::GitHub {
+            let provider: Box<dyn forge::ForgeProvider> = match forge_ref.kind {
+                forge::ForgeKind::GitLab => Box::new(forge::gitlab::GitLabProvider::new()),
+                forge::ForgeKind::Bitbucket => Box::new(forge::bitbucket::BitbucketProvider::new()),
+                forge::ForgeKind::GitHub => unreachable!(),
+            };
+            return provider.get_pull_request_diff(&forge_ref, number);
+        }
     }
     let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
@@ -3167,6 +3220,11 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    if let Ok(Some(forge_ref)) = forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != forge::ForgeKind::GitHub {
+            return forge::load_non_github_forge_context(&forge_ref);
+        }
+    }
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {

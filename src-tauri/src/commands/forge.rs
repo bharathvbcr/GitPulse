@@ -116,6 +116,39 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
+        if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                use crate::github::forge::{
+                    bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+                };
+                let forge_repo = named.repo;
+                let kind_tag = forge_repo.kind.label().to_ascii_lowercase();
+                let argv_owned = [
+                    kind_tag,
+                    "issue".to_string(),
+                    "create".to_string(),
+                    "--repo".to_string(),
+                    forge_repo.full_path.clone(),
+                    "--title".to_string(),
+                    title.clone(),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = match forge_repo.kind {
+                    ForgeKind::GitLab => {
+                        GitLabProvider::new().create_issue(&forge_repo, &title, &body, &labels)?
+                    }
+                    ForgeKind::Bitbucket => BitbucketProvider::new().create_issue(
+                        &forge_repo,
+                        &title,
+                        &body,
+                        &labels,
+                    )?,
+                    ForgeKind::GitHub => unreachable!(),
+                };
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
@@ -137,6 +170,59 @@ pub async fn cmd_github_checkout_pr(
         // an invalid request never produces a judged-but-unexecutable line.
         // One remote discovery feeds both the gate and the executor: the
         // `--repo` the gate approved is exactly the one gh is pinned to.
+        if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let remote_name = named.remote_name;
+                let forge_repo = named.repo;
+                if forge_repo.kind != crate::github::forge::ForgeKind::GitLab {
+                    return Err(CommandError::plain(format!(
+                        "{} does not yet support checking out pull requests directly from here",
+                        forge_repo.kind.label()
+                    )));
+                }
+                if number == 0 {
+                    return Err(CommandError::plain("Merge request number must be positive"));
+                }
+                let repo = validate_repo(&repo_path)?;
+                let head_ref =
+                    crate::github::pr_worktree::forge_pr_head_ref(forge_repo.kind, number);
+                let local_branch =
+                    crate::github::pr_worktree::forge_pr_worktree_branch(forge_repo.kind, number);
+                let fetch_argv = [
+                    "git",
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    remote_name.as_str(),
+                    head_ref.as_str(),
+                ];
+                let checkout_argv = ["git", "checkout", "-B", local_branch.as_str(), "FETCH_HEAD"];
+                let fold = VerdictFold::default();
+                fold.record(guard(&repo_path, &fetch_argv)?);
+                fold.record(guard(&repo_path, &checkout_argv)?);
+                let policy = fold.finish().ok_or_else(|| {
+                    CommandError::plain("Checking out the merge request judged no command.")
+                })?;
+                crate::engine::process::run_command_in(
+                    "git",
+                    &fetch_argv[1..],
+                    std::time::Duration::from_secs(90),
+                    Some(&repo),
+                )
+                .map_err(|e| e.wrap(|msg| format!("Failed to fetch !{number}: {msg}")))?;
+                crate::engine::process::run_command_in(
+                    "git",
+                    &checkout_argv[1..],
+                    std::time::Duration::from_secs(30),
+                    Some(&repo),
+                )
+                .map_err(|e| e.wrap(|msg| format!("Failed to check out !{number}: {msg}")))?;
+                return Ok(Guarded {
+                    policy,
+                    output: format!("Checked out !{number} on {local_branch}"),
+                });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
@@ -207,6 +293,152 @@ pub async fn cmd_github_pr_action(
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                use crate::github::forge::{
+                    bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+                };
+                use crate::github::{PrAction, PrReviewVerdict};
+                let forge_repo = named.repo;
+                let kind_tag = forge_repo.kind.label().to_ascii_lowercase();
+                let head = match &action {
+                    PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
+                    _ => None,
+                };
+                let argv_owned: Vec<String> = match &action {
+                    PrAction::Create { base, .. } => vec![
+                        kind_tag,
+                        "mr".into(),
+                        "create".into(),
+                        "--repo".into(),
+                        forge_repo.full_path.clone(),
+                        "--base".into(),
+                        base.clone(),
+                        "--head".into(),
+                        head.clone().unwrap_or_default(),
+                    ],
+                    PrAction::Review {
+                        number, verdict, ..
+                    } => vec![
+                        kind_tag,
+                        "mr".into(),
+                        match verdict {
+                            PrReviewVerdict::Approve => "approve",
+                            PrReviewVerdict::RequestChanges => "request-changes",
+                            PrReviewVerdict::Comment => "comment",
+                        }
+                        .into(),
+                        "--repo".into(),
+                        forge_repo.full_path.clone(),
+                        number.to_string(),
+                    ],
+                    PrAction::Merge { number, .. } => vec![
+                        kind_tag,
+                        "mr".into(),
+                        "merge".into(),
+                        "--repo".into(),
+                        forge_repo.full_path.clone(),
+                        number.to_string(),
+                    ],
+                };
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = match (forge_repo.kind, action) {
+                    (
+                        ForgeKind::GitLab,
+                        PrAction::Create {
+                            title,
+                            body,
+                            base,
+                            draft,
+                        },
+                    ) => {
+                        let source = head.ok_or_else(|| {
+                            CommandError::plain(
+                                "Cannot open a merge request from a detached HEAD — switch to a branch first.",
+                            )
+                        })?;
+                        GitLabProvider::new().create_pull_request(
+                            &forge_repo,
+                            &source,
+                            &base,
+                            &title,
+                            &body,
+                            draft,
+                        )?
+                    }
+                    (
+                        ForgeKind::GitLab,
+                        PrAction::Review {
+                            number,
+                            verdict,
+                            body,
+                        },
+                    ) => match verdict {
+                        PrReviewVerdict::Approve => {
+                            GitLabProvider::new().approve_pull_request(&forge_repo, number, &body)?
+                        }
+                        PrReviewVerdict::Comment => {
+                            let receipt =
+                                GitLabProvider::new().post_note(&forge_repo, number, &body)?;
+                            receipt
+                                .url
+                                .unwrap_or_else(|| format!("Posted comment on !{number}"))
+                        }
+                        PrReviewVerdict::RequestChanges => {
+                            let trimmed = body.trim();
+                            if trimmed.is_empty() {
+                                return Err(CommandError::plain(
+                                    "Requesting changes on GitLab requires a comment explaining what needs to change.",
+                                ));
+                            }
+                            let note = format!("Changes requested:\n\n{trimmed}");
+                            let receipt =
+                                GitLabProvider::new().post_note(&forge_repo, number, &note)?;
+                            receipt
+                                .url
+                                .unwrap_or_else(|| format!("Posted change request comment on !{number}"))
+                        }
+                    },
+                    (
+                        ForgeKind::GitLab,
+                        PrAction::Merge {
+                            number,
+                            method,
+                            delete_branch,
+                            head_oid,
+                        },
+                    ) => GitLabProvider::new().merge_pull_request(
+                        &forge_repo,
+                        number,
+                        method,
+                        delete_branch,
+                        &head_oid,
+                    )?,
+                    (
+                        ForgeKind::Bitbucket,
+                        PrAction::Review {
+                            number,
+                            verdict: PrReviewVerdict::Comment,
+                            body,
+                        },
+                    ) => {
+                        let receipt =
+                            BitbucketProvider::new().post_note(&forge_repo, number, &body)?;
+                        receipt
+                            .url
+                            .unwrap_or_else(|| format!("Posted comment on #{number}"))
+                    }
+                    (ForgeKind::Bitbucket, _) => {
+                        return Err(CommandError::plain(
+                            "Bitbucket supports posting comments here; create, approve, and merge actions are not yet supported.",
+                        ));
+                    }
+                    (ForgeKind::GitHub, _) => unreachable!(),
+                };
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let head = match action {
@@ -267,6 +499,38 @@ pub async fn cmd_github_rerun_run(
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                use crate::github::forge::{
+                    bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+                };
+                let forge_repo = named.repo;
+                if run_id == 0 {
+                    return Err(CommandError::plain("Pipeline id must be positive"));
+                }
+                let kind_tag = forge_repo.kind.label().to_ascii_lowercase();
+                let argv_owned = [
+                    kind_tag,
+                    "pipeline".to_string(),
+                    "retry".to_string(),
+                    "--repo".to_string(),
+                    forge_repo.full_path.clone(),
+                    run_id.to_string(),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = match forge_repo.kind {
+                    ForgeKind::GitLab => {
+                        GitLabProvider::new().retry_pipeline(&forge_repo, run_id)?
+                    }
+                    ForgeKind::Bitbucket => {
+                        BitbucketProvider::new().retry_pipeline(&forge_repo, run_id)?
+                    }
+                    ForgeKind::GitHub => unreachable!(),
+                };
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
@@ -285,6 +549,38 @@ pub async fn cmd_github_cancel_run(
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                use crate::github::forge::{
+                    bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+                };
+                let forge_repo = named.repo;
+                if run_id == 0 {
+                    return Err(CommandError::plain("Pipeline id must be positive"));
+                }
+                let kind_tag = forge_repo.kind.label().to_ascii_lowercase();
+                let argv_owned = [
+                    kind_tag,
+                    "pipeline".to_string(),
+                    "cancel".to_string(),
+                    "--repo".to_string(),
+                    forge_repo.full_path.clone(),
+                    run_id.to_string(),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = match forge_repo.kind {
+                    ForgeKind::GitLab => {
+                        GitLabProvider::new().cancel_pipeline(&forge_repo, run_id)?
+                    }
+                    ForgeKind::Bitbucket => {
+                        BitbucketProvider::new().cancel_pipeline(&forge_repo, run_id)?
+                    }
+                    ForgeKind::GitHub => unreachable!(),
+                };
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
