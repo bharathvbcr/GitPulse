@@ -21,6 +21,35 @@ describe("workbench boundary", () => {
     expect(taskCard({ ...full, status: "inbox" }).status).toBe("backlog");
     expect(task({ ...full, status: "inbox" }).status).toBe("backlog");
   });
+  it("preserves optional tracker provenance on taskCard and task while leaving local-only tasks unchanged", () => {
+    const localCard = taskCard(full);
+    expect(localCard).not.toHaveProperty("source_tracker");
+    expect(localCard).not.toHaveProperty("external_key");
+    expect(localCard).not.toHaveProperty("external_id");
+    expect(localCard).not.toHaveProperty("external_url");
+
+    const imported = {
+      ...full,
+      source_tracker: "linear",
+      external_key: "ENG-42",
+      external_id: "lin-uuid-42",
+      external_url: "https://linear.app/acme/issue/ENG-42",
+    };
+    const importedCard = taskCard(imported);
+    expect(importedCard.source_tracker).toBe("linear");
+    expect(importedCard.external_key).toBe("ENG-42");
+    expect(importedCard.external_id).toBe("lin-uuid-42");
+    expect(importedCard.external_url).toBe("https://linear.app/acme/issue/ENG-42");
+
+    const importedTask = task(imported);
+    expect(importedTask.source_tracker).toBe("linear");
+    expect(importedTask.external_key).toBe("ENG-42");
+    const writeBody = taskWrite(imported.id, imported.revision, taskDraft(importedTask));
+    expect(writeBody.source_tracker).toBe("linear");
+    expect(writeBody.external_key).toBe("ENG-42");
+    expect(writeBody.external_id).toBe("lin-uuid-42");
+    expect(writeBody.external_url).toBe("https://linear.app/acme/issue/ENG-42");
+  });
   it("rejects malformed links, unknown state and non-versioned records", () => {
     for (const change of [{ revision: 0 }, { status: "probably_done" }, { priority: 5 }, { repository_ids: [] }, { repository_ids: ["r1", "r1"] }, { primary_repository_id: "other" }, { title: null }]) expect(() => taskCard({ ...full, ...change })).toThrow();
   });

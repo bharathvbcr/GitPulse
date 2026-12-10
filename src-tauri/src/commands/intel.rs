@@ -567,8 +567,19 @@ pub async fn cmd_forge_discover(
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
+    repo_path: Option<String>,
 ) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+    off_thread(move || {
+        let ctx = crate::github::forge::load_non_github_forge_context(&repo);
+        if let Some(ref path) = repo_path {
+            if let Err(err) = crate::github::snapshot::persist_forge_context(path, repo.kind, &ctx)
+            {
+                log::debug!(target: "github", "forge snapshot persist skipped: {err}");
+            }
+        }
+        Ok(ctx)
+    })
+    .await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.

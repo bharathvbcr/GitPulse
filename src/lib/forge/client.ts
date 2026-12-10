@@ -65,8 +65,11 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+export function loadForgeContext(repo: ForgeRepoRef, repoPath?: string): Promise<GitHubContext> {
+  return invoke<GitHubContext>(
+    "cmd_forge_load_context",
+    repoPath ? { repo, repoPath } : { repo },
+  );
 }
 
 export function postForgeNote(
@@ -144,6 +147,10 @@ export function buildWorkbenchTaskFromImport(
     acceptance_criteria: [],
     checklist: [],
     links: [],
+    source_tracker: imported.source_tracker,
+    external_key: imported.external_key,
+    external_id: imported.external_id,
+    external_url: imported.external_url,
   };
   return {
     ...taskWrite(imported.id, 0, draft),

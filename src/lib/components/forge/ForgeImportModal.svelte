@@ -103,7 +103,7 @@
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
+          forgeContext = await loadForgeContext(found, repo);
           selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
         }
       }
@@ -124,7 +124,7 @@
     error = null;
     notice = null;
     try {
-      forgeContext = await loadForgeContext(ref);
+      forgeContext = await loadForgeContext(ref, $currentRepoPath ?? undefined);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
       notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {

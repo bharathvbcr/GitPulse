@@ -45,6 +45,14 @@ export interface TaskCard extends RecordVersion {
   parent_item_id?: string | null;
   /** Live subtasks and how many of them are Done, from `items.lineage`. Absent is unknown, never 0 of 0. Never sent. */
   children?: ChildProgress;
+  /** External issue tracker that originated this task (e.g. `linear`, `jira`, `github`). */
+  source_tracker?: string | null;
+  /** Human-readable external tracker key (e.g. `ENG-142`). */
+  external_key?: string | null;
+  /** Stable external tracker identifier. */
+  external_id?: string | null;
+  /** Canonical URL on the external issue tracker. */
+  external_url?: string | null;
 }
 /** How many live subtasks a task has, and how many of those are Done. */
 export interface ChildProgress { total: number; done: number }
@@ -443,7 +451,11 @@ export function taskCard(value: unknown): TaskCard {
     home_workspace_id: nullableText(raw.home_workspace_id), position: integer(raw.position),
     // Absent on a task no schema 11 write has touched: not archived, not completed.
     archived: raw.archived === undefined ? false : boolean(raw.archived),
-    completed_at: raw.completed_at === undefined || raw.completed_at === null ? null : integer(raw.completed_at) };
+    completed_at: raw.completed_at === undefined || raw.completed_at === null ? null : integer(raw.completed_at),
+    ...(raw.source_tracker === undefined ? {} : { source_tracker: nullableText(raw.source_tracker) }),
+    ...(raw.external_key === undefined ? {} : { external_key: nullableText(raw.external_key) }),
+    ...(raw.external_id === undefined ? {} : { external_id: nullableText(raw.external_id) }),
+    ...(raw.external_url === undefined ? {} : { external_url: nullableText(raw.external_url) }) };
 }
 function checklist(value: unknown): ChecklistEntry[] {
   if (value === undefined) return [];
@@ -1049,6 +1061,9 @@ export function taskWrite(id: string, revision: number, draft: TaskDraft): Recor
   const body: Record<string, unknown> = { ...draft, id, expected_revision: revision, request_id: newID() };
   // Null date is a read representation; omission clears it on a replacement.
   if (draft.due_at === null) delete body.due_at;
+  for (const key of ["source_tracker", "external_key", "external_id", "external_url"] as const) {
+    if (body[key] === null || body[key] === undefined) delete body[key];
+  }
   return body;
 }
 export async function putTask(input: Record<string, unknown>): Promise<Task> {

@@ -8,31 +8,42 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
     // `load_github_context` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the
     // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    let persist_repo = repo_path.clone();
+    let ctx = off_thread(move || {
+        Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+    });
+    if let Err(err) = crate::github::snapshot::persist_forge_context(
+        &persist_repo,
+        crate::github::forge::ForgeKind::GitHub,
+        &ctx,
+    ) {
+        log::debug!(target: "github", "forge snapshot persist skipped: {err}");
+    }
+    ctx
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -43,7 +54,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
 pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
-    off_thread(move || {
+    let persist_repo = repo_path.clone();
+    let report = off_thread(move || {
         Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
     })
     .await
@@ -58,7 +70,11 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         truncated: false,
         error: Some(e),
         went_red: Vec::new(),
-    })
+    });
+    if let Err(err) = crate::github::snapshot::persist_github_runs(&persist_repo, &report) {
+        log::debug!(target: "github", "forge runs snapshot persist skipped: {err}");
+    }
+    report
 }
 
 /// Open Dependabot alerts for the Health view, via `gh api`. Like
