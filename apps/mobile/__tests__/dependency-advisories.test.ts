@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest";
 type LockEntry = [ident: string, ...rest: unknown[]];
 
 function lockedPackages(): Map<string, string[]> {
-  const raw = readFileSync(path.resolve(__dirname, "../bun.lock"), "utf8");
+  const raw = readFileSync(path.resolve(__dirname, "../../../bun.lock"), "utf8");
   // bun.lock is JSONC: trailing commas only.
   const lock = JSON.parse(raw.replace(/,(\s*[}\]])/g, "$1")) as {
     packages: Record<string, LockEntry>;

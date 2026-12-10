@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { InsightsSnapshot, WorktreeSummary } from "../insights/types";
 import { ledgerStatus } from "../ledger/types";
-import { setSignalledAsksForReader } from "../terminal/sessionActivity";
+import { asksForReader, setSignalledAsksForReader } from "../terminal/sessionActivity";
 import {
   MAX_AGENT_ROWS,
   applyAgentFilter,
@@ -15,7 +15,7 @@ import {
   type PlaneTask,
   type PlaneTerminal,
   type TaskProbe,
-} from "./plane";
+} from "@waylode/core/agents";
 
 const PATHS = { caseInsensitive: false };
 
@@ -112,7 +112,7 @@ const tasks = (fields: Partial<TaskProbe> = {}): TaskProbe => ({
 });
 
 const project = (fields: Partial<Parameters<typeof projectAgentPlane>[0]> = {}) =>
-  projectAgentPlane({ probes: [probe()], terminals: [], tasks: null, paths: PATHS, ...fields });
+  projectAgentPlane({ probes: [probe()], terminals: [], tasks: null, paths: PATHS, bellAsks: asksForReader("signalled"), ...fields });
 
 describe("projectAgentPlane", () => {
   it("reads a checkout as on disk, and does not call it a running process", () => {
@@ -644,7 +644,7 @@ describe("filters and the headline", () => {
     expect(row.rollup.subagents).toBe(2);
     expect(row.rollup.attention).toEqual(["needs-you"]);
     expect(rollupSummary(row)).toEqual({
-      presence: "2 active subagents",
+      presence: "2 of 2 nested rows live · 2/2 sub-agents active",
       attention: "Under it: Needs you",
     });
   });

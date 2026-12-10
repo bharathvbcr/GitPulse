@@ -184,7 +184,6 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
           bun --cwd packages/waylode-core test
 
@@ -192,7 +191,6 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
           bun --cwd apps/mobile test
 

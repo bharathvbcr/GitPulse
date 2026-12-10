@@ -281,7 +281,7 @@ describe("syntaxHighlight — termination invariant", () => {
   //
   // The rest of the codebase was audited for the same shape and is clean: this
   // file's other scans use matching entry and continuation classes;
-  // diff/wordDiff.ts advances unconditionally before its inner loop and
+  // @waylode/core/diff advances unconditionally before its inner loop and
   // already carried a token bound; and the Rust percent-decode
   // (analyzer/coverage.rs) and base64 encoder (engine/git_reader.rs) advance
   // in every branch. syntaxHighlight was the only outlier.

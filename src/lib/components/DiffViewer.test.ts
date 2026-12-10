@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
-import { parseUnifiedDiff } from "../diff/wordDiff";
+import { parseUnifiedDiff } from "@waylode/core/diff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 

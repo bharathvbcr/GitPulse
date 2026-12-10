@@ -365,7 +365,7 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
 
   it("finds lockfiles, configs and exceptions, so it cannot pass vacuously", () => {
     expect(lockfiles).toContain("src-tauri/Cargo.lock");
-    expect(lockfiles).toContain("apps/mobile/bun.lock");
+    expect(lockfiles).toContain("bun.lock");
     expect(configs).toContain("src-tauri/osv-scanner.toml");
     expect(denyIds.length).toBeGreaterThan(0);
     expect(auditIds.length).toBeGreaterThan(0);

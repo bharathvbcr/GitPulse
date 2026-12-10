@@ -10,12 +10,13 @@
  */
 
 import { readable, type Readable } from "svelte/store";
+import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "@waylode/core/agents";
 import { isCaseInsensitiveFs } from "../repos/paths";
+import { interfaceStore } from "../stores/interfaceStore";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { agentDirectories } from "./cwd";
 import { planeTerminals } from "./repoAttention";
-import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "./plane";
 import { agentPlaneStore } from "./store";
 
 export interface HeaderPlane {
@@ -27,7 +28,7 @@ export interface HeaderPlane {
 const paths = () => ({ caseInsensitive: isCaseInsensitiveFs() });
 
 const EMPTY: HeaderPlane = {
-  plane: projectAgentPlane({ probes: [], terminals: [], tasks: null, paths: { caseInsensitive: false } }),
+  plane: projectAgentPlane({ probes: [], terminals: [], tasks: null, paths: { caseInsensitive: false }, bellAsks: false }),
   probes: [],
 };
 
@@ -36,6 +37,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   let activity: ReadonlyMap<string, SessionActivity> = new Map();
   let directories: ReadonlyMap<string, string> = new Map();
   let probes: readonly PlaneProbe[] = [];
+  let bellAsks = false;
   let signature = "";
   let probesSeen: readonly PlaneProbe[] | null = null;
   let started = false;
@@ -51,11 +53,11 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
     );
     // Probes compare by identity (a sweep replaces the array); terminals by
     // value, because an unrelated output tick republishes the same facts.
-    const next = `${JSON.stringify(terminals)}|${probes.length}`;
+    const next = `${JSON.stringify(terminals)}|${probes.length}|${bellAsks ? 1 : 0}`;
     if (next === signature && probesSeen === probes) return;
     signature = next;
     probesSeen = probes;
-    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, paths: paths() }), probes });
+    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, paths: paths(), bellAsks }), probes });
   };
 
   const stops = [
@@ -63,6 +65,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
     sessionActivity.subscribeStructural((value) => { activity = value; refresh(); }),
     agentDirectories.subscribe((value) => { directories = value; refresh(); }),
     agentPlaneStore.subscribe((value) => { probes = value.probes; refresh(); }),
+    interfaceStore.subscribe((value) => { bellAsks = value.bellAsksForReader; refresh(); }),
   ];
   started = true;
   refresh();

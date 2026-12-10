@@ -101,7 +101,7 @@
     type AgentFilter,
     type AgentRow,
     type AgentTreeEntry,
-  } from "../agents/plane";
+  } from "@waylode/core/agents";
   import {
     attentionTrayHeading,
     collectAttentionAndDoneRows,
@@ -188,6 +188,7 @@
     terminals,
     tasks: taskProbe,
     paths: pathOpts,
+    bellAsks: $interfaceStore.bellAsksForReader,
   }));
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter

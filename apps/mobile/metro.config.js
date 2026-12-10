@@ -7,12 +7,13 @@ const monorepoRoot = path.resolve(projectRoot, "../..");
 
 const config = getDefaultConfig(projectRoot);
 
-// Watch shared @waylode/core workspace package
-config.watchFolders = [path.resolve(monorepoRoot, "packages/waylode-core")];
+// Watch monorepo root so Metro resolves shared @waylode/core and hoisted workspace node_modules
+config.watchFolders = [monorepoRoot];
 
 config.resolver.nodeModulesPaths = [
   path.resolve(projectRoot, "node_modules"),
   path.resolve(monorepoRoot, "node_modules"),
 ];
+config.resolver.disableHierarchicalLookup = true;
 
 module.exports = config;

@@ -5,6 +5,7 @@
 
 import type { InsightsSnapshot, WorktreeSummary } from "../../insights/types";
 import { ledgerStatus } from "../../ledger/types";
+import { asksForReader } from "../../terminal/sessionActivity";
 import {
   projectAgentPlane,
   type PlaneInput,
@@ -12,7 +13,7 @@ import {
   type PlaneTask,
   type PlaneTerminal,
   type TaskProbe,
-} from "../plane";
+} from "@waylode/core/agents";
 
 export const PATHS = { caseInsensitive: false };
 
@@ -130,4 +131,4 @@ export const tasks = (fields: Partial<TaskProbe> = {}): TaskProbe => ({
 });
 
 export const project = (fields: Partial<PlaneInput> = {}) =>
-  projectAgentPlane({ probes: [probe()], terminals: [], tasks: null, paths: PATHS, ...fields });
+  projectAgentPlane({ probes: [probe()], terminals: [], tasks: null, paths: PATHS, bellAsks: asksForReader("signalled"), ...fields });

@@ -190,13 +190,22 @@ export interface PlaneInsightsSnapshot {
   };
 }
 
-export interface PlaneProbe {
+export interface PlaneProbe<S extends PlaneInsightsSnapshot = PlaneInsightsSnapshot> {
   path: string;
   label: string;
-  snapshot: PlaneInsightsSnapshot | null;
+  snapshot: S | null;
   error: string;
   skipped: boolean;
   skipReason: "" | "deadline" | "cap";
+}
+
+/** One live subagent reported under a session via desktop hook `subagent` + `agent_id`. */
+export interface PlaneSubagent {
+  agentId: string;
+  state: string;
+  event: string | null;
+  detail: string | null;
+  changedMs: number | null;
 }
 
 export interface PlaneTerminal {
@@ -219,8 +228,10 @@ export interface PlaneTerminal {
   attentionAt?: number | null;
   fullyIdle?: boolean;
   providerSessionId?: string | null;
+  /** Option A parent PTY session id when spawned/granted as a child. */
+  parentSessionId?: string | null;
   /** Active sub-agents / swarm workers promoted from `HubSessionState`. */
-  activeSubagents?: readonly SubagentSummary[];
+  activeSubagents?: readonly (SubagentSummary | PlaneSubagent)[];
   /** Runtime approval channel for this session. */
   approvalChannel?: ApprovalChannel;
   /** Explicit host-reported runtime capability matrix. */
@@ -389,6 +400,7 @@ interface Draft {
   parallelFloor: boolean;
   diskSessions: number | null;
   sessionId: string | null;
+  parentSessionId: string | null;
   runRole: "attempt" | "continuation" | null;
   parent: Draft | null;
   activeSubagents: SubagentSummary[];
@@ -412,7 +424,7 @@ interface Place {
 }
 
 const LIVE_STATUS = new Set(["starting", "running"]);
-const LIVE_SUBAGENT_STATUS = new Set(["starting", "running", "working", "needs_you", "waiting"]);
+const LIVE_SUBAGENT_STATUS = new Set(["starting", "running", "working", "needs_you", "waiting", "blocked"]);
 const MAX_TEXT = 160;
 const LIVE_DETAIL = "A process this window started.";
 const EXITED_DETAIL = "A process this window started. It has exited.";
@@ -672,6 +684,42 @@ function deriveTerminalUrgency(
   return null;
 }
 
+function normalizeSubagent(
+  sub: SubagentSummary | PlaneSubagent,
+  terminal: PlaneTerminal,
+): SubagentSummary | null {
+  if ("agent_id" in sub) {
+    const id = clean(sub.agent_id, 96);
+    if (!id) return null;
+    return {
+      ...sub,
+      agent_id: id,
+      status: clean(sub.status || "working", 32),
+      label: sub.label ? clean(sub.label, 240) : undefined,
+    };
+  }
+  const id = clean(sub.agentId ?? "", 96);
+  if (!id) return null;
+  const rawState = clean(sub.state || "working", 32);
+  const status =
+    rawState.toLowerCase() === "blocked" && sub.event === "error"
+      ? "error"
+      : rawState;
+  const updatedMs =
+    typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs)
+      ? sub.changedMs
+      : 0;
+  return {
+    agent_id: id,
+    parent_session_id: terminal.sessionId || "",
+    kind: clean(terminal.launcher ?? terminal.label, 40) || "agent",
+    status,
+    label: sub.detail ? clean(sub.detail, 240) : undefined,
+    started_at_ms: updatedMs,
+    updated_at_ms: updatedMs,
+  };
+}
+
 function attach(draft: Draft, terminal: PlaneTerminal, bellAsks: boolean): void {
   const live = LIVE_STATUS.has(terminal.status);
   draft.presence = live ? "live" : "exited";
@@ -713,8 +761,14 @@ function attach(draft: Draft, terminal: PlaneTerminal, bellAsks: boolean): void 
   }
   draft.fullyIdle = Boolean(terminal.fullyIdle);
   draft.providerSessionId = terminal.providerSessionId ?? null;
+  draft.parentSessionId = terminal.parentSessionId ?? null;
   if (terminal.activeSubagents && terminal.activeSubagents.length > 0) {
-    draft.activeSubagents = [...terminal.activeSubagents];
+    const normalized: SubagentSummary[] = [];
+    for (const sub of terminal.activeSubagents) {
+      const item = normalizeSubagent(sub, terminal);
+      if (item) normalized.push(item);
+    }
+    draft.activeSubagents = normalized;
   }
   if (terminal.capabilities) {
     draft.capabilities = { ...terminal.capabilities };
@@ -766,6 +820,7 @@ function fromCheckout(
     parallelFloor: family.floor,
     diskSessions: family.diskSessions,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -823,6 +878,7 @@ function fromTerminal(
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -902,6 +958,7 @@ function fromTask(
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -971,7 +1028,12 @@ function collectProcesses(
 
 function subagentAttentionReasons(subagent: SubagentSummary): AttentionReason[] {
   const status = subagent.status.trim().toLowerCase();
-  if (status === "needs_you" || status === "needs-you" || status === "approval") {
+  if (
+    status === "needs_you" ||
+    status === "needs-you" ||
+    status === "approval" ||
+    status === "blocked"
+  ) {
     return ["needs-you"];
   }
   if (status === "error" || status === "failed") {
@@ -1413,6 +1475,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
           liveKey: null,
           taskRunId: null,
           sessionId: null,
+          parentSessionId: null,
           runRole: null,
           parent: null,
           activeSubagents: [],
@@ -1634,6 +1697,33 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     const parent = draftOf.get(row)?.parent;
     const parentRow = parent ? rowOf.get(parent) : undefined;
     if (!parentRow || !kept.has(parentRow)) continue;
+    row.parentId = parentRow.id;
+    parentRow.children.push(row);
+  }
+  const rowBySessionId = new Map<string, AgentRow>();
+  for (const row of rows) {
+    if (row.sessionId && !rowBySessionId.has(row.sessionId)) {
+      rowBySessionId.set(row.sessionId, row);
+    }
+  }
+  const rowById = new Map(rows.map((row) => [row.id, row]));
+  for (const row of rows) {
+    if (row.parentId !== null) continue;
+    const parentSid = draftOf.get(row)?.parentSessionId;
+    if (!parentSid) continue;
+    const parentRow = rowBySessionId.get(parentSid);
+    if (!parentRow || parentRow === row) continue;
+    // Guard against parent cycles before nesting.
+    let cursor: AgentRow | undefined = parentRow;
+    let cyclic = false;
+    while (cursor?.parentId) {
+      if (cursor.parentId === row.id) {
+        cyclic = true;
+        break;
+      }
+      cursor = rowById.get(cursor.parentId);
+    }
+    if (cyclic) continue;
     row.parentId = parentRow.id;
     parentRow.children.push(row);
   }

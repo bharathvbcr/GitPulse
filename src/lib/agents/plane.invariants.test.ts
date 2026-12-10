@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeSummary } from "../insights/types";
-import { applyAgentFilter, liveAgentCount, projectAgentPlane, type PlaneProbe, type PlaneTask, type PlaneTerminal } from "./plane";
+import { applyAgentFilter, liveAgentCount, projectAgentPlane, type PlaneProbe, type PlaneTask, type PlaneTerminal } from "@waylode/core/agents";
 import { listing, PATHS, snapshot } from "./__tests__/fixtures";
 import { mulberry32 } from "../__tests__/prng";
 

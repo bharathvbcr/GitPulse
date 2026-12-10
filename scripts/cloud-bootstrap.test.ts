@@ -646,7 +646,7 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
       if (major === 4) return minor < 1 || (minor === 1 && patch < 11);
       return major >= 2;
     };
-    for (const lock of ["bun.lock", "packages/waylode-core/bun.lock", "apps/mobile/bun.lock"]) {
+    for (const lock of ["bun.lock"]) {
       const text = readFileSync(path.join(root, lock), "utf8");
       const resolved = [...text.matchAll(/"(vitest|@vitest\/mocker)": \["[^"@]*(?:@vitest\/mocker|vitest)@([^"]+)"/g)];
       expect(resolved.length, `${lock} resolves vitest`).toBeGreaterThan(0);

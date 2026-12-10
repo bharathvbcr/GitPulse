@@ -29,6 +29,10 @@
   },
   "type": "module",
   "packageManager": "bun@1.4.2",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "scripts": {
     "dev": "node scripts/vite-dev.mjs",
     "build": "vite build",
@@ -79,6 +83,7 @@
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
+    "@waylode/core": "workspace:*",
     "@xterm/addon-search": "0.17.0-beta.334",
     "@xterm/addon-serialize": "0.15.0-beta.334",
     "@xterm/addon-unicode11": "0.10.0-beta.334",
@@ -98,5 +103,11 @@
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "zod": "^4.6.7",
+    "minimatch@^10": "11.0.9",
+    "cross-spawn@^7": "7.1.0",
+    "glob@^13": "14.0.6"
   }
 }

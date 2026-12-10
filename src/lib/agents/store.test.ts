@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import type { InsightsSnapshot } from "../insights/types";
-import { MAX_AGENT_REPOS } from "./plane";
+import { MAX_AGENT_REPOS } from "@waylode/core/agents";
 import { AGENT_SWEEP_CONCURRENCY, AGENT_SWEEP_DEADLINE_MS, createAgentPlaneStore, sweepTargets } from "./store";
 
 function deferred<T>() {

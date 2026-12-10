@@ -186,4 +186,73 @@ describe("packages/waylode-core plane projection", () => {
     expect(manviDesc.canRemoteApprove).toBe(true);
     expect(manviDesc.isUngated).toBe(false);
   });
+
+  it("nests child terminals under parentSessionId and resists cycles", () => {
+    const plane = projectAgentPlane({
+      probes: [],
+      terminals: [
+        makeTerminal({ key: "p1", sessionId: "sid-parent", title: "Parent" }),
+        makeTerminal({ key: "c1", sessionId: "sid-child", parentSessionId: "sid-parent", title: "Child" }),
+      ],
+      tasks: null,
+      paths: PATHS,
+    });
+    expect(plane.roots).toHaveLength(1);
+    expect(plane.roots[0].sessionId).toBe("sid-parent");
+    expect(plane.roots[0].children).toHaveLength(1);
+    expect(plane.roots[0].children[0].sessionId).toBe("sid-child");
+
+    const cyclic = projectAgentPlane({
+      probes: [],
+      terminals: [
+        makeTerminal({ key: "a1", sessionId: "sid-a", parentSessionId: "sid-b", title: "A" }),
+        makeTerminal({ key: "b1", sessionId: "sid-b", parentSessionId: "sid-a", title: "B" }),
+      ],
+      tasks: null,
+      paths: PATHS,
+    });
+    expect(cyclic.rows).toHaveLength(2);
+    expect(cyclic.roots.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("respects explicit bellAsks for bare signalled terminals", () => {
+    const bellTerminal = makeTerminal({
+      key: "t-bell",
+      sessionId: "sid-bell",
+      attention: "signalled",
+      attentionChannel: "bell",
+    });
+    const off = projectAgentPlane({ probes: [], terminals: [bellTerminal], tasks: null, paths: PATHS, bellAsks: false });
+    expect(off.attention.needing).toBe(0);
+    expect(off.rows[0].attention).toEqual([]);
+
+    const on = projectAgentPlane({ probes: [], terminals: [bellTerminal], tasks: null, paths: PATHS, bellAsks: true });
+    expect(on.attention.needing).toBe(1);
+    expect(on.rows[0].attention).toEqual(["signalled"]);
+    expect(on.rows[0].attentionUrgency).toBe("blocking");
+  });
+
+  it("normalizes desktop PlaneSubagent entries into promoted subagent rows", () => {
+    const plane = projectAgentPlane({
+      probes: [],
+      terminals: [
+        makeTerminal({
+          key: "t-desktop-sub",
+          sessionId: "sid-desk",
+          activeSubagents: [
+            { agentId: "sub-1", state: "working", event: "tool_finished", detail: "cargo check", changedMs: 100 },
+            { agentId: "sub-2", state: "blocked", event: "permission_request", detail: "Bash", changedMs: 200 },
+            { agentId: "sub-3", state: "blocked", event: "error", detail: "panic", changedMs: 300 },
+          ],
+        }),
+      ],
+      tasks: null,
+      paths: PATHS,
+    });
+    expect(plane.activeSubagents).toBe(3);
+    const root = plane.roots[0];
+    expect(root.children).toHaveLength(3);
+    expect(root.rollup.subagents).toBe(3);
+    expect(root.rollup.attention).toEqual(["needs-you", "error"]);
+  });
 });

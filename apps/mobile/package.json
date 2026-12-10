@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@shopify/flash-list": "^2.0.2",
-    "@waylode/core": "file:../../packages/waylode-core",
+    "@waylode/core": "workspace:*",
     "expo": "~58.1.1",
     "expo-camera": "~58.0.14",
     "expo-constants": "~58.0.16",

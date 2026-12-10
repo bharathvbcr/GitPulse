@@ -2,7 +2,7 @@
  * Mavi threads as rows of the Agents window.
  *
  * The plane's rows come from terminals, worktrees and task runs through a
- * closed projection (`agents/plane.ts`) whose invariants are about processes
+ * closed projection (`@waylode/core/agents`) whose invariants are about processes
  * GitPulse hosts in PTYs. A Mavi thread is neither, so it is not forced into
  * that union: it gets rows of its own, in the same columns, under the same
  * filter and repository scope, so the window counts every agent at work.
@@ -13,7 +13,7 @@
  * - **Parallel**: never. One live thread per worktree is the host's rule, and
  *   a thread on an SSH host shares no checkout here.
  */
-import type { AgentFilter } from "../agents/plane";
+import type { AgentFilter } from "@waylode/core/agents";
 import type { MaviSummary } from "./types";
 import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
 

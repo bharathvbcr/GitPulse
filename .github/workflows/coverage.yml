@@ -131,13 +131,11 @@ jobs:
 
       - name: Core Package Typecheck & Tests (waylode-core)
         run: |
-          bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
           bun --cwd packages/waylode-core test
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         run: |
-          bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
           bun --cwd apps/mobile test
 

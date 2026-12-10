@@ -8,7 +8,7 @@ import {
   replacementBlock,
   replacementBlockBounds,
   type AnnotatedDiffLine,
-} from "./wordDiff";
+} from "@waylode/core/diff";
 
 /** One hunk of `pairs` paired del/add lines, `del` run first, then `add` run. */
 function replacementDiff(pairs: number, width = 40, extraAdds = 0, extraDels = 0): string {
