@@ -415,6 +415,382 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
     Ok(Value::Object(out))
 }
 
+/// Events installed by `waylode-hook install` for standalone collision radar.
+const RADAR_EVENTS: [&str; 2] = ["PreToolUse", "SessionStart"];
+
+/// Hook subcommands managed by `waylode-hook install` / `--uninstall`.
+pub const RADAR_SUBCOMMANDS: [&str; 3] = ["collision-guard", "command-gate", "session-brief"];
+
+/// Summary of changes computed by [`merge_radar_hooks_into_settings`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookMergeReport {
+    /// Hook entries newly added (e.g. `"PreToolUse: collision-guard"`).
+    pub added: Vec<String>,
+    /// Existing Waylode-managed hook entries updated in place (e.g. binary path changed).
+    pub updated: Vec<String>,
+    /// Hook entries already present and identical.
+    pub unchanged: Vec<String>,
+}
+
+impl HookMergeReport {
+    /// Whether applying this merge changes `settings.json` on disk.
+    pub fn changed(&self) -> bool {
+        !self.added.is_empty() || !self.updated.is_empty()
+    }
+}
+
+/// Resolves the Claude Code `settings.json` path for user or project scope.
+///
+/// User scope honors `CLAUDE_CONFIG_DIR` when non-empty and falls back to
+/// `~/.claude/settings.json`. Project scope writes `<cwd>/.claude/settings.json`.
+pub fn claude_settings_path(project_scope: bool, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    if project_scope {
+        let base = match cwd {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir()
+                .map_err(|e| format!("could not determine current working directory: {e}"))?,
+        };
+        return Ok(base.join(".claude").join("settings.json"));
+    }
+    let dir = active_claude_config_dir()
+        .ok_or_else(|| "could not determine Claude config directory (HOME is unset)".to_owned())?;
+    Ok(dir.join("settings.json"))
+}
+
+/// Builds the standalone collision-radar `hooks` object (`collision-guard`,
+/// `command-gate`, and `session-brief`) from the embedded [`PLUGIN_HOOKS`]
+/// manifest for the current platform.
+pub fn radar_settings_hooks(binary: &Path) -> Result<Value, String> {
+    radar_settings_hooks_for(binary, cfg!(windows))
+}
+
+/// [`radar_settings_hooks`] parameterized over platform (`windows`), reusing
+/// the same manifest and Unix/Windows handler encoding as [`settings_hooks_for`].
+pub fn radar_settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, String> {
+    let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
+        .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
+    let events = manifest
+        .get("hooks")
+        .and_then(Value::as_object)
+        .ok_or("the plugin hook manifest has no hooks object")?;
+    let binary_str = binary.to_string_lossy();
+    let quoted = shell_quote(&binary_str);
+    let prefix = format!("{HOOK_NAME} ");
+    let mut out = Map::new();
+    for event in RADAR_EVENTS {
+        let mut groups = events
+            .get(event)
+            .cloned()
+            .ok_or_else(|| format!("the plugin hook manifest has no {event} hooks"))?;
+        let mut rewritten = 0usize;
+        if let Some(group_list) = groups.as_array_mut() {
+            for group in group_list.iter_mut() {
+                if let Some(hook_list) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                    hook_list.retain(|hook| {
+                        hook.get("command")
+                            .and_then(Value::as_str)
+                            .and_then(|c| c.strip_prefix(&prefix))
+                            .is_some_and(|rest| RADAR_SUBCOMMANDS.contains(&rest))
+                    });
+                    for hook in hook_list.iter_mut() {
+                        let command = hook
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if let Some(rest) = command.strip_prefix(&prefix) {
+                            if windows {
+                                crate::insights::windows_hook_handler(hook, &binary_str, rest)?;
+                            } else {
+                                hook["command"] = json!(format!("{quoted} {rest}"));
+                            }
+                            rewritten += 1;
+                        }
+                    }
+                }
+            }
+            group_list.retain(|group| {
+                group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hooks| !hooks.is_empty())
+            });
+        }
+        if rewritten == 0 {
+            return Err(format!(
+                "no collision-radar {event} hook in the plugin manifest runs {HOOK_NAME}"
+            ));
+        }
+        out.insert(event.to_owned(), groups);
+    }
+    Ok(Value::Object(out))
+}
+
+fn is_waylode_hook_binary_name(program: &str) -> bool {
+    let basename = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        basename.as_str(),
+        "waylode-hook" | "waylode-hook.exe" | "gitpulse-hook" | "gitpulse-hook.exe"
+    )
+}
+
+/// Splits the first shell token (supporting POSIX single/double quotes) and
+/// the remainder of a hook `command` string.
+fn split_shell_program_and_rest(command: &str) -> Option<(String, &str)> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut program = String::new();
+    let mut i = 0;
+    if bytes[0] == b'\'' {
+        i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if trimmed[i..].starts_with(r"'\''") {
+                    program.push('\'');
+                    i += 4;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            let ch = trimmed[i..].chars().next()?;
+            program.push(ch);
+            i += ch.len_utf8();
+        }
+    } else if bytes[0] == b'"' {
+        i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+            }
+            let ch = trimmed[i..].chars().next()?;
+            program.push(ch);
+            i += ch.len_utf8();
+        }
+    } else {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            let ch = trimmed[i..].chars().next()?;
+            program.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some((program, trimmed[i..].trim()))
+}
+
+/// Returns the managed radar subcommand (`collision-guard`, `command-gate`, or
+/// `session-brief`) if `handler` invokes `waylode-hook` (or legacy
+/// `gitpulse-hook`) in either Unix shell form or Windows exec form.
+pub fn managed_radar_subcommand(handler: &Value) -> Option<&'static str> {
+    let command = handler.get("command").and_then(Value::as_str)?;
+    if let Some(args) = handler.get("args").and_then(Value::as_array) {
+        if !is_waylode_hook_binary_name(command) {
+            return None;
+        }
+        let sub = args.first().and_then(Value::as_str)?;
+        return RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub);
+    }
+    let (program, rest) = split_shell_program_and_rest(command)?;
+    if !is_waylode_hook_binary_name(&program) {
+        return None;
+    }
+    let sub = rest.split_whitespace().next()?;
+    RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub)
+}
+
+/// Idempotently merges generated radar `hooks` into a Claude `settings.json`
+/// document, preserving all unrelated keys and third-party hooks.
+///
+/// If a Waylode-managed handler for the same event, matcher, and subcommand
+/// already exists (for instance pointing at an older binary path), it is
+/// updated in place rather than duplicated.
+pub fn merge_radar_hooks_into_settings(
+    existing: &Value,
+    addition: &Value,
+) -> Result<(Value, HookMergeReport), String> {
+    let mut root = existing
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "settings.json root must be a JSON object".to_owned())?;
+    let add_events = addition
+        .as_object()
+        .ok_or_else(|| "generated radar hooks must be a JSON object".to_owned())?;
+    let mut hooks_map = match root.get("hooks") {
+        None => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return Err("settings.json `hooks` field must be a JSON object".to_owned()),
+    };
+
+    let mut report = HookMergeReport::default();
+
+    for (event, add_groups_val) in add_events {
+        let add_groups = add_groups_val
+            .as_array()
+            .ok_or_else(|| format!("generated {event} hooks must be an array"))?;
+        let slot = hooks_map.entry(event.clone()).or_insert_with(|| json!([]));
+        let have = slot
+            .as_array_mut()
+            .ok_or_else(|| format!("settings.json `hooks.{event}` must be an array"))?;
+
+        for add_group in add_groups {
+            let add_matcher = add_group.get("matcher");
+            let add_handlers = add_group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("generated {event} group has no hooks array"))?;
+
+            for add_handler in add_handlers {
+                let sub = managed_radar_subcommand(add_handler).unwrap_or("waylode-hook");
+                let label = format!("{event}: {sub}");
+
+                if have.contains(add_group) {
+                    report.unchanged.push(label);
+                    continue;
+                }
+
+                // Look for an existing group with the same matcher that already
+                // carries a Waylode-managed handler for this subcommand.
+                let mut replaced = false;
+                let mut already_present = false;
+                for existing_group in have.iter_mut() {
+                    if existing_group.get("matcher") != add_matcher {
+                        continue;
+                    }
+                    if let Some(existing_hooks) = existing_group
+                        .get_mut("hooks")
+                        .and_then(Value::as_array_mut)
+                    {
+                        if let Some(slot_handler) = existing_hooks
+                            .iter_mut()
+                            .find(|h| managed_radar_subcommand(h) == Some(sub))
+                        {
+                            if slot_handler == add_handler {
+                                already_present = true;
+                            } else {
+                                *slot_handler = add_handler.clone();
+                                replaced = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if already_present {
+                    report.unchanged.push(label);
+                } else if replaced {
+                    report.updated.push(label);
+                } else {
+                    have.push(add_group.clone());
+                    report.added.push(label);
+                }
+            }
+        }
+    }
+
+    root.insert("hooks".to_owned(), Value::Object(hooks_map));
+    Ok((Value::Object(root), report))
+}
+
+/// Removes only Waylode-managed collision-radar hook entries from a Claude
+/// `settings.json` document, preserving all user-authored hooks and unrelated
+/// settings keys.
+pub fn remove_radar_hooks_from_settings(existing: &Value) -> Result<(Value, Vec<String>), String> {
+    let mut root = existing
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "settings.json root must be a JSON object".to_owned())?;
+    let Some(hooks_val) = root.get("hooks") else {
+        return Ok((Value::Object(root), Vec::new()));
+    };
+    let mut hooks_map = hooks_val
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "settings.json `hooks` field must be a JSON object".to_owned())?;
+
+    let mut removed = Vec::new();
+    let mut empty_events = Vec::new();
+
+    for (event, groups_val) in hooks_map.iter_mut() {
+        let Some(groups) = groups_val.as_array_mut() else {
+            continue;
+        };
+        let mut event_touched = false;
+        groups.retain_mut(|group| {
+            let Some(hook_list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let mut group_touched = false;
+            hook_list.retain(|handler| {
+                if let Some(sub) = managed_radar_subcommand(handler) {
+                    removed.push(format!("{event}: {sub}"));
+                    group_touched = true;
+                    event_touched = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            !(group_touched && hook_list.is_empty())
+        });
+        if event_touched && groups.is_empty() {
+            empty_events.push(event.clone());
+        }
+    }
+
+    for event in empty_events {
+        hooks_map.remove(&event);
+    }
+
+    if !removed.is_empty() && hooks_map.is_empty() {
+        root.remove("hooks");
+    } else {
+        root.insert("hooks".to_owned(), Value::Object(hooks_map));
+    }
+
+    Ok((Value::Object(root), removed))
+}
+
+/// Atomically writes a JSON settings document to `path` via a sibling temporary
+/// file and rename, creating parent directories if they do not exist.
+pub fn write_settings_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("could not serialize {}: {e}", path.display()))?;
+    text.push('\n');
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{file_name}.waylode-tmp-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, text.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {e}", path.display())
+    })
+}
+
 /// Lays `addition` (a `hooks` object) over `existing` event by event: a hook
 /// the user's own `--settings` already defines stays, ours is added after it.
 pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
@@ -1205,5 +1581,158 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn radar_settings_hooks_generates_collision_guard_command_gate_and_session_brief() {
+        let unix_bin = Path::new("/Users/dev/.local/bin/waylode-hook");
+        let hooks = radar_settings_hooks_for(unix_bin, false).unwrap();
+        let obj = hooks.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("PreToolUse"));
+        assert!(obj.contains_key("SessionStart"));
+
+        let mut subs: Vec<&str> = obj
+            .values()
+            .flat_map(|groups| groups.as_array().unwrap())
+            .flat_map(|g| g["hooks"].as_array().unwrap())
+            .map(|h| managed_radar_subcommand(h).expect("managed radar handler"))
+            .collect();
+        subs.sort_unstable();
+        assert_eq!(
+            subs,
+            vec!["collision-guard", "command-gate", "session-brief"]
+        );
+
+        // Windows exec form also round-trips through managed_radar_subcommand.
+        let win_bin = Path::new(r"C:\Program Files\Waylode\waylode-hook.exe");
+        let win_hooks = radar_settings_hooks_for(win_bin, true).unwrap();
+        let mut win_subs: Vec<&str> = win_hooks
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|groups| groups.as_array().unwrap())
+            .flat_map(|g| g["hooks"].as_array().unwrap())
+            .map(|h| managed_radar_subcommand(h).expect("managed windows radar handler"))
+            .collect();
+        win_subs.sort_unstable();
+        assert_eq!(
+            win_subs,
+            vec!["collision-guard", "command-gate", "session-brief"]
+        );
+    }
+
+    #[test]
+    fn radar_merge_is_idempotent_and_preserves_unrelated_keys_and_user_hooks() {
+        let existing = json!({
+            "model": "claude-sonnet-4-6",
+            "permissions": { "allow": ["Read"] },
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "^Bash$",
+                        "hooks": [
+                            { "type": "command", "command": "my-custom-linter check" }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "say done" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let addition =
+            radar_settings_hooks_for(Path::new("/opt/waylode/bin/waylode-hook"), false).unwrap();
+
+        let (first, first_report) = merge_radar_hooks_into_settings(&existing, &addition).unwrap();
+        assert!(first_report.changed());
+        assert_eq!(first_report.added.len(), 3);
+        assert!(first_report.updated.is_empty());
+        assert!(first_report.unchanged.is_empty());
+        assert_eq!(first["model"], "claude-sonnet-4-6");
+        assert_eq!(first["permissions"], json!({ "allow": ["Read"] }));
+        assert_eq!(first["hooks"]["Stop"], existing["hooks"]["Stop"]);
+
+        // Second merge with identical binary produces byte-identical JSON and zero duplicates.
+        let (second, second_report) = merge_radar_hooks_into_settings(&first, &addition).unwrap();
+        assert!(!second_report.changed());
+        assert!(second_report.added.is_empty());
+        assert!(second_report.updated.is_empty());
+        assert_eq!(second_report.unchanged.len(), 3);
+        assert_eq!(
+            serde_json::to_string_pretty(&first).unwrap(),
+            serde_json::to_string_pretty(&second).unwrap()
+        );
+
+        // Reinstalling from a new binary path updates in place rather than duplicating.
+        let upgraded =
+            radar_settings_hooks_for(Path::new("/usr/local/bin/waylode-hook"), false).unwrap();
+        let (third, third_report) = merge_radar_hooks_into_settings(&second, &upgraded).unwrap();
+        assert!(third_report.changed());
+        assert!(third_report.added.is_empty());
+        assert_eq!(third_report.updated.len(), 3);
+        assert_eq!(
+            third["hooks"]["PreToolUse"].as_array().unwrap().len(),
+            3,
+            "user hook + collision-guard + command-gate, no duplicates"
+        );
+    }
+
+    #[test]
+    fn radar_uninstall_removes_only_waylode_entries_and_preserves_user_hooks() {
+        let base = json!({
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "^Bash$",
+                        "hooks": [
+                            { "type": "command", "command": "my-custom-linter check" }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "say done" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let addition =
+            radar_settings_hooks_for(Path::new("/opt/waylode/waylode-hook"), false).unwrap();
+        let (installed, _) = merge_radar_hooks_into_settings(&base, &addition).unwrap();
+
+        let (uninstalled, removed) = remove_radar_hooks_from_settings(&installed).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert_eq!(uninstalled, base);
+
+        // Uninstalling from a file with only Waylode hooks removes the empty hooks key.
+        let (only_waylode, _) = merge_radar_hooks_into_settings(&json!({}), &addition).unwrap();
+        let (cleaned, removed_again) = remove_radar_hooks_from_settings(&only_waylode).unwrap();
+        assert_eq!(removed_again.len(), 3);
+        assert_eq!(cleaned, json!({}));
+    }
+
+    #[test]
+    fn write_settings_atomic_creates_parents_and_leaves_no_temp_files() {
+        let dir = temp("atomic-write");
+        let target = dir.join("nested").join(".claude").join("settings.json");
+        let doc = json!({ "hooks": { "SessionStart": [] } });
+        write_settings_atomic(&target, &doc).unwrap();
+        let read_back: Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(read_back, doc);
+        let siblings: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["settings.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
