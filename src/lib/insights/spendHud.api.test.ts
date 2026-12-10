@@ -44,6 +44,23 @@ describe("spendApi", () => {
     await expect(spendApi.saveBreakers(config)).resolves.toEqual({ ...config, daily_cap_usd: 25 });
     expect(invoke).toHaveBeenCalledWith("cmd_spend_breakers_save", { config });
   });
+
+  it("forwards repoPath when saving caps, granting waivers, and revoking waivers", async () => {
+    const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 30, session_cap_usd: 5 };
+    invoke.mockResolvedValue(config);
+    await spendApi.saveBreakers(config, "/repo");
+    expect(invoke).toHaveBeenCalledWith("cmd_spend_breakers_save", { config, repoPath: "/repo" });
+
+    const req = { repo_path: "/repo", scope: "daily" as const, duration_minutes: 30, reason: "urgent" };
+    await spendApi.waiveBreaker(req);
+    expect(invoke).toHaveBeenCalledWith("cmd_spend_breaker_waive", { request: req });
+
+    await spendApi.revokeWaiver("wvr_123", "/repo");
+    expect(invoke).toHaveBeenCalledWith("cmd_spend_breaker_revoke_waiver", {
+      waiverId: "wvr_123",
+      repoPath: "/repo",
+    });
+  });
 });
 
 describe("live HUD from Mavi sessions alone", () => {

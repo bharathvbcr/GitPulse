@@ -680,6 +680,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     requires: "macos",
   },
   {
+    id: "spend-breakers",
+    section: "agents",
+    label: "Spend breakers",
+    keywords: "spend breaker circuit cap budget usd daily session waiver override runaway audit ledger",
+  },
+  {
     id: "manvi-policy",
     section: "agents",
     label: "Manvi policy",
