@@ -100,6 +100,19 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run the full local contributor gate before opening a pull request or committing verified work:
+
+- Full local CI gate: `bun run ci:local`
+- Frontend typecheck and unit tests: `bun run check` and `bun run test`
+- Rust format, lint, and tests:
+  - `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`
+  - `cargo test --manifest-path src-tauri/Cargo.toml`
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, contract checks, and environment details.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

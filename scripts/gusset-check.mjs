@@ -98,16 +98,52 @@ export function goVersionOf(goMod) {
   return match[1];
 }
 
-function main() {
-  return failOnGitBound(check);
+/**
+ * Parse CLI arguments for gusset-check.
+ *
+ * - (no flags): run `go run -tags gusset ./cmd/gusset-check`
+ * - `--vet-and-test`: run `go vet ./...` and `go test -count=1 ./...`
+ * - `--vet-and-test --gusset`: run `go vet -tags gusset ./...` and `go test -race -tags gusset -count=1 ./...`
+ *
+ * @param {string[]} argv
+ * @returns {{ ok: true, mode: "check" | "vet-and-test", gusset: boolean } | { ok: false, error: string }}
+ */
+export function parseArgs(argv) {
+  let mode = /** @type {"check" | "vet-and-test"} */ ("check");
+  let gusset = false;
+  for (const arg of argv) {
+    if (arg === "--vet-and-test") {
+      mode = "vet-and-test";
+    } else if (arg === "--gusset") {
+      gusset = true;
+    } else {
+      return { ok: false, error: `unknown option ${JSON.stringify(arg)}` };
+    }
+  }
+  if (mode === "check") gusset = true;
+  return { ok: true, mode, gusset };
 }
 
-function check() {
+/** @param {string[]} [argv] */
+export function main(argv = process.argv.slice(2)) {
+  const parsed = parseArgs(argv);
+  if (!parsed.ok) {
+    console.error(`gusset-check: ${parsed.error}`);
+    return 2;
+  }
+  return failOnGitBound(() => check(parsed));
+}
+
+/** @param {{ mode: "check" | "vet-and-test", gusset: boolean }} options */
+function check(options) {
   const devcouncil = process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil", REPO_ROOT);
   const gusset = process.env.GITPULSE_GUSSET_ROOT ?? findSibling("gusset", REPO_ROOT);
   const envScript = path.join(devcouncil, "rust", "gusset-engine", "cgo-env.sh");
+  const devcouncilMarker = options.gusset
+    ? envScript
+    : path.join(devcouncil, "backend", "go_orchestrator", "go.mod");
   for (const [sibling, variable] of [
-    [envScript, "GITPULSE_DEVCOUNCIL_ROOT"],
+    [devcouncilMarker, "GITPULSE_DEVCOUNCIL_ROOT"],
     [path.join(gusset, "go.mod"), "GITPULSE_GUSSET_ROOT"],
   ]) {
     if (!existsSync(sibling)) {
@@ -137,7 +173,7 @@ function check() {
       goWork.GOWORK = path.join(scratch, "go.work");
       writeFileSync(goWork.GOWORK, workspace);
     }
-    return run(envScript, goWork);
+    return run(envScript, goWork, options);
   } finally {
     if (scratch !== null) rmSync(scratch, { recursive: true, force: true });
   }
@@ -146,34 +182,57 @@ function check() {
 /**
  * @param {string} envScript
  * @param {Record<string, string>} goWork
+ * @param {{ mode: "check" | "vet-and-test", gusset: boolean }} options
  */
-function run(envScript, goWork) {
-  const envResult = spawnBounded(
-    "bash",
-    [envScript],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-    ENV_SCRIPT_TIMEOUT_MS,
-  );
-  if (envResult.error || envResult.status !== 0) {
-    console.error(`gusset-check: cgo-env.sh failed: ${envResult.error?.message ?? `exit ${envResult.status}`}`);
-    return 2;
+function run(envScript, goWork, options) {
+  /** @type {Record<string, string>} */
+  let cgoEnv = {};
+  if (options.gusset) {
+    const envResult = spawnBounded(
+      "bash",
+      [envScript],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+      ENV_SCRIPT_TIMEOUT_MS,
+    );
+    if (envResult.error || envResult.status !== 0) {
+      console.error(`gusset-check: cgo-env.sh failed: ${envResult.error?.message ?? `exit ${envResult.status}`}`);
+      return 2;
+    }
+    cgoEnv = parseEnvLines(String(envResult.stdout));
+    if (cgoEnv.CGO_ENABLED !== "1" || !cgoEnv.CGO_CFLAGS) {
+      console.error("gusset-check: cgo-env.sh printed no cgo environment");
+      return 2;
+    }
   }
-  const cgoEnv = parseEnvLines(String(envResult.stdout));
-  if (cgoEnv.CGO_ENABLED !== "1" || !cgoEnv.CGO_CFLAGS) {
-    console.error("gusset-check: cgo-env.sh printed no cgo environment");
-    return 2;
+  const commands =
+    options.mode === "check"
+      ? [["run", "-tags", "gusset", "./cmd/gusset-check"]]
+      : options.gusset
+        ? [
+            ["vet", "-tags", "gusset", "./..."],
+            ["test", "-race", "-tags", "gusset", "-count=1", "./..."],
+          ]
+        : [
+            ["vet", "./..."],
+            ["test", "-count=1", "./..."],
+          ];
+  let exitCode = 0;
+  for (const args of commands) {
+    const result = spawnBounded(
+      "go",
+      args,
+      { cwd: GO_DIR, env: { ...process.env, ...cgoEnv, ...goWork }, stdio: "inherit" },
+      CHECK_TIMEOUT_MS,
+    );
+    if (result.error) {
+      console.error(`gusset-check: go could not run: ${result.error.message}`);
+      return 2;
+    }
+    if (result.status !== 0 && exitCode === 0) {
+      exitCode = result.status ?? 1;
+    }
   }
-  const result = spawnBounded(
-    "go",
-    ["run", "-tags", "gusset", "./cmd/gusset-check"],
-    { cwd: GO_DIR, env: { ...process.env, ...cgoEnv, ...goWork }, stdio: "inherit" },
-    CHECK_TIMEOUT_MS,
-  );
-  if (result.error) {
-    console.error(`gusset-check: go could not run: ${result.error.message}`);
-    return 2;
-  }
-  return result.status ?? 1;
+  return exitCode;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

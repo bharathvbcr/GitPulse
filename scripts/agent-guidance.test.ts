@@ -33,6 +33,24 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s is DevMap-pivotal, Waylode-branded, and 
   expect(guide).toContain("Waylode uses");
 });
 
+it("keeps AGENTS.md and CLAUDE.md byte-identical and documents local verification commands", () => {
+  const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+  const claude = readFileSync(new URL("../CLAUDE.md", import.meta.url), "utf8");
+  expect(claude).toBe(agents);
+  expect(agents).toContain("## Local verification");
+  for (const required of [
+    "bun run ci:local",
+    "bun run check",
+    "bun run test",
+    "cargo fmt",
+    "cargo clippy",
+    "cargo test",
+    "CONTRIBUTING.md",
+  ]) {
+    expect(agents, `AGENTS.md omits ${required}`).toContain(required);
+  }
+});
+
 it("keeps the bundled DevMap skills and plugin marketplace available to Git", () => {
   const published = ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"]
     .map((skill) => `.agents/skills/${skill}/SKILL.md`);
