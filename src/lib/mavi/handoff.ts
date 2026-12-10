@@ -31,7 +31,7 @@ import type { ThreadRecord } from "./threads";
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
 export const MAX_LIVE_THREADS = 12;
 
-export type HandoffResult = { ok: true; note?: string } | { ok: false; reason: string };
+export type HandoffResult = { ok: true; note?: string } | { ok: false; reason: string; cause?: unknown };
 
 /** The terminal tab running `conversationId`, if one is live. */
 export function terminalHolding(
@@ -158,7 +158,7 @@ export async function bringBackToMavi(key: string, acknowledged = false): Promis
   try {
     await maviStore.resume(key, acknowledged);
   } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    return { ok: false, reason: error instanceof Error ? error.message : String(error), cause: error };
   }
   maviStore.markMoved(key, false);
   return { ok: true };

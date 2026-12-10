@@ -62,6 +62,8 @@ use std::sync::Arc;
 /// The environment variable every Waylode PTY child carries.
 pub(crate) const SESSION_ENV: &str = crate::alerts::bridge::SESSION_ENV;
 pub(crate) const LEGACY_SESSION_ENV: &str = crate::alerts::bridge::LEGACY_SESSION_ENV;
+pub(crate) const AGENT_KIND_ENV: &str = crate::hooks::AGENT_KIND_ENV;
+pub(crate) const LEGACY_AGENT_KIND_ENV: &str = crate::hooks::LEGACY_AGENT_KIND_ENV;
 
 /// Upper bound on the processes one scan reads; past it the table is a scan
 /// that could not finish, never a prefix judged as the whole.
@@ -93,6 +95,7 @@ pub enum AgentKind {
     Manvi,
     Cursor,
     Grok,
+    Acp,
 }
 
 impl AgentKind {
@@ -112,6 +115,22 @@ impl AgentKind {
             Self::Manvi => "manvi",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
+            Self::Acp => "acp",
+        }
+    }
+
+    /// Parses an agent kind from `WAYLODE_AGENT_KIND` / `GITPULSE_AGENT_KIND`.
+    pub(crate) fn from_env_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "acp" => Some(Self::Acp),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "devcouncil" | "dev_council" => Some(Self::DevCouncil),
+            "manvi" => Some(Self::Manvi),
+            "cursor" => Some(Self::Cursor),
+            "grok" => Some(Self::Grok),
+            _ => None,
         }
     }
 }
@@ -808,7 +827,12 @@ pub(crate) fn session_row(
     resolve: impl FnOnce() -> Option<String>,
 ) -> Option<SessionRow> {
     if let Some((exec, argv, launch)) = args {
-        let kind = classify_argv(&exec, &argv)?;
+        let kind = classify_argv(&exec, &argv).or_else(|| {
+            launch
+                .as_ref()
+                .filter(|k| k.session_id.is_some() || k.run_id.is_some())
+                .and_then(|k| k.agent_kind)
+        })?;
         let ide_hosted = is_exec_ide_hosted(&exec, kind);
         return Some(SessionRow {
             pid,
@@ -840,6 +864,9 @@ pub(crate) fn session_row(
 pub(crate) struct LaunchKey {
     pub run_id: Option<String>,
     pub session_id: Option<String>,
+    /// Agent kind injected by Waylode (`WAYLODE_AGENT_KIND`), used to classify
+    /// launched custom ACP binaries whose executable path is arbitrary.
+    pub agent_kind: Option<AgentKind>,
 }
 
 impl LaunchKey {
@@ -852,8 +879,9 @@ impl LaunchKey {
             .or_else(|| self.session_id.as_ref().map(|id| format!("session:{id}")))
     }
 
-    /// Picks `WAYLODE_RUN_ID` / `WAYLODE_SESSION_ID` (with `GITPULSE_*` fallback)
-    /// out of `NAME=value` strings. An empty, oversized or non-printable value is ignored.
+    /// Picks `WAYLODE_RUN_ID` / `WAYLODE_SESSION_ID` / `WAYLODE_AGENT_KIND`
+    /// (with `GITPULSE_*` fallback) out of `NAME=value` strings. An empty,
+    /// oversized or non-printable value is ignored.
     pub(crate) fn from_env<'a>(vars: impl IntoIterator<Item = &'a str>) -> Option<Self> {
         let clean = |v: &str| {
             (!v.is_empty()
@@ -865,6 +893,8 @@ impl LaunchKey {
         let mut legacy_run_id = None;
         let mut primary_session_id = None;
         let mut legacy_session_id = None;
+        let mut primary_agent_kind = None;
+        let mut legacy_agent_kind = None;
         for var in vars {
             if let Some(v) = var
                 .strip_prefix(RUN_ID_ENV)
@@ -886,11 +916,22 @@ impl LaunchKey {
                 .and_then(|r| r.strip_prefix('='))
             {
                 legacy_session_id = clean(v);
+            } else if let Some(v) = var
+                .strip_prefix(AGENT_KIND_ENV)
+                .and_then(|r| r.strip_prefix('='))
+            {
+                primary_agent_kind = AgentKind::from_env_str(v);
+            } else if let Some(v) = var
+                .strip_prefix(LEGACY_AGENT_KIND_ENV)
+                .and_then(|r| r.strip_prefix('='))
+            {
+                legacy_agent_kind = AgentKind::from_env_str(v);
             }
         }
         let key = Self {
             run_id: primary_run_id.or(legacy_run_id),
             session_id: primary_session_id.or(legacy_session_id),
+            agent_kind: primary_agent_kind.or(legacy_agent_kind),
         };
         (key.run_id.is_some() || key.session_id.is_some()).then_some(key)
     }
@@ -918,7 +959,13 @@ impl Identity {
         argv: Vec<String>,
         launch: Option<LaunchKey>,
     ) -> Self {
-        let kind = exec.as_deref().and_then(|e| classify_argv(e, &argv));
+        let exec_kind = exec.as_deref().and_then(|e| classify_argv(e, &argv));
+        let kind = exec_kind.or_else(|| {
+            launch
+                .as_ref()
+                .filter(|k| k.session_id.is_some() || k.run_id.is_some())
+                .and_then(|k| k.agent_kind)
+        });
         let ide_hosted = match (exec.as_deref(), kind) {
             (Some(e), Some(k)) => is_exec_ide_hosted(e, k),
             (_, Some(k)) => k.is_ide_hosted(),
@@ -1354,6 +1401,34 @@ impl Scanner {
         false
     }
 
+    /// Whether an ancestor in the same launched tree already represents this
+    /// agent session (prevents child build processes that inherit
+    /// `WAYLODE_AGENT_KIND=acp` and `WAYLODE_SESSION_ID` across an intermediate
+    /// shell from registering as separate ACP sessions).
+    fn has_same_tree_agent_ancestor(&self, i: usize, me_uid: u32, kind: AgentKind) -> bool {
+        let Some(tree) = self.tree_of.get(i).copied().flatten() else {
+            return false;
+        };
+        let mut child_start = self.facts[i].start_us;
+        let mut at = self.parent_of(i);
+        for _ in 0..MAX_DEPTH {
+            let Some(p) = at else { return false };
+            let parent = &self.facts[p];
+            if parent.start_us != 0 && child_start != 0 && parent.start_us > child_start {
+                return false;
+            }
+            if parent.uid == me_uid
+                && self.tree_of.get(p).copied().flatten() == Some(tree)
+                && parent.ident.kind == Some(kind)
+            {
+                return true;
+            }
+            child_start = parent.start_us;
+            at = self.parent_of(p);
+        }
+        false
+    }
+
     /// The topmost agent sessions, and for each process the session whose
     /// subtree it is in.
     fn assign_sessions(&mut self, me_uid: u32) -> Vec<usize> {
@@ -1367,12 +1442,21 @@ impl Scanner {
             // A wrapper whose own child is the real binary (Codex's npm shim
             // starting the native `codex`) is one session. An IDE-hosted
             // Antigravity process (`language_server`) under `Antigravity` via
-            // `Antigravity Helper` is the same IDE session. A Claude or `agy`
-            // CLI started in a shell somewhere under another session is a
-            // session of its own.
+            // `Antigravity Helper` is the same IDE session. A process classified
+            // via inherited `WAYLODE_AGENT_KIND` inside the same launched tree
+            // (such as a shell or compiler under an ACP agent) belongs to its
+            // ancestor session. A Claude or `agy` CLI started in a shell
+            // somewhere under another session is a session of its own.
+            let env_classified = f
+                .ident
+                .exec
+                .as_deref()
+                .and_then(|e| classify_argv(e, &f.ident.argv))
+                .is_none();
             let wrapped = self
                 .parent_of(i)
                 .is_some_and(|p| self.facts[p].ident.kind == Some(kind))
+                || (env_classified && self.has_same_tree_agent_ancestor(i, me_uid, kind))
                 || (kind == AgentKind::Antigravity
                     && f.ident.ide_hosted
                     && self.has_ide_antigravity_ancestor(i, me_uid));
@@ -1638,7 +1722,8 @@ impl Scanner {
                 | AgentKind::DevCouncil
                 | AgentKind::Manvi
                 | AgentKind::Cursor
-                | AgentKind::Grok => &mut other,
+                | AgentKind::Grok
+                | AgentKind::Acp => &mut other,
             };
             if tree.is_some() {
                 count.launched += 1;
@@ -10417,6 +10502,81 @@ pub(crate) mod tests {
                 &|pid| recycled.get(&pid).is_some_and(|(_, class)| class.is_some()),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn mavi_local_claude_codex_and_acp_sessions_are_launched_and_keep_children_in_tree() {
+        let (mut scan, _) = scanner(vec![
+            // Local Mavi Claude session
+            P {
+                env: &[
+                    "WAYLODE_SESSION_ID=mavi-claude-1",
+                    "WAYLODE_AGENT_KIND=claude",
+                ],
+                footprint: Reading::Value(200),
+                ..p(200, 10, CLAUDE)
+            },
+            // Local Mavi Codex session
+            P {
+                env: &[
+                    "WAYLODE_SESSION_ID=mavi-codex-1",
+                    "WAYLODE_AGENT_KIND=codex",
+                ],
+                footprint: Reading::Value(300),
+                ..p(210, 10, "/opt/homebrew/bin/codex")
+            },
+            // Local Mavi custom ACP binary (unrecognized by classify_argv)
+            P {
+                env: &["WAYLODE_SESSION_ID=mavi-acp-1", "WAYLODE_AGENT_KIND=acp"],
+                footprint: Reading::Value(400),
+                ..p(220, 10, "/usr/local/bin/my-custom-acp-agent")
+            },
+            // Child build under ACP inheriting WAYLODE_SESSION_ID + WAYLODE_AGENT_KIND=acp
+            P {
+                env: &["WAYLODE_SESSION_ID=mavi-acp-1", "WAYLODE_AGENT_KIND=acp"],
+                footprint: Reading::Value(1500),
+                ..p(221, 220, "/Users/me/.cargo/bin/cargo")
+            },
+        ]);
+
+        let snap = scan.scan(&ctx(5_000_000));
+        assert_eq!(snap.claude.launched, 1);
+        assert_eq!(snap.codex.launched, 1);
+        assert_eq!(snap.other.launched, 1, "ACP is counted as launched other");
+
+        let acp_sessions: Vec<_> = snap
+            .sessions
+            .iter()
+            .filter(|s| s.kind == AgentKind::Acp)
+            .collect();
+        assert_eq!(
+            acp_sessions.len(),
+            1,
+            "child cargo inheriting WAYLODE_AGENT_KIND=acp must stay a member, not a duplicate session"
+        );
+        assert_eq!(acp_sessions[0].pid, 220);
+        assert_eq!(acp_sessions[0].members, 2);
+        assert_eq!(acp_sessions[0].footprint, Reading::Value(1900));
+        assert_eq!(
+            acp_sessions[0].terminal_session_id.as_deref(),
+            Some("mavi-acp-1")
+        );
+
+        let table = scan.relief_table(10);
+        assert_eq!(table.sessions.len(), 3);
+        for rs in &table.sessions {
+            assert!(
+                rs.launched,
+                "session pid {} should be launched",
+                rs.root.pid
+            );
+        }
+        let acp_relief = table.sessions.iter().find(|s| s.root.pid == 220).unwrap();
+        assert_eq!(acp_relief.kind, AgentKind::Acp);
+        assert!(
+            acp_relief.members.iter().any(|m| m.pid == 221),
+            "cargo child must appear in ACP relief session members"
         );
     }
 }

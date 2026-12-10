@@ -80,6 +80,7 @@ fn provider_for_agent_kind(kind: crate::sysload::procscan::AgentKind) -> &'stati
         AgentKind::Grok => "grok",
         AgentKind::DevCouncil => "devcouncil",
         AgentKind::Manvi => "manvi",
+        AgentKind::Acp => "acp",
     }
 }
 

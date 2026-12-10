@@ -443,11 +443,6 @@ impl AcpClient {
         permission_callback: Option<PermissionCallback>,
     ) -> Result<Self, AcpError> {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
-        let extra_env: Vec<(&str, &str)> = config
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
@@ -455,10 +450,32 @@ impl AcpClient {
             &config.program,
             &arg_refs,
             Some(&config.cwd),
-            &extra_env,
+            &[],
             path_var.as_deref(),
             home.as_deref(),
         );
+        // Strip inherited parent session/agent/lease variables before applying
+        // config.env so a custom ACP binary never inherits a parent terminal's
+        // session ID or stale lease path.
+        for name in [
+            crate::terminal::TERMINAL_SESSION_ENV,
+            crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+            crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+            crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+            crate::alerts::bridge::SESSION_ENV,
+            crate::alerts::bridge::LEGACY_SESSION_ENV,
+            crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+            crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+            crate::hooks::AGENT_KIND_ENV,
+            crate::hooks::LEGACY_AGENT_KIND_ENV,
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            cmd.env_remove(name);
+        }
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

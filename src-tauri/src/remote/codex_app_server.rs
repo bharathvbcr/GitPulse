@@ -123,6 +123,9 @@ pub struct CodexLaunchConfig {
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
+    /// Optional environment overrides applied to the spawned child (e.g.
+    /// `WAYLODE_SESSION_ID`, `WAYLODE_AGENT_KIND`, and build-lease `PATH`).
+    pub env: Option<HashMap<String, String>>,
 }
 
 impl CodexLaunchConfig {
@@ -134,6 +137,7 @@ impl CodexLaunchConfig {
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
+            env: None,
         }
     }
 }
@@ -335,6 +339,29 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Strip inherited parent session/agent/lease variables so a child never
+        // inherits a parent terminal's identity or stale lease path.
+        for name in [
+            crate::terminal::TERMINAL_SESSION_ENV,
+            crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+            crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+            crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+            crate::alerts::bridge::SESSION_ENV,
+            crate::alerts::bridge::LEGACY_SESSION_ENV,
+            crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+            crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+            crate::hooks::AGENT_KIND_ENV,
+            crate::hooks::LEGACY_AGENT_KIND_ENV,
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            cmd.env_remove(name);
+        }
+        if let Some(env) = &config.env {
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+        }
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.

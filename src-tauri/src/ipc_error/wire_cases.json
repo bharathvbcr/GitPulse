@@ -54,5 +54,14 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "host_pressure",
+    "message": "Agent launch refused (mavi_start): memory pressure is critical. Retry when it clears, or choose Admit anyway in Health, Host load.",
+    "detail": {
+      "binding": "memory_pressure",
+      "reason": "pressure",
+      "site": "mavi_start"
+    }
   }
 ]
