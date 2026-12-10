@@ -2360,6 +2360,8 @@ mod tests {
             path: "a.rs".into(),
             worktree: main.to_string_lossy().into_owned(),
             ts_ms: 1,
+            boot_id: None,
+            mono_ms: None,
             cwd: Some(main.to_string_lossy().into_owned()),
         };
         let facet = attribute_with(&observation_of(session.clone()), &listing, &[], &[claim]);

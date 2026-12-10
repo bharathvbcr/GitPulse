@@ -122,6 +122,10 @@ pub struct AgentLaneClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proc_start_ns: Option<u64>,
@@ -1845,11 +1849,12 @@ pub fn register_or_update_lane_with_owner(
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let now = now_epoch_ms();
+        let now_lease = crate::lease_clock::LeaseNow::capture();
+        let now = now_lease.wall_ms;
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
             &peers_state.peers,
-            now,
+            &now_lease,
             &resolve_live_sessions_for_lanes,
         );
 
@@ -1869,6 +1874,8 @@ pub fn register_or_update_lane_with_owner(
             claimed_symbols: symbols_clean,
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
+            boot_id: now_lease.boot_id.clone(),
+            mono_ms: now_lease.mono_ms,
             owner_pid: bound_pid,
             owner_proc_start_ns: bound_start,
             owner_proc_identity: bound_identity,
@@ -1941,10 +1948,11 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
         state.lanes.retain(|l| l.agent_id != agent);
         let removed_target = state.lanes.len() != before;
         let after_target = state.lanes.len();
+        let now_lease = crate::lease_clock::LeaseNow::capture();
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
             &peers_state.peers,
-            now_epoch_ms(),
+            &now_lease,
             &resolve_live_sessions_for_lanes,
         );
         let compacted = state.lanes.len() != after_target;
@@ -2012,10 +2020,11 @@ pub(crate) fn release_lanes_matching(
         });
         let removed = before.saturating_sub(state.lanes.len());
         let after_match = state.lanes.len();
+        let now_lease = crate::lease_clock::LeaseNow::capture();
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
             &peers_state.peers,
-            now_epoch_ms(),
+            &now_lease,
             &resolve_live_sessions_for_lanes,
         );
         let compacted = state.lanes.len() != after_match;
@@ -2043,10 +2052,11 @@ pub fn expire_dead_owner_lanes(repo_path: &str) -> Result<Vec<String>, CommandEr
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let before_ids: Vec<String> = state.lanes.iter().map(|l| l.agent_id.clone()).collect();
+        let now_lease = crate::lease_clock::LeaseNow::capture();
         let filtered = filter_live_lanes_with_peers(
             state.lanes,
             &peers_state.peers,
-            now_epoch_ms(),
+            &now_lease,
             &resolve_live_sessions_for_lanes,
         );
         let kept_ids: HashSet<&str> = filtered.iter().map(|l| l.agent_id.as_str()).collect();
@@ -2153,7 +2163,7 @@ type LiveSessionResolver = dyn Fn(&[String]) -> (HashSet<String>, HashSet<String
 fn filter_live_lanes_with_peers(
     lanes: Vec<AgentLaneClaim>,
     peers: &[PeerRecord],
-    now_ms: u64,
+    now: &crate::lease_clock::LeaseNow,
     resolve_sessions: &LiveSessionResolver,
 ) -> Vec<AgentLaneClaim> {
     let mut live = Vec::new();
@@ -2163,10 +2173,24 @@ fn filter_live_lanes_with_peers(
         if !is_lane_structurally_live_with_peers(&lane, peers) {
             continue;
         }
-        let effective_expires = lane
-            .expires_at_ms
-            .unwrap_or_else(|| lane.updated_at_ms.saturating_add(LANE_CLAIM_TTL_MS));
-        if now_ms <= effective_expires {
+        let lane_is_fresh = match lane.expires_at_ms {
+            Some(exp) if exp < lane.updated_at_ms => false,
+            Some(exp) => crate::lease_clock::is_fresh(
+                lane.updated_at_ms,
+                lane.boot_id.as_deref(),
+                lane.mono_ms,
+                now,
+                exp - lane.updated_at_ms,
+            ),
+            None => crate::lease_clock::is_fresh(
+                lane.updated_at_ms,
+                lane.boot_id.as_deref(),
+                lane.mono_ms,
+                now,
+                LANE_CLAIM_TTL_MS,
+            ),
+        };
+        if lane_is_fresh {
             live.push(lane);
         } else {
             if let Some(wt) = lane
@@ -2223,6 +2247,14 @@ pub(crate) fn list_live_lanes_at(
     repo_path: &str,
     now_ms: u64,
 ) -> Result<Vec<AgentLaneClaim>, CommandError> {
+    let now = crate::lease_clock::LeaseNow::from_wall_ms(now_ms);
+    list_live_lanes_at_lease(repo_path, &now)
+}
+
+pub(crate) fn list_live_lanes_at_lease(
+    repo_path: &str,
+    now: &crate::lease_clock::LeaseNow,
+) -> Result<Vec<AgentLaneClaim>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let (lanes, peers) = with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
@@ -2233,7 +2265,7 @@ pub(crate) fn list_live_lanes_at(
     Ok(filter_live_lanes_with_peers(
         lanes,
         &peers,
-        now_ms,
+        now,
         &resolve_live_sessions_for_lanes,
     ))
 }
@@ -2283,10 +2315,11 @@ fn transfer_lanes_claims_locked(
     let claims_path = lanes_dir.join(CLAIMS_FILE);
     let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
     let peers_state: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+    let now_lease = crate::lease_clock::LeaseNow::from_wall_ms(now);
     state.lanes = filter_live_lanes_with_peers(
         std::mem::take(&mut state.lanes),
         &peers_state.peers,
-        now,
+        &now_lease,
         &resolve_live_sessions_for_lanes,
     );
 
@@ -2410,6 +2443,8 @@ fn transfer_lanes_claims_locked(
         }
         lane.updated_at_ms = now;
         lane.expires_at_ms = Some(now.saturating_add(LANE_CLAIM_TTL_MS));
+        lane.boot_id = now_lease.boot_id.clone();
+        lane.mono_ms = now_lease.mono_ms;
         if lane.owner_pid.is_none() {
             lane.owner_pid = to_pid;
             lane.owner_proc_start_ns = to_start;
@@ -2434,6 +2469,8 @@ fn transfer_lanes_claims_locked(
             claimed_symbols: symbols_clean.to_vec(),
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
+            boot_id: now_lease.boot_id.clone(),
+            mono_ms: now_lease.mono_ms,
             owner_pid: to_pid,
             owner_proc_start_ns: to_start,
             owner_proc_identity: to_identity,
@@ -7105,6 +7142,8 @@ fn merge_file_claims_into_radar_holders(
             claimed_symbols: Vec::new(),
             updated_at_ms: ts_ms,
             expires_at_ms: None,
+            boot_id: None,
+            mono_ms: None,
             owner_pid: None,
             owner_proc_identity: None,
             owner_proc_start_ns: None,
@@ -12517,6 +12556,100 @@ mod tests {
         assert!(
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
+        );
+    }
+
+    #[test]
+    fn same_boot_monotonic_lane_claims_survive_wall_clock_jumps_and_expire_on_time() {
+        let written_wall = 1_700_000_000_000u64;
+        let written_mono = 200_000u64;
+        let ttl = 60_000u64;
+        let lane = AgentLaneClaim {
+            agent_id: "claude:mono".into(),
+            branch: "feat/mono".into(),
+            worktree_path: None,
+            sparse_cone: Vec::new(),
+            claimed_files: vec!["src/main.rs".into()],
+            claimed_symbols: Vec::new(),
+            updated_at_ms: written_wall,
+            expires_at_ms: Some(written_wall + ttl),
+            boot_id: Some("boot-a".into()),
+            mono_ms: Some(written_mono),
+            owner_pid: None,
+            owner_proc_start_ns: None,
+            owner_proc_identity: None,
+            session_id: None,
+        };
+        let no_sessions = |_: &[String]| (HashSet::new(), HashSet::new());
+
+        // Backward wall-clock jump by 2 hours, monotonic elapsed 10s -> still live.
+        let now_back = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - 7_200_000,
+            boot_id: Some("boot-a".into()),
+            mono_ms: Some(written_mono + 10_000),
+        };
+        assert_eq!(
+            filter_live_lanes_with_peers(vec![lane.clone()], &[], &now_back, &no_sessions).len(),
+            1
+        );
+
+        // Forward wall-clock jump by 2 hours, monotonic elapsed 59s -> still live.
+        let now_fwd = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall + 7_200_000,
+            boot_id: Some("boot-a".into()),
+            mono_ms: Some(written_mono + 59_000),
+        };
+        assert_eq!(
+            filter_live_lanes_with_peers(vec![lane.clone()], &[], &now_fwd, &no_sessions).len(),
+            1
+        );
+
+        // Backward wall-clock jump by 2 hours, monotonic elapsed past TTL -> expired.
+        let now_expired = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - 7_200_000,
+            boot_id: Some("boot-a".into()),
+            mono_ms: Some(written_mono + ttl + 1),
+        };
+        assert!(
+            filter_live_lanes_with_peers(vec![lane], &[], &now_expired, &no_sessions).is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_claims_json_without_monotonic_fields_deserializes_and_expires_under_backward_skew() {
+        let written_wall = 1_700_000_100_000u64;
+        let ttl = 60_000u64;
+        let expires_at = written_wall + ttl;
+        let raw = format!(
+            r#"{{"version":1,"lanes":[{{"agent_id":"claude:legacy","branch":"feat/legacy","worktree_path":null,"sparse_cone":[],"claimed_files":["src/a.rs"],"claimed_symbols":[],"updated_at_ms":{written_wall},"expires_at_ms":{expires_at}}}]}}"#,
+        );
+        let state: ClaimsState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(state.lanes.len(), 1);
+        assert_eq!(state.lanes[0].boot_id, None);
+        assert_eq!(state.lanes[0].mono_ms, None);
+
+        let no_sessions = |_: &[String]| (HashSet::new(), HashSet::new());
+
+        // Within 30s backward skew -> live.
+        let within_skew = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - crate::lease_clock::WALL_CLOCK_SKEW_TOLERANCE_MS,
+            boot_id: Some("boot-b".into()),
+            mono_ms: Some(5_000),
+        };
+        assert_eq!(
+            filter_live_lanes_with_peers(state.lanes.clone(), &[], &within_skew, &no_sessions)
+                .len(),
+            1
+        );
+
+        // Beyond 30s backward skew -> expires rather than staying live indefinitely.
+        let beyond_skew = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - crate::lease_clock::WALL_CLOCK_SKEW_TOLERANCE_MS - 1,
+            boot_id: Some("boot-b".into()),
+            mono_ms: Some(5_000),
+        };
+        assert!(
+            filter_live_lanes_with_peers(state.lanes, &[], &beyond_skew, &no_sessions).is_empty()
         );
     }
 }

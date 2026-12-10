@@ -43,6 +43,8 @@ fn observed(tag: &str, i: usize, ts: u64) -> FileClaim {
         path: format!("src-tauri/src/insights/{tag}_{i:05}.rs"),
         worktree: WORKTREE.into(),
         ts_ms: ts,
+        boot_id: None,
+        mono_ms: None,
         cwd: Some(WORKTREE.into()),
     }
 }
@@ -56,6 +58,8 @@ fn declared(id: usize, k: usize, j: usize, pad: usize, ts: u64) -> FileClaim {
         path: format!("src/declared/{id}_{k}_{j:03}_{}.rs", "x".repeat(pad)),
         worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane".into(),
         ts_ms: ts,
+        boot_id: None,
+        mono_ms: None,
         cwd: None,
     }
 }
