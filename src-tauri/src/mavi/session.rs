@@ -255,6 +255,8 @@ pub(crate) type ReconnectFactory =
 #[derive(Clone)]
 pub(crate) struct ReconnectPolicy {
     pub delays: Vec<Duration>,
+    /// Minimum child uptime before consecutive reconnect attempts reset to 0.
+    pub stable_after: Duration,
     pub factory: ReconnectFactory,
 }
 
@@ -668,8 +670,10 @@ impl Session {
         reconnect: Option<ReconnectPolicy>,
     ) {
         let mut attempts = 0usize;
+        let mut spawned_at = std::time::Instant::now();
         loop {
             let reaped = reap(&self.child, &current_reg);
+            let lived = spawned_at.elapsed();
             let deadline = std::time::Instant::now() + READER_DRAIN;
             for _ in 0..readers {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -681,6 +685,13 @@ impl Session {
                 Ok(status) => (status.code(), (describe_exit(status), status.success())),
                 Err(e) => (None, (format!("could not be waited on: {e}"), false)),
             };
+
+            if reconnect
+                .as_ref()
+                .is_some_and(|policy| lived >= policy.stable_after)
+            {
+                attempts = 0;
+            }
 
             let should_retry = reconnect.as_ref().is_some_and(|policy| {
                 !self.stopped.load(std::sync::atomic::Ordering::Acquire)
@@ -794,6 +805,7 @@ impl Session {
                         readers = new_readers;
                         done_rx = new_done_rx;
                         current_reg = new_reg_arc;
+                        spawned_at = std::time::Instant::now();
                         let _ = wait_tx.send(Msg::Reconnected { attempt: attempts });
                         break;
                     }
@@ -2869,6 +2881,7 @@ read hold
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new(make_cmd),
         };
         let session = Session::spawn_with_reconnect(
@@ -2940,6 +2953,7 @@ exit 255
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let marker = marker.clone();
@@ -2994,6 +3008,7 @@ exit 255
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 move |_, _| {
@@ -3036,6 +3051,7 @@ exit 255
         let (emit2, seen2) = collector();
         let policy2 = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 move |_, _| {
@@ -3114,6 +3130,7 @@ exit 255
         let retried = Mutex::new(retried);
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let retries = Arc::clone(&retries);
@@ -3165,6 +3182,137 @@ exit 255
                 .iter()
                 .any(|l| l["type"] == "mavi_reconnecting"),
             "a permanent refusal was announced as a reconnect"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_session_resets_reconnect_attempts_after_stable_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let make_cmd = {
+            let root = dir.path().to_path_buf();
+            let runs = Arc::clone(&runs);
+            move |_: Option<&str>, _: &str| {
+                let run = runs.fetch_add(1, Ordering::SeqCst);
+                let script = if run < 4 {
+                    // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
+                    "sleep 0.15; echo 'Connection reset by peer' >&2; exit 255"
+                } else {
+                    "read hold"
+                };
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]).current_dir(&root);
+                Ok(cmd)
+            }
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_millis(50),
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-multi-flap".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .filter(|l| l["type"] == "mavi_reconnected")
+                .count()
+                >= 4
+        });
+        assert_ne!(
+            session.summary().phase,
+            MaviPhase::Ended,
+            "separated transient flaps after stable windows should not end the session"
+        );
+        let reconnecting_attempts: Vec<u64> = lines_of(&seen.lock().unwrap())
+            .into_iter()
+            .filter(|l| l["type"] == "mavi_reconnecting")
+            .filter_map(|l| l["attempt"].as_u64())
+            .collect();
+        assert_eq!(
+            reconnecting_attempts,
+            vec![1, 1, 1, 1],
+            "each flap after a stable window should restart at attempt 1"
+        );
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_session_exhausts_retries_on_rapid_drops_shorter_than_stable_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_cmd = {
+            let root = dir.path().to_path_buf();
+            move |_: Option<&str>, _: &str| {
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    "sleep 0.02; echo 'Connection closed by remote host' >&2; exit 255",
+                ])
+                .current_dir(&root);
+                Ok(cmd)
+            }
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(5),
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-rapid-drop".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(
+            session.summary().phase,
+            MaviPhase::Ended,
+            "rapid drops shorter than stable_after must exhaust retries and end the session"
+        );
+        let reconnecting_attempts: Vec<u64> = lines_of(&seen.lock().unwrap())
+            .into_iter()
+            .filter(|l| l["type"] == "mavi_reconnecting")
+            .filter_map(|l| l["attempt"].as_u64())
+            .collect();
+        assert_eq!(
+            reconnecting_attempts,
+            vec![1, 2],
+            "rapid drops must increment attempts through exhaustion without resetting"
         );
     }
 
