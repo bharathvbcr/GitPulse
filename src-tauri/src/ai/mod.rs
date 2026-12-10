@@ -113,23 +113,44 @@ pub const MANVI_PROVIDER_AUTH: &str = "E_PROVIDER_AUTH";
 /// What the user reads when the provider refused the key Manvi sent.
 pub const REJECTED_KEY_MESSAGE: &str = "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
 
-/// A failed `work.assist.complete` call: the worker's code and message.
+/// A failed `work.assist.complete` call: the worker's structured v2 error metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManviError {
     pub code: String,
     pub message: String,
+    pub category: Option<crate::harness::protocol::ErrorCategory>,
+    pub retryable: Option<bool>,
+    pub side_effects: Option<crate::harness::protocol::ErrorSideEffects>,
+    pub diagnostic_id: Option<String>,
 }
 
 impl ManviError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            category: None,
+            retryable: None,
+            side_effects: None,
+            diagnostic_id: None,
+        }
+    }
+
     /// The sentence shown to the user. A worker that does not serve the op gets
     /// the one clear update instruction instead of a transport message.
     fn user_message(&self) -> String {
         if self.code == "unsupported_operation" {
             OLD_MANVI_MESSAGE.to_string()
-        } else if self.code == "E_BUSY" {
+        } else if self.code == "E_BUSY"
+            || self.category == Some(crate::harness::protocol::ErrorCategory::Busy)
+        {
             "Manvi is busy with two other AI requests; try again.".to_string()
-        } else if self.code == MANVI_PROVIDER_AUTH {
+        } else if self.code == MANVI_PROVIDER_AUTH
+            || self.category == Some(crate::harness::protocol::ErrorCategory::Auth)
+        {
             REJECTED_KEY_MESSAGE.to_string()
+        } else if let Some(diag_id) = &self.diagnostic_id {
+            format!("Manvi: {} (diagnostic id: {diag_id})", self.message)
         } else {
             format!("Manvi: {}", self.message)
         }

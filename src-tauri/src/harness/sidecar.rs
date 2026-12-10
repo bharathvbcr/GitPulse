@@ -953,8 +953,12 @@ impl Sidecar {
                             return Err(HarnessError::Refused(response.error.unwrap_or(
                                 WireError {
                                     code: "E_INTERNAL".into(),
-                                    message: format!("{} failed without an error body", op),
+                                    category: crate::harness::protocol::ErrorCategory::Internal,
                                     retryable: false,
+                                    side_effects:
+                                        crate::harness::protocol::ErrorSideEffects::Unknown,
+                                    message: format!("{} failed without an error body", op),
+                                    diagnostic_id: None,
                                 },
                             )));
                         }
@@ -3102,8 +3106,11 @@ fn call_in_slot(
                 } else {
                     return Err(HarnessError::Refused(WireError {
                         code: "model_pending".into(),
-                        message: why,
+                        category: crate::harness::protocol::ErrorCategory::Busy,
                         retryable: true,
+                        side_effects: crate::harness::protocol::ErrorSideEffects::None,
+                        message: why,
+                        diagnostic_id: None,
                     }));
                 }
             }
@@ -3111,8 +3118,11 @@ fn call_in_slot(
         if requires_capability && !serves(&sidecar.hello, op) {
             return Err(HarnessError::Refused(WireError {
                 code: "unsupported_operation".into(),
-                message: missing_op_message(op),
+                category: crate::harness::protocol::ErrorCategory::Validation,
                 retryable: false,
+                side_effects: crate::harness::protocol::ErrorSideEffects::None,
+                message: missing_op_message(op),
+                diagnostic_id: None,
             }));
         }
         sidecar
@@ -3815,7 +3825,7 @@ mod tests {
 
     #[test]
     fn refused_answer_is_delivered_not_ignored() {
-        let line = r#"{"id":"7","ok":false,"error":{"code":"E_BLOCKED","message":"no","retryable":false}}"#;
+        let line = r#"{"id":"7","ok":false,"error":{"code":"E_BLOCKED","category":"validation","retryable":false,"side_effects":"none","message":"no"}}"#;
         match classify_line(line, "7") {
             LineOutcome::Answer(r) => {
                 assert!(!r.ok);
@@ -4489,7 +4499,7 @@ reply() {
 }
 
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 
 if [ "$n" = "1" ]; then
   printf '%s\n' "$n" > "$dir/stalled_ordinal"
@@ -4955,7 +4965,7 @@ done
         assert!(!withholds_claude_key(Some(false), Some(&named)));
 
         let hello: HelloResult = serde_json::from_value(serde_json::json!({
-            "protocol": 1,
+            "protocol": 2,
             "withholds_provider_credentials": true,
             "withheld_provider_env": [CLAUDE_KEY_ENV],
         }))
@@ -4964,7 +4974,7 @@ done
             hello.withholds_provider_credentials,
             hello.withheld_provider_env.as_deref()
         ));
-        let old: HelloResult = serde_json::from_value(serde_json::json!({"protocol": 1})).unwrap();
+        let old: HelloResult = serde_json::from_value(serde_json::json!({"protocol": 2})).unwrap();
         assert!(!withholds_claude_key(
             old.withholds_provider_credentials,
             old.withheld_provider_env.as_deref()
@@ -5655,7 +5665,7 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
     *) result='{"ok":true,"provider":"local","model":"fixture-model","model_source":"none","providers":["local"]}' ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"
@@ -5756,7 +5766,7 @@ done
     const FAKE_MANAGED_SH: &str = r#"#!/bin/sh
 DIR="@DIR@"
 reply() { printf '{"id":"%s","ok":true,"result":%s}\n' "$1" "$2"; }
-refuse() { printf '{"id":"%s","ok":false,"error":{"code":"no_session","message":"no such session","retryable":false}}\n' "$1"; }
+refuse() { printf '{"id":"%s","ok":false,"error":{"code":"E_NOT_FOUND","category":"conflict","retryable":false,"side_effects":"none","message":"no such session"}}\n' "$1"; }
 handle() {
   id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   run=$(printf '%s' "$1" | sed -n 's/.*"params":{"id":"\([A-Za-z0-9_-]*\)".*/\1/p')
@@ -5764,9 +5774,9 @@ handle() {
   case "$1" in
     *'"op":"hello"'*)
       if [ -f "$DIR/advertise" ]; then
-        reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host","op_limits":{"work.runs.managed.activate":{"lane":"managed","deadline_ms":1}}}'
+        reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host","op_limits":{"work.runs.managed.activate":{"lane":"managed","deadline_ms":1}}}'
       else
-        reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host"}'
+        reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host"}'
       fi ;;
     *'managed.prepare'*)
       printf '%s\n' "$$" > "$DIR/live-$run"
@@ -6252,10 +6262,10 @@ while IFS= read -r line; do handle "$line" & done
     #[test]
     fn hello_without_op_limits_decodes_as_not_said() {
         let hello: HelloResult =
-            serde_json::from_value(serde_json::json!({"protocol": 1, "ops": ["hello"]})).unwrap();
+            serde_json::from_value(serde_json::json!({"protocol": 2, "ops": ["hello"]})).unwrap();
         assert!(hello.op_limits.is_none());
         let hello: HelloResult = serde_json::from_value(serde_json::json!({
-            "protocol": 1,
+            "protocol": 2,
             "op_limits": {"work.verify.task": {"lane": "work", "deadline_ms": 60000}}
         }))
         .unwrap();
@@ -6713,8 +6723,11 @@ while IFS= read -r line; do handle "$line" & done
         assert!(!retriable_transport_fault(&HarnessError::Refused(
             WireError {
                 code: "E_BLOCKED".into(),
-                message: "no".into(),
+                category: ErrorCategory::Validation,
                 retryable: false,
+                side_effects: ErrorSideEffects::None,
+                message: "no".into(),
+                diagnostic_id: None,
             }
         )));
         assert!(!retriable_transport_fault(&HarnessError::Busy(
@@ -7181,7 +7194,7 @@ mod scratch_lifecycle_tests {
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello"],"posture":"host"}}\n' "$id" ;;
+    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":2,"ops":["hello"],"posture":"host"}}\n' "$id" ;;
     *) printf '{"id":"%s","ok":true,"result":{}}\n' "$id" ;;
   esac
 done

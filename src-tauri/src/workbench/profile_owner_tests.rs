@@ -80,12 +80,15 @@ fn the_app_upgrades_an_older_profile_once_and_reports_when_it_cannot() {
     let refused = worker_error(
         &path,
         HarnessError::Refused(WireError {
-            code: "schema_upgrade_required".into(),
-            message: "workbench schema 11 must be upgraded".into(),
+            code: "E_SCHEMA_UPGRADE_REQUIRED".into(),
+            category: crate::harness::protocol::ErrorCategory::Dependency,
             retryable: false,
+            side_effects: crate::harness::protocol::ErrorSideEffects::None,
+            message: "workbench schema 11 must be upgraded".into(),
+            diagnostic_id: None,
         }),
     );
-    assert_eq!(refused.code, "schema_upgrade_required");
+    assert_eq!(refused.code, "E_SCHEMA_UPGRADE_REQUIRED");
     assert!(
         refused.message.contains("restart Waylode"),
         "{}",
@@ -101,14 +104,17 @@ fn the_app_upgrades_an_older_profile_once_and_reports_when_it_cannot() {
     let other = worker_error(
         &path,
         HarnessError::Refused(WireError {
-            code: "task_changed".into(),
-            message: "moved".into(),
+            code: "E_CONFLICT".into(),
+            category: crate::harness::protocol::ErrorCategory::Conflict,
             retryable: false,
+            side_effects: crate::harness::protocol::ErrorSideEffects::None,
+            message: "moved".into(),
+            diagnostic_id: None,
         }),
     );
     assert_eq!(
         (other.code.as_str(), other.message.as_str()),
-        ("task_changed", "moved")
+        ("E_CONFLICT", "moved")
     );
     assert!(degraded_now(&path).is_none());
 }

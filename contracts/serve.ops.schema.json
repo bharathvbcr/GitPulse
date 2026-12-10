@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a field or name an op this file does not declare. Additive-only within a protocol version.",
-  "protocol": 1,
+  "protocol": 2,
   "ops": {
     "always": [
       "capability.probe",
@@ -323,6 +323,36 @@
       "required": false,
       "fields": {
         "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "category": {
+          "type": "string",
+          "required": true
+        },
+        "code": {
+          "type": "string",
+          "required": true
+        },
+        "diagnostic_id": {
+          "type": "string",
+          "required": false
+        },
+        "message": {
+          "type": "string",
+          "required": true
+        },
+        "retryable": {
+          "type": "boolean",
+          "required": true
+        },
+        "side_effects": {
           "type": "string",
           "required": true
         }

@@ -7931,10 +7931,7 @@ Trailing note {done}."#;
 
     #[test]
     fn only_an_anthropic_routes_provider_auth_code_marks_the_key_rejected() {
-        let failure = |code: &str| ManviError {
-            code: code.into(),
-            message: "invalid x-api-key".into(),
-        };
+        let failure = |code: &str| ManviError::new(code, "invalid x-api-key");
         assert!(
             model_call_error("anthropic", failure(crate::ai::MANVI_PROVIDER_AUTH))
                 .credential_rejected
@@ -7978,14 +7975,12 @@ Trailing note {done}."#;
 
     #[test]
     fn only_a_real_anthropic_call_says_whether_the_key_works() {
-        let refused: Result<serde_json::Value, ManviError> = Err(ManviError {
-            code: crate::ai::MANVI_PROVIDER_AUTH.into(),
-            message: "anthropic: 401".into(),
-        });
-        let outage: Result<serde_json::Value, ManviError> = Err(ManviError {
-            code: "E_DEPENDENCY".into(),
-            message: "invalid x-api-key".into(),
-        });
+        let refused: Result<serde_json::Value, ManviError> = Err(ManviError::new(
+            crate::ai::MANVI_PROVIDER_AUTH,
+            "anthropic: 401",
+        ));
+        let outage: Result<serde_json::Value, ManviError> =
+            Err(ManviError::new("E_DEPENDENCY", "invalid x-api-key"));
         let answered: Result<serde_json::Value, ManviError> = Ok(json!({"ok": true}));
         assert_eq!(key_answer_of("anthropic", false, &refused), Some(true));
         assert_eq!(key_answer_of("anthropic", false, &answered), Some(false));
