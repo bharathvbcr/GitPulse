@@ -32,6 +32,8 @@
     "allow-cmd-agent-handoff",
     "allow-cmd-agent-models",
     "allow-cmd-agent-peers",
+    "allow-cmd-agent-safety-settings",
+    "allow-cmd-agent-safety-settings-save",
     "allow-cmd-ai-coverage-report",
     "allow-cmd-ai-explain-commit",
     "allow-cmd-ai-fix-health",

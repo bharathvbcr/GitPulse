@@ -84,6 +84,24 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   { id: "bell-asks", section: "agents", label: "Count a terminal bell as waiting for you", keywords: "bell osc notice signalled needs you waiting codex cursor hookless tray board count" },
   {
+    id: "agent-turn-checkpoints",
+    section: "agents",
+    label: "Turn checkpoints",
+    keywords: "turn checkpoints snapshots recovery restore history diff turns refs gitpulse macos safety tools.json",
+  },
+  {
+    id: "shared-checkout-guard",
+    section: "agents",
+    label: "Shared worktree guard",
+    keywords: "shared checkout worktree guard collision hook claim off ask enforce concurrent edits safety tools.json",
+  },
+  {
+    id: "mcp-keep-awake",
+    section: "agents",
+    label: "MCP Keep Awake access",
+    keywords: "mcp keep awake sleep 24 hours opt in macos agents safety tools.json",
+  },
+  {
     id: "agent-defaults",
     section: "agents",
     label: "Agent launch defaults",
