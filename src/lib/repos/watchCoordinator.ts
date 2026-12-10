@@ -89,6 +89,50 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     );
   }
 
+  /**
+   * Reconciles frontend `watchPool` admission with the set of repository paths
+   * the backend is asynchronously rehydrating after hibernation wake.
+   *
+   * Sessions already covered by `resumedPaths` are admitted into `watchPool`
+   * and marked `WATCH_ACTIVE` without issuing duplicate `cmd_watch_repo` calls.
+   * Any admitted session not covered by `resumedPaths` is registered once
+   * through `serialWatch`. Repeated calls with the same `resumedPaths` are
+   * idempotent.
+   */
+  async function reconcileAfterWake(resumedPaths: readonly string[]): Promise<void> {
+    const active = deps.activeSession();
+    const adoptedIds = new Set<string>();
+
+    for (const rawPath of resumedPaths) {
+      const session = deps.findSessionByPath(rawPath);
+      if (!session || session.trustRequired || session.missing) continue;
+      const isForeground = !!active && active.id === session.id;
+      const { admitted, evicted } = admitWatch(session.id, isForeground);
+      if (evicted) void parkWatch(evicted);
+      if (!admitted) {
+        setWatch(session.id, WATCH_PARKED);
+        continue;
+      }
+      adoptedIds.add(session.id);
+      setWatch(session.id, WATCH_ACTIVE);
+    }
+
+    const missingIds = watchPool.keys().filter((id) => !adoptedIds.has(id));
+    if (missingIds.length === 0) return;
+
+    await Promise.all(
+      missingIds.map((id) =>
+        serialWatch(id, async () => {
+          if (!watchPool.has(id)) return;
+          const session = deps.sessionById(id);
+          if (!session || session.trustRequired || session.missing) return;
+          const state = await watch(session.path);
+          if (watchPool.has(id)) setWatch(id, state);
+        }),
+      ),
+    );
+  }
+
   async function noteTabActivated(path: string): Promise<void> {
     try {
       await invokeFn("cmd_note_tab_activated", { repoPath: path });
@@ -258,6 +302,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   return {
     watch,
     reassertWatches,
+    reconcileAfterWake,
     noteTabActivated,
     admitWatch,
     hasWatch,

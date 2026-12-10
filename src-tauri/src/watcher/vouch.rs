@@ -40,6 +40,24 @@ pub(crate) fn install(state: &WatcherState) {
     }
 }
 
+/// Retires any active watch and purges any suspended manifest entry matching
+/// `repo_path` across every installed [`WatcherState`] (tab watches and scan
+/// watches). Safe to call from headless processes where nothing is installed.
+pub(crate) fn unwatch_and_forget_installed(repo_path: &str) {
+    let states = installed()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    for state in &states {
+        if let Err(error) = state.unwatch_and_forget(repo_path) {
+            log::warn!(
+                target: "watcher",
+                "unwatch_and_forget failed for {repo_path}: {error}"
+            );
+        }
+    }
+}
+
 /// The live watch on one worktree root, as the status cell holds it.
 #[derive(Clone)]
 pub(crate) struct Voucher(Arc<EventFilter>);

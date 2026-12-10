@@ -425,6 +425,15 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             if route_exit_requested(app, *code) != exit::Begin::Proceed {
                 api.prevent_exit();
             } else {
+                if let Some(watchers) = app.try_state::<crate::watcher::WatcherState>() {
+                    if let Err(error) = watchers.shutdown_all() {
+                        log::warn!(
+                            target: "watcher",
+                            "watcher shutdown on exit request incomplete: {error}"
+                        );
+                    }
+                }
+                crate::watcher::scan_watch::shutdown();
                 if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                     workbench.shutdown();
                 }
@@ -436,6 +445,12 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            if let Some(watchers) = app.try_state::<crate::watcher::WatcherState>() {
+                if let Err(error) = watchers.shutdown_all() {
+                    log::warn!(target: "watcher", "watcher shutdown on exit incomplete: {error}");
+                }
+            }
+            crate::watcher::scan_watch::shutdown();
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }

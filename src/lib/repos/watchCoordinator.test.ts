@@ -3,7 +3,7 @@ import { IpcError } from "../ipc/invoke";
 import { createSessionBook } from "./sessionBook";
 import type { RepoSession } from "./storeTypes";
 import { createWatchCoordinator, type WatchCoordinatorDeps } from "./watchCoordinator";
-import { WATCH_NOT_TRUSTED } from "./watchState";
+import { WATCH_ACTIVE, WATCH_NOT_TRUSTED } from "./watchState";
 
 function harness(scope?: () => "narrow" | "whole", refuse?: unknown) {
   const calls: [string, Record<string, unknown>][] = [];
@@ -106,5 +106,84 @@ describe("a watch refused for want of trust", () => {
     const state = await h.coordinator.watch("/r/a");
     expect(state.status).toBe("degraded");
     expect(state.reason).not.toBe(WATCH_NOT_TRUSTED);
+  });
+});
+
+describe("reconcileAfterWake", () => {
+  it("adopts backend-resumed paths into watchPool without issuing duplicate cmd_watch_repo calls", async () => {
+    const calls: [string, Record<string, unknown>][] = [];
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, args ?? {}]);
+      return undefined;
+    });
+    const sessions: Record<string, RepoSession> = {
+      a: { id: "a", path: "/r/a", generation: 1 } as RepoSession,
+      b: { id: "b", path: "/r/b", generation: 1 } as RepoSession,
+      c: { id: "c", path: "/r/c", generation: 1 } as RepoSession,
+    };
+    const patches: Array<[string, Record<string, unknown>]> = [];
+    const coordinator = createWatchCoordinator({
+      invoke,
+      options: { caseInsensitive: false },
+      sessionBook: createSessionBook((x, y) => x === y),
+      sessionById: (id) => sessions[id],
+      activeSession: () => sessions.a,
+      findSessionByPath: (path) => Object.values(sessions).find((s) => s.path === path),
+      applyToSession: (id, _g, patch) => {
+        patches.push([id, patch as Record<string, unknown>]);
+        return true;
+      },
+      refresh: async () => {},
+      holdsPath: () => false,
+      isHidden: () => false,
+    } as unknown as WatchCoordinatorDeps);
+
+    await coordinator.reconcileAfterWake(["/r/a", "/r/b"]);
+    expect(coordinator.hasWatch("a")).toBe(true);
+    expect(coordinator.hasWatch("b")).toBe(true);
+    expect(coordinator.hasWatch("c")).toBe(false);
+    expect(calls.filter(([cmd]) => cmd === "cmd_watch_repo")).toEqual([]);
+    expect(patches).toEqual([
+      ["a", { watch: WATCH_ACTIVE }],
+      ["b", { watch: WATCH_ACTIVE }],
+    ]);
+
+    // Calling reconcileAfterWake again with the same resumed paths is idempotent.
+    await coordinator.reconcileAfterWake(["/r/a", "/r/b"]);
+    expect(calls.filter(([cmd]) => cmd === "cmd_watch_repo")).toEqual([]);
+  });
+
+  it("watches only admitted tabs missing from backend resumed paths", async () => {
+    const calls: [string, Record<string, unknown>][] = [];
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, args ?? {}]);
+      return undefined;
+    });
+    const sessions: Record<string, RepoSession> = {
+      a: { id: "a", path: "/r/a", generation: 1 } as RepoSession,
+      b: { id: "b", path: "/r/b", generation: 1 } as RepoSession,
+    };
+    const coordinator = createWatchCoordinator({
+      invoke,
+      options: { caseInsensitive: false },
+      sessionBook: createSessionBook((x, y) => x === y),
+      sessionById: (id) => sessions[id],
+      activeSession: () => sessions.a,
+      findSessionByPath: (path) => Object.values(sessions).find((s) => s.path === path),
+      applyToSession: () => true,
+      refresh: async () => {},
+      holdsPath: () => false,
+      isHidden: () => false,
+    } as unknown as WatchCoordinatorDeps);
+
+    // Pre-admit both tabs in the pool, then reconcile where only /r/a was resumed by backend.
+    coordinator.admitWatch("a", true);
+    coordinator.admitWatch("b", false);
+    await coordinator.reconcileAfterWake(["/r/a"]);
+
+    const watchCalls = calls
+      .filter(([cmd]) => cmd === "cmd_watch_repo")
+      .map(([, args]) => args);
+    expect(watchCalls).toEqual([{ repoPath: "/r/b" }]);
   });
 });

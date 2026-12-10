@@ -1479,8 +1479,11 @@
           if (listeners.disposed) return;
           return invoke<WakePayload>("cmd_main_ready");
         })
-        .then(() => {
+        .then((payload) => {
           clearWakeSkeletonHint();
+          if (payload?.wake_from_hibernation) {
+            void repoStore.reconcileWatchesAfterWake(payload.resumed_watch_paths ?? []);
+          }
         })
         .catch((error) => {
           clearWakeSkeletonHint();

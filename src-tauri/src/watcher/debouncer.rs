@@ -749,8 +749,6 @@ impl Registration {
     }
 
     /// The scope last asked for.
-    #[cfg(target_os = "macos")]
-    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn scope(&self) -> WatchScope {
         lock_or_recover(&self.state).requested
     }

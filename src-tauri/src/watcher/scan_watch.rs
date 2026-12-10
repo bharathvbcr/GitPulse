@@ -28,9 +28,10 @@
 //! family moves its epoch), its loop thread, and the git reads its ignore
 //! rules and narrowing take on start and after index writes.
 
-use super::{start_watch_observed, unwatch, WatcherState};
+use super::{start_watch_observed, unwatch, WatcherLifecycleState, WatcherState};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -53,6 +54,8 @@ struct ScanWatches {
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
     requests: SyncSender<String>,
+    /// Set by [`shutdown`] so the registration loop exits cleanly.
+    stopped: AtomicBool,
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -73,6 +76,7 @@ pub fn install(tabs: &WatcherState) {
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
         requests: tx,
+        stopped: AtomicBool::new(false),
     };
     super::vouch::install(&scan.state);
     if installed().set(scan).is_err() {
@@ -83,16 +87,70 @@ pub fn install(tabs: &WatcherState) {
             return;
         };
         loop {
+            if scan.stopped.load(Ordering::SeqCst) {
+                return;
+            }
             let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
-                Err(RecvTimeoutError::Timeout) => None,
+                Ok(key) => {
+                    if scan.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    (!key.is_empty()).then_some(key)
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if scan.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    None
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            if scan.state.lifecycle_state() != WatcherLifecycleState::Active {
+                continue;
+            }
             scan.step(asked, Instant::now());
         }
     });
     if let Err(error) = started {
         log::warn!(target: "watcher", "scan watches not started: {error}");
+    }
+}
+
+/// Suspends all active scan watches during WebView hibernation. Safe to call
+/// when scan watches were never installed (non-macOS or headless).
+pub fn suspend() {
+    let Some(scan) = installed().get() else {
+        return;
+    };
+    if let Err(error) = scan.state.suspend_all() {
+        log::warn!(target: "watcher", "scan watches suspend incomplete: {error}");
+    }
+    scan.state.clear_suspended_manifest();
+}
+
+/// Resumes scan-watch eligibility after wake. Scan watches re-register lazily
+/// as scans request them.
+pub fn resume() {
+    let Some(scan) = installed().get() else {
+        return;
+    };
+    scan.state.resume_without_rehydrating();
+}
+
+/// Permanently stops the scan-watch loop and retires every active scan watch
+/// within the 3-second deadline. Idempotent; safe to call on every platform.
+pub fn shutdown() {
+    let Some(scan) = installed().get() else {
+        return;
+    };
+    scan.stopped.store(true, Ordering::SeqCst);
+    scan.wanted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    let _ = scan.requests.try_send(String::new());
+    if let Err(error) = scan.state.shutdown_all() {
+        log::warn!(target: "watcher", "scan watches shutdown incomplete: {error}");
     }
 }
 
@@ -102,6 +160,11 @@ pub(crate) fn want(dir: &Path) {
     let Some(scan) = installed().get() else {
         return;
     };
+    if scan.stopped.load(Ordering::SeqCst)
+        || scan.state.lifecycle_state() != WatcherLifecycleState::Active
+    {
+        return;
+    }
     let key = dir.to_string_lossy().into_owned();
     scan.wanted
         .lock()

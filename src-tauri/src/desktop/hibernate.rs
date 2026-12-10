@@ -252,6 +252,10 @@ pub struct WakePayload {
     pub wake_from_hibernation: bool,
     pub snapshot: Option<HibernationSnapshot>,
     pub pending_events: Vec<PendingMainEvent>,
+    /// Canonical paths of repositories the backend is asynchronously
+    /// rehydrating from the suspended watcher manifest on wake.
+    #[serde(default)]
+    pub resumed_watch_paths: Vec<String>,
 }
 
 #[derive(Default)]
@@ -483,6 +487,7 @@ impl HibernationState {
                 wake_from_hibernation,
                 snapshot,
                 pending_events: Vec::new(),
+                resumed_watch_paths: Vec::new(),
             },
             drained,
         )
@@ -938,6 +943,28 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     }) {
         log::warn!(target: "desktop", "idle trim did not start: {error}");
     }
+
+    // Retire native filesystem watchers and scan watches off the main UI thread
+    // so hibernation never blocks the window-destroy callback and zero watch
+    // threads or OS directory handles remain active while hibernated.
+    let suspend_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once(
+        "watcher-suspend",
+        "watcher hibernation suspend",
+        move || {
+            if let Some(watchers) = suspend_app.try_state::<crate::watcher::WatcherState>() {
+                if let Err(err) = watchers.suspend_all() {
+                    log::warn!(
+                        target: "watcher",
+                        "watcher suspend during hibernation incomplete: {err}"
+                    );
+                }
+            }
+            crate::watcher::scan_watch::suspend();
+        },
+    ) {
+        log::warn!(target: "watcher", "watcher suspend did not start: {error}");
+    }
 }
 
 /// Synchronous helper used by tests to run prepare + destroy in one step.
@@ -1027,12 +1054,30 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
     // their Dock thumbnail.
     let tray_hidden = !visible && !minimized;
     let on_screen = visible && !minimized;
-    let (payload, drained) = app
+    let (mut payload, drained) = app
         .try_state::<super::DesktopState>()
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+
+    if let Some(watchers) = app.try_state::<crate::watcher::WatcherState>() {
+        if watchers.lifecycle_state() == crate::watcher::WatcherLifecycleState::Suspended {
+            payload.resumed_watch_paths = watchers.suspended_paths();
+            let resume_app = app.clone();
+            let watchers = watchers.inner().clone();
+            if let Err(error) = crate::supervisor::spawn_once(
+                "watcher-resume",
+                "watcher hibernation resume",
+                move || {
+                    watchers.resume_all(&resume_app);
+                    crate::watcher::scan_watch::resume();
+                },
+            ) {
+                log::warn!(target: "watcher", "watcher resume after wake did not start: {error}");
+            }
+        }
+    }
 
     if !drained.is_empty() {
         let replay_app = app.clone();
@@ -1516,5 +1561,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
+    }
+
+    #[test]
+    fn hibernation_suspends_watchers_off_thread_and_main_ready_resumes_them() {
+        use crate::watcher::{start_watch_observed, WatcherLifecycleState, WatcherState};
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo_dir.path(), &["init", "-b", "main", "."]);
+        crate::test_support::trust_repo(repo_dir.path());
+        let repo_path = repo_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let watchers = WatcherState::default();
+        start_watch_observed(&watchers, repo_path.clone(), |_| {}, |_| {}).unwrap();
+        assert_eq!(watchers.lifecycle_state(), WatcherLifecycleState::Active);
+        assert_eq!(watchers.watched_roots(), vec![repo_path.clone()]);
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(watchers.clone())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        complete_hibernated_transition(app.handle());
+
+        // Wait for the background `watcher-suspend` worker to transition to Suspended.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watchers.lifecycle_state() != WatcherLifecycleState::Suspended {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background watcher suspend"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(watchers.suspended_paths(), vec![repo_path.clone()]);
+        assert_eq!(watchers.watched_roots(), vec![repo_path.clone()]);
+
+        // Simulate wake via `main_ready`: payload advertises resumed paths and
+        // background worker re-registers the watcher.
+        let payload = main_ready(app.handle());
+        assert_eq!(payload.resumed_watch_paths, vec![repo_path.clone()]);
+
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        while watchers.lifecycle_state() != WatcherLifecycleState::Active
+            || watchers.watched_roots() != vec![repo_path.clone()]
+        {
+            assert!(
+                Instant::now() < resume_deadline,
+                "timed out waiting for background watcher resume"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(watchers.suspended_manifest().is_empty());
+
+        watchers.shutdown_all().unwrap();
     }
 }
