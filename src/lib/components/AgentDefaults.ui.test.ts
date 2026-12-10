@@ -213,3 +213,13 @@ describe("the terminal session's bypass gate", () => {
     expect(session).toContain('role="alertdialog"');
   });
 });
+
+describe("Dock checkout isolation setting", () => {
+  it("exposes the Auto / Worktree / Main toggle in AgentDefaultsSettings and is searchable in SETTINGS_CATALOG", () => {
+    expect(panel).toContain('data-testid="agent-default-dock-worktree-mode"');
+    expect(panel).toContain("interfaceStore.setDockWorktreeMode(option.value)");
+    const entry = SETTINGS_CATALOG.find((row) => row.id === "agent-defaults");
+    expect(entry?.keywords).toContain("worktree");
+    expect(entry?.keywords).toContain("isolation");
+  });
+});

@@ -154,6 +154,8 @@ describe("terminal pill", () => {
     expect(menu).toContain("Focus session");
     expect(menu).toContain("Switch to ");
     expect(menu).toContain("New {launcherLabel($interfaceStore.terminalLauncher)} session");
+    expect(menu).toContain('data-testid="terminal-pill-worktree-mode"');
+    expect(menu).toContain("interfaceStore.setDockWorktreeMode(option.value)");
     expect(menu).toContain("onToggleDock()");
     expect(menu).toContain("focusListed(");
     expect(menu).toContain("newTerminal()");

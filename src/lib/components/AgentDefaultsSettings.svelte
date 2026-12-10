@@ -26,6 +26,8 @@
     type PermissionMode,
   } from "../terminal/agentDefaults";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
+  import { DOCK_WORKTREE_MODES } from "../terminal/dockWorktree";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { formatError } from "../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
@@ -83,6 +85,9 @@
    */
   const bypassing = $derived(
     view.launchers.filter((launcher) => view.defaults.permission[launcher] === BYPASS_MODE),
+  );
+  const activeWorktreeOption = $derived(
+    DOCK_WORKTREE_MODES.find((opt) => opt.value === $interfaceStore.dockWorktreeMode) ?? DOCK_WORKTREE_MODES[0],
   );
 </script>
 
@@ -144,4 +149,36 @@
       </span>
     </div>
   {/if}
+
+  <div class="mt-3 pt-3 border-t border-border/60" data-testid="agent-default-dock-worktree-section">
+    <div class="flex items-center justify-between gap-2 mb-1">
+      <span class="text-textPrimary text-meta font-medium">Dock checkout isolation</span>
+      <div
+        class="inline-flex items-center rounded border border-border/65 bg-bg p-0.5"
+        role="radiogroup"
+        aria-label="Dock checkout isolation mode"
+        data-testid="agent-default-dock-worktree-mode"
+      >
+        {#each DOCK_WORKTREE_MODES as option (option.value)}
+          {@const selected = $interfaceStore.dockWorktreeMode === option.value}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            class="px-2 py-0.5 rounded-xs text-micro transition-colors cursor-pointer {selected
+              ? 'bg-accent/18 text-accent font-semibold'
+              : 'text-textMuted hover:text-textPrimary'}"
+            data-testid="agent-default-dock-worktree-{option.value}"
+            title={option.title}
+            onclick={() => interfaceStore.setDockWorktreeMode(option.value)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+    <p class="text-textMuted text-micro leading-snug">
+      {activeWorktreeOption.detail} Plain interactive shells always stay in the current checkout.
+    </p>
+  </div>
 </div>

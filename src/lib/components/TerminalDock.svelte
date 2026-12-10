@@ -51,6 +51,8 @@
   import { ChevronDown, PanelBottom } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { layoutStore, sidebarNavStore } from "../sidebar/layoutStore";
+  import { askConfirm } from "../stores/modalStore";
   import type { MutationTarget } from "../repos/storeTypes";
   import { reportFailure } from "../stores/mutationOutcome";
   import { toastStore } from "../stores/toastStore";
@@ -415,6 +417,57 @@
     return { ok: true, path: outcome.output?.path ?? targetPath };
   }
 
+  /** Reveals the Git sidebar's Worktrees section for the active repository. */
+  function openWorktreeView(_worktreePath: string) {
+    interfaceStore.setGlobalSurface("repository");
+    sidebarNavStore.setView("git");
+    layoutStore.setCollapsed(false);
+    if (expanded) expanded = false;
+  }
+
+  async function removeAgentWorktree(
+    target: MutationTarget,
+    targetPath: string,
+  ): Promise<{ ok: true } | { ok: false; error: string | null }> {
+    const confirmed = await askConfirm({
+      title: "Remove Worktree",
+      message: `Remove the isolated worktree at ${targetPath}?`,
+      confirmLabel: "Remove Worktree",
+      destructive: true,
+    });
+    if (!confirmed) return { ok: false, error: null };
+    let trusted: string | null;
+    try {
+      trusted = await repoStore.trustRepo(targetPath);
+    } catch (err: unknown) {
+      return { ok: false, error: formatError(err) };
+    }
+    if (!trusted) return { ok: false, error: null };
+    if (!repoStore.targetIsActive(target)) {
+      return {
+        ok: false,
+        error: "The repository changed while waiting; nothing was removed.",
+      };
+    }
+    const outcome = await repoStore.removeWorktree(targetPath, false, target, true);
+    if (!outcome.ok) {
+      if (outcome.refused) {
+        reportFailure(outcome, "Couldn't remove the worktree");
+        return { ok: false, error: null };
+      }
+      return { ok: false, error: outcome.error ?? "it did not complete." };
+    }
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) {
+      toastStore.warning(notice);
+    }
+    const stranded = $repoStore.openTabs.find((tab) =>
+      sameRepo(tab.path, targetPath, { caseInsensitive: isCaseInsensitiveFs() }),
+    );
+    if (stranded) await repoStore.closeTab(stranded.id);
+    toastStore.success("Worktree removed");
+    return { ok: true };
+  }
+
   let host: HTMLDivElement | undefined = $state();
   let dragging = $state(false);
   /** Height of the column the dock shares with the view, for the ceiling. */
@@ -619,6 +672,9 @@
               onOpenExplorerPage: openExplorerPage,
               onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
                 addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
+              onOpenWorktreeView: openWorktreeView,
+              onRemoveAgentWorktree: (targetPath: string) =>
+                removeAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath),
               checkouts: $repoStore.openTabs,
             }}
           />

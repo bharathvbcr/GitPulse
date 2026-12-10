@@ -1087,6 +1087,33 @@ it("reloads terminal preferences and rejects corrupt stored values", async () =>
   }
 });
 
+it("persists dockWorktreeMode across reloads and falls back to auto on invalid values", async () => {
+  const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const storage = memoryStorage();
+  try {
+    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    vi.resetModules();
+    const first = (await import("../interfaceStore")).interfaceStore;
+    expect(get(first).dockWorktreeMode).toBe("auto");
+    first.setDockWorktreeMode("always");
+    first.flush();
+    vi.resetModules();
+    const second = (await import("../interfaceStore")).interfaceStore;
+    expect(get(second).dockWorktreeMode).toBe("always");
+    second.setDockWorktreeMode("main");
+    second.flush();
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).dockWorktreeMode).toBe("main");
+    storage.setItem("gitpulse_interface_prefs", JSON.stringify({ dockWorktreeMode: "bogus" }));
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).dockWorktreeMode).toBe("auto");
+  } finally {
+    if (restore) Object.defineProperty(globalThis, "window", restore);
+    else Reflect.deleteProperty(globalThis, "window");
+    vi.resetModules();
+  }
+});
+
 describe("tasks board view preferences", () => {
   beforeEach(() => {
     interfaceStore.reset();
