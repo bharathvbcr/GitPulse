@@ -10,7 +10,11 @@
   import MarkdownBody from "../src/lib/components/MarkdownBody.svelte";
 
   type Shown = { filePath: string; text: string; commitBody: string };
-  let { initial, width, height = 640 }: { initial: Shown; width: number; height?: number } = $props();
+  let {
+    initial,
+    width,
+    height = 640,
+  }: { initial: Shown; width: number; height?: number } = $props();
 
   // The first value only: later changes arrive through `update`.
   let shown = $state<Shown>(untrack(() => ({ ...initial })));
@@ -25,10 +29,19 @@
   }
 </script>
 
-<div data-host="viewer" style="height: {hostHeight}px; width: {hostWidth}px; display: flex; flex-direction: column">
+<div
+  data-host="viewer"
+  style="height: {hostHeight}px; width: {hostWidth}px; display: flex; flex-direction: column"
+>
   <MarkDevViewer
     filePath={shown.filePath}
-    blob={{ path: shown.filePath, is_binary: false, is_image: false, mime: "text/markdown", text: shown.text }}
+    blob={{
+      path: shown.filePath,
+      is_binary: false,
+      is_image: false,
+      mime: "text/markdown",
+      text: shown.text,
+    }}
   />
 </div>
 <div data-host="commit" style="width: {hostWidth}px; padding: 8px">

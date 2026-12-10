@@ -41,9 +41,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    onDragDropEvent: async (
-      listener: (event: { payload: unknown }) => Promise<void> | void,
-    ) => {
+    onDragDropEvent: async (listener: (event: { payload: unknown }) => Promise<void> | void) => {
       dragDropListener = listener;
       return unlistenDrag;
     },

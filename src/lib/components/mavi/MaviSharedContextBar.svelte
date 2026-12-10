@@ -13,7 +13,9 @@
   let shares = $derived(maviStore.sharedContext[threadKey] ?? []);
 
   function size(text: string): string {
-    return text.length >= 1000 ? `${(text.length / 1000).toFixed(1)}k chars` : `${text.length} chars`;
+    return text.length >= 1000
+      ? `${(text.length / 1000).toFixed(1)}k chars`
+      : `${text.length} chars`;
   }
 </script>
 
@@ -23,8 +25,14 @@
       <span class="text-micro text-textMuted">Goes with your next message:</span>
       {#each shares as share (share.id)}
         <details class="mavi-share-entry rounded-lg">
-          <summary class="flex items-center gap-1.5 text-meta text-textPrimary cursor-pointer min-w-0">
-            <ChevronRight size={11} class="mavi-share-caret shrink-0 text-textMuted" aria-hidden="true" />
+          <summary
+            class="flex items-center gap-1.5 text-meta text-textPrimary cursor-pointer min-w-0"
+          >
+            <ChevronRight
+              size={11}
+              class="mavi-share-caret shrink-0 text-textMuted"
+              aria-hidden="true"
+            />
             <Share2 size={11} class="shrink-0 text-accent" aria-hidden="true" />
             <span class="truncate min-w-0 flex-1">
               {sharedContextLabel(share.kind)} from “{share.fromTitle}”
@@ -44,7 +52,8 @@
               <X size={11} aria-hidden="true" />
             </button>
           </summary>
-          <pre class="mavi-share-body text-micro text-textMuted whitespace-pre-wrap select-text">{share.text}</pre>
+          <pre
+            class="mavi-share-body text-micro text-textMuted whitespace-pre-wrap select-text">{share.text}</pre>
         </details>
       {/each}
     </div>

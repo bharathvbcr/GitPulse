@@ -52,8 +52,21 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
-import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
+import {
+  ANSI_COLOR_KEYS,
+  RADIUS_SCALE_RANGE,
+  THEME_SYNTAX_KEYS,
+  validateTheme,
+  type AnsiColorKey,
+  type GitPulseTheme,
+} from "./themeSchema";
+import {
+  backdropCssValue,
+  builtinBackdropUrl,
+  isBackdropId,
+  isBuiltinBackdrop,
+  type BackdropId,
+} from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
   DEFAULT_BRAND_LOGO_STYLE,
@@ -226,8 +239,18 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
   const darkTheme = readTheme(rawByApp.dark);
   const lightTheme = readTheme(rawByApp.light);
   const customThemeByAppearance: Record<Appearance, GitPulseTheme | null> = {
-    dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
-    light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
+    dark:
+      darkTheme?.appearance === "dark"
+        ? darkTheme
+        : singleTheme?.appearance === "dark"
+          ? singleTheme
+          : null,
+    light:
+      lightTheme?.appearance === "light"
+        ? lightTheme
+        : singleTheme?.appearance === "light"
+          ? singleTheme
+          : null,
   };
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
@@ -268,11 +291,26 @@ export type AccentOutcome =
   /** A preset in force; the stylesheet or `applyAccent` owns it. */
   | { readonly status: "preset"; readonly resolved: string }
   /** A custom colour that already met the guard. */
-  | { readonly status: "passes"; readonly requested: string; readonly resolved: string; readonly ratio: number }
+  | {
+      readonly status: "passes";
+      readonly requested: string;
+      readonly resolved: string;
+      readonly ratio: number;
+    }
   /** A custom colour the guard moved to reach the minimum. */
-  | { readonly status: "adjusted"; readonly requested: string; readonly resolved: string; readonly ratio: number }
+  | {
+      readonly status: "adjusted";
+      readonly requested: string;
+      readonly resolved: string;
+      readonly ratio: number;
+    }
   /** A colour the guard refused; the nearest preset is used instead. */
-  | { readonly status: "snapped"; readonly requested: string; readonly resolved: string; readonly preset: AccentId };
+  | {
+      readonly status: "snapped";
+      readonly requested: string;
+      readonly resolved: string;
+      readonly preset: AccentId;
+    };
 
 export function presetHex(id: AccentId, appearance: Appearance): string {
   return formatHex(accentFor(id).rgb[appearance]);
@@ -451,7 +489,8 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // for this appearance.
   const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
   const fallbackSingle = prefs.customTheme;
-  const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
+  const modTheme =
+    [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
   const customTheme =
     pairSlot && pairSlot.appearance === theme
       ? pairSlot
@@ -475,7 +514,10 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   let themeApplied = false;
   let appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null = null;
   if (themeActive && customTheme !== null) {
-    const result = deriveTokens(themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent), theme);
+    const result = deriveTokens(
+      themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent),
+      theme,
+    );
     if (result.ok) {
       themeApplied = true;
       appliedTokens = result.tokens;
@@ -562,7 +604,9 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // The background field in force, and the material floor measured over it.
   const shipped = SHIPPED_FIELD[theme];
   const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
-  const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
+  const hues = fieldTheme
+    ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0])
+    : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
   // The shipped palette's floor is measured once at load. An applied theme
   // changes the veil, the surfaces and the inks, so its floor is measured over
@@ -668,12 +712,19 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
 
 /** The fade a wallpaper intensity asks for: 0 at full strength, never negative or above 0.9. */
 export function backdropDim(intensity: number): number {
-  const held = clamp(finite(intensity, 1), WALLPAPER_INTENSITY_RANGE.min, WALLPAPER_INTENSITY_RANGE.max);
+  const held = clamp(
+    finite(intensity, 1),
+    WALLPAPER_INTENSITY_RANGE.min,
+    WALLPAPER_INTENSITY_RANGE.max,
+  );
   return Number((1 - held).toFixed(3));
 }
 
 /** The URL a wallpaper choice draws, or null when there is nothing to draw (yet). */
-export function backdropUrl(backdrop: BackdropId, custom: CustomBackdrop | undefined): string | null {
+export function backdropUrl(
+  backdrop: BackdropId,
+  custom: CustomBackdrop | undefined,
+): string | null {
   if (isBuiltinBackdrop(backdrop)) return builtinBackdropUrl(backdrop);
   if (backdrop === "custom" && custom?.status === "ready") return custom.url;
   return null;
@@ -706,13 +757,17 @@ export function writeAppearance(plan: AppearancePlan, target: AppearanceTarget):
 
 const noteStore = writable<readonly AppearanceNote[]>([]);
 /** The notices the last plan owed the reader (a guard adjustment, a refused theme). */
-export const appearanceNotes: Readable<readonly AppearanceNote[]> = { subscribe: noteStore.subscribe };
+export const appearanceNotes: Readable<readonly AppearanceNote[]> = {
+  subscribe: noteStore.subscribe,
+};
 
 const floorStore = writable<number>(0);
 /** The material floor the last plan measured, for the intensity slider's minimum. */
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
-const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = {
+  subscribe: (run) => (run({ status: "none" }), () => {}),
+};
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -729,7 +784,8 @@ export interface AppearanceSources {
  * returning a no-op.
  */
 export function installAppearance(sources: AppearanceSources): () => void {
-  const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
+  const target =
+    sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const combined = derived(
     [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
@@ -752,4 +808,3 @@ export function installAppearance(sources: AppearanceSources): () => void {
     noteStore.set(plan.notes);
   });
 }
-

@@ -8,6 +8,10 @@
      only while some repository is current. -->
 <div class="h-screen flex flex-col">
   {#if $repoStore.currentPath}
-    <TerminalDock open={$repoStore.terminalOpen} onClose={() => repoStore.setTerminalOpen(false)} {load} />
+    <TerminalDock
+      open={$repoStore.terminalOpen}
+      onClose={() => repoStore.setTerminalOpen(false)}
+      {load}
+    />
   {/if}
 </div>

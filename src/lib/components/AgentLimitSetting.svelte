@@ -14,7 +14,11 @@
    */
   import { onMount, type Snippet } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import type { AgentDefaults } from "../terminal/agentDefaults";
   import { formatError } from "../ui/formatError";
 
@@ -106,7 +110,8 @@
       min="1"
       {max}
       step="1"
-      class="gp-field text-meta w-16 text-right" data-size="sm"
+      class="gp-field text-meta w-16 text-right"
+      data-size="sm"
       data-testid={testid}
       disabled={busy}
       value={current}

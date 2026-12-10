@@ -20,7 +20,10 @@ describe("docs client", () => {
   it("marks watcher refreshes as background work without demoting explicit refreshes", async () => {
     invoke.mockResolvedValue({});
     await docsRefresh("/r", { background: true });
-    expect(invoke).toHaveBeenLastCalledWith("cmd_docs_refresh", { repoPath: "/r", background: true });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_docs_refresh", {
+      repoPath: "/r",
+      background: true,
+    });
     await docsRefresh("/r");
     expect(invoke).toHaveBeenLastCalledWith("cmd_docs_refresh", { repoPath: "/r" });
   });
@@ -76,7 +79,13 @@ describe("docs client", () => {
       skippedConflict: ["d.md"],
       failed: [{ path: "e.md", error: "disk full" }],
       leftBroken: [{ source: "f.md", target: "a.md" }],
-      scan: { noteCount: 3, truncated: true, skippedOversized: 0, skippedUnreadable: 0, notScanned: 2 },
+      scan: {
+        noteCount: 3,
+        truncated: true,
+        skippedOversized: 0,
+        skippedUnreadable: 0,
+        notScanned: 2,
+      },
     };
     invoke.mockResolvedValue({ policy: null, output });
     const result = await docsRename("/r", "a.md", "b.md");

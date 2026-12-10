@@ -36,7 +36,12 @@ const idle: TerminalContext = {
 describe("terminal pill search & quick launch", () => {
   const openTabs = [
     { path: "/repo/GitPulse", label: "GitPulse", currentBranch: "main", group: "devtools" },
-    { path: "/repo/DevCouncil", label: "DevCouncil", currentBranch: "feat/rust-parser", group: "devtools" },
+    {
+      path: "/repo/DevCouncil",
+      label: "DevCouncil",
+      currentBranch: "feat/rust-parser",
+      group: "devtools",
+    },
     { path: "/repo/Manvi", label: "Manvi", currentBranch: "main", group: "devtools" },
     { path: "/repo/Jarvis", label: "Jarvis", currentBranch: "main", group: "apps" },
     {
@@ -129,18 +134,18 @@ describe("terminal pill search & quick launch", () => {
       identity,
     };
 
-    expect(searchTerminalPill({ ...base, query: "devcouncil claude" }).sessions.map((s) => s.key)).toEqual([
-      "dc-claude",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "claude devcouncil" }).sessions.map((s) => s.key)).toEqual([
-      "dc-claude",
-    ]);
+    expect(
+      searchTerminalPill({ ...base, query: "devcouncil claude" }).sessions.map((s) => s.key),
+    ).toEqual(["dc-claude"]);
+    expect(
+      searchTerminalPill({ ...base, query: "claude devcouncil" }).sessions.map((s) => s.key),
+    ).toEqual(["dc-claude"]);
     expect(searchTerminalPill({ ...base, query: "agy" }).sessions.map((s) => s.key)).toEqual([
       "dc-agy",
     ]);
-    expect(searchTerminalPill({ ...base, query: "needs input" }).sessions.map((s) => s.key)).toEqual([
-      "dc-claude",
-    ]);
+    expect(
+      searchTerminalPill({ ...base, query: "needs input" }).sessions.map((s) => s.key),
+    ).toEqual(["dc-claude"]);
     expect(searchTerminalPill({ ...base, query: "sidebar" }).sessions.map((s) => s.key)).toEqual([
       "gp-claude",
     ]);
@@ -166,7 +171,9 @@ describe("terminal pill search & quick launch", () => {
       identity,
     });
     expect(result.sessions.map((s) => s.key)).toEqual(["gp-claude", "dc-claude"]);
-    expect(result.launches.map((l) => `${l.launcher}@${l.repository}`)).toEqual(["claude@GitPulse"]);
+    expect(result.launches.map((l) => `${l.launcher}@${l.repository}`)).toEqual([
+      "claude@GitPulse",
+    ]);
     expect(result.launches[0]?.label).toBe("New Claude session");
   });
 
@@ -282,7 +289,11 @@ describe("terminal pill search & quick launch", () => {
 
     const withBrowser = searchTerminalPill({ ...base, query: "browser", browserSessions: true });
     expect(withBrowser.launches[0]?.launcher).toBe("browser");
-    const withoutBrowser = searchTerminalPill({ ...base, query: "browser", browserSessions: false });
+    const withoutBrowser = searchTerminalPill({
+      ...base,
+      query: "browser",
+      browserSessions: false,
+    });
     expect(withoutBrowser.launches).toEqual([]);
 
     const newGrok = searchTerminalPill({ ...base, query: "new grok" });
@@ -303,8 +314,20 @@ describe("terminal pill search & quick launch", () => {
     }));
     const sessions = terminalPillView(
       [
-        shell({ key: "dead-1", repoPath: "/repo/service-1", label: "Claude", launcher: "claude", canReveal: false }),
-        shell({ key: "live-1", repoPath: "/repo/service-1", label: "Claude", launcher: "claude", canReveal: true }),
+        shell({
+          key: "dead-1",
+          repoPath: "/repo/service-1",
+          label: "Claude",
+          launcher: "claude",
+          canReveal: false,
+        }),
+        shell({
+          key: "live-1",
+          repoPath: "/repo/service-1",
+          label: "Claude",
+          launcher: "claude",
+          canReveal: true,
+        }),
       ],
       { open: true, repoPath: "/repo/service-1", identity, checkouts: manyTabs },
     ).sessions;
@@ -322,7 +345,11 @@ describe("terminal pill search & quick launch", () => {
     expect(result.hiddenLaunches).toBe(4);
 
     const actions = pillSearchActions(result);
-    expect(actions[0]).toMatchObject({ kind: "session", key: "live-1", optionId: "terminal-pill-opt-0" });
+    expect(actions[0]).toMatchObject({
+      kind: "session",
+      key: "live-1",
+      optionId: "terminal-pill-opt-0",
+    });
     expect(actions.some((a) => a.key === "dead-1")).toBe(false);
     expect(actions[1]).toMatchObject({ kind: "launch", optionId: "terminal-pill-opt-1" });
     expect(actions).toHaveLength(1 + MAX_PILL_QUICK_LAUNCHES);
@@ -407,7 +434,9 @@ describe("terminal pill search & quick launch", () => {
       identity,
     });
     expect(devtoolsClaude.sessions.map((s) => s.key)).toEqual(["gp-claude", "dc-claude"]);
-    expect(devtoolsClaude.launches.some((l) => l.repository === "DevCouncil" && l.launcher === "claude")).toBe(true);
+    expect(
+      devtoolsClaude.launches.some((l) => l.repository === "DevCouncil" && l.launcher === "claude"),
+    ).toBe(true);
     expect(devtoolsClaude.launches.some((l) => l.repository === "Jarvis")).toBe(false);
 
     // Recent closed repository ("GoSree") is launchable directly and tagged source: "recent".

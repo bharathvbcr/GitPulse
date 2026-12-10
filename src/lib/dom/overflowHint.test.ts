@@ -68,9 +68,7 @@ describe("resolveOverflowHint", () => {
       showStart: false,
       showEnd: true,
     });
-    expect(resolveOverflowHint(0, 440, Number.POSITIVE_INFINITY)).toEqual(
-      EMPTY_OVERFLOW_HINT,
-    );
+    expect(resolveOverflowHint(0, 440, Number.POSITIVE_INFINITY)).toEqual(EMPTY_OVERFLOW_HINT);
     expect(resolveOverflowHint(-12, 440, 1_200).showStart).toBe(false);
   });
 });
@@ -154,12 +152,16 @@ describe("verticalWheelToHorizontalDelta", () => {
 
   it("fails closed on non-finite deltas", () => {
     expect(verticalWheelToHorizontalDelta({ deltaX: Number.NaN, deltaY: 10 })).toBeNull();
-    expect(verticalWheelToHorizontalDelta({ deltaX: 0, deltaY: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(
+      verticalWheelToHorizontalDelta({ deltaX: 0, deltaY: Number.POSITIVE_INFINITY }),
+    ).toBeNull();
   });
 });
 
 describe("applyHorizontalScrollDelta", () => {
-  const scroller = (partial: Partial<{ scrollLeft: number; scrollWidth: number; clientWidth: number }>) => ({
+  const scroller = (
+    partial: Partial<{ scrollLeft: number; scrollWidth: number; clientWidth: number }>,
+  ) => ({
     scrollLeft: 0,
     scrollWidth: 800,
     clientWidth: 200,
@@ -173,13 +175,17 @@ describe("applyHorizontalScrollDelta", () => {
   });
 
   it("does not move a strip that does not overflow", () => {
-    expect(applyHorizontalScrollDelta(scroller({ scrollWidth: 200, clientWidth: 200 }), 80)).toBe(0);
+    expect(applyHorizontalScrollDelta(scroller({ scrollWidth: 200, clientWidth: 200 }), 80)).toBe(
+      0,
+    );
   });
 
   it("fails closed on hostile measurements", () => {
     expect(applyHorizontalScrollDelta(scroller({ scrollLeft: Number.NaN }), 40)).toBe(40);
     expect(applyHorizontalScrollDelta(scroller({}), Number.NaN)).toBe(0);
-    expect(applyHorizontalScrollDelta(scroller({ scrollWidth: Number.POSITIVE_INFINITY }), 40)).toBe(0);
+    expect(
+      applyHorizontalScrollDelta(scroller({ scrollWidth: Number.POSITIVE_INFINITY }), 40),
+    ).toBe(0);
   });
 });
 
@@ -188,26 +194,55 @@ describe("scrollChildIntoHorizontalView", () => {
     const strip = { scrollLeft: 0, clientWidth: 200, scrollWidth: 800 };
     expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 0, offsetWidth: 80 })).toBe(0);
     expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 250, offsetWidth: 80 })).toBe(130);
-    expect(scrollChildIntoHorizontalView({ ...strip, scrollLeft: 400 }, { offsetLeft: 0, offsetWidth: 80 })).toBe(0);
+    expect(
+      scrollChildIntoHorizontalView(
+        { ...strip, scrollLeft: 400 },
+        { offsetLeft: 0, offsetWidth: 80 },
+      ),
+    ).toBe(0);
   });
 
   it("keeps an inset clear of a scroll cue at an edge the strip can still scroll past", () => {
     const strip = { scrollLeft: 0, clientWidth: 200, scrollWidth: 800 };
     // Past the right edge: lands 28px short of it, clear of the cue.
-    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 250, offsetWidth: 80 }, 28)).toBe(158);
+    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 250, offsetWidth: 80 }, 28)).toBe(
+      158,
+    );
     // Past the left edge: lands 28px after it.
-    expect(scrollChildIntoHorizontalView({ ...strip, scrollLeft: 400 }, { offsetLeft: 300, offsetWidth: 80 }, 28)).toBe(272);
+    expect(
+      scrollChildIntoHorizontalView(
+        { ...strip, scrollLeft: 400 },
+        { offsetLeft: 300, offsetWidth: 80 },
+        28,
+      ),
+    ).toBe(272);
     // At the true start there is no cue, so the child may sit flush.
-    expect(scrollChildIntoHorizontalView({ ...strip, scrollLeft: 400 }, { offsetLeft: 10, offsetWidth: 80 }, 28)).toBe(0);
+    expect(
+      scrollChildIntoHorizontalView(
+        { ...strip, scrollLeft: 400 },
+        { offsetLeft: 10, offsetWidth: 80 },
+        28,
+      ),
+    ).toBe(0);
     // And at the true end it clamps to the maximum.
-    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 720, offsetWidth: 80 }, 28)).toBe(600);
+    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 720, offsetWidth: 80 }, 28)).toBe(
+      600,
+    );
     // A child already clear of both cues does not move.
-    expect(scrollChildIntoHorizontalView({ ...strip, scrollLeft: 100 }, { offsetLeft: 150, offsetWidth: 80 }, 28)).toBe(100);
+    expect(
+      scrollChildIntoHorizontalView(
+        { ...strip, scrollLeft: 100 },
+        { offsetLeft: 150, offsetWidth: 80 },
+        28,
+      ),
+    ).toBe(100);
   });
 
   it("caps the inset at a third of the view so a narrow strip still fits the child", () => {
     const strip = { scrollLeft: 0, clientWidth: 90, scrollWidth: 800 };
-    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 200, offsetWidth: 40 }, 100)).toBe(180);
+    expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 200, offsetWidth: 40 }, 100)).toBe(
+      180,
+    );
   });
 
   it("does not overscroll a strip that is already showing the child", () => {
@@ -262,8 +297,14 @@ describe("setOverflowFade", () => {
   it("is idempotent, so a repeated hint does not touch the DOM", () => {
     const writes: string[] = [];
     const dataset = new Proxy({} as DOMStringMap, {
-      set(target, key, value) { writes.push(`set ${String(key)}`); return Reflect.set(target, key, value); },
-      deleteProperty(target, key) { writes.push(`delete ${String(key)}`); return Reflect.deleteProperty(target, key); },
+      set(target, key, value) {
+        writes.push(`set ${String(key)}`);
+        return Reflect.set(target, key, value);
+      },
+      deleteProperty(target, key) {
+        writes.push(`delete ${String(key)}`);
+        return Reflect.deleteProperty(target, key);
+      },
     });
     const el = { dataset };
     setOverflowFade(el, "y-start");
@@ -282,10 +323,12 @@ describe("bindHorizontalWheel", () => {
       scrollLeft: 0,
       scrollWidth,
       clientWidth,
-      addEventListener: vi.fn((_type: "wheel", fn: (event: WheelEvent) => void, opts: AddEventListenerOptions) => {
-        listener = fn;
-        options = opts;
-      }),
+      addEventListener: vi.fn(
+        (_type: "wheel", fn: (event: WheelEvent) => void, opts: AddEventListenerOptions) => {
+          listener = fn;
+          options = opts;
+        },
+      ),
       removeEventListener: vi.fn((_type: "wheel", fn: (event: WheelEvent) => void) => {
         if (fn === listener) listener = null;
       }),
@@ -363,8 +406,15 @@ describe("resolveOverflowHint with insets", () => {
   });
 
   it("matches the inset-free answer when insets are zero", () => {
-    for (const [pos, view, size] of [[0, 440, 1_200], [400, 440, 1_200], [760, 440, 1_200], [0, 100, 100.4]]) {
-      expect(resolveOverflowHint(pos, view, size, { start: 0, end: 0 })).toEqual(resolveOverflowHint(pos, view, size));
+    for (const [pos, view, size] of [
+      [0, 440, 1_200],
+      [400, 440, 1_200],
+      [760, 440, 1_200],
+      [0, 100, 100.4],
+    ]) {
+      expect(resolveOverflowHint(pos, view, size, { start: 0, end: 0 })).toEqual(
+        resolveOverflowHint(pos, view, size),
+      );
     }
   });
 
@@ -373,14 +423,14 @@ describe("resolveOverflowHint with insets", () => {
     for (const bad of [Number.NaN, -50, Number.NEGATIVE_INFINITY]) {
       expect(resolveOverflowHint(100, 400, 1_000, { start: bad, end: bad })).toEqual(plain);
     }
-    expect(resolveOverflowHint(100, 400, 1_000, { start: Number.POSITIVE_INFINITY, end: 0 })).toEqual(
-      resolveOverflowHint(100, 400, 1_000, { start: 0, end: 0 }),
-    );
+    expect(
+      resolveOverflowHint(100, 400, 1_000, { start: Number.POSITIVE_INFINITY, end: 0 }),
+    ).toEqual(resolveOverflowHint(100, 400, 1_000, { start: 0, end: 0 }));
   });
 
   it("never shows an edge whose hidden extent is within its inset (randomized)", () => {
     let seed = 7;
-    const rand = () => ((seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648);
+    const rand = () => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648;
     for (let i = 0; i < 5_000; i += 1) {
       const view = rand() * 800;
       const size = view + rand() * 400;
@@ -399,11 +449,18 @@ describe("resolveOverflowHint with insets", () => {
 describe("readOverflowInsets", () => {
   type Style = Record<string, string>;
   const style = (overrides: Style = {}): Style => ({
-    paddingLeft: "0px", paddingRight: "0px", paddingTop: "0px", paddingBottom: "0px",
-    borderLeftWidth: "0px", borderRightWidth: "0px", borderTopWidth: "0px", borderBottomWidth: "0px",
+    paddingLeft: "0px",
+    paddingRight: "0px",
+    paddingTop: "0px",
+    paddingBottom: "0px",
+    borderLeftWidth: "0px",
+    borderRightWidth: "0px",
+    borderTopWidth: "0px",
+    borderBottomWidth: "0px",
     ...overrides,
   });
-  const node = (childCount: number, first: object | null = null) => ({ childElementCount: childCount, firstElementChild: first }) as unknown as Element;
+  const node = (childCount: number, first: object | null = null) =>
+    ({ childElementCount: childCount, firstElementChild: first }) as unknown as Element;
 
   it("adds a lone row's padding and border to the scroller's own padding", () => {
     const row = {};
@@ -412,15 +469,27 @@ describe("readOverflowInsets", () => {
       [scroller, style({ paddingLeft: "4px", paddingRight: "6px" })],
       [row, style({ paddingLeft: "12px", paddingRight: "12px", borderRightWidth: "1px" })],
     ]);
-    const insets = readOverflowInsets(scroller, "x", (el) => styles.get(el) as unknown as CSSStyleDeclaration);
-    expect(insets).toEqual({ start: 4 + 12 + OVERFLOW_ROUNDING_SLACK, end: 6 + 12 + 1 + OVERFLOW_ROUNDING_SLACK });
+    const insets = readOverflowInsets(
+      scroller,
+      "x",
+      (el) => styles.get(el) as unknown as CSSStyleDeclaration,
+    );
+    expect(insets).toEqual({
+      start: 4 + 12 + OVERFLOW_ROUNDING_SLACK,
+      end: 6 + 12 + 1 + OVERFLOW_ROUNDING_SLACK,
+    });
   });
 
   it("does not unwrap one of several children: its padding is not the content's edge", () => {
     const first = {};
     const scroller = node(3, first);
-    const styles = new Map<object, Style>([[scroller, style()], [first, style({ paddingLeft: "40px", paddingRight: "40px" })]]);
-    expect(readOverflowInsets(scroller, "x", (el) => styles.get(el) as unknown as CSSStyleDeclaration)).toEqual({
+    const styles = new Map<object, Style>([
+      [scroller, style()],
+      [first, style({ paddingLeft: "40px", paddingRight: "40px" })],
+    ]);
+    expect(
+      readOverflowInsets(scroller, "x", (el) => styles.get(el) as unknown as CSSStyleDeclaration),
+    ).toEqual({
       start: OVERFLOW_ROUNDING_SLACK,
       end: OVERFLOW_ROUNDING_SLACK,
     });
@@ -433,7 +502,9 @@ describe("readOverflowInsets", () => {
       [scroller, style({ paddingTop: "8px", paddingLeft: "99px", paddingBottom: "auto" })],
       [row, style({ paddingBottom: "-3px", borderTopWidth: "2px" })],
     ]);
-    expect(readOverflowInsets(scroller, "y", (el) => styles.get(el) as unknown as CSSStyleDeclaration)).toEqual({
+    expect(
+      readOverflowInsets(scroller, "y", (el) => styles.get(el) as unknown as CSSStyleDeclaration),
+    ).toEqual({
       start: 8 + 2 + OVERFLOW_ROUNDING_SLACK,
       end: OVERFLOW_ROUNDING_SLACK,
     });
@@ -459,13 +530,28 @@ describe("bindHorizontalWheel leaves the wheel alone when it should", () => {
   function bound(scrollLeft = 0) {
     let listener: ((event: WheelEvent) => void) | null = null;
     const el = {
-      scrollLeft, scrollWidth: 1_000, clientWidth: 400,
-      addEventListener: (_t: "wheel", fn: (event: WheelEvent) => void) => { listener = fn; },
-      removeEventListener: () => { listener = null; },
+      scrollLeft,
+      scrollWidth: 1_000,
+      clientWidth: 400,
+      addEventListener: (_t: "wheel", fn: (event: WheelEvent) => void) => {
+        listener = fn;
+      },
+      removeEventListener: () => {
+        listener = null;
+      },
     };
     bindHorizontalWheel(el);
     const wheel = (init: Partial<WheelEvent>) => {
-      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, preventDefault: vi.fn(), ...init };
+      const event = {
+        deltaX: 0,
+        deltaY: 0,
+        deltaMode: 0,
+        ctrlKey: false,
+        metaKey: false,
+        defaultPrevented: false,
+        preventDefault: vi.fn(),
+        ...init,
+      };
       listener?.(event as unknown as WheelEvent);
       return event.preventDefault;
     };
@@ -515,41 +601,84 @@ describe("observeOverflow", () => {
       return nextFrame;
     });
     vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-    vi.stubGlobal("getComputedStyle", () => ({ paddingLeft: "0px", paddingRight: "0px", paddingTop: "0px", paddingBottom: "0px", borderLeftWidth: "0px", borderRightWidth: "0px", borderTopWidth: "0px", borderBottomWidth: "0px" }));
+    vi.stubGlobal("getComputedStyle", () => ({
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      paddingBottom: "0px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+    }));
     let mutate: (() => void) | null = null;
     let moConnected = false;
-    vi.stubGlobal("MutationObserver", class {
-      constructor(cb: () => void) { mutate = cb; }
-      observe() { moConnected = true; }
-      disconnect() { moConnected = false; }
-    });
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        constructor(cb: () => void) {
+          mutate = cb;
+        }
+        observe() {
+          moConnected = true;
+        }
+        disconnect() {
+          moConnected = false;
+        }
+      },
+    );
     const held = new Map<Element, ResizeObserverOptions | undefined>();
     let resized: ResizeObserverCallback | null = null;
     class FakeRO {
-      constructor(cb: ResizeObserverCallback) { resized = cb; }
-      observe(target: Element, options?: ResizeObserverOptions) { held.set(target, options); }
-      unobserve(target: Element) { held.delete(target); }
-      disconnect() { held.clear(); }
+      constructor(cb: ResizeObserverCallback) {
+        resized = cb;
+      }
+      observe(target: Element, options?: ResizeObserverOptions) {
+        held.set(target, options);
+      }
+      unobserve(target: Element) {
+        held.delete(target);
+      }
+      disconnect() {
+        held.clear();
+      }
     }
     const kid = () => ({}) as Element;
     const el = {
       children: Array.from({ length: childCount }, kid),
-      get childElementCount() { return this.children.length; },
-      get firstElementChild() { return this.children[0] ?? null; },
-      scrollLeft: 0, scrollTop: 0, clientWidth: 400, clientHeight: 40, scrollWidth: 1_000, scrollHeight: 40,
+      get childElementCount() {
+        return this.children.length;
+      },
+      get firstElementChild() {
+        return this.children[0] ?? null;
+      },
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientWidth: 400,
+      clientHeight: 40,
+      scrollWidth: 1_000,
+      scrollHeight: 40,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     };
     const hints: unknown[] = [];
     const stop = observeOverflow(el as unknown as HTMLElement, "x", (hint) => hints.push(hint), {
       ResizeObserver: FakeRO as unknown as new (cb: ResizeObserverCallback) => ResizeObserver,
-      raf: (cb) => { cb(0); return 1; },
+      raf: (cb) => {
+        cb(0);
+        return 1;
+      },
       caf: () => undefined,
     });
     return {
-      el, hints, held, stop, kid,
+      el,
+      hints,
+      held,
+      stop,
+      kid,
       mutate: () => mutate?.(),
-      resize: () => resized?.([{ target: el } as unknown as ResizeObserverEntry], {} as ResizeObserver),
+      resize: () =>
+        resized?.([{ target: el } as unknown as ResizeObserverEntry], {} as ResizeObserver),
       flushFrames: () => {
         const due = [...frames.values()];
         frames.clear();
@@ -653,7 +782,9 @@ describe("cueYield", () => {
   it("applies the same rule to the start edge", () => {
     const top = { start: body.start + 4, end: 600 };
     expect(cueYield(top, body, "y-start", "y")).toEqual({ start: true, end: false });
-    expect(cueYield({ start: body.start + CUE_YIELD_PX + 1, end: 600 }, body, "y-both", "y").start).toBe(false);
+    expect(
+      cueYield({ start: body.start + CUE_YIELD_PX + 1, end: 600 }, body, "y-both", "y").start,
+    ).toBe(false);
   });
 
   it("never reads another axis's token as its own", () => {
@@ -704,37 +835,75 @@ describe("observeCueYield", () => {
       return nextFrame;
     });
     vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-    vi.stubGlobal("getComputedStyle", (n: Node) => ({ overflowX: n.overflow.x, overflowY: n.overflow.y }));
+    vi.stubGlobal("getComputedStyle", (n: Node) => ({
+      overflowX: n.overflow.x,
+      overflowY: n.overflow.y,
+    }));
     let mutate: (() => void) | null = null;
     let fadeFilter: unknown = null;
     let moConnected = false;
-    vi.stubGlobal("MutationObserver", class {
-      constructor(cb: () => void) { mutate = cb; }
-      observe(_target: unknown, options: { attributeFilter?: string[] }) { moConnected = true; fadeFilter = options.attributeFilter; }
-      disconnect() { moConnected = false; }
-    });
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        constructor(cb: () => void) {
+          mutate = cb;
+        }
+        observe(_target: unknown, options: { attributeFilter?: string[] }) {
+          moConnected = true;
+          fadeFilter = options.attributeFilter;
+        }
+        disconnect() {
+          moConnected = false;
+        }
+      },
+    );
     const held = new Set<unknown>();
     let resized: ResizeObserverCallback | null = null;
     class FakeRO {
-      constructor(cb: ResizeObserverCallback) { resized = cb; }
-      observe(target: unknown) { held.add(target); }
-      unobserve(target: unknown) { held.delete(target); }
-      disconnect() { held.clear(); }
+      constructor(cb: ResizeObserverCallback) {
+        resized = cb;
+      }
+      observe(target: unknown) {
+        held.add(target);
+      }
+      unobserve(target: unknown) {
+        held.delete(target);
+      }
+      disconnect() {
+        held.clear();
+      }
     }
     // The sidebar shape: a scrolling body, a plain wrapper, then the list.
     const outer = node(null, { left: 0, right: 300, top: 0, bottom: 500 }, outerOverflow);
     const wrapper = node(outer, { left: 0, right: 300, top: 0, bottom: 500 });
-    const inner = node(wrapper, { left: 0, right: 300, top: 0, bottom: 500 }, { x: "auto", y: "auto" });
+    const inner = node(
+      wrapper,
+      { left: 0, right: 300, top: 0, bottom: 500 },
+      { x: "auto", y: "auto" },
+    );
     const answers: unknown[] = [];
-    const stop = observeCueYield(inner as unknown as HTMLElement, axis, (next) => answers.push(next), {
-      ResizeObserver: FakeRO as unknown as new (cb: ResizeObserverCallback) => ResizeObserver,
-      raf: (cb) => { cb(0); return 1; },
-      caf: () => undefined,
-    });
+    const stop = observeCueYield(
+      inner as unknown as HTMLElement,
+      axis,
+      (next) => answers.push(next),
+      {
+        ResizeObserver: FakeRO as unknown as new (cb: ResizeObserverCallback) => ResizeObserver,
+        raf: (cb) => {
+          cb(0);
+          return 1;
+        },
+        caf: () => undefined,
+      },
+    );
     return {
-      outer, inner, answers, stop, held,
+      outer,
+      inner,
+      answers,
+      stop,
+      held,
       mutate: () => mutate?.(),
-      resize: () => resized?.([{ target: inner } as unknown as ResizeObserverEntry], {} as ResizeObserver),
+      resize: () =>
+        resized?.([{ target: inner } as unknown as ResizeObserverEntry], {} as ResizeObserver),
       flushFrames: () => {
         const due = [...frames.values()];
         frames.clear();

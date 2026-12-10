@@ -8,7 +8,11 @@
    * new shells that the agent spawned itself.
    */
   import { onMount } from "svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import { allowsAgentShellReads, withAllowAgentShellReads } from "../terminal/agentDefaults";
   import { formatError } from "../ui/formatError";
   import SettingToggle from "./SettingToggle.svelte";
@@ -64,8 +68,8 @@
   />
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="agent-shell-reads-note">
     Off by default: when enabled, agents running via MCP or <code>waylode-hook term</code> inside a trusted
-    repository can list and read secret-redacted screen output from user-opened shell tabs. Sending input and
-    executing commands remains restricted to new shells the agent spawned itself.
+    repository can list and read secret-redacted screen output from user-opened shell tabs. Sending input
+    and executing commands remains restricted to new shells the agent spawned itself.
   </p>
   {#if error}
     <p class="text-danger text-micro mt-1" role="alert">{error}</p>

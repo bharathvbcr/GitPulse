@@ -16,14 +16,7 @@ import type { BranchInfo } from "./types";
 export type BranchHealthLevel = "healthy" | "info" | "warn" | "attention";
 
 export type BranchHealthCode =
-  | "healthy"
-  | "current"
-  | "unpublished"
-  | "merged"
-  | "behind"
-  | "diverged"
-  | "stale"
-  | "gone";
+  "healthy" | "current" | "unpublished" | "merged" | "behind" | "diverged" | "stale" | "gone";
 
 export interface BranchHealth {
   readonly code: BranchHealthCode;
@@ -115,11 +108,7 @@ export function branchHealth(
   //    The same rule as the backend's `is_ancestry_merged`: the base has moved
   //    past the branch. One sitting at the base's own tip is as likely a fresh
   //    branch as a finished one, so it is not called merged.
-  if (
-    branch.commits_ahead_of_base === 0 &&
-    branch.commits_behind_base > 0 &&
-    branch.compared_to
-  ) {
+  if (branch.commits_ahead_of_base === 0 && branch.commits_behind_base > 0 && branch.compared_to) {
     return {
       code: "merged",
       level: "info",

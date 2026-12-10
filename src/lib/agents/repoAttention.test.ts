@@ -2,10 +2,7 @@ import { describe, expect, it } from "vitest";
 import { planeTerminals, repoAgentPill } from "./repoAttention";
 import { listing, PATHS, probe, project, snapshot, terminal, worktree } from "./__tests__/fixtures";
 
-const pill = (
-  repoPath: string,
-  fields: Parameters<typeof project>[0] = {},
-) => {
+const pill = (repoPath: string, fields: Parameters<typeof project>[0] = {}) => {
   const plane = project(fields);
   return repoAgentPill({ plane, probes: fields.probes ?? [probe()], repoPath, paths: PATHS });
 };
@@ -37,7 +34,9 @@ describe("repoAgentPill", () => {
 
   it("does not count another repository's agents", () => {
     const answer = pill("/repo", {
-      terminals: [terminal({ key: "x", repoPath: "/other", sessionId: "x", attention: "needs-you" })],
+      terminals: [
+        terminal({ key: "x", repoPath: "/other", sessionId: "x", attention: "needs-you" }),
+      ],
     });
     expect(answer.state).not.toBe("attention");
     expect(answer.live).toBe(0);
@@ -67,14 +66,20 @@ describe("repoAgentPill", () => {
   });
 
   it("reports active with live count for checkout-attached live terminals carrying informational or no attention", () => {
-    const probes = [probe({
-      snapshot: snapshot({
-        worktrees: listing([
-          worktree({ path: "/repo/.claude/worktrees/alpha", name: "alpha", session_slug: "alpha" }),
-          worktree({ path: "/repo/.claude/worktrees/beta", name: "beta", session_slug: "beta" }),
-        ]),
+    const probes = [
+      probe({
+        snapshot: snapshot({
+          worktrees: listing([
+            worktree({
+              path: "/repo/.claude/worktrees/alpha",
+              name: "alpha",
+              session_slug: "alpha",
+            }),
+            worktree({ path: "/repo/.claude/worktrees/beta", name: "beta", session_slug: "beta" }),
+          ]),
+        }),
       }),
-    })];
+    ];
     const answer = pill("/repo", {
       probes,
       terminals: [
@@ -107,8 +112,18 @@ describe("repoAgentPill", () => {
     const quiet = pill("/repo", {
       probes,
       terminals: [
-        terminal({ key: "a", sessionId: "a", cwd: "/repo/.claude/worktrees/alpha", attention: null }),
-        terminal({ key: "b", sessionId: "b", cwd: "/repo/.claude/worktrees/beta", attention: null }),
+        terminal({
+          key: "a",
+          sessionId: "a",
+          cwd: "/repo/.claude/worktrees/alpha",
+          attention: null,
+        }),
+        terminal({
+          key: "b",
+          sessionId: "b",
+          cwd: "/repo/.claude/worktrees/beta",
+          attention: null,
+        }),
       ],
     });
     expect(quiet).toMatchObject({
@@ -132,16 +147,27 @@ describe("repoAgentPill", () => {
   });
 
   it("is unknown when the read of this repository failed or was skipped", () => {
-    for (const fields of [{ error: "boom", snapshot: null }, { skipped: true, skipReason: "deadline" as const }]) {
+    for (const fields of [
+      { error: "boom", snapshot: null },
+      { skipped: true, skipReason: "deadline" as const },
+    ]) {
       const probes = [probe(fields)];
       const plane = project({ probes });
-      expect(repoAgentPill({ plane, probes, repoPath: "/repo", paths: PATHS }).state).toBe("unknown");
+      expect(repoAgentPill({ plane, probes, repoPath: "/repo", paths: PATHS }).state).toBe(
+        "unknown",
+      );
     }
   });
 });
 
 describe("planeTerminals", () => {
-  const record = { key: "k", repoPath: "/repo", label: "Claude", status: "running", sessionId: "s1" };
+  const record = {
+    key: "k",
+    repoPath: "/repo",
+    label: "Claude",
+    status: "running",
+    sessionId: "s1",
+  };
 
   it("takes the attention kind and rich metadata from the session's own activity", () => {
     const rows = planeTerminals(
@@ -189,12 +215,19 @@ describe("planeTerminals", () => {
       new Map([["s1", { title: "Fix it", attention: { kind: "needs-you" as const } }]]),
       new Map(),
     );
-    expect(rows[0]).toMatchObject({ title: "Fix it", attention: "needs-you", launcher: null, attentionDetail: null });
+    expect(rows[0]).toMatchObject({
+      title: "Fix it",
+      attention: "needs-you",
+      launcher: null,
+      attentionDetail: null,
+    });
   });
 
   it("keeps an unread directory unknown instead of filling in the repository root", () => {
     expect(planeTerminals([record], new Map(), new Map())[0]?.cwd).toBeNull();
-    expect(planeTerminals([record], new Map(), new Map([["s1", "/repo/wt"]]))[0]?.cwd).toBe("/repo/wt");
+    expect(planeTerminals([record], new Map(), new Map([["s1", "/repo/wt"]]))[0]?.cwd).toBe(
+      "/repo/wt",
+    );
   });
 
   it("reads a record with no backend session as having no activity", () => {

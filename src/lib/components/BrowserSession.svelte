@@ -25,7 +25,21 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import {
+    AlertCircle,
+    ArrowLeft,
+    ArrowRight,
+    Camera,
+    CornerUpLeft,
+    Crosshair,
+    ExternalLink,
+    FileCode2,
+    Globe,
+    LoaderCircle,
+    RefreshCw,
+    RotateCw,
+    Server,
+  } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -138,9 +152,11 @@
     const rect = host.getBoundingClientRect();
     const next = toWindowPoints(rect, get(pageZoom));
     if (!sameBounds(bounds, next)) bounds = next;
-    occluded = onscreen && opened
-      ? coveredByPortal(host, rect) || isOccluded(host, samplePoints(rect), (x, y) => document.elementFromPoint(x, y))
-      : false;
+    occluded =
+      onscreen && opened
+        ? coveredByPortal(host, rect) ||
+          isOccluded(host, samplePoints(rect), (x, y) => document.elementFromPoint(x, y))
+        : false;
   }
 
   /**
@@ -153,7 +169,8 @@
     for (const child of document.body.children) {
       if (child.contains(el)) continue;
       const style = getComputedStyle(child);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+        continue;
       if (overlapsRect(rect, child.getBoundingClientRect())) return true;
     }
     return false;
@@ -473,7 +490,8 @@
         picking = true;
       }
     } catch (cause) {
-      if (!disposed) error = `Couldn't start the element picker: ${describeError(cause, "browser")}`;
+      if (!disposed)
+        error = `Couldn't start the element picker: ${describeError(cause, "browser")}`;
     } finally {
       if (!disposed) capturing = false;
     }
@@ -600,9 +618,34 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="h-full flex flex-col min-h-0" data-browser-session={tabId} onkeydown={onRootKeydown}>
   <form class="shrink-0 flex items-center gap-1 px-2 h-8" onsubmit={submit}>
-    <button type="button" class="gp-icon-btn" aria-label="Back" title="Back" disabled={!opened} onclick={() => step("back")}><ArrowLeft size={13} /></button>
-    <button type="button" class="gp-icon-btn" aria-label="Forward" title="Forward" disabled={!opened} onclick={() => step("forward")}><ArrowRight size={13} /></button>
-    <button type="button" class="gp-icon-btn" aria-label="Reload" title="Reload" disabled={!opened && !terminated} onclick={() => step("reload")}>
+    <button
+      type="button"
+      class="gp-icon-btn"
+      aria-label="Back"
+      title="Back"
+      disabled={!opened}
+      onclick={() => step("back")}
+    >
+      <ArrowLeft size={13} />
+    </button>
+    <button
+      type="button"
+      class="gp-icon-btn"
+      aria-label="Forward"
+      title="Forward"
+      disabled={!opened}
+      onclick={() => step("forward")}
+    >
+      <ArrowRight size={13} />
+    </button>
+    <button
+      type="button"
+      class="gp-icon-btn"
+      aria-label="Reload"
+      title="Reload"
+      disabled={!opened && !terminated}
+      onclick={() => step("reload")}
+    >
       {#if loading}<LoaderCircle size={13} class="animate-spin" />{:else}<RotateCw size={13} />{/if}
     </button>
     <input
@@ -634,7 +677,9 @@
         disabled={capturing || inspecting}
         onclick={() => void togglePickElement()}
       >
-        {#if inspecting}<LoaderCircle size={13} class="animate-spin" />{:else}<Crosshair size={13} />{/if}
+        {#if inspecting}<LoaderCircle size={13} class="animate-spin" />{:else}<Crosshair
+            size={13}
+          />{/if}
       </button>
     {/if}
     {#if onSendToAgent}
@@ -646,39 +691,81 @@
         disabled={!opened || capturing || inspecting}
         onclick={() => void snapshotToAgent()}
       >
-        {#if capturing && !picking}<LoaderCircle size={13} class="animate-spin" />{:else}<Camera size={13} />{/if}
+        {#if capturing && !picking}<LoaderCircle size={13} class="animate-spin" />{:else}<Camera
+            size={13}
+          />{/if}
       </button>
     {/if}
-    <button type="button" class="gp-icon-btn" aria-label="Open in your browser" title="Open this address in your system browser" onclick={() => void openOutside()}><ExternalLink size={13} /></button>
+    <button
+      type="button"
+      class="gp-icon-btn"
+      aria-label="Open in your browser"
+      title="Open this address in your system browser"
+      onclick={() => void openOutside()}
+    >
+      <ExternalLink size={13} />
+    </button>
     <button
       type="button"
       class="gp-btn px-1.5! text-micro! text-textMuted hover:text-textPrimary shrink-0"
       data-size="sm"
       data-testid="browser-focus-escape"
       aria-label="Return focus to Waylode"
-      title="Return focus to Waylode navigation ({shortcutTextLabel('⌃`', $hostPlatform.os)} toggles dock · Esc in address bar)"
+      title="Return focus to Waylode navigation ({shortcutTextLabel(
+        '⌃`',
+        $hostPlatform.os,
+      )} toggles dock · Esc in address bar)"
       onclick={escapeToWaylode}
     >
       <CornerUpLeft size={11} />
       <span class="hidden sm:inline">Waylode</span>
-      <span class="gp-keycap text-micro" data-testid="browser-escape-hint">{shortcutTextLabel("⌃`", $hostPlatform.os)}</span>
+      <span class="gp-keycap text-micro" data-testid="browser-escape-hint">
+        {shortcutTextLabel("⌃`", $hostPlatform.os)}
+      </span>
     </button>
   </form>
   {#if error && !terminated}
-    <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5" role="alert" data-testid="browser-session-error">
+    <div
+      class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5"
+      role="alert"
+      data-testid="browser-session-error"
+    >
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
       {#if unreachable}
-        <button type="button" class="text-xs underline hover:text-white" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
+        <button
+          type="button"
+          class="text-xs underline hover:text-white"
+          data-testid="browser-session-retry"
+          onclick={() => step("reload")}
+        >
+          Try again
+        </button>
       {/if}
-      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
+      <button
+        type="button"
+        class="text-xs hover:text-white"
+        aria-label="Dismiss"
+        onclick={() => {
+          error = null;
+          unreachable = false;
+        }}
+      >
+        ✕
+      </button>
     </div>
   {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>
     {#if !opened}
-      <div class="h-full flex flex-col items-center justify-center gap-3 p-4 text-center text-textMuted text-xs overflow-auto">
+      <div
+        class="h-full flex flex-col items-center justify-center gap-3 p-4 text-center text-textMuted text-xs overflow-auto"
+      >
         {#if terminated}
-          <div class="flex flex-col items-center gap-2" role="alert" data-testid="browser-session-terminated">
+          <div
+            class="flex flex-col items-center gap-2"
+            role="alert"
+            data-testid="browser-session-terminated"
+          >
             <AlertCircle size={18} class="text-danger" />
             <span class="text-text">The browser page stopped unexpectedly.</span>
             <div class="flex items-center gap-2">
@@ -686,19 +773,32 @@
                 <RotateCw size={12} />
                 <span>Reload page</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => refreshLocalServers()}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => refreshLocalServers()}
+              >
                 <span>Scan servers</span>
               </button>
             </div>
           </div>
         {:else}
           <Globe size={18} />
-          <span>Open a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
-          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Only localhost addresses open; sessions close when the window reloads.</span>
+          <span>
+            Open a local development server, like <code>localhost:3000</code> or just
+            <code>5173</code>.
+          </span>
+          <span class="text-micro max-w-sm">
+            The page runs in its own browser with no access to Waylode and its own storage. Only
+            localhost addresses open; sessions close when the window reloads.
+          </span>
         {/if}
 
         {#if (serverDiscovery?.servers.length ?? 0) > 0 || serverDiscovery?.run_script}
-          <div class="w-full max-w-md border border-border rounded bg-background/60 p-2.5 text-left space-y-2">
+          <div
+            class="w-full max-w-md border border-border rounded bg-background/60 p-2.5 text-left space-y-2"
+          >
             <div class="flex items-center justify-between gap-2 gp-label">
               <span class="flex items-center gap-1"><Server size={11} /> Local servers</span>
               <button
@@ -723,7 +823,9 @@
                     onclick={() => openServerUrl(srv.url)}
                   >
                     <span>:{srv.port}</span>
-                    <span class="text-textMuted truncate max-w-[160px]">{srv.hostname ?? srv.process ?? srv.label}</span>
+                    <span class="text-textMuted truncate max-w-[160px]">
+                      {srv.hostname ?? srv.process ?? srv.label}
+                    </span>
                   </button>
                 {/each}
               </div>
@@ -734,7 +836,10 @@
                   <FileCode2 size={11} class="shrink-0" />
                   <span class="truncate">{serverDiscovery.run_script.path}</span>
                   {#if serverDiscovery.run_script.preview_url}
-                    <span class="gp-chip shrink-0" data-tone={serverDiscovery.run_script.preview_listening ? "ok" : "neutral"}>
+                    <span
+                      class="gp-chip shrink-0"
+                      data-tone={serverDiscovery.run_script.preview_listening ? "ok" : "neutral"}
+                    >
                       {serverDiscovery.run_script.preview_listening ? "Listening" : "Not listening"}
                     </span>
                   {/if}
@@ -750,14 +855,22 @@
                     Open {previewUrl}
                   </button>
                 {:else}
-                  <span class="text-textMuted">Add <code># gitpulse-preview: http://localhost:PORT</code></span>
+                  <span class="text-textMuted">
+                    Add <code># gitpulse-preview: http://localhost:PORT</code>
+                  </span>
                 {/if}
               </div>
             {/if}
           </div>
         {:else if !terminated}
           {#if discoveryError}
-            <div class="gp-notice max-w-md text-micro" data-tone="danger" role="alert" data-testid="browser-server-discovery-error" style="overflow-wrap:anywhere">
+            <div
+              class="gp-notice max-w-md text-micro"
+              data-tone="danger"
+              role="alert"
+              data-testid="browser-server-discovery-error"
+              style="overflow-wrap:anywhere"
+            >
               {discoveryError}
             </div>
           {/if}
@@ -769,7 +882,13 @@
             onclick={() => refreshLocalServers()}
           >
             <RefreshCw size={11} class={discoveringServers ? "animate-spin" : ""} />
-            <span>{discoveringServers ? "Scanning ports…" : discoveryError ? "Retry server detection" : "Detect local servers"}</span>
+            <span>
+              {discoveringServers
+                ? "Scanning ports…"
+                : discoveryError
+                  ? "Retry server detection"
+                  : "Detect local servers"}
+            </span>
           </button>
         {/if}
       </div>
@@ -784,7 +903,10 @@
         onCancel={cancelPickElement}
       />
     {:else if onscreen && occluded}
-      <div class="h-full flex items-center justify-center text-meta text-textMuted" data-testid="browser-session-covered">
+      <div
+        class="h-full flex items-center justify-center text-meta text-textMuted"
+        data-testid="browser-session-covered"
+      >
         The page is hidden while a menu or dialog is open.
       </div>
     {/if}

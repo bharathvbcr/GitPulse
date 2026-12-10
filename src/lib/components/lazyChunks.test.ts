@@ -111,7 +111,9 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
         `^\\s*import\\s+(?!type\\b)[^;]*?from\\s+["'][^"']*/${leaf}\\.svelte["']|^\\s*import\\s+["'][^"']*/${leaf}\\.svelte["']`,
         "m",
       );
-      const offenders = files.filter((file) => staticImport.test(file.text)).map((file) => file.path);
+      const offenders = files
+        .filter((file) => staticImport.test(file.text))
+        .map((file) => file.path);
       expect(offenders).toEqual([]);
       const dynamic = new RegExp(`import\\(\\s*["'][^"']*/${leaf}\\.svelte["']\\s*\\)`);
       expect(files.some((file) => dynamic.test(file.text))).toBe(true);
@@ -122,8 +124,16 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
 describe("entry-chunk budget: quit and menu code load when asked for", () => {
   const app = readFileSync(join(src, "App.svelte"), "utf8");
   it("App.svelte reaches the quit questions and menu commands only through dynamic imports", () => {
-    for (const module of ["terminal/quitChoice", "terminal/quitGuard", "mavi/quit", "desktop/menuCommands"]) {
-      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module}["']`, "m");
+    for (const module of [
+      "terminal/quitChoice",
+      "terminal/quitGuard",
+      "mavi/quit",
+      "desktop/menuCommands",
+    ]) {
+      const staticImport = new RegExp(
+        `^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module}["']`,
+        "m",
+      );
       expect(app, `${module} is statically imported`).not.toMatch(staticImport);
     }
     expect(app).toContain('import("./lib/terminal/quitChoice")');
@@ -152,10 +162,16 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     const entries = topLevelEntries(app, app.indexOf("{", app.indexOf("=", start)));
     const spreads = entries.filter((entry) => entry.startsWith("..."));
     expect(spreads.map((entry) => entry.slice(0, 26))).toEqual(["...createLazyMenuCommands("]);
-    const keyOf = (entry: string) => entry.match(/^(?:async\s+)?(?:(?:get|set)\s+)?(?:([A-Za-z_$][\w$]*)|"([^"]*)"|'([^']*)')\s*(?:[:(,?]|$)/);
+    const keyOf = (entry: string) =>
+      entry.match(
+        /^(?:async\s+)?(?:(?:get|set)\s+)?(?:([A-Za-z_$][\w$]*)|"([^"]*)"|'([^']*)')\s*(?:[:(,?]|$)/,
+      );
     const plain = entries.filter((entry) => !entry.startsWith("..."));
     const unnamed = plain.filter((entry) => !keyOf(entry));
-    expect(unnamed.map((entry) => entry.slice(0, 40)), "a key shape the scan cannot name").toEqual([]);
+    expect(
+      unnamed.map((entry) => entry.slice(0, 40)),
+      "a key shape the scan cannot name",
+    ).toEqual([]);
     const keys = plain.map((entry) => {
       const match = keyOf(entry)!;
       return match[1] ?? match[2] ?? match[3];
@@ -167,15 +183,22 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     expect(new Set(keys).size).toBe(keys.length);
     // Nothing reaches into the object after the literal: every other mention of
     // `shellHandlers` is the declaration or the plain hand-off as an argument.
-    const mentions = [...app.matchAll(/\bshellHandlers\b(\s*[^\s])?/g)].map((match) => match[1]?.trim());
-    expect(mentions, "the declaration and one hand-off, nothing assigned or spread into it").toEqual([":", ","]);
+    const mentions = [...app.matchAll(/\bshellHandlers\b(\s*[^\s])?/g)].map((match) =>
+      match[1]?.trim(),
+    );
+    expect(
+      mentions,
+      "the declaration and one hand-off, nothing assigned or spread into it",
+    ).toEqual([":", ","]);
     // The hand-off to boot is the bare identifier, alone on its line as the last
     // argument. A spread followed by overrides (`{ ...shellHandlers, checkUpdates }`),
     // `Object.assign({}, shellHandlers, {...})` or any other wrapper puts something
     // after the guarded set that this scan of the literal cannot see.
     expect(app).toMatch(/\[\.\.\.\$repoStore\.recentRepos\],\n[ \t]*shellHandlers,\n[ \t]*\);/);
     // And no other object literal in App.svelte names a lazy command as a key.
-    const keyed = LAZY_MENU_COMMAND_NAMES.filter((name) => new RegExp(`(?<![\\w$.])${name}\\s*:(?!:)`).test(app.replace(/\/\/[^\n]*/g, "")));
+    const keyed = LAZY_MENU_COMMAND_NAMES.filter((name) =>
+      new RegExp(`(?<![\\w$.])${name}\\s*:(?!:)`).test(app.replace(/\/\/[^\n]*/g, "")),
+    );
     expect(keyed, "a lazy command defined as a key somewhere in App.svelte").toEqual([]);
   });
 
@@ -183,7 +206,10 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     // Only modules behind a deferred component may: CommandPalette (palette/catalog)
     // and SettingsModal (KeepTerminalsSetting). A new static importer elsewhere
     // would put the code back in the entry chunk without App.svelte changing.
-    const allowed = new Set(["lib/palette/catalog.ts", "lib/components/KeepTerminalsSetting.svelte"]);
+    const allowed = new Set([
+      "lib/palette/catalog.ts",
+      "lib/components/KeepTerminalsSetting.svelte",
+    ]);
     const staticImport =
       /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*(?:\/quitChoice|\/quitGuard|mavi\/quit|\/menuCommands)["']/m;
     const importers = files
@@ -206,11 +232,15 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
   const app = readFileSync(join(src, "App.svelte"), "utf8");
   it("App.svelte never imports the mods store or its action table statically", () => {
     expect(app).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/mods\/modStore["']/m);
-    expect(app).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/palette\/actionRegistry["']/m);
+    expect(app).not.toMatch(
+      /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/palette\/actionRegistry["']/m,
+    );
     expect(app).toContain('import("./lib/mods/boot")');
   });
   it("lib/mods/boot is only reached through a dynamic import", () => {
     const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
-    expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
+    expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual(
+      [],
+    );
   });
 });

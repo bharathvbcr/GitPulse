@@ -143,7 +143,9 @@
         {/if}
       </div>
       {#if onRescan}
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRescan?.()}>Rescan</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRescan?.()}>
+          Rescan
+        </button>
       {/if}
     </div>
   {:else if rows.length === 0}
@@ -168,7 +170,9 @@
       </span>
       <span class="text-textMuted">
         Median:
-        <span class="text-textPrimary font-mono font-medium">{formatDuration(median.medianMs)}</span>
+        <span class="text-textPrimary font-mono font-medium">
+          {formatDuration(median.medianMs)}
+        </span>
         <span class="text-textMuted">(n={median.sample})</span>
       </span>
       {#if rate.unjudged > 0}
@@ -187,7 +191,11 @@
     <!-- Outcome strip: the last N verdicts at a glance, newest on the left to
          match the row order below it. Stays on the full sample so collapsing
          the list cannot hide a red run that is still in the rate. -->
-    <div class="flex items-center gap-0.5 min-w-0 overflow-hidden" aria-hidden="true" data-delivery-strip>
+    <div
+      class="flex items-center gap-0.5 min-w-0 overflow-hidden"
+      aria-hidden="true"
+      data-delivery-strip
+    >
       <!-- Unkeyed on purpose: these segments are decoration with no state and
            no focus to preserve, so there is no identity worth keying — and an
            unkeyed block cannot raise `each_key_duplicate` at all. The row list
@@ -216,16 +224,23 @@
         {@const width = barWidthPct(ms, longest)}
         {@const name = glanceName(row)}
         {@const tip = glanceTitle(row)}
-        {@const tileClass = "flex flex-col gap-1 min-w-0 p-1.5 rounded-lg border border-edgeSoft bg-surfaceHover/40 text-left"}
+        {@const tileClass =
+          "flex flex-col gap-1 min-w-0 p-1.5 rounded-lg border border-edgeSoft bg-surfaceHover/40 text-left"}
         {#snippet glanceBody()}
           <div class="flex items-center gap-1 min-w-0">
-            <span class="size-1.5 rounded-full shrink-0 {barClass(row.phase)}" aria-hidden="true"></span>
+            <span class="size-1.5 rounded-full shrink-0 {barClass(row.phase)}" aria-hidden="true"
+            ></span>
             <!-- `data-delivery-state` lets a rendered check read a row's
                  verdict without matching the card's "Passed:" rate label. -->
-            <span class="text-micro font-medium truncate {textClass(row.phase)}" data-delivery-state={row.phase}>
+            <span
+              class="text-micro font-medium truncate {textClass(row.phase)}"
+              data-delivery-state={row.phase}
+            >
               {glanceState(row.phase)}
             </span>
-            <span class="ml-auto font-mono tabular-nums text-meta text-textPrimary shrink-0 whitespace-nowrap">
+            <span
+              class="ml-auto font-mono tabular-nums text-meta text-textPrimary shrink-0 whitespace-nowrap"
+            >
               {formatDuration(ms)}
             </span>
           </div>

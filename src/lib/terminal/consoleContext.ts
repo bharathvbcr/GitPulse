@@ -1,13 +1,7 @@
 import { invoke } from "../ipc/invoke";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
-export type ConsoleScriptKind =
-  | "verify"
-  | "test"
-  | "build"
-  | "lint"
-  | "dev"
-  | "script";
+export type ConsoleScriptKind = "verify" | "test" | "build" | "lint" | "dev" | "script";
 
 /** Wire shape of `crate::terminal::console_context::ConsoleScriptSuggestion`. */
 export interface ConsoleScriptSuggestion {

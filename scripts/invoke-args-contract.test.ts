@@ -44,7 +44,10 @@ function splitTopLevel(text: string, on = ","): string[] {
 }
 
 const snakeToCamel = (s: string) =>
-  s.split("_").map((w, i) => (i === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1))).join("");
+  s
+    .split("_")
+    .map((w, i) => (i === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join("");
 
 interface CommandParams {
   required: Set<string>;
@@ -157,7 +160,9 @@ describe("invoke argument contract", () => {
       .map((site) => {
         const { required, optional } = commands.get(site.command)!;
         const extra = [...site.keys].filter((k) => !required.has(k) && !optional.has(k));
-        return extra.length ? `${site.command} sends unknown ${extra.join(", ")} (${site.file})` : null;
+        return extra.length
+          ? `${site.command} sends unknown ${extra.join(", ")} (${site.file})`
+          : null;
       })
       .filter(Boolean);
     expect(unknown).toEqual([]);

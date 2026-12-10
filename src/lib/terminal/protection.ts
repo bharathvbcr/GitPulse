@@ -23,11 +23,15 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 const protectedStore = writable<ReadonlySet<string>>(new Set());
 
 /** Backend session ids this page knows to be protected. */
-export const protectedSessions: Readable<ReadonlySet<string>> = { subscribe: protectedStore.subscribe };
+export const protectedSessions: Readable<ReadonlySet<string>> = {
+  subscribe: protectedStore.subscribe,
+};
 
 /** Replaces what is known with a full host listing: an id not listed is a session that is gone. */
 export function replaceProtection(listings: readonly { id: string; protected?: boolean }[]): void {
-  protectedStore.set(new Set(listings.filter((listing) => listing.protected === true).map((listing) => listing.id)));
+  protectedStore.set(
+    new Set(listings.filter((listing) => listing.protected === true).map((listing) => listing.id)),
+  );
 }
 
 /** Records one session's flag, for a refusal that taught this page something. */

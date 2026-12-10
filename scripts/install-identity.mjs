@@ -21,7 +21,15 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -245,7 +253,8 @@ export function readInstallRecord() {
   if (typeof record.sourceDigest !== "string" || record.sourceDigest.length !== 64) return null;
   if (typeof record.sourceRoot !== "string" || !record.sourceRoot) return null;
   if (typeof record.installedAt !== "string" || !record.installedAt) return null;
-  if (typeof record.sourceFileCount !== "number" || !Number.isInteger(record.sourceFileCount)) return null;
+  if (typeof record.sourceFileCount !== "number" || !Number.isInteger(record.sourceFileCount))
+    return null;
   if (typeof record.binaries !== "object" || record.binaries === null) return null;
   for (const digest of Object.values(record.binaries)) {
     if (typeof digest !== "string" || digest.length !== 64) return null;

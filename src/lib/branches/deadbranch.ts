@@ -24,9 +24,7 @@ export async function deadbranchScan(
 /**
  * Lists available branch backup files for the repository.
  */
-export async function deadbranchListBackups(
-  repoPath: string,
-): Promise<DeadbranchBackupInfo[]> {
+export async function deadbranchListBackups(repoPath: string): Promise<DeadbranchBackupInfo[]> {
   return invoke<DeadbranchBackupInfo[]>("cmd_deadbranch_list_backups", {
     repoPath,
   });

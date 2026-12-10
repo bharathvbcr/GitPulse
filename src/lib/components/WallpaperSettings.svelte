@@ -2,7 +2,11 @@
   import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
-  import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
+  import {
+    BUILTIN_BACKDROPS,
+    builtinBackdropUrl,
+    type BackdropId,
+  } from "../ui/appearance/backdrops";
   import {
     MAX_WALLPAPER_VIDEO_BYTES,
     WALLPAPER_ACCEPT,
@@ -10,7 +14,12 @@
     customWallpaper,
     saveWallpaper,
   } from "../ui/appearance/wallpaperStore";
-  import { BUSY_LOAD, QUIET_LOAD, motionReasonText, wallpaperMotionState } from "../ui/appearance/wallpaperMotion";
+  import {
+    BUSY_LOAD,
+    QUIET_LOAD,
+    motionReasonText,
+    wallpaperMotionState,
+  } from "../ui/appearance/wallpaperMotion";
   import SettingToggle from "./SettingToggle.svelte";
   import Slider from "./Slider.svelte";
 
@@ -38,7 +47,9 @@
   const custom = $derived($customWallpaper);
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
-  const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
+  const motionLine = $derived(
+    prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null,
+  );
   const isVideo = $derived(custom.status === "ready" && custom.videoUrl !== null);
 
   function choose(id: BackdropId) {
@@ -86,7 +97,9 @@
       data-backdrop-option="none"
       onclick={() => choose("none")}
     >
-      <span class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro text-textMuted">
+      <span
+        class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro text-textMuted"
+      >
         None
       </span>
       <span class="flex items-center justify-between gap-1 px-0.5">
@@ -134,9 +147,19 @@
         onclick={() => choose("custom")}
       >
         <span class="relative block">
-          <img src={custom.url} alt="" class="aspect-[16/10] w-full rounded-md object-cover" decoding="async" />
+          <img
+            src={custom.url}
+            alt=""
+            class="aspect-[16/10] w-full rounded-md object-cover"
+            decoding="async"
+          />
           {#if isVideo}
-            <span class="absolute bottom-1 left-1 rounded-sm bg-black/60 px-1 text-micro text-white" data-custom-video-badge>Video</span>
+            <span
+              class="absolute bottom-1 left-1 rounded-sm bg-black/60 px-1 text-micro text-white"
+              data-custom-video-badge
+            >
+              Video
+            </span>
           {/if}
         </span>
         <span class="flex items-center justify-between gap-1 px-0.5">
@@ -166,10 +189,20 @@
       onclick={() => picker?.click()}
     >
       <ImagePlus size={12} />
-      {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
+      {busy
+        ? "Preparing…"
+        : custom.status === "ready"
+          ? "Replace image or video…"
+          : "Choose image or video…"}
     </button>
     {#if custom.status === "ready"}
-      <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={removeImage}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        onclick={removeImage}
+      >
         <Trash2 size={12} />
         {isVideo ? "Remove video" : "Remove image"}
       </button>
@@ -187,7 +220,11 @@
     </p>
   {/if}
   {#each notes as note (note.id)}
-    <p class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}" role="status" data-backdrop-note={note.id}>
+    <p
+      class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}"
+      role="status"
+      data-backdrop-note={note.id}
+    >
       {note.text}
     </p>
   {/each}
@@ -203,7 +240,9 @@
       format={(n) => `${Math.round(n * 100)}%`}
       oninput={(next) => interfaceStore.setWallpaperIntensity(next)}
     />
-    <p class="text-micro text-textMuted">Lower fades the wallpaper into the theme's background color.</p>
+    <p class="text-micro text-textMuted">
+      Lower fades the wallpaper into the theme's background color.
+    </p>
   </div>
 
   <div class="flex flex-col gap-1.5" data-wallpaper-motion-setting>
@@ -226,9 +265,10 @@
   </div>
 
   <p class="text-micro text-textMuted">
-    Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
-    desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
-    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
-    kept on this computer only.
+    Drawn behind the window in place of the desktop, under the same veil, so text stays as readable
+    as over any desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up
+    to
+    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it
+    is still. Both are kept on this computer only.
   </p>
 </div>

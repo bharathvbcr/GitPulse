@@ -160,7 +160,8 @@
 {/if}
 
 {#snippet diffuseEdge(toward: "start" | "end")}
-  {@const edge = axis === "x" ? (toward === "start" ? "left" : "right") : (toward === "start" ? "top" : "bottom")}
+  {@const edge =
+    axis === "x" ? (toward === "start" ? "left" : "right") : toward === "start" ? "top" : "bottom"}
   <div class="gp-scroll-diffuse" data-edge={edge} aria-hidden="true">
     <div
       class="gp-scroll-diffuse-strip"
@@ -183,9 +184,16 @@
   {@const EndIcon = horizontal ? ChevronRight : ChevronDown}
   {@const Icon = toward === "start" ? StartIcon : EndIcon}
   {@const named = !horizontal && toward === "end" && !!endLabel}
-  {@const label = toward === "start"
-    ? (horizontal ? "Scroll left" : "Scroll up")
-    : (horizontal ? "Scroll right" : named ? `Scroll down to ${endLabel}` : "Scroll down")}
+  {@const label =
+    toward === "start"
+      ? horizontal
+        ? "Scroll left"
+        : "Scroll up"
+      : horizontal
+        ? "Scroll right"
+        : named
+          ? `Scroll down to ${endLabel}`
+          : "Scroll down"}
   <div
     class={horizontal
       ? `gp-scroll-cue ${toward === "start" ? "gp-scroll-cue-start" : "gp-scroll-cue-end"}`

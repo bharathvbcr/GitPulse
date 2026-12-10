@@ -23,7 +23,24 @@
     type EnhancementSummary,
     type Task,
   } from "../workbench/client";
-  import { acceptEnhancementInput, assistEngineName, draftingKind, draftingVerb, enhancementApplyBlock, enhancementOptionLabel, runAppleEnhancement, startQuickEnhance, DEFAULT_ASSIST_ENGINE, ENHANCEMENT_STATE_LABELS, EnhancementAction, appendedHistory, enhancementMoved, liveEnhancement, refreshedHistory, type AssistEngine } from "../workbench/taskEnhance";
+  import {
+    acceptEnhancementInput,
+    assistEngineName,
+    draftingKind,
+    draftingVerb,
+    enhancementApplyBlock,
+    enhancementOptionLabel,
+    runAppleEnhancement,
+    startQuickEnhance,
+    DEFAULT_ASSIST_ENGINE,
+    ENHANCEMENT_STATE_LABELS,
+    EnhancementAction,
+    appendedHistory,
+    enhancementMoved,
+    liveEnhancement,
+    refreshedHistory,
+    type AssistEngine,
+  } from "../workbench/taskEnhance";
   import { timestampFormat } from "../ui/timestampFormat";
   import {
     appleBadge,
@@ -243,7 +260,11 @@
   );
   /** Why the selected proposal cannot be applied here, or "" when it can. */
   const applyBlock = $derived(enhancementApplyBlock(proposal, task));
-  const liveAttempt = $derived(liveEnhancement(proposal, now) || liveEnhancement(latestActive, now) || entries.some((entry) => liveEnhancement(entry, now)));
+  const liveAttempt = $derived(
+    liveEnhancement(proposal, now) ||
+      liveEnhancement(latestActive, now) ||
+      entries.some((entry) => liveEnhancement(entry, now)),
+  );
   const stale = $derived(Boolean(proposal && task && proposal.source_revision !== task.revision));
   const ready = $derived(proposal?.state === "ready");
   /**
@@ -253,39 +274,62 @@
    * act on, so the review prints this instead of only greying out.
    */
   const acceptBlock = $derived(
-    dirty ? "Save or discard your edits before accepting a suggestion."
-      : stale ? "This suggestion is for an older task revision. Ask again to apply it."
-      : "",
+    dirty
+      ? "Save or discard your edits before accepting a suggestion."
+      : stale
+        ? "This suggestion is for an older task revision. Ask again to apply it."
+        : "",
   );
   const gate = $derived(canAskManvi({ title, description, repository_ids: repositoryIds }, notes));
-  const manviGate = $derived(canQuickEnhance({ locked_fields: lockedFields }, configuration, configurationError));
+  const manviGate = $derived(
+    canQuickEnhance({ locked_fields: lockedFields }, configuration, configurationError),
+  );
   const available = $derived(requested.filter((field) => !lockedFields.includes(field)));
   // Offered only where it could ever work: a build with the bridge linked in.
   // A picker whose second option is permanently "not in this build" teaches
   // the reader to ignore the picker.
   const appleOffered = $derived(Boolean(apple?.compiled));
-  const engine = $derived<AssistEngine>(requestedEngine === "apple" && appleReady(apple) ? "apple" : DEFAULT_ASSIST_ENGINE);
+  const engine = $derived<AssistEngine>(
+    requestedEngine === "apple" && appleReady(apple) ? "apple" : DEFAULT_ASSIST_ENGINE,
+  );
   const engineName = $derived(assistEngineName(engine));
   const appleRequest = $derived({
     fields: available as string[],
     notes,
     title,
     description,
-    context: appleContext({ kind: task?.kind, repositories: [...repositoryNames], labels: task?.labels ?? [] }),
+    context: appleContext({
+      kind: task?.kind,
+      repositories: [...repositoryNames],
+      labels: task?.labels ?? [],
+    }),
   });
   const appleAsk = $derived(appleGate(apple, appleRequest));
   // One derivation: the verb below and the `kind` the request carries are the
   // same value rendered two ways, so the button cannot promise an operation
   // other than the one that runs.
   const askKind = $derived(draftingKind({ notes, title, description }));
-  const askLabel = $derived(busy || preparing
-    ? (quick ? "Enhancing…" : `Asking ${engineName}…`)
-    : `${draftingVerb(askKind, quick)} with ${engineName}`);
+  const askLabel = $derived(
+    busy || preparing
+      ? quick
+        ? "Enhancing…"
+        : `Asking ${engineName}…`
+      : `${draftingVerb(askKind, quick)} with ${engineName}`,
+  );
   const selectionSummary = $derived(liveSelection ? describeSelection(liveSelection) : "");
-  const confirmedModel = $derived(configuration?.model_source === "env" && configuration.model.trim()
-    ? (liveSelection ? describeSelection({ ...liveSelection, model: configuration.model }) : `${configuration.provider} / ${configuration.model}`)
-    : selectionSummary);
-  const manviReady = $derived(!configPending && Boolean(liveSelection) && Boolean(configuration?.provider.trim() && configuration?.model.trim()) && !configurationError);
+  const confirmedModel = $derived(
+    configuration?.model_source === "env" && configuration.model.trim()
+      ? liveSelection
+        ? describeSelection({ ...liveSelection, model: configuration.model })
+        : `${configuration.provider} / ${configuration.model}`
+      : selectionSummary,
+  );
+  const manviReady = $derived(
+    !configPending &&
+      Boolean(liveSelection) &&
+      Boolean(configuration?.provider.trim() && configuration?.model.trim()) &&
+      !configurationError,
+  );
   const fieldReason = $derived(
     lockedFields.includes("title") && lockedFields.includes("description")
       ? "Title and description are locked"
@@ -301,8 +345,21 @@
   );
   const askDisabled = $derived(
     engine === "apple"
-      ? disabled || acting || liveAttempt || available.length === 0 || Boolean(gate) || !appleAsk.ok || !manviGate.ok
-      : disabled || acting || liveAttempt || configPending || available.length === 0 || Boolean(gate) || !manviReady || !manviGate.ok,
+      ? disabled ||
+          acting ||
+          liveAttempt ||
+          available.length === 0 ||
+          Boolean(gate) ||
+          !appleAsk.ok ||
+          !manviGate.ok
+      : disabled ||
+          acting ||
+          liveAttempt ||
+          configPending ||
+          available.length === 0 ||
+          Boolean(gate) ||
+          !manviReady ||
+          !manviGate.ok,
   );
   /**
    * No model is there to draft with: Manvi has no provider and model (its
@@ -314,12 +371,22 @@
    * notes too long), which is the same choice the Manvi side refuses.
    */
   const noModel = $derived(
-    !disabled && !acting && !liveAttempt
-      && (engine === "apple" ? apple !== null && apple.state !== "available" : !configPending && !manviReady),
+    !disabled &&
+      !acting &&
+      !liveAttempt &&
+      (engine === "apple"
+        ? apple !== null && apple.state !== "available"
+        : !configPending && !manviReady),
   );
-  const revisionDirty = $derived(proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false);
-  const failureAdvice = $derived(proposal?.failure ? explainEnhancementFailure(proposal.failure) : null);
-  const expiredLive = $derived(Boolean(proposal && liveEnhancement(proposal, now) && now >= proposal.expires_at));
+  const revisionDirty = $derived(
+    proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false,
+  );
+  const failureAdvice = $derived(
+    proposal?.failure ? explainEnhancementFailure(proposal.failure) : null,
+  );
+  const expiredLive = $derived(
+    Boolean(proposal && liveEnhancement(proposal, now) && now >= proposal.expires_at),
+  );
 
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -329,25 +396,44 @@
 
   function toggleField(field: EnhancementField, on: boolean) {
     if (acting || disabled || lockedFields.includes(field)) return;
-    requested = on ? [...new Set([...requested, field])] : requested.filter((value) => value !== field);
+    requested = on
+      ? [...new Set([...requested, field])]
+      : requested.filter((value) => value !== field);
   }
   function setLock(field: EnhancementField, on: boolean) {
     if (acting || disabled) return;
-    lockedFields = on ? [...new Set([...lockedFields, field])] : lockedFields.filter((value) => value !== field);
+    lockedFields = on
+      ? [...new Set([...lockedFields, field])]
+      : lockedFields.filter((value) => value !== field);
   }
   function toggleSelected(field: EnhancementField, checked: boolean) {
-    selected = checked ? [...new Set([...selected, field])] : selected.filter((value) => value !== field);
+    selected = checked
+      ? [...new Set([...selected, field])]
+      : selected.filter((value) => value !== field);
   }
 
   onMount(() => {
-    const unsub = harnessStore.subscribe(() => { harnessTick += 1; });
-    const update = () => { visible = !readBackgroundDocument(); now = Date.now() / 1000; };
+    const unsub = harnessStore.subscribe(() => {
+      harnessTick += 1;
+    });
+    const update = () => {
+      visible = !readBackgroundDocument();
+      now = Date.now() / 1000;
+    };
     update();
-    const unbindForeground = bindForegroundChanges(document, typeof window === "undefined" ? null : window, update);
+    const unbindForeground = bindForegroundChanges(
+      document,
+      typeof window === "undefined" ? null : window,
+      update,
+    );
     void loadConfig();
-    void appleIntelligenceStatus().then((status) => { if (!disposed) apple = status; });
+    void appleIntelligenceStatus().then((status) => {
+      if (!disposed) apple = status;
+    });
     if (task) void history();
-    const stopClock = createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000);
+    const stopClock = createAdaptiveTimer(() => {
+      now = Date.now() / 1000;
+    }, 1000);
     return () => {
       disposed = true;
       unsub();
@@ -358,24 +444,44 @@
     };
   });
 
-  $effect(() => { onBusy(controlsLocked); });
-  $effect(() => { onEditing(editing); });
-  $effect(() => { onEngine(engineName); });
-  $effect(() => { onFlash([...flash]); });
+  $effect(() => {
+    onBusy(controlsLocked);
+  });
+  $effect(() => {
+    onEditing(editing);
+  });
+  $effect(() => {
+    onEngine(engineName);
+  });
+  $effect(() => {
+    onFlash([...flash]);
+  });
   // Whether something is waiting to be reviewed. The sheet draws a dot on the
   // Task tab from this, so a reader sitting on Agent knows to come back.
-  $effect(() => { onReview(ready); });
-  $effect(() => { onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile }); });
+  $effect(() => {
+    onReview(ready);
+  });
+  $effect(() => {
+    onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile });
+  });
   $effect(() => {
     // Configuration belongs to the shared model selection. A picker change
     // must recover this editor without closing it or losing the draft.
     // A string, not the object: `liveSelection` is rebuilt on every store
     // tick, and only a change of provider, endpoint or model should reload.
     void (liveSelection ? JSON.stringify(selectionWire(liveSelection)) : "");
-    untrack(() => { void loadConfig(); });
+    untrack(() => {
+      void loadConfig();
+    });
   });
   $effect(() => {
-    if (quick && active) untrack(() => { if (!startRequest) { void loadConfig(); void history(); } });
+    if (quick && active)
+      untrack(() => {
+        if (!startRequest) {
+          void loadConfig();
+          void history();
+        }
+      });
   });
   $effect(() => {
     // `disabled` is part of the condition, not just of `startEnhancement`'s own
@@ -387,25 +493,41 @@
     // seam being closed, not a bug being patched.
     if (active && !disabled && startRequest > lastStart) {
       lastStart = startRequest;
-      untrack(() => { void startEnhancement(); });
+      untrack(() => {
+        void startEnhancement();
+      });
     }
   });
   $effect(() => {
     const worker = $automaticUpdates.status;
-    if (active && visible && !acting && !editing && worker && task) untrack(() => { void history(); });
+    if (active && visible && !acting && !editing && worker && task)
+      untrack(() => {
+        void history();
+      });
   });
   $effect(() => {
     if (!active || !proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
-    return createAdaptiveTimer(() => { void poll(id); }, 1000);
+    return createAdaptiveTimer(() => {
+      void poll(id);
+    }, 1000);
   });
   // A live attempt the review is not on — the reader picked an older one —
   // is still followed, through the history read, so the picker's states and
   // the one-live-attempt guard stay true while it runs.
   $effect(() => {
-    if (!active || !visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
+    if (
+      !active ||
+      !visible ||
+      !latestActive ||
+      !liveEnhancement(latestActive) ||
+      latestActive.id === proposal?.id
+    )
+      return;
     const id = latestActive.id;
-    return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
+    return createAdaptiveTimer(() => {
+      if (!acting && !editing) void follow(id);
+    }, 2000);
   });
   /**
    * Read the model configuration, sharing one request between callers.
@@ -434,7 +556,9 @@
         const key = await readConfig();
         if (disposed || key === JSON.stringify(liveSelection)) return;
       }
-    })().finally(() => { configLoad = null; });
+    })().finally(() => {
+      configLoad = null;
+    });
     return configLoad;
   }
   async function readConfig(): Promise<string> {
@@ -446,7 +570,8 @@
       configuration = config;
       configurationError = null;
     } catch (cause) {
-      if (!disposed && selectionKey === JSON.stringify(liveSelection)) configurationError = failure("read", "the Manvi configuration", cause);
+      if (!disposed && selectionKey === JSON.stringify(liveSelection))
+        configurationError = failure("read", "the Manvi configuration", cause);
     } finally {
       if (!disposed) configPending = false;
     }
@@ -462,8 +587,10 @@
       // is what the picker lists, and the active attempt is what the review
       // should be on when the reader has not picked one, wherever it sits.
       const [result, active] = await Promise.all([
-        bounded(listEnhancements(id, append ? cursor ?? undefined : undefined)),
-        append ? Promise.resolve(latestActive) : bounded(latestEnhancement(id, ACTIVE_ENHANCEMENT_STATES)),
+        bounded(listEnhancements(id, append ? (cursor ?? undefined) : undefined)),
+        append
+          ? Promise.resolve(latestActive)
+          : bounded(latestEnhancement(id, ACTIVE_ENHANCEMENT_STATES)),
       ]);
       if (disposed) return;
       const loaded = { entries, cursor, extended: pagedPastFirst };
@@ -471,19 +598,35 @@
       // The picker must be able to name the attempt the review is on, so the
       // pages down to an older active attempt are loaded — bounded, and the
       // count line below still says how many of the total are listed.
-      for (let pages = 0; active && next.cursor && pages < MAX_HISTORY_CATCH_UP && !next.entries.some((entry) => entry.id === active.id); pages++) {
+      for (
+        let pages = 0;
+        active &&
+        next.cursor &&
+        pages < MAX_HISTORY_CATCH_UP &&
+        !next.entries.some((entry) => entry.id === active.id);
+        pages++
+      ) {
         next = appendedHistory(next, await bounded(listEnhancements(id, next.cursor)));
         if (disposed) return;
       }
-      entries = next.entries; cursor = next.cursor; pagedPastFirst = next.extended;
+      entries = next.entries;
+      cursor = next.cursor;
+      pagedPastFirst = next.extended;
       total = result.total;
       latestActive = active;
       const wanted = active?.id ?? result.items[0]?.id;
       // Follow the newest active attempt until the reader picks one: an older
       // review on screen must not hide a run that started since.
-      if (wanted && (!proposal || (!readerPicked && proposal.id !== wanted && !liveEnhancement(proposal)))) await choose(wanted);
-    } catch (cause) { if (!disposed) error = failure("read", "the suggestions", cause); }
-    finally { if (!disposed) historyLoading = false; }
+      if (
+        wanted &&
+        (!proposal || (!readerPicked && proposal.id !== wanted && !liveEnhancement(proposal)))
+      )
+        await choose(wanted);
+    } catch (cause) {
+      if (!disposed) error = failure("read", "the suggestions", cause);
+    } finally {
+      if (!disposed) historyLoading = false;
+    }
   }
 
   async function pick(id: string) {
@@ -495,7 +638,10 @@
     // The picker is disabled while locked, so this guard is now only reached
     // from `history()`'s auto-select. It stays because a swap mid-mutation
     // would strand the receipt the action is holding.
-    if (editing || acting) { selectedId = proposal?.id ?? ""; return; }
+    if (editing || acting) {
+      selectedId = proposal?.id ?? "";
+      return;
+    }
     const ticket = ++selecting;
     selectedId = id;
     selectPending = true;
@@ -512,7 +658,10 @@
       // Snap back to the revision actually on screen. A picker still naming an
       // entry it failed to load is the same lie as a review that never
       // changed: the control would say one thing and the diff below another.
-      if (!disposed && ticket === selecting) { selectPending = false; selectedId = proposal?.id ?? ""; }
+      if (!disposed && ticket === selecting) {
+        selectPending = false;
+        selectedId = proposal?.id ?? "";
+      }
     }
   }
 
@@ -522,7 +671,14 @@
     const ticket = epoch;
     try {
       const next = await bounded(getEnhancement(id));
-      if (disposed || ticket !== epoch || acting || proposal?.id !== id || next.revision < (proposal?.revision ?? 0)) return;
+      if (
+        disposed ||
+        ticket !== epoch ||
+        acting ||
+        proposal?.id !== id ||
+        next.revision < (proposal?.revision ?? 0)
+      )
+        return;
       error = "";
       // Nothing moved: keep the object on screen and skip the history read.
       if (!enhancementMoved(proposal, next)) return;
@@ -530,7 +686,9 @@
       if (task) void history();
     } catch (cause) {
       if (!disposed && ticket === epoch) error = failure("refresh", "the suggestion status", cause);
-    } finally { polling = false; }
+    } finally {
+      polling = false;
+    }
   }
 
   /**
@@ -547,13 +705,17 @@
     } catch {
       // Fall back to the read this tick used to make; it reports its own failure.
       if (!disposed) void history();
-    } finally { polling = false; }
+    } finally {
+      polling = false;
+    }
   }
 
   async function retry() {
     const pending = action.pending;
     if (!pending || busy || disabled) return;
-    busy = true; epoch++; error = "";
+    busy = true;
+    epoch++;
+    error = "";
     try {
       const result = await action.run(pending.method, pending.input, pending.taskID);
       if (disposed) return;
@@ -561,8 +723,14 @@
       if (result.task) onApplied(result.task);
       note = "Enhancement action confirmed.";
       if (task) await history();
-    } catch (cause) { if (!disposed) error = failure("confirm", "the action", cause); }
-    finally { if (!disposed) { needsReconcile = action.pending !== null; busy = false; } }
+    } catch (cause) {
+      if (!disposed) error = failure("confirm", "the action", cause);
+    } finally {
+      if (!disposed) {
+        needsReconcile = action.pending !== null;
+        busy = false;
+      }
+    }
   }
 
   async function startEnhancement() {
@@ -573,19 +741,28 @@
       await loadConfig();
       if (task) await history();
       readyConfig = Boolean(configuration && !configurationError);
-    } finally { preparing = false; }
+    } finally {
+      preparing = false;
+    }
     if (readyConfig && !disposed && active && !disabled && !liveAttempt) void generate();
   }
 
   async function generate() {
     if (askDisabled && !quick) {
-      error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)
-        ?? (liveAttempt ? "A suggestion is already in progress." : `${engineName} cannot draft this task yet.`);
+      error =
+        gate ??
+        (engine === "apple" ? appleAsk.reason : fieldReason) ??
+        (liveAttempt
+          ? "A suggestion is already in progress."
+          : `${engineName} cannot draft this task yet.`);
       return;
     }
     if (quick && (liveAttempt || disabled || controlsLocked || !available.length || !task)) return;
     if (quick && engine !== "apple" && !manviReady) return;
-    busy = true; epoch++; error = ""; note = "";
+    busy = true;
+    epoch++;
+    error = "";
+    note = "";
     // Read before the draft is saved: saving consumes the notes into the
     // fields, which would turn an "extract from notes" request into an
     // "improve" with nothing in it — not what the button promised.
@@ -614,44 +791,65 @@
       // The filter is the store's states, not its clock: a pending proposal past its expiry no longer counts.
       if (existing && liveEnhancement(existing)) {
         const current = await bounded(getEnhancement(existing.id));
-        if (!disposed) { proposal = current; note = "A suggestion is already in progress."; await history(); }
+        if (!disposed) {
+          proposal = current;
+          note = "A suggestion is already in progress.";
+          await history();
+        }
         return;
       }
-      const result = engine === "apple"
-        ? await runAppleEnhancement(saved, available, {
-            kind: asked.kind,
-            notes: asked.notes,
-            title,
-            description,
-            context: appleContext({ kind: saved.kind, repositories: [...repositoryNames], labels: saved.labels }),
-          })
-        : (await startQuickEnhance(saved, available, configuration!, action)).proposal;
+      const result =
+        engine === "apple"
+          ? await runAppleEnhancement(saved, available, {
+              kind: asked.kind,
+              notes: asked.notes,
+              title,
+              description,
+              context: appleContext({
+                kind: saved.kind,
+                repositories: [...repositoryNames],
+                labels: saved.labels,
+              }),
+            })
+          : (await startQuickEnhance(saved, available, configuration!, action)).proposal;
       if (disposed) return;
       proposal = result;
       selected = result.fields.filter((field) => !lockedFields.includes(field));
-      const changed = result.state === "ready" && (
-        suggestionDiffers(title, result.proposed.title ?? "") ||
-        suggestionDiffers(description, result.proposed.description ?? "")
-      );
-      note = result.state === "ready"
-        ? (changed ? "Ready to review below." : `${engineName} kept your wording.`)
-        : `${engineName} is drafting title and description.`;
+      const changed =
+        result.state === "ready" &&
+        (suggestionDiffers(title, result.proposed.title ?? "") ||
+          suggestionDiffers(description, result.proposed.description ?? ""));
+      note =
+        result.state === "ready"
+          ? changed
+            ? "Ready to review below."
+            : `${engineName} kept your wording.`
+          : `${engineName} is drafting title and description.`;
       await history();
     } catch (cause) {
       if (!disposed) error = failure("draft", "the suggestion", cause);
     } finally {
-      if (!disposed) { needsReconcile = action.pending !== null; busy = false; }
+      if (!disposed) {
+        needsReconcile = action.pending !== null;
+        busy = false;
+      }
     }
   }
 
   function editSuggestion() {
     if (!proposal || proposal.state !== "ready" || disabled || acting) return;
-    selecting++; revisionDraft = { ...proposal.proposed }; editing = true;
+    selecting++;
+    revisionDraft = { ...proposal.proposed };
+    editing = true;
   }
 
   async function saveSuggestion() {
     if (!proposal || !revisionDirty) return;
-    const input: Record<string, unknown> = { id: proposal.id, request_id: newID(), expected_revision: proposal.revision };
+    const input: Record<string, unknown> = {
+      id: proposal.id,
+      request_id: newID(),
+      expected_revision: proposal.revision,
+    };
     for (const field of proposal.fields) {
       if (revisionDraft[field] !== proposal.proposed[field]) input[field] = revisionDraft[field];
     }
@@ -660,51 +858,93 @@
 
   async function mutate(method: EnhancementMutation, input: Record<string, unknown>) {
     if (busy || disabled || !task) return;
-    selecting++; busy = true; error = ""; note = "";
+    selecting++;
+    busy = true;
+    error = "";
+    note = "";
     try {
       const result = await action.run(method, input, task.id);
       if (disposed) return;
-      selecting++; proposal = result.proposal;
+      selecting++;
+      proposal = result.proposal;
       selected = proposal.fields.filter((field) => !lockedFields.includes(field));
-      if (method === "enhancements.revise") { editing = false; revisionDraft = {}; }
+      if (method === "enhancements.revise") {
+        editing = false;
+        revisionDraft = {};
+      }
       if (result.task) onApplied(result.task);
       needsReconcile = false;
       if (method === "enhancements.accept") {
         // What the store says was accepted, not what was asked for: the flash
         // is a claim about fields that actually changed, so it reads the
         // result rather than the request.
-        const changed = proposal.accepted_fields.filter((field) => field === "title" || field === "description");
-        note = changed.length === 1 ? `Saved the suggested ${changed[0]}.`
-          : changed.length ? "Saved the suggested title and description."
-          : labels[proposal.state];
+        const changed = proposal.accepted_fields.filter(
+          (field) => field === "title" || field === "description",
+        );
+        note =
+          changed.length === 1
+            ? `Saved the suggested ${changed[0]}.`
+            : changed.length
+              ? "Saved the suggested title and description."
+              : labels[proposal.state];
         flash = [...changed];
         if (flashTimer) clearTimeout(flashTimer);
-        flashTimer = setTimeout(() => { flash = []; }, 1600);
+        flashTimer = setTimeout(() => {
+          flash = [];
+        }, 1600);
       } else {
-        note = method === "enhancements.revise" ? "Suggestion saved. The task has not changed." : labels[proposal.state];
+        note =
+          method === "enhancements.revise"
+            ? "Suggestion saved. The task has not changed."
+            : labels[proposal.state];
       }
       await history();
-    } catch (cause) { if (!disposed) { error = failure(method === "enhancements.accept" ? "apply" : method === "enhancements.undo" ? "undo" : "update", "the suggestion", cause); needsReconcile = action.pending !== null; } }
-    finally { if (!disposed) busy = false; }
+    } catch (cause) {
+      if (!disposed) {
+        error = failure(
+          method === "enhancements.accept"
+            ? "apply"
+            : method === "enhancements.undo"
+              ? "undo"
+              : "update",
+          "the suggestion",
+          cause,
+        );
+        needsReconcile = action.pending !== null;
+      }
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
 
   async function act(method: EnhancementMutation) {
     if (!proposal || !task) return;
-    const input: Record<string, unknown> = { id: proposal.id, request_id: newID(), expected_revision: proposal.revision };
-    if (method === "enhancements.accept" || method === "enhancements.undo") input.expected_task_revision = task.revision;
+    const input: Record<string, unknown> = {
+      id: proposal.id,
+      request_id: newID(),
+      expected_revision: proposal.revision,
+    };
+    if (method === "enhancements.accept" || method === "enhancements.undo")
+      input.expected_task_revision = task.revision;
     if (method === "enhancements.accept") {
       const accepted = acceptEnhancementInput(proposal, task, selected, String(input.request_id));
-      if (!accepted) { error = "This suggestion no longer matches the saved task. Request a fresh suggestion."; return; }
+      if (!accepted) {
+        error = "This suggestion no longer matches the saved task. Request a fresh suggestion.";
+        return;
+      }
       Object.assign(input, accepted);
     }
     if (method === "enhancements.recover") {
-      if (!await askConfirm({
-        title: "Release this expired run?",
-        message: "Its provider outcome is unknown. Starting again may make another model call.",
-        confirmLabel: "Release",
-        cancelLabel: "Keep waiting",
-        destructive: true,
-      })) return;
+      if (
+        !(await askConfirm({
+          title: "Release this expired run?",
+          message: "Its provider outcome is unknown. Starting again may make another model call.",
+          confirmLabel: "Release",
+          cancelLabel: "Keep waiting",
+          destructive: true,
+        }))
+      )
+        return;
       input.worker_id = proposal.worker_id;
       input.acknowledge_uncertain = true;
     }
@@ -725,7 +965,11 @@
       <Sparkles size={13} class="text-accent shrink-0" />
       <div class="min-w-0">
         <p class="assist-title">{compose ? "What do you need?" : "Improve this task"}</p>
-        <p class="assist-hint">{compose ? `Paste what you know. Saving turns it into the fields below, or ask ${engineName} to draft them.` : "Ask for a better title and description, or paste notes to rewrite them."}</p>
+        <p class="assist-hint">
+          {compose
+            ? `Paste what you know. Saving turns it into the fields below, or ask ${engineName} to draft them.`
+            : "Ask for a better title and description, or paste notes to rewrite them."}
+        </p>
       </div>
     </div>
     <label class="notes-label">
@@ -744,8 +988,7 @@
             if (noModel && onFillNotes?.()) return;
             void generate();
           }
-        }}
-      ></textarea>
+        }}></textarea>
     </label>
     <!-- What the notes will write, drawn by the sheet, which owns the save.
          It sits under the box it describes, above the model controls. -->
@@ -753,8 +996,24 @@
   {/if}
 
   {#if appleOffered}
-    <div class="gp-segmented engine-picks" role="group" aria-label="Which model writes this" data-testid="task-assist-engine">
-      <button type="button" class="gp-seg-btn" data-active={engine === "manvi"} aria-pressed={engine === "manvi"} disabled={disabled || acting} onclick={() => { requestedEngine = "manvi"; }}>{assistEngineName("manvi")}</button>
+    <div
+      class="gp-segmented engine-picks"
+      role="group"
+      aria-label="Which model writes this"
+      data-testid="task-assist-engine"
+    >
+      <button
+        type="button"
+        class="gp-seg-btn"
+        data-active={engine === "manvi"}
+        aria-pressed={engine === "manvi"}
+        disabled={disabled || acting}
+        onclick={() => {
+          requestedEngine = "manvi";
+        }}
+      >
+        {assistEngineName("manvi")}
+      </button>
       <button
         type="button"
         class="gp-seg-btn"
@@ -762,8 +1021,12 @@
         aria-pressed={engine === "apple"}
         disabled={disabled || acting || !appleReady(apple)}
         title={apple?.detail ?? ""}
-        onclick={() => { requestedEngine = "apple"; }}
-      >{assistEngineName("apple")}<span class="engine-badge">{appleBadge(apple)}</span></button>
+        onclick={() => {
+          requestedEngine = "apple";
+        }}
+      >
+        {assistEngineName("apple")}<span class="engine-badge">{appleBadge(apple)}</span>
+      </button>
     </div>
   {/if}
 
@@ -776,12 +1039,30 @@
       {:else}
         <p class="warn text-warn">Pick a local model in Local model servers</p>
       {/if}
-      <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="manvi-change-model" title={manviFocusHint("model")} onclick={() => openManviFocus("model")}>Change</button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        data-testid="manvi-change-model"
+        title={manviFocusHint("model")}
+        onclick={() => openManviFocus("model")}
+      >
+        Change
+      </button>
     </div>
     {#if configurationError}
       <div class="gp-notice" data-tone="unknown" role="status">
         <span class="min-w-0 flex-1">{configurationError}</span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={configPending || acting || disabled} onclick={() => void loadConfig()}>Try again</button>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={configPending || acting || disabled}
+          onclick={() => void loadConfig()}
+        >
+          Try again
+        </button>
       </div>
     {/if}
   {/if}
@@ -790,40 +1071,119 @@
   {/if}
 
   <div class="locks">
-    <SettingToggle label="Keep title" checked={lockedFields.includes("title")} disabled={disabled || acting} onchange={(next) => setLock("title", next)} />
-    <SettingToggle label="Keep description" checked={lockedFields.includes("description")} disabled={disabled || acting} onchange={(next) => setLock("description", next)} />
+    <SettingToggle
+      label="Keep title"
+      checked={lockedFields.includes("title")}
+      disabled={disabled || acting}
+      onchange={(next) => setLock("title", next)}
+    />
+    <SettingToggle
+      label="Keep description"
+      checked={lockedFields.includes("description")}
+      disabled={disabled || acting}
+      onchange={(next) => setLock("description", next)}
+    />
   </div>
 
   <div class="gp-segmented field-picks" role="group" aria-label="Fields {engineName} may change">
-    <button type="button" class="gp-seg-btn" data-active={available.includes("title")} aria-pressed={available.includes("title")} disabled={disabled || acting || lockedFields.includes("title")} title={lockedFields.includes("title") ? "Title is locked against enhancement" : "Include title"} onclick={() => toggleField("title", !available.includes("title"))}>Title</button>
-    <button type="button" class="gp-seg-btn" data-active={available.includes("description")} aria-pressed={available.includes("description")} disabled={disabled || acting || lockedFields.includes("description")} title={lockedFields.includes("description") ? "Description is locked against enhancement" : "Include description"} onclick={() => toggleField("description", !available.includes("description"))}>Description</button>
+    <button
+      type="button"
+      class="gp-seg-btn"
+      data-active={available.includes("title")}
+      aria-pressed={available.includes("title")}
+      disabled={disabled || acting || lockedFields.includes("title")}
+      title={lockedFields.includes("title")
+        ? "Title is locked against enhancement"
+        : "Include title"}
+      onclick={() => toggleField("title", !available.includes("title"))}
+    >
+      Title
+    </button>
+    <button
+      type="button"
+      class="gp-seg-btn"
+      data-active={available.includes("description")}
+      aria-pressed={available.includes("description")}
+      disabled={disabled || acting || lockedFields.includes("description")}
+      title={lockedFields.includes("description")
+        ? "Description is locked against enhancement"
+        : "Include description"}
+      onclick={() => toggleField("description", !available.includes("description"))}
+    >
+      Description
+    </button>
   </div>
 
   {#if gate && (notes.trim() || title.trim() || task)}<p class="meta">{gate}</p>{/if}
-  {#if !manviGate.ok && (manviReady || engine === "apple") && !gate}<p class="warn">{manviGate.reason}</p>{/if}
-  {#if engine === "apple" && !appleAsk.ok && !gate && appleReady(apple)}<p class="warn">{appleAsk.reason}</p>{/if}
+  {#if !manviGate.ok && (manviReady || engine === "apple") && !gate}<p class="warn">
+      {manviGate.reason}
+    </p>{/if}
+  {#if engine === "apple" && !appleAsk.ok && !gate && appleReady(apple)}<p class="warn">
+      {appleAsk.reason}
+    </p>{/if}
 
-  <button type="button" class="gp-btn ask" data-variant="primary" data-size="md" disabled={askDisabled} title={gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)} onclick={() => void generate()}>
+  <button
+    type="button"
+    class="gp-btn ask"
+    data-variant="primary"
+    data-size="md"
+    disabled={askDisabled}
+    title={gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)}
+    onclick={() => void generate()}
+  >
     <Sparkles size={12} />
     {askLabel}
   </button>
   {#if askDisabled && !notes.trim() && !title.trim() && !task && !quick}
-    <p class="meta">Type a few sentences, then draft. Or fill a title to improve an existing one.</p>
+    <p class="meta">
+      Type a few sentences, then draft. Or fill a title to improve an existing one.
+    </p>
   {/if}
-  {#if needsReconcile}<div class="gp-notice" data-tone="unknown" role="status"><span class="min-w-0 flex-1">Couldn't confirm the result. Try again with the same action before editing or closing.</span><button type="button" class="gp-btn shrink-0" data-size="sm" disabled={busy || disabled} onclick={() => void retry()}>Try again</button></div>{/if}
-  {#if ready && (dirty || stale)}<p class="warn">{dirty ? "Save or discard your edits before accepting a suggestion." : "This suggestion is for an older task revision. Request a fresh suggestion."}</p>{/if}
+  {#if needsReconcile}<div class="gp-notice" data-tone="unknown" role="status">
+      <span class="min-w-0 flex-1">
+        Couldn't confirm the result. Try again with the same action before editing or closing.
+      </span><button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        disabled={busy || disabled}
+        onclick={() => void retry()}
+      >
+        Try again
+      </button>
+    </div>{/if}
+  {#if ready && (dirty || stale)}<p class="warn">
+      {dirty
+        ? "Save or discard your edits before accepting a suggestion."
+        : "This suggestion is for an older task revision. Request a fresh suggestion."}
+    </p>{/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if proposal && liveEnhancement(proposal, now)}
     <p class="meta" role="status">
-      {proposal.state === "running" ? "Manvi is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
-      {#if expiredLive} The deadline passed; termination is unconfirmed.{/if}
+      {proposal.state === "running"
+        ? "Manvi is drafting…"
+        : proposal.state === "cancel_requested"
+          ? "Waiting for cancellation…"
+          : "Waiting to start."}
+      {#if expiredLive}
+        The deadline passed; termination is unconfirmed.{/if}
     </p>
   {/if}
   {#if proposal?.state === "failed" || proposal?.state === "cancelled" || proposal?.failure}
-    <div class="gp-notice" data-tone="danger" role="alert">{failureAdvice?.guidance ?? proposal?.failure}</div>
+    <div class="gp-notice" data-tone="danger" role="alert">
+      {failureAdvice?.guidance ?? proposal?.failure}
+    </div>
     {#if /expired/i.test(proposal?.failure ?? "") || proposal?.state === "failed"}
-      <button type="button" class="gp-btn" data-size="sm" disabled={acting || disabled} onclick={clearExpired}>Start again</button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={acting || disabled}
+        onclick={clearExpired}
+      >
+        Start again
+      </button>
     {/if}
   {/if}
   {#if proposal?.rationale && ready}<p class="meta">{proposal.rationale}</p>{/if}
@@ -866,15 +1226,31 @@
           {/each}
         </select>
       </label>
-      <button type="button" class="gp-btn" disabled={historyLoading || controlsLocked} onclick={() => history()}>Refresh</button>
+      <button
+        type="button"
+        class="gp-btn"
+        disabled={historyLoading || controlsLocked}
+        onclick={() => history()}
+      >
+        Refresh
+      </button>
       <!-- An `<option>` cannot be a button, so paging is a sibling. The count
            beside it is the store's total, not the page: a picker that looks
            finite must not imply it is complete. -->
-      {#if cursor}<button type="button" class="gp-btn" disabled={historyLoading || controlsLocked} onclick={() => history(true)}>Load more</button>{/if}
+      {#if cursor}<button
+          type="button"
+          class="gp-btn"
+          disabled={historyLoading || controlsLocked}
+          onclick={() => history(true)}
+        >
+          Load more
+        </button>{/if}
     </div>
     <p id="assist-history-count-{uid}" class="meta">
       {#if selectPending}Reading the suggestion…
-      {:else if !entries.length}{historyLoading ? "Reading suggestions…" : "No suggestions for this task yet."}
+      {:else if !entries.length}{historyLoading
+          ? "Reading suggestions…"
+          : "No suggestions for this task yet."}
       {:else}Showing {entries.length} of {total}{/if}
     </p>
 
@@ -886,97 +1262,318 @@
          effect at all. Acceptance now has exactly one home — this diff — so
          the picker always changes what is on screen. -->
     {#if proposal}
-        <article aria-label="Enhancement review">
-          <h3>{labels[proposal.state]}</h3>
-          <small>{proposal.provider} / {proposal.model} · source revision {proposal.source_revision}</small>
-          {#if applyBlock}<p class="warn" role="status">{applyBlock}</p>{/if}
-          <!-- A greyed-out Accept with no reason beside it is a refusal the
+      <article aria-label="Enhancement review">
+        <h3>{labels[proposal.state]}</h3>
+        <small>
+          {proposal.provider} / {proposal.model} · source revision {proposal.source_revision}
+        </small>
+        {#if applyBlock}<p class="warn" role="status">{applyBlock}</p>{/if}
+        <!-- A greyed-out Accept with no reason beside it is a refusal the
                reader cannot act on. -->
-          {#if !applyBlock && acceptBlock && proposal.state === "ready"}<p class="warn" role="status">{acceptBlock}</p>{/if}
-          {#if proposal.state === "ready" || proposal.state === "accepted" || proposal.state === "undone"}
-            {#each proposal.fields as field, _idx (_idx)}
-              <div class="field-review">
-                <div class="check" class:advanced-hidden={quick && !chooseFields} oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>
-                  <!-- Both `input` and `change` are stopped, because a checkbox
+        {#if !applyBlock && acceptBlock && proposal.state === "ready"}<p class="warn" role="status">
+            {acceptBlock}
+          </p>{/if}
+        {#if proposal.state === "ready" || proposal.state === "accepted" || proposal.state === "undone"}
+          {#each proposal.fields as field, _idx (_idx)}
+            <div class="field-review">
+              <div
+                class="check"
+                class:advanced-hidden={quick && !chooseFields}
+                oninput={(event) => event.stopPropagation()}
+                onchange={(event) => event.stopPropagation()}
+              >
+                <!-- Both `input` and `change` are stopped, because a checkbox
                        click fires both and the sheet marks the task dirty from
                        either one anywhere inside its form. Which fields a
                        reader intends to accept is not an edit to the task: left
                        to bubble, ticking this box marked the draft unsaved, and
                        the unsaved-edits guard then refused the very acceptance
                        the box was selecting. -->
-                  <Checkbox label={field === "title" ? "Title" : "Description"} checked={proposal.state === "ready" ? selected.includes(field) : proposal.accepted_fields.includes(field)} disabled={disabled || controlsLocked || proposal.state !== "ready" || lockedFields.includes(field)} onchange={(next) => toggleSelected(field, next)} />
-                </div>
-                {#if quick && !chooseFields}<h4>{field === "title" ? "Title" : "Description"}</h4>{/if}
-                <details open={!quick}><summary>Original task</summary><pre>{proposal.source[field]}</pre></details>
-                {#if proposal.edited_fields.includes(field)}<small>Original suggestion</small><pre>{proposal.original_proposed?.[field]}</pre>{/if}
-                <small>{proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}</small>
-                <pre class="suggestion">{proposal.proposed[field]}</pre>
-                {#if editing}<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea class="gp-field-multi" bind:value={revisionDraft[field]} rows={field === "title" ? 2 : 5} maxlength={field === "title" ? 300 : 65536} disabled={acting || lockedFields.includes(field)}></textarea></label>{/if}
+                <Checkbox
+                  label={field === "title" ? "Title" : "Description"}
+                  checked={proposal.state === "ready"
+                    ? selected.includes(field)
+                    : proposal.accepted_fields.includes(field)}
+                  disabled={disabled ||
+                    controlsLocked ||
+                    proposal.state !== "ready" ||
+                    lockedFields.includes(field)}
+                  onchange={(next) => toggleSelected(field, next)}
+                />
               </div>
-            {/each}
+              {#if quick && !chooseFields}<h4>
+                  {field === "title" ? "Title" : "Description"}
+                </h4>{/if}
+              <details open={!quick}>
+                <summary>Original task</summary>
+                <pre>{proposal.source[field]}</pre>
+              </details>
+              {#if proposal.edited_fields.includes(field)}<small>Original suggestion</small>
+                <pre>{proposal.original_proposed?.[field]}</pre>{/if}
+              <small>
+                {proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}
+              </small>
+              <pre class="suggestion">{proposal.proposed[field]}</pre>
+              {#if editing}<label
+                  oninput={(event) => event.stopPropagation()}
+                  onchange={(event) => event.stopPropagation()}
+                >
+                  Revised {field}<textarea
+                    class="gp-field-multi"
+                    bind:value={revisionDraft[field]}
+                    rows={field === "title" ? 2 : 5}
+                    maxlength={field === "title" ? 300 : 65536}
+                    disabled={acting || lockedFields.includes(field)}></textarea>
+                </label>{/if}
+            </div>
+          {/each}
+        {/if}
+        <div class="actions">
+          {#if editing}
+            <button
+              class="gp-btn"
+              data-variant="primary"
+              data-size="md"
+              type="button"
+              disabled={acting ||
+                !revisionDirty ||
+                (proposal.fields.includes("title") && !revisionDraft.title?.trim())}
+              onclick={() => void saveSuggestion()}
+            >
+              Save suggestion edits
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              disabled={acting}
+              onclick={() => {
+                editing = false;
+                revisionDraft = {};
+              }}
+            >
+              Discard suggestion edits
+            </button>
           {/if}
-          <div class="actions">
-            {#if editing}
-              <button class="gp-btn" data-variant="primary" data-size="md" type="button" disabled={acting || !revisionDirty || (proposal.fields.includes("title") && !revisionDraft.title?.trim())} onclick={() => void saveSuggestion()}>Save suggestion edits</button>
-              <button type="button" class="gp-btn" disabled={acting} onclick={() => { editing = false; revisionDraft = {}; }}>Discard suggestion edits</button>
-            {/if}
-            {#if proposal.state === "ready"}
-              <!-- Acceptance has exactly one home, and it is here: beside the
+          {#if proposal.state === "ready"}
+            <!-- Acceptance has exactly one home, and it is here: beside the
                    diff that shows what would change. -->
-              <!-- `acceptBlock`, so the refusal and its reason are one
+            <!-- `acceptBlock`, so the refusal and its reason are one
                    expression. The dirty and stale guards used to ride on the
                    sheet's own inline buttons, and moving acceptance here
                    without them would let an accept overwrite unsaved edits —
                    but the sheet also disabled on `acting`, which is transient
                    and has no sentence to show, so that stays with
                    `controlsLocked` where it belongs. -->
-              <button class="gp-btn" data-variant="primary" data-size="md" type="button" disabled={Boolean(acceptBlock) || disabled || controlsLocked || !selected.length} onclick={() => act("enhancements.accept")}>{quick ? "Apply enhancement" : "Accept selected fields"}</button>
-              {#if quick}<button type="button" class="gp-btn" disabled={disabled || controlsLocked} onclick={() => { chooseFields = !chooseFields; }}>{chooseFields ? "Hide field choices" : "Choose fields"}</button>{/if}
-              <button type="button" class="gp-btn" disabled={disabled || controlsLocked} onclick={editSuggestion}>Edit suggestion</button>
-            {/if}
-            {#if proposal.state === "accepted"}<button type="button" class="gp-btn" disabled={disabled || acting} onclick={() => act("enhancements.undo")}>Undo accepted fields</button>{/if}
-            {#if proposal.state === "pending" && now < proposal.expires_at}<button type="button" class="gp-btn" disabled={disabled || acting} onclick={() => act("enhancements.generate")}>Start generation</button>{/if}
-            {#if ["pending", "ready", "failed", "running", "interrupted"].includes(proposal.state)}
-              <button type="button" class="gp-btn" disabled={disabled || controlsLocked} onclick={() => act("enhancements.dismiss")}>{proposal.state === "running" ? "Cancel" : "Dismiss"}</button>
-            {/if}
-            {#if ["running", "cancel_requested"].includes(proposal.state) && now >= proposal.expires_at}
-              <button type="button" class="gp-btn" disabled={disabled || acting} onclick={() => act("enhancements.recover")}>Resolve uncertain run</button>
-            {/if}
-          </div>
-        </article>
+            <button
+              class="gp-btn"
+              data-variant="primary"
+              data-size="md"
+              type="button"
+              disabled={Boolean(acceptBlock) || disabled || controlsLocked || !selected.length}
+              onclick={() => act("enhancements.accept")}
+            >
+              {quick ? "Apply enhancement" : "Accept selected fields"}
+            </button>
+            {#if quick}<button
+                type="button"
+                class="gp-btn"
+                disabled={disabled || controlsLocked}
+                onclick={() => {
+                  chooseFields = !chooseFields;
+                }}
+              >
+                {chooseFields ? "Hide field choices" : "Choose fields"}
+              </button>{/if}
+            <button
+              type="button"
+              class="gp-btn"
+              disabled={disabled || controlsLocked}
+              onclick={editSuggestion}
+            >
+              Edit suggestion
+            </button>
+          {/if}
+          {#if proposal.state === "accepted"}<button
+              type="button"
+              class="gp-btn"
+              disabled={disabled || acting}
+              onclick={() => act("enhancements.undo")}
+            >
+              Undo accepted fields
+            </button>{/if}
+          {#if proposal.state === "pending" && now < proposal.expires_at}<button
+              type="button"
+              class="gp-btn"
+              disabled={disabled || acting}
+              onclick={() => act("enhancements.generate")}
+            >
+              Start generation
+            </button>{/if}
+          {#if ["pending", "ready", "failed", "running", "interrupted"].includes(proposal.state)}
+            <button
+              type="button"
+              class="gp-btn"
+              disabled={disabled || controlsLocked}
+              onclick={() => act("enhancements.dismiss")}
+            >
+              {proposal.state === "running" ? "Cancel" : "Dismiss"}
+            </button>
+          {/if}
+          {#if ["running", "cancel_requested"].includes(proposal.state) && now >= proposal.expires_at}
+            <button
+              type="button"
+              class="gp-btn"
+              disabled={disabled || acting}
+              onclick={() => act("enhancements.recover")}
+            >
+              Resolve uncertain run
+            </button>
+          {/if}
+        </div>
+      </article>
     {/if}
   {/if}
 </section>
 
 <style>
-  .manvi-assist{margin:0 0 16px;padding:12px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-lg)}
-  .manvi-assist.quick{margin-top:8px;padding-top:8px;border:0;border-radius:0;padding-left:0;padding-right:0}
-  .assist-head{display:flex;gap:8px;align-items:flex-start;margin-bottom:8px}
-  .assist-title{margin:0;font-size:var(--text-xs);font-weight:600}
-  .assist-hint,.meta{margin:4px 0 0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.45}
-  .notes-label{display:block;margin:8px 0}
-  pre{width:100%;padding:8px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);color:inherit;min-width:0}
-  textarea{resize:vertical;width:100%;min-width:0}
-  .field-picks{margin:0 0 8px}
-  .engine-picks{margin:0 0 8px}
-  .engine-badge{margin-left:5px;font-size:var(--text-micro);opacity:.75}
-  .ask{margin-top:8px}
-  label{display:flex;flex-direction:column;gap:6px;margin:12px 0 8px;font-size:var(--text-xs)}
-  .actions,.history-row,.model-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-  .model-row{justify-content:space-between;margin:4px 0 8px}
-  .locks{margin:4px 0 8px}
-  .manvi-assist :global(.gp-notice){margin:8px 0 0;display:flex;align-items:center;gap:8px}
-  .warn{font-size:var(--text-meta);margin:4px 0}
-  .history-row{margin-top:12px;padding-top:10px}
+  .manvi-assist {
+    margin: 0 0 16px;
+    padding: 12px;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-lg);
+  }
+  .manvi-assist.quick {
+    margin-top: 8px;
+    padding-top: 8px;
+    border: 0;
+    border-radius: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .assist-head {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin-bottom: 8px;
+  }
+  .assist-title {
+    margin: 0;
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+  .assist-hint,
+  .meta {
+    margin: 4px 0 0;
+    font-size: var(--text-meta);
+    color: rgb(var(--c-text-muted));
+    line-height: 1.45;
+  }
+  .notes-label {
+    display: block;
+    margin: 8px 0;
+  }
+  pre {
+    width: 100%;
+    padding: 8px;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.6);
+    color: inherit;
+    min-width: 0;
+  }
+  textarea {
+    resize: vertical;
+    width: 100%;
+    min-width: 0;
+  }
+  .field-picks {
+    margin: 0 0 8px;
+  }
+  .engine-picks {
+    margin: 0 0 8px;
+  }
+  .engine-badge {
+    margin-left: 5px;
+    font-size: var(--text-micro);
+    opacity: 0.75;
+  }
+  .ask {
+    margin-top: 8px;
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 12px 0 8px;
+    font-size: var(--text-xs);
+  }
+  .actions,
+  .history-row,
+  .model-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .model-row {
+    justify-content: space-between;
+    margin: 4px 0 8px;
+  }
+  .locks {
+    margin: 4px 0 8px;
+  }
+  .manvi-assist :global(.gp-notice) {
+    margin: 8px 0 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .warn {
+    font-size: var(--text-meta);
+    margin: 4px 0;
+  }
+  .history-row {
+    margin-top: 12px;
+    padding-top: 10px;
+  }
   /* The picker takes the row's slack so a long label ellipsises rather than
      pushing Refresh and Load more onto their own line. */
-  .history-label{flex:1;min-width:8rem;margin:0}
-  .history-label select{width:100%}
-  .field-review{margin:12px 0}
-  .check{margin:0}
-  .advanced-hidden{display:none}
-  h3{font-size:var(--text-sm);font-weight:600;margin:14px 0 4px}
-  h4{font-size:var(--text-xs);font-weight:600;margin:10px 0 6px}
-  pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:170px;overflow:auto;font:var(--text-xs)/1.5 inherit;margin:4px 0 8px}
-  .suggestion{border-left:3px solid rgb(var(--c-accent))}
+  .history-label {
+    flex: 1;
+    min-width: 8rem;
+    margin: 0;
+  }
+  .history-label select {
+    width: 100%;
+  }
+  .field-review {
+    margin: 12px 0;
+  }
+  .check {
+    margin: 0;
+  }
+  .advanced-hidden {
+    display: none;
+  }
+  h3 {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    margin: 14px 0 4px;
+  }
+  h4 {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    margin: 10px 0 6px;
+  }
+  pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 170px;
+    overflow: auto;
+    font: var(--text-xs)/1.5 inherit;
+    margin: 4px 0 8px;
+  }
+  .suggestion {
+    border-left: 3px solid rgb(var(--c-accent));
+  }
 </style>

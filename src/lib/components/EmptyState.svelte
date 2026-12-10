@@ -39,7 +39,9 @@
 </script>
 
 <div class="flex items-center justify-center {compact ? 'p-4' : 'p-8'}">
-  <div class="gp-pop gp-card rounded-2xl text-center {compact ? 'px-6 py-5' : 'px-8 py-7'} max-w-sm">
+  <div
+    class="gp-pop gp-card rounded-2xl text-center {compact ? 'px-6 py-5' : 'px-8 py-7'} max-w-sm"
+  >
     <div
       class="mx-auto mb-3 flex items-center justify-center rounded-full bg-accent/10 text-accent ring-1 ring-accent/25 shadow-xs {compact
         ? 'h-9 w-9'
@@ -60,7 +62,9 @@
           disabled={action.disabled || action.busy}
           title={action.title}
           aria-busy={action.busy ? "true" : undefined}
-          class="{action.variant === 'secondary' ? 'gp-btn' : 'gp-btn-primary'} py-1.5! px-3.5! text-xs! inline-flex items-center gap-1.5"
+          class="{action.variant === 'secondary'
+            ? 'gp-btn'
+            : 'gp-btn-primary'} py-1.5! px-3.5! text-xs! inline-flex items-center gap-1.5"
         >
           {#if action.busy}
             <Loader2 size={13} class="animate-spin" aria-hidden="true" />

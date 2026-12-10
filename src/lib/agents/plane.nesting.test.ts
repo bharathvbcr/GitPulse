@@ -9,7 +9,16 @@ import {
   rollupSummary,
   type AgentRow,
 } from "./plane";
-import { listing, probe, project, snapshot, task, tasks, terminal, worktree } from "./__tests__/fixtures";
+import {
+  listing,
+  probe,
+  project,
+  snapshot,
+  task,
+  tasks,
+  terminal,
+  worktree,
+} from "./__tests__/fixtures";
 
 const ALPHA = "/repo/.claude/worktrees/alpha";
 const BETA = "/repo/.claude/worktrees/beta";
@@ -22,7 +31,14 @@ function live(pid: number, fields: Partial<LiveSession> = {}): LiveSession {
 function withLive(byWorktree: Record<string, LiveSession[]>): InsightsSnapshot {
   const base = snapshot({
     worktrees: listing([
-      worktree({ path: "/repo", name: "repo", agent_kind: "", session_slug: "", is_main: true, branch: "main" }),
+      worktree({
+        path: "/repo",
+        name: "repo",
+        agent_kind: "",
+        session_slug: "",
+        is_main: true,
+        branch: "main",
+      }),
       worktree(),
       worktree({ path: BETA, session_slug: "beta", name: "beta", branch: "agent/beta" }),
     ]),
@@ -32,7 +48,12 @@ function withLive(byWorktree: Record<string, LiveSession[]>): InsightsSnapshot {
     ...base,
     agents: {
       ...base.agents,
-      live: { ok: true, sessions: worktrees.reduce((n, w) => n + w.sessions.length, 0), kinds: [], worktrees },
+      live: {
+        ok: true,
+        sessions: worktrees.reduce((n, w) => n + w.sessions.length, 0),
+        kinds: [],
+        worktrees,
+      },
     },
   };
 }
@@ -48,7 +69,13 @@ describe("a terminal that continues an attempt", () => {
     tasks: tasks({ tasks: [task({ runId: "run-1" })] }),
     terminals: [
       terminal({ key: "t1", sessionId: "s1", taskRunId: "run-1", cwd: ALPHA, title: "Attempt" }),
-      terminal({ key: "t2", sessionId: "s2", continuesRunId: "run-1", cwd: ALPHA, title: "Follow-up" }),
+      terminal({
+        key: "t2",
+        sessionId: "s2",
+        continuesRunId: "run-1",
+        cwd: ALPHA,
+        title: "Follow-up",
+      }),
     ],
   };
 
@@ -87,7 +114,8 @@ describe("a terminal that continues an attempt", () => {
 });
 
 describe("child agent processes", () => {
-  const session = (extra: Partial<PlaneTerminalFields> = {}) => terminal({ key: "t1", sessionId: "s1", cwd: ALPHA, ...extra });
+  const session = (extra: Partial<PlaneTerminalFields> = {}) =>
+    terminal({ key: "t1", sessionId: "s1", cwd: ALPHA, ...extra });
   type PlaneTerminalFields = Parameters<typeof terminal>[0];
 
   it("nest under the terminal whose launch they carry, and are rows only there", () => {
@@ -117,7 +145,16 @@ describe("child agent processes", () => {
 
   it("report that nothing observes what they ask for, never that they ask nothing", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [ALPHA]: [live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            [ALPHA]: [
+              live(100, { tree: "session:s1" }),
+              live(101, { tree: "session:s1", parent_pid: 100 }),
+            ],
+          }),
+        }),
+      ],
       terminals: [session()],
     });
     const child = find(plane.rows, (row) => row.liveKey === "t1").children[0];
@@ -127,11 +164,17 @@ describe("child agent processes", () => {
 
   it("nest as deep as the process tree does", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [ALPHA]: [
-        live(100, { tree: "session:s1" }),
-        live(101, { parent_pid: 100, tree: "session:s1" }),
-        live(102, { parent_pid: 101, tree: "session:s1" }),
-      ] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            [ALPHA]: [
+              live(100, { tree: "session:s1" }),
+              live(101, { parent_pid: 100, tree: "session:s1" }),
+              live(102, { parent_pid: 101, tree: "session:s1" }),
+            ],
+          }),
+        }),
+      ],
       terminals: [session()],
     });
     const top = find(plane.rows, (row) => row.liveKey === "t1");
@@ -145,7 +188,13 @@ describe("child agent processes", () => {
 
   it("find their place by directory when nothing of this window launched the session above", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [BETA]: [live(200, { cwd: BETA }), live(201, { cwd: BETA, parent_pid: 200 })] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            [BETA]: [live(200, { cwd: BETA }), live(201, { cwd: BETA, parent_pid: 200 })],
+          }),
+        }),
+      ],
     });
     const checkout = find(plane.rows, (row) => row.worktreePath === BETA);
     expect(checkout.children.map((row) => row.origin)).toEqual(["session"]);
@@ -154,17 +203,32 @@ describe("child agent processes", () => {
 
   it("are counted as unplaced, with a note, when no row is the place for the session above", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive({ "/elsewhere": [live(300, { cwd: "/elsewhere" }), live(301, { cwd: "/elsewhere", parent_pid: 300 })] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            "/elsewhere": [
+              live(300, { cwd: "/elsewhere" }),
+              live(301, { cwd: "/elsewhere", parent_pid: 300 }),
+            ],
+          }),
+        }),
+      ],
     });
     expect(plane.childSessions).toBe(0);
     expect(plane.unplacedSessions).toBe(1);
-    expect(plane.gaps.some((gap) => gap.label === "Child sessions" && gap.kind === "partial")).toBe(true);
+    expect(plane.gaps.some((gap) => gap.label === "Child sessions" && gap.kind === "partial")).toBe(
+      true,
+    );
   });
 
   it("are counted as unplaced, with a note, when the session above them is in no probe read", () => {
     // Pid 812's parent is 9_999, an agent that runs outside every probed worktree.
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [ALPHA]: [live(812, { tree: "session:s1", parent_pid: 9_999 })] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({ [ALPHA]: [live(812, { tree: "session:s1", parent_pid: 9_999 })] }),
+        }),
+      ],
       terminals: [session()],
     });
     expect(find(plane.rows, (row) => row.liveKey === "t1").children).toEqual([]);
@@ -180,11 +244,17 @@ describe("child agent processes", () => {
     // sit under 500: 500's own place is unknown, so what is under it has none
     // either, even though 500's launch id and directory would name a terminal.
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [ALPHA]: [
-        live(500, { tree: "session:s1", parent_pid: 9_999 }),
-        live(501, { tree: "session:s1", parent_pid: 500 }),
-        live(502, { tree: "session:s1", parent_pid: 501 }),
-      ] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            [ALPHA]: [
+              live(500, { tree: "session:s1", parent_pid: 9_999 }),
+              live(501, { tree: "session:s1", parent_pid: 500 }),
+              live(502, { tree: "session:s1", parent_pid: 501 }),
+            ],
+          }),
+        }),
+      ],
       terminals: [session()],
     });
     expect(find(plane.rows, (row) => row.liveKey === "t1").children).toEqual([]);
@@ -195,11 +265,17 @@ describe("child agent processes", () => {
 
   it("terminate on a lineage that loops, and attach to nothing", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive({ [ALPHA]: [
-        live(400, { parent_pid: 401, tree: "session:s1" }),
-        live(401, { parent_pid: 400, tree: "session:s1" }),
-        live(402, { parent_pid: 402, tree: "session:s1" }),
-      ] }) })],
+      probes: [
+        probe({
+          snapshot: withLive({
+            [ALPHA]: [
+              live(400, { parent_pid: 401, tree: "session:s1" }),
+              live(401, { parent_pid: 400, tree: "session:s1" }),
+              live(402, { parent_pid: 402, tree: "session:s1" }),
+            ],
+          }),
+        }),
+      ],
       terminals: [session()],
     });
     expect(find(plane.rows, (row) => row.liveKey === "t1").children).toEqual([]);
@@ -208,9 +284,17 @@ describe("child agent processes", () => {
   });
 
   it("are one process when two probes of one repository both list it", () => {
-    const shared = withLive({ [ALPHA]: [live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })] });
+    const shared = withLive({
+      [ALPHA]: [
+        live(100, { tree: "session:s1" }),
+        live(101, { tree: "session:s1", parent_pid: 100 }),
+      ],
+    });
     const plane = project({
-      probes: [probe({ snapshot: shared }), probe({ path: ALPHA, label: "alpha", snapshot: shared })],
+      probes: [
+        probe({ snapshot: shared }),
+        probe({ path: ALPHA, label: "alpha", snapshot: shared }),
+      ],
       terminals: [session()],
     });
     expect(plane.childSessions).toBe(1);
@@ -219,10 +303,25 @@ describe("child agent processes", () => {
 
 describe("the tree as a view draws it", () => {
   const plane = project({
-    probes: [probe({ snapshot: withLive({ [ALPHA]: [live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })] }) })],
+    probes: [
+      probe({
+        snapshot: withLive({
+          [ALPHA]: [
+            live(100, { tree: "session:s1" }),
+            live(101, { tree: "session:s1", parent_pid: 100 }),
+          ],
+        }),
+      }),
+    ],
     terminals: [
       terminal({ key: "t1", sessionId: "s1", taskRunId: "run-1", cwd: ALPHA }),
-      terminal({ key: "t2", sessionId: "s2", continuesRunId: "run-1", cwd: ALPHA, attention: "needs-you" }),
+      terminal({
+        key: "t2",
+        sessionId: "s2",
+        continuesRunId: "run-1",
+        cwd: ALPHA,
+        attention: "needs-you",
+      }),
     ],
     tasks: tasks({ tasks: [task({ runId: "run-1" })] }),
   });
@@ -242,14 +341,19 @@ describe("the tree as a view draws it", () => {
     const all = flattenAgentTree(plane.roots, new Set());
     const collapsed = flattenAgentTree(plane.roots, new Set([parent.id]));
     expect(collapsed).toHaveLength(all.length - 2);
-    expect(collapsed.find((entry) => entry.row === parent)).toMatchObject({ expandable: true, expanded: false });
+    expect(collapsed.find((entry) => entry.row === parent)).toMatchObject({
+      expandable: true,
+      expanded: false,
+    });
   });
 
   it("keeps a quiet parent for the child that asked, where the flat filter would not", () => {
     const parent = find(plane.rows, (row) => row.liveKey === "t1");
     expect(applyAgentFilter([parent], "attention")).toEqual([]);
     expect(applyAgentTree(plane.roots, "attention")).toContain(parent);
-    expect(applyAgentTree(plane.roots, "attention").every((row) => row.parentId === null)).toBe(true);
+    expect(applyAgentTree(plane.roots, "attention").every((row) => row.parentId === null)).toBe(
+      true,
+    );
     expect(applyAgentTree(plane.roots, "all")).toEqual(plane.roots);
   });
 

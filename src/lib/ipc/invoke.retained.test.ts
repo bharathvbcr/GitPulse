@@ -14,8 +14,15 @@ const N = 500;
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
 
 function backend() {
-  const raw = (cmd: string) => Promise.resolve(cmd === "cmd_get_status" || cmd === "cmd_get_commit_graph" ? { ok: true } : null);
-  const probed = withDeferralRetryProbed(raw as never, { random: () => 0, whenShown: () => Promise.resolve(), sleep: () => Promise.resolve() });
+  const raw = (cmd: string) =>
+    Promise.resolve(
+      cmd === "cmd_get_status" || cmd === "cmd_get_commit_graph" ? { ok: true } : null,
+    );
+  const probed = withDeferralRetryProbed(raw as never, {
+    random: () => 0,
+    whenShown: () => Promise.resolve(),
+    sleep: () => Promise.resolve(),
+  });
   return Object.assign(probed.invoke, { retained: probed.retained });
 }
 
@@ -64,7 +71,8 @@ describe("what the wrapper holds after its calls have settled", () => {
 
   it("is nothing for calls with only a deadline", async () => {
     const invoke = backend();
-    for (let i = 0; i < N; i += 1) await invoke("cmd_get_status", { repoPath: "/r", i }, { deadlineMs: 60_000 });
+    for (let i = 0; i < N; i += 1)
+      await invoke("cmd_get_status", { repoPath: "/r", i }, { deadlineMs: 60_000 });
     expect(invoke.retained()).toEqual(none);
   });
 

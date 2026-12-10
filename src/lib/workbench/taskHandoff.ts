@@ -27,13 +27,33 @@
  * is exactly the change a preference must not be able to make on its own.
  */
 
-import { asAgentProvider, PERMISSION_MODES, PROVIDER_LABELS, supportsManaged, type AgentProvider, type PermissionMode, type RunKind } from "./vocabulary";
-import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./openMembership";
+import {
+  asAgentProvider,
+  PERMISSION_MODES,
+  PROVIDER_LABELS,
+  supportsManaged,
+  type AgentProvider,
+  type PermissionMode,
+  type RunKind,
+} from "./vocabulary";
+import {
+  identityCommonDir,
+  tabMatchesRegistered,
+  type OpenTabRef,
+  type RegisteredRef,
+} from "./openMembership";
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
 import { writable, type Readable } from "svelte/store";
 import { describeFailure } from "../ui/copy/describeFailure";
 import type { RunPreparation } from "./client";
-import { HANDOFF_MODEL_CHOICES, MODEL_FIELDS, MODEL_FIELDS_BY_LAUNCHER, isEffortLevel, isModelId, type ModelChoice } from "../terminal/agentDefaults";
+import {
+  HANDOFF_MODEL_CHOICES,
+  MODEL_FIELDS,
+  MODEL_FIELDS_BY_LAUNCHER,
+  isEffortLevel,
+  isModelId,
+  type ModelChoice,
+} from "../terminal/agentDefaults";
 
 export type { AgentProvider };
 
@@ -94,9 +114,10 @@ export function sanitizeHandoff(value: unknown): HandoffSettings {
   const raw = value as Partial<HandoffSettings>;
   const provider = isAgentProvider(raw.provider) ? raw.provider : base.provider;
   const kind = isRunKind(raw.kind) && supportsManaged(provider) ? raw.kind : "external_terminal";
-  const permission = PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
-    ? (raw.permission as PermissionMode)
-    : base.permission;
+  const permission =
+    PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
+      ? (raw.permission as PermissionMode)
+      : base.permission;
   return {
     provider,
     kind,
@@ -167,7 +188,8 @@ export function describeHandoff(settings: HandoffSettings): string {
 export function normalizeCheckout(value: unknown): string {
   if (typeof value !== "string") return "";
   const text = value.trim();
-  if (!text || !ABSOLUTE_PATH.test(text) || UTF8.encode(text).length > MAX_CHECKOUT_LENGTH) return "";
+  if (!text || !ABSOLUTE_PATH.test(text) || UTF8.encode(text).length > MAX_CHECKOUT_LENGTH)
+    return "";
   return normalizeRepoPath(text) ? text : "";
 }
 
@@ -267,7 +289,10 @@ export function handoffGate(input: {
     return { ok: false, reason: "Choose the working checkout this agent should run in." };
   }
   if (input.settings.kind === "managed" && !supportsManaged(input.settings.provider)) {
-    return { ok: false, reason: `${PROVIDER_LABELS[input.settings.provider]} supports terminal handoffs only.` };
+    return {
+      ok: false,
+      reason: `${PROVIDER_LABELS[input.settings.provider]} supports terminal handoffs only.`,
+    };
   }
   if (input.settings.permission === "bypass" && !input.acknowledgedBypass) {
     return { ok: false, reason: "Bypass needs an explicit authorization for this run." };
@@ -287,15 +312,24 @@ export function handoffGate(input: {
 export function modelChoiceLabel(choice: Readonly<Record<string, string>>): string {
   // The record's key order is the JSON object's (alphabetical from the host),
   // so it is put in the order a settings row shows them.
-  const rank = (field: string) => { const at = (MODEL_FIELDS as readonly string[]).indexOf(field); return at < 0 ? MODEL_FIELDS.length : at; };
+  const rank = (field: string) => {
+    const at = (MODEL_FIELDS as readonly string[]).indexOf(field);
+    return at < 0 ? MODEL_FIELDS.length : at;
+  };
   return Object.entries(choice)
     .sort(([a], [b]) => rank(a) - rank(b))
-    .map(([field, value]) => field === "model" ? value : field === "effort" ? `${value} effort` : `${field} ${value}`)
+    .map(([field, value]) =>
+      field === "model" ? value : field === "effort" ? `${value} effort` : `${field} ${value}`,
+    )
     .join(" · ");
 }
 
 /** The model fields a reader may set for one launch; "" keeps the saved default's. */
-export interface ModelOverride { model: string; effort: string; advisor: string }
+export interface ModelOverride {
+  model: string;
+  effort: string;
+  advisor: string;
+}
 export const NO_MODEL_OVERRIDE: ModelOverride = { model: "", effort: "", advisor: "" };
 
 /** Which of {@link ModelOverride}'s fields this provider's launcher takes. */
@@ -308,7 +342,10 @@ export function modelOverrideFields(provider: AgentProvider): (keyof ModelOverri
  * The names this provider's `field` offers as a choice, or `null` when the
  * field stays free text. "" (the saved default) is always offered beside them.
  */
-export function modelOverrideChoices(provider: AgentProvider, field: "model" | "advisor"): readonly string[] | null {
+export function modelOverrideChoices(
+  provider: AgentProvider,
+  field: "model" | "advisor",
+): readonly string[] | null {
   return HANDOFF_MODEL_CHOICES[provider]?.[field] ?? null;
 }
 
@@ -334,19 +371,26 @@ export function launchModelOverride(
   }
   if (!Object.keys(typed).length) return { ok: true, choice: undefined };
   if (settings.kind === "managed") {
-    return { ok: false, reason: "A managed agent uses Manvi's model. Clear this launch's model, or start it in a terminal." };
+    return {
+      ok: false,
+      reason:
+        "A managed agent uses Manvi's model. Clear this launch's model, or start it in a terminal.",
+    };
   }
   const choice: ModelChoice = {};
   if (typed.model !== undefined) {
-    if (!isModelId(typed.model)) return { ok: false, reason: `“${typed.model}” is not a model name.` };
+    if (!isModelId(typed.model))
+      return { ok: false, reason: `“${typed.model}” is not a model name.` };
     choice.model = typed.model;
   }
   if (typed.effort !== undefined) {
-    if (!isEffortLevel(typed.effort)) return { ok: false, reason: `“${typed.effort}” is not an effort level.` };
+    if (!isEffortLevel(typed.effort))
+      return { ok: false, reason: `“${typed.effort}” is not an effort level.` };
     choice.effort = typed.effort;
   }
   if (typed.advisor !== undefined) {
-    if (!isModelId(typed.advisor)) return { ok: false, reason: `“${typed.advisor}” is not an advisor model name.` };
+    if (!isModelId(typed.advisor))
+      return { ok: false, reason: `“${typed.advisor}” is not an advisor model name.` };
     choice.advisor = typed.advisor;
   }
   return { ok: true, choice };
@@ -372,7 +416,9 @@ const pendingRevision = writable(0);
  * the answer reaches the form that sent it, which is gone, and releases the
  * hold there. Watching this is how the restored copy learns it was settled.
  */
-export const pendingPreparationsChanged: Readable<number> = { subscribe: pendingRevision.subscribe };
+export const pendingPreparationsChanged: Readable<number> = {
+  subscribe: pendingRevision.subscribe,
+};
 
 /** The unknown-outcome preparation held for `taskId`, as a copy, or null. */
 export function pendingPreparationFor(taskId: string): RunPreparation | null {
@@ -416,7 +462,10 @@ export function releasePendingPreparation(taskId: string, id?: string): void {
  * `now` is a parameter so the caller can pass one instant to a whole render
  * pass, rather than each call reading a slightly different clock.
  */
-export function runExpired(run: { state: string; expires_at: number }, now: number = Date.now()): boolean {
+export function runExpired(
+  run: { state: string; expires_at: number },
+  now: number = Date.now(),
+): boolean {
   if (run.state !== "prepared") return false;
   // Negated rather than written as `<=`, so an unreadable expiry — NaN, a
   // missing field, a string the wire should never have carried — lands on
@@ -442,7 +491,10 @@ export const HOLDING_STATES: readonly string[] = ["starting", "running", "unreso
  * one that blocks a launch and needs action — rendered as finished history,
  * and the form opened as if a launch could succeed.
  */
-export function runHoldsCheckout(run: { state: string; expires_at: number }, now: number = Date.now()): boolean {
+export function runHoldsCheckout(
+  run: { state: string; expires_at: number },
+  now: number = Date.now(),
+): boolean {
   if (HOLDING_STATES.includes(run.state)) return true;
   return run.state === "prepared" && !runExpired(run, now);
 }
@@ -458,7 +510,9 @@ export function runHoldsCheckout(run: { state: string; expires_at: number }, now
  * path identity, so `/work/Repo` and `/work/repo` on a case-insensitive disk
  * are one.
  */
-export function attemptHolding<T extends { state: string; expires_at: number; cwd: string; git_dir?: string }>(
+export function attemptHolding<
+  T extends { state: string; expires_at: number; cwd: string; git_dir?: string },
+>(
   runs: readonly T[],
   target: CheckoutTarget,
   options: PathIdentityOptions,
@@ -467,13 +521,15 @@ export function attemptHolding<T extends { state: string; expires_at: number; cw
   const key = identityKey(normalizeCheckout(target.path), options);
   if (!key) return null;
   const gitKey = target.git_dir ? identityKey(target.git_dir, options) : "";
-  return runs.find((run) => {
-    if (!runHoldsCheckout(run, now)) return false;
-    // The store's key where both sides have it: an attempt in a subfolder
-    // holds the checkout, one in a worktree nested inside it does not.
-    if (gitKey && run.git_dir) return identityKey(run.git_dir, options) === gitKey;
-    return identityKey(run.cwd, options) === key;
-  }) ?? null;
+  return (
+    runs.find((run) => {
+      if (!runHoldsCheckout(run, now)) return false;
+      // The store's key where both sides have it: an attempt in a subfolder
+      // holds the checkout, one in a worktree nested inside it does not.
+      if (gitKey && run.git_dir) return identityKey(run.git_dir, options) === gitKey;
+      return identityKey(run.cwd, options) === key;
+    }) ?? null
+  );
 }
 
 /**
@@ -485,11 +541,11 @@ export function attemptHolding<T extends { state: string; expires_at: number; cw
  * as read, or null while it is not known.
  */
 export type CheckoutHolder<T> =
-  | { kind: "free" }
-  | { kind: "held"; run: T }
-  | { kind: "unknown"; reason: string };
+  { kind: "free" } | { kind: "held"; run: T } | { kind: "unknown"; reason: string };
 
-export function checkoutHolder<T extends { state: string; expires_at: number; cwd: string; git_dir?: string }>(
+export function checkoutHolder<
+  T extends { state: string; expires_at: number; cwd: string; git_dir?: string },
+>(
   reads: readonly T[] | null,
   readError: string | null,
   target: CheckoutTarget,
@@ -497,7 +553,12 @@ export function checkoutHolder<T extends { state: string; expires_at: number; cw
   now: number = Date.now(),
 ): CheckoutHolder<T> {
   if (reads === null) {
-    return { kind: "unknown", reason: readError ? `reading the checkout's agents failed (${readError})` : "still reading the checkout's agents" };
+    return {
+      kind: "unknown",
+      reason: readError
+        ? `reading the checkout's agents failed (${readError})`
+        : "still reading the checkout's agents",
+    };
   }
   const run = attemptHolding(reads, target, options, now);
   return run ? { kind: "held", run } : { kind: "free" };
@@ -508,7 +569,10 @@ export function checkoutHolder<T extends { state: string; expires_at: number; cw
  * directory once the host has said (`checkoutIdentity`); null or absent while
  * unknown, when the comparison falls back to the directory itself.
  */
-export interface CheckoutTarget { path: string; git_dir?: string | null }
+export interface CheckoutTarget {
+  path: string;
+  git_dir?: string | null;
+}
 
 /**
  * Whether "Release" applies: the attempt holds its checkout and only the host
@@ -531,7 +595,8 @@ export function runStatusLabel(
   run: { state: string; expires_at: number; outcome_uncertain: boolean },
   now: number = Date.now(),
 ): string {
-  if (run.state === "exited") return run.outcome_uncertain ? "Ended — outcome unknown" : "Process exited";
+  if (run.state === "exited")
+    return run.outcome_uncertain ? "Ended — outcome unknown" : "Process exited";
   if (runExpired(run, now)) return "Preparation expired";
   return runStateLabel(run.state);
 }
@@ -541,17 +606,28 @@ export function runStatusLabel(
  * ("Couldn't start the run.") without its stop, because it fills a status chip
  * whose siblings are "Running" and "Exited". The reason is shown beside it.
  */
-export const RUN_START_FAILED_LABEL: string = describeFailure({ verb: "start", object: "the run" }, "").headline.replace(/\.$/, "");
+export const RUN_START_FAILED_LABEL: string = describeFailure(
+  { verb: "start", object: "the run" },
+  "",
+).headline.replace(/\.$/, "");
 
 export function runStateLabel(state: string): string {
   switch (state) {
-    case "prepared": return "Prepared";
-    case "starting": return "Starting";
-    case "running": return "Running";
-    case "exited": return "Exited";
-    case "failed": return RUN_START_FAILED_LABEL;
-    case "cancelled": return "Canceled";
-    case "unresolved": return "Unresolved";
-    default: return state;
+    case "prepared":
+      return "Prepared";
+    case "starting":
+      return "Starting";
+    case "running":
+      return "Running";
+    case "exited":
+      return "Exited";
+    case "failed":
+      return RUN_START_FAILED_LABEL;
+    case "cancelled":
+      return "Canceled";
+    case "unresolved":
+      return "Unresolved";
+    default:
+      return state;
   }
 }

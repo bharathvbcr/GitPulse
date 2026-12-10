@@ -39,8 +39,8 @@
    *
    * Shows after a short delay, follows neither mouse nor scroll (scroll hides),
    * flips above the anchor near the viewport bottom, and clamps horizontally.
- * Text wraps anywhere, not only at spaces: a file path is one unbroken word
- * and would otherwise run past the bubble's max width.
+   * Text wraps anywhere, not only at spaces: a file path is one unbroken word
+   * and would otherwise run past the bubble's max width.
    * Canvas targets do not inherit a titled ancestor — the commit graph owns
    * GraphNodeTooltip, and a gutter layout hint must not replace it.
    * The entrance reuses the shared gp-pop keyframe (disabled under
@@ -133,7 +133,10 @@
       // opens its menu on pointer-enter is expanded by now. An anchor removed
       // meanwhile (a flyout row when its flyout closes) fires no mouseout, and
       // would place the bubble at (0, 0) beside nothing.
-      if (!el.isConnected || anchorOwnsOpenPopup(el)) { hide(); return; }
+      if (!el.isConnected || anchorOwnsOpenPopup(el)) {
+        hide();
+        return;
+      }
       visible = true;
       placed = false;
       void tick().then(reveal);
@@ -214,7 +217,11 @@
         if (visible) void tick().then(reveal);
       }
     });
-    observer.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["title", "aria-expanded"] });
+    observer.observe(document.documentElement, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["title", "aria-expanded"],
+    });
     return () => observer.disconnect();
   });
 

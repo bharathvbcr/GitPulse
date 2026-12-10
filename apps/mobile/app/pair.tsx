@@ -1,10 +1,7 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
-import {
-  parsePairingQrPayload,
-  type PairingQrPayload,
-} from "@/protocol/types";
+import { parsePairingQrPayload, type PairingQrPayload } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -47,8 +44,8 @@ export default function PairAndDevicesScreen() {
               Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…
             </Text>
             <Text style={styles.hint}>
-              Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore
-              and never cross the JS bridge.
+              Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore and
+              never cross the JS bridge.
             </Text>
           </>
         ) : (
@@ -127,9 +124,7 @@ export default function PairAndDevicesScreen() {
 
       {/* Paired Devices & Revocation UI */}
       <View style={styles.card}>
-        <Text style={styles.sectionTitle}>
-          Paired Devices ({state.pairedDevices.length})
-        </Text>
+        <Text style={styles.sectionTitle}>Paired Devices ({state.pairedDevices.length})</Text>
         {state.pairedDevices.length === 0 ? (
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
@@ -141,7 +136,11 @@ export default function PairAndDevicesScreen() {
                 </Text>
                 <Text style={styles.mono}>{device.device_id}</Text>
                 <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
+                  {device.revoked
+                    ? "REVOKED"
+                    : device.hardware_backed
+                      ? "Hardware P-256"
+                      : "Software/TEE"}
                 </Text>
               </View>
               {!device.revoked && (

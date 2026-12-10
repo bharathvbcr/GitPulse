@@ -79,7 +79,10 @@
       }
       // false is the person (or an undrawable dialog) not confirming: nothing
       // was granted, which is an answer rather than a fault.
-      const granted = await invoke<boolean>("cmd_grant_trusted_folder", { path: preview.path, expectedIdentity: preview.identity });
+      const granted = await invoke<boolean>("cmd_grant_trusted_folder", {
+        path: preview.path,
+        expectedIdentity: preview.identity,
+      });
       message = granted ? `Trusted ${preview.path}.` : FOLDER_NOT_CONFIRMED;
     } catch (cause) {
       failed = true;
@@ -112,13 +115,17 @@
   <h3 class="gp-label">Trusted folders</h3>
   <p class="text-textMuted text-micro">{TRUSTED_FOLDER_TRADE}</p>
   {#if loadState === "loading"}
-    <p class="text-textMuted text-micro" role="status" data-testid="trusted-folders-loading">Loading trusted folders…</p>
+    <p class="text-textMuted text-micro" role="status" data-testid="trusted-folders-loading">
+      Loading trusted folders…
+    </p>
   {:else if loadState === "failed"}
     <p class="text-danger text-micro" role="alert" data-testid="trusted-folders-load-error">
       Couldn't read the trusted folders: {listError}
     </p>
     <div>
-      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={refresh}>Try again</button>
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={refresh}>
+        Try again
+      </button>
     </div>
   {:else}
     {#if listError}
@@ -127,11 +134,15 @@
       </p>
     {/if}
     {#if notice}
-      <p class="text-warn text-micro" role="status" data-testid="trusted-folders-incomplete">{notice}</p>
+      <p class="text-warn text-micro" role="status" data-testid="trusted-folders-incomplete">
+        {notice}
+      </p>
     {/if}
     {#if folders.length === 0}
       {#if !notice}
-        <p class="text-textMuted text-micro" data-testid="trusted-folders-empty">No trusted folders.</p>
+        <p class="text-textMuted text-micro" data-testid="trusted-folders-empty">
+          No trusted folders.
+        </p>
       {/if}
     {:else}
       <ul class="flex flex-col gap-1" data-testid="trusted-folders-list">
@@ -157,7 +168,9 @@
     {/if}
   {/if}
   <div>
-    <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={add}>Add folder…</button>
+    <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={add}>
+      Add folder…
+    </button>
   </div>
   {#if message}
     <p

@@ -7,7 +7,11 @@ import {
   AGENT_COMMIT_NO_REPO,
   AGENT_COMMIT_UNSUPPORTED_LAUNCHER,
 } from "./agentCommit";
-import { TERMINAL_SESSION_CANCELED, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
+import {
+  TERMINAL_SESSION_CANCELED,
+  terminalLaunchRequests,
+  type PromptLauncher,
+} from "../terminal/launchRequests";
 import { AGENT_PROMPT_MAX_BYTES } from "../terminal/agentPromptText";
 
 describe("agentCommit", () => {
@@ -23,8 +27,12 @@ describe("agentCommit", () => {
         onlyStaged: false,
       });
 
-      expect(prompt).toContain("Review all uncommitted changes in this repository and commit them.");
-      expect(prompt).toContain("Stage the files that belong together in this change set (`git add`).");
+      expect(prompt).toContain(
+        "Review all uncommitted changes in this repository and commit them.",
+      );
+      expect(prompt).toContain(
+        "Stage the files that belong together in this change set (`git add`).",
+      );
       expect(prompt).toContain("Repository: /Users/dev/repo");
       expect(prompt).toContain("Commit Scope: All uncommitted changes (quick commit)");
       expect(prompt).toContain("AGENTS.md / CLAUDE.md");
@@ -36,7 +44,9 @@ describe("agentCommit", () => {
         onlyStaged: true,
       });
 
-      expect(prompt).toContain("Review and commit only the currently staged changes in this repository.");
+      expect(prompt).toContain(
+        "Review and commit only the currently staged changes in this repository.",
+      );
       expect(prompt).toContain("Only commit files that are currently staged in the Git index.");
       expect(prompt).toContain("Commit Scope: Staged files only");
       expect(prompt).toContain("git diff --cached");
@@ -87,8 +97,12 @@ describe("agentCommit", () => {
 
       const byteLength = new TextEncoder().encode(prompt).byteLength;
       expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
-      expect(prompt).toContain("[GitPulse context clipped; inspect the repository for the remaining details.]");
-      expect(prompt).toContain("Inspect the working directory changes and record an accurate Git commit.");
+      expect(prompt).toContain(
+        "[GitPulse context clipped; inspect the repository for the remaining details.]",
+      );
+      expect(prompt).toContain(
+        "Inspect the working directory changes and record an accurate Git commit.",
+      );
     });
   });
 
@@ -115,15 +129,17 @@ describe("agentCommit", () => {
   describe("getAgentCommitSdkSnippet", () => {
     it("generates Google Antigravity SDK Python snippet for agy", () => {
       const snippet = getAgentCommitSdkSnippet("agy", "Commit prompt", "/path/to/repo");
-      expect(snippet).toContain("from google_antigravity import Agent, LocalAgentConfig, Conversation");
+      expect(snippet).toContain(
+        "from google_antigravity import Agent, LocalAgentConfig, Conversation",
+      );
       expect(snippet).toContain('os.chdir("/path/to/repo")');
       expect(snippet).toContain('agent_behavior="autonomous"');
-      expect(snippet).toContain('response = conversation.send_message(');
+      expect(snippet).toContain("response = conversation.send_message(");
     });
 
     it("generates Claude CLI execution snippet for claude", () => {
       const snippet = getAgentCommitSdkSnippet("claude", "Commit prompt", "/path/to/repo");
-      expect(snippet).toContain('subprocess.run(');
+      expect(snippet).toContain("subprocess.run(");
       expect(snippet).toContain('["claude", "--", prompt]');
       expect(snippet).toContain('cwd="/path/to/repo"');
     });
@@ -167,9 +183,7 @@ describe("agentCommit", () => {
 
     it("successfully launches terminal session and opens dock", async () => {
       const openTerminal = vi.fn();
-      const requestSpy = vi
-        .spyOn(terminalLaunchRequests, "request")
-        .mockResolvedValueOnce();
+      const requestSpy = vi.spyOn(terminalLaunchRequests, "request").mockResolvedValueOnce();
 
       const res = await launchAgentCommit(
         { repoPath: "/repo", launcher: "agy", prompt: "Commit prompt" },
@@ -180,7 +194,9 @@ describe("agentCommit", () => {
       expect(res.notice).toContain("Antigravity session opened in terminal");
       expect(openTerminal).toHaveBeenCalledWith(true);
       // `purpose: "commit"` is what lets the backend start the commit model.
-      expect(requestSpy).toHaveBeenCalledWith("/repo", "agy", "Commit prompt", undefined, { purpose: "commit" });
+      expect(requestSpy).toHaveBeenCalledWith("/repo", "agy", "Commit prompt", undefined, {
+        purpose: "commit",
+      });
 
       requestSpy.mockRestore();
     });

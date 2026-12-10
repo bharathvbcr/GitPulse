@@ -91,7 +91,14 @@
             Couldn't scan coverage. Ranking is churn-only; missing coverage is not treated as 0%.
           </div>
           {#if onRescanCoverage}
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRescanCoverage?.()}>Rescan</button>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => onRescanCoverage?.()}
+            >
+              Rescan
+            </button>
           {/if}
         </div>
       {:else}
@@ -101,7 +108,8 @@
           {:else if !coverageReport}
             Coverage has not been scanned. Ranking is churn-only.
           {:else}
-            Files with high modification frequency and low test coverage. A file missing from the coverage report is treated as untested.
+            Files with high modification frequency and low test coverage. A file missing from the
+            coverage report is treated as untested.
           {/if}
         </p>
       {/if}
@@ -152,9 +160,7 @@
       hint="Files with churn appear here once commits change them."
     />
   {:else if filteredHotspots.length === 0}
-    <div class="py-8 text-center text-textMuted text-xs">
-      No hotspots match the current filter.
-    </div>
+    <div class="py-8 text-center text-textMuted text-xs">No hotspots match the current filter.</div>
   {:else}
     <div class="overflow-x-auto max-h-80 overflow-y-auto rounded-lg">
       <table class="w-full text-left text-xs border-collapse">
@@ -175,7 +181,9 @@
               class="hover:bg-surfaceHover/60 transition-colors duration-(--gp-dur-instant) group cursor-pointer"
               onclick={() => onSelectFile?.(hotspot.path)}
             >
-              <td class="py-2 px-3 font-mono text-textPrimary flex items-center gap-1.5 truncate max-w-xs sm:max-w-md">
+              <td
+                class="py-2 px-3 font-mono text-textPrimary flex items-center gap-1.5 truncate max-w-xs sm:max-w-md"
+              >
                 <FileCode size={13} class="text-textMuted shrink-0" />
                 <span class="truncate" title={hotspot.path}>{hotspot.path}</span>
               </td>
@@ -189,15 +197,29 @@
               <td class="py-2 px-3 whitespace-nowrap">
                 {#if hotspot.coveragePercentage !== null}
                   <div class="flex items-center gap-1.5">
-                    <span class={hotspot.coveragePercentage < 50 ? "text-danger font-semibold" : hotspot.coveragePercentage < 80 ? "text-warn" : "text-ok"}>
+                    <span
+                      class={hotspot.coveragePercentage < 50
+                        ? "text-danger font-semibold"
+                        : hotspot.coveragePercentage < 80
+                          ? "text-warn"
+                          : "text-ok"}
+                    >
                       {hotspot.coveragePercentage}%
                     </span>
                     {#if hotspot.uncoveredLines !== null && hotspot.uncoveredLines > 0}
-                      <span class="text-micro text-textMuted">({hotspot.uncoveredLines} uncovered)</span>
+                      <span class="text-micro text-textMuted">
+                        ({hotspot.uncoveredLines} uncovered)
+                      </span>
                     {/if}
                   </div>
                 {:else if hotspot.coverageStatus === "unscanned"}
-                  <span class="gp-chip" data-tone="unknown" title="Coverage was not scanned for this file">Unknown</span>
+                  <span
+                    class="gp-chip"
+                    data-tone="unknown"
+                    title="Coverage was not scanned for this file"
+                  >
+                    Unknown
+                  </span>
                 {:else}
                   <span class="text-textMuted text-meta">Not in report</span>
                 {/if}
@@ -217,7 +239,9 @@
          say how many survive the filters rather than letting a short list
          read as the whole picture. -->
     <p class="m-0 text-meta text-textMuted">
-      Showing {filteredHotspots.length} of {allHotspots.length} ranked {allHotspots.length === 1 ? "file" : "files"}
+      Showing {filteredHotspots.length} of {allHotspots.length} ranked {allHotspots.length === 1
+        ? "file"
+        : "files"}
     </p>
   {/if}
 </div>

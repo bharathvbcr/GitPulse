@@ -36,7 +36,10 @@ export const FLOATING_LAYER_SELECTOR = [
  * trigger if it has one, and every floating layer counted as inside. Escape is
  * left to the panel's own handler.
  */
-export function floatingPanelDismiss(panelSelector: string, triggerSelector?: string): PopoverDismissOptions {
+export function floatingPanelDismiss(
+  panelSelector: string,
+  triggerSelector?: string,
+): PopoverDismissOptions {
   return {
     inside: [panelSelector, triggerSelector, FLOATING_LAYER_SELECTOR].filter(Boolean).join(", "),
     pointer: "pointerdown",
@@ -48,11 +51,25 @@ export function floatingPanelDismiss(panelSelector: string, triggerSelector?: st
  * Text fields. A double-click in one selects a word; the reader is already
  * working in the page, so it is not a request to clear the way to it.
  */
-const EDITABLE_SELECTOR = ['input', 'textarea', 'select', '[contenteditable]:not([contenteditable="false"])'].join(", ");
+const EDITABLE_SELECTOR = [
+  "input",
+  "textarea",
+  "select",
+  '[contenteditable]:not([contenteditable="false"])',
+].join(", ");
 
 const DRAG_REGION_ATTR = "data-tauri-drag-region";
 const CLICKABLE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "LABEL", "SUMMARY"]);
-const INTERACTIVE_ROLES = new Set(["button", "link", "menuitem", "tab", "checkbox", "radio", "switch", "option"]);
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "menuitem",
+  "tab",
+  "checkbox",
+  "radio",
+  "switch",
+  "option",
+]);
 
 interface AttributeHost {
   tagName?: unknown;
@@ -130,8 +147,12 @@ export interface PageDoubleClickScope {
 export function pageDoubleClickHidesPanel(target: unknown, scope: PageDoubleClickScope): boolean {
   const el = eventTargetElement(target);
   if (!el) return false;
-  const onPage = scope.column?.contains(el) === true || (scope.page !== undefined && el.closest(scope.page) != null);
+  const onPage =
+    scope.column?.contains(el) === true ||
+    (scope.page !== undefined && el.closest(scope.page) != null);
   if (!onPage) return false;
-  const kept = [scope.panel, scope.trigger, FLOATING_LAYER_SELECTOR, EDITABLE_SELECTOR].filter(Boolean).join(", ");
+  const kept = [scope.panel, scope.trigger, FLOATING_LAYER_SELECTOR, EDITABLE_SELECTOR]
+    .filter(Boolean)
+    .join(", ");
   return el.closest(kept) == null;
 }

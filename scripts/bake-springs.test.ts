@@ -33,7 +33,8 @@ function parseLinear(value: string): Stop[] {
     const [y, percent] = part.split(/\s+/);
     if (y === undefined) throw new Error(`empty stop in ${value}`);
     if (percent === undefined) {
-      if (i !== 0 && i !== parts.length - 1) throw new Error(`interior stop without a position: ${part}`);
+      if (i !== 0 && i !== parts.length - 1)
+        throw new Error(`interior stop without a position: ${part}`);
       return [i === 0 ? 0 : 1, Number(y)];
     }
     if (!percent.endsWith("%")) throw new Error(`bad position: ${part}`);
@@ -159,7 +160,9 @@ describe("baked curves", () => {
       const reference = integrate(baked.damping, baked.stiffness, seconds);
       for (let i = 0; i < 200; i += 1) {
         const progress = i / 199;
-        expect(Math.abs(evaluatePolyline(stops, progress) - reference(progress * seconds))).toBeLessThanOrEqual(MAX_ERROR);
+        expect(
+          Math.abs(evaluatePolyline(stops, progress) - reference(progress * seconds)),
+        ).toBeLessThanOrEqual(MAX_ERROR);
       }
     });
 
@@ -176,7 +179,8 @@ describe("baked curves", () => {
     for (const name of ["spatialFast", "spatial", "spatialSlow", "standard"] as const) {
       const { damping, stiffness, durationMs } = BAKED_SPRINGS[name];
       let peak = 0;
-      for (let t = 0; t <= durationMs / 1000; t += 0.001) peak = Math.max(peak, springPosition(damping, stiffness, t));
+      for (let t = 0; t <= durationMs / 1000; t += 0.001)
+        peak = Math.max(peak, springPosition(damping, stiffness, t));
       expect(peak, `${name} (analytic)`).toBeGreaterThan(1);
     }
   });

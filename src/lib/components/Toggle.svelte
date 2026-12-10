@@ -92,7 +92,9 @@
 {#if label}
   <div class="flex items-start justify-between gap-3 py-1.5">
     <div class="min-w-0" class:opacity-40={disabled}>
-      <label class="cursor-pointer text-meta font-medium text-textPrimary" for={switchId}>{label}</label>
+      <label class="cursor-pointer text-meta font-medium text-textPrimary" for={switchId}>
+        {label}
+      </label>
       {#if description}
         <div class="mt-0.5 text-micro text-textMuted">{description}</div>
       {/if}

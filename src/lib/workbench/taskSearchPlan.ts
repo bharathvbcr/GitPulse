@@ -61,11 +61,16 @@ export function serverWord(parsed: ParsedTaskQuery): string | null {
   const free = parsed.words;
   if (!free) return null;
   const required = free.clauses.filter((clause) => clause.length === 1).map((clause) => clause[0]);
-  const candidates = required.length ? required : free.phrases.flatMap((phrase) => phrase.split(" "));
+  const candidates = required.length
+    ? required
+    : free.phrases.flatMap((phrase) => phrase.split(" "));
   const best = candidates
     .filter((word) => !STOPWORDS.has(word) && /^[\p{L}\p{N}]+$/u.test(word))
     // Longest first; on a tie, the word typed first.
-    .reduce<string | undefined>((longest, word) => (!longest || word.length > longest.length ? word : longest), undefined);
+    .reduce<string | undefined>(
+      (longest, word) => (!longest || word.length > longest.length ? word : longest),
+      undefined,
+    );
   if (!best) return null;
   const root = stem(best);
   let prefix = 0;
@@ -81,12 +86,19 @@ export function serverWord(parsed: ParsedTaskQuery): string | null {
  * filter's own test). Anything less certain stays global and is filtered
  * locally, because a narrower read would silently drop matching tasks.
  */
-function narrowedRepository(parsed: ParsedTaskQuery, facet: TaskFacet, repositories: readonly Pick<Repository, "id" | "name" | "identity_key">[], catalogComplete: boolean): string | null {
+function narrowedRepository(
+  parsed: ParsedTaskQuery,
+  facet: TaskFacet,
+  repositories: readonly Pick<Repository, "id" | "name" | "identity_key">[],
+  catalogComplete: boolean,
+): string | null {
   if (facet.repository !== "all") return facet.repository;
   const repos = parsed.terms.filter((term) => term.key === "repo");
   if (repos.length !== 1 || repos[0].negated || !catalogComplete) return null;
   const value = repos[0].value;
-  const named = repositories.filter((repo) => repo.id.toLowerCase() === value || repositoryMatches(repo, value));
+  const named = repositories.filter(
+    (repo) => repo.id.toLowerCase() === value || repositoryMatches(repo, value),
+  );
   return named.length === 1 ? named[0].id : null;
 }
 
@@ -105,15 +117,23 @@ export function planSearch(
   catalogComplete: boolean,
   hidingRepositories = false,
 ): SearchPlan {
-  if (isEmptyQuery(parsed) && !facetActive(facet) && !hidingRepositories) return { mode: "browse", scope, word: null, key: "browse" };
-  const narrowed = scope.kind === "global" ? narrowedRepository(parsed, facet, repositories, catalogComplete) : null;
+  if (isEmptyQuery(parsed) && !facetActive(facet) && !hidingRepositories)
+    return { mode: "browse", scope, word: null, key: "browse" };
+  const narrowed =
+    scope.kind === "global"
+      ? narrowedRepository(parsed, facet, repositories, catalogComplete)
+      : null;
   const target: Scope = narrowed ? { kind: "repository", id: narrowed } : scope;
   const word = serverWord(parsed);
   return { mode: "search", scope: target, word, key: JSON.stringify(["search", target, word]) };
 }
 
 /** One request's progress through its pages. */
-export interface CandidateSource { total: number; loaded: number; cursor: string | null }
+export interface CandidateSource {
+  total: number;
+  loaded: number;
+  cursor: string | null;
+}
 
 export interface CandidateSet {
   /** Every candidate, in board order, deduplicated by id. */
@@ -127,7 +147,11 @@ export interface CandidateSet {
 }
 
 function source(previous: CandidateSource | null, page: Page<TaskCard>): CandidateSource {
-  return { total: page.total, loaded: (previous?.loaded ?? 0) + page.items.length, cursor: page.has_more ? page.next_cursor : null };
+  return {
+    total: page.total,
+    loaded: (previous?.loaded ?? 0) + page.items.length,
+    cursor: page.has_more ? page.next_cursor : null,
+  };
 }
 
 function boardOrder(a: TaskCard, b: TaskCard): number {
@@ -135,7 +159,11 @@ function boardOrder(a: TaskCard, b: TaskCard): number {
 }
 
 /** `previous` with the next pages folded in; a null page leaves that source as it was. */
-export function mergeCandidates(previous: CandidateSet | null, broad: Page<TaskCard> | null, text: Page<TaskCard> | null): CandidateSet {
+export function mergeCandidates(
+  previous: CandidateSet | null,
+  broad: Page<TaskCard> | null,
+  text: Page<TaskCard> | null,
+): CandidateSet {
   const byId = new Map((previous?.cards ?? []).map((card) => [card.id, card]));
   for (const card of broad?.items ?? []) byId.set(card.id, card);
   for (const card of text?.items ?? []) byId.set(card.id, card);
@@ -143,8 +171,10 @@ export function mergeCandidates(previous: CandidateSet | null, broad: Page<TaskC
   for (const card of text?.items ?? []) hits.add(card.id);
   return {
     cards: [...byId.values()].sort(boardOrder),
-    broad: broad ? source(previous?.broad ?? null, broad) : previous?.broad ?? { total: 0, loaded: 0, cursor: null },
-    text: text ? source(previous?.text ?? null, text) : previous?.text ?? null,
+    broad: broad
+      ? source(previous?.broad ?? null, broad)
+      : (previous?.broad ?? { total: 0, loaded: 0, cursor: null }),
+    text: text ? source(previous?.text ?? null, text) : (previous?.text ?? null),
     textHits: hits,
   };
 }
@@ -156,7 +186,9 @@ export function candidatesComplete(set: CandidateSet): boolean {
 
 /** Whether another page can be read without passing `MAX_CANDIDATES`. */
 export function canLoadMore(set: CandidateSet): boolean {
-  return (set.broad.cursor !== null || set.text?.cursor != null) && set.cards.length < MAX_CANDIDATES;
+  return (
+    (set.broad.cursor !== null || set.text?.cursor != null) && set.cards.length < MAX_CANDIDATES
+  );
 }
 
 /** One candidate page: `query` is "" for the scope's tasks, or the server word. */
@@ -168,16 +200,26 @@ export type CandidateRead = (query: string, cursor: string | undefined) => Promi
  * the reader asked for instead of snapping back to the first one.
  * `MAX_RELOAD_PAGES` pages of `CANDIDATE_PAGE` reach past `MAX_CANDIDATES`.
  */
-export async function reloadCandidates(read: CandidateRead, word: string | null, previous: CandidateSet | null): Promise<CandidateSet> {
+export async function reloadCandidates(
+  read: CandidateRead,
+  word: string | null,
+  previous: CandidateSet | null,
+): Promise<CandidateSet> {
   const [broad, text] = await Promise.all([
     reloadPaged((cursor) => read("", cursor), previous?.broad.loaded ?? 0, CANDIDATE_PAGE),
-    word ? reloadPaged((cursor) => read(word, cursor), previous?.text?.loaded ?? 0, CANDIDATE_PAGE) : null,
+    word
+      ? reloadPaged((cursor) => read(word, cursor), previous?.text?.loaded ?? 0, CANDIDATE_PAGE)
+      : null,
   ]);
   return mergeCandidates(null, broad, text);
 }
 
 /** The next page of each source that has one, folded into `set`. */
-export async function nextCandidates(set: CandidateSet, word: string | null, read: CandidateRead): Promise<CandidateSet> {
+export async function nextCandidates(
+  set: CandidateSet,
+  word: string | null,
+  read: CandidateRead,
+): Promise<CandidateSet> {
   const [broad, text] = await Promise.all([
     set.broad.cursor ? read("", set.broad.cursor) : null,
     set.text?.cursor && word ? read(word, set.text.cursor) : null,
@@ -194,11 +236,17 @@ export async function nextCandidates(set: CandidateSet, word: string | null, rea
  * stopped). A store whose cursors stop advancing ends the walk, and so does
  * `MAX_COLUMN_PAGES`, so a misbehaving store cannot spin it.
  */
-export async function readAllCandidates(set: CandidateSet, word: string | null, read: CandidateRead, onPage: (next: CandidateSet) => boolean): Promise<CandidateSet> {
+export async function readAllCandidates(
+  set: CandidateSet,
+  word: string | null,
+  read: CandidateRead,
+  onPage: (next: CandidateSet) => boolean,
+): Promise<CandidateSet> {
   let current = set;
   for (let pages = 0; canLoadMore(current) && pages < MAX_COLUMN_PAGES; pages++) {
     const next = await nextCandidates(current, word, read);
-    const advanced = next.broad.cursor !== current.broad.cursor || next.text?.cursor !== current.text?.cursor;
+    const advanced =
+      next.broad.cursor !== current.broad.cursor || next.text?.cursor !== current.text?.cursor;
     current = next;
     if (!onPage(next) || !advanced) break;
   }
@@ -209,11 +257,19 @@ export async function readAllCandidates(set: CandidateSet, word: string | null, 
  * The candidates as the board's columns: each status's cards in board order.
  * Totals are the loaded counts; nothing pages per column in search mode.
  */
-export function bucketByStatus(cards: readonly TaskCard[]): Partial<Record<TaskStatus, Page<TaskCard>>> {
+export function bucketByStatus(
+  cards: readonly TaskCard[],
+): Partial<Record<TaskStatus, Page<TaskCard>>> {
   const columns: Partial<Record<TaskStatus, Page<TaskCard>>> = {};
   for (const status of STATUSES) {
     const items = cards.filter((card) => card.status === status);
-    columns[status] = { items, total: items.length, shown: items.length, has_more: false, next_cursor: null };
+    columns[status] = {
+      items,
+      total: items.length,
+      shown: items.length,
+      has_more: false,
+      next_cursor: null,
+    };
   }
   return columns;
 }
@@ -242,14 +298,23 @@ export function describeSearch(report: SearchReport): string {
   parts.push(`${plural(report.matched, "match", "matches")} in ${searched}`);
   if (report.relaxed) parts.push("no task has every word, so these have some of them");
   if (report.word) {
-    const textCount = set.text ? (set.text.cursor ? `${fmt(set.text.loaded)} of ${fmt(set.text.total)}` : fmt(set.text.total)) : "0";
+    const textCount = set.text
+      ? set.text.cursor
+        ? `${fmt(set.text.loaded)} of ${fmt(set.text.total)}`
+        : fmt(set.text.total)
+      : "0";
     parts.push(`descriptions searched for “${report.word}…” (${textCount})`);
   }
-  if (report.ranked) parts.push("ranked by title, labels, type, owner and repository, with word forms, related words and close spellings");
+  if (report.ranked)
+    parts.push(
+      "ranked by title, labels, type, owner and repository, with word forms, related words and close spellings",
+    );
   if (!candidatesComplete(set)) {
-    parts.push(set.cards.length >= MAX_CANDIDATES
-      ? `stopped at ${fmt(MAX_CANDIDATES)} loaded tasks — narrow with repo: or label: to reach the rest`
-      : "more may match: load more tasks to search them");
+    parts.push(
+      set.cards.length >= MAX_CANDIDATES
+        ? `stopped at ${fmt(MAX_CANDIDATES)} loaded tasks — narrow with repo: or label: to reach the rest`
+        : "more may match: load more tasks to search them",
+    );
   }
   return parts.join(" · ");
 }

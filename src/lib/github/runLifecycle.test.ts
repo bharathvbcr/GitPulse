@@ -81,9 +81,9 @@ describe("the phase is the Rust outcome and nothing else", () => {
     expect(
       runPhase(makeRun({ status: "completed", conclusion: "success", outcome: "unknown" })),
     ).toBe("unknown");
-    expect(
-      runPhase(makeRun({ status: "in_progress", conclusion: "", outcome: "failed" })),
-    ).toBe("settled_bad");
+    expect(runPhase(makeRun({ status: "in_progress", conclusion: "", outcome: "failed" }))).toBe(
+      "settled_bad",
+    );
   });
 
   it("gives no verdict to an outcome this build has never heard of", () => {

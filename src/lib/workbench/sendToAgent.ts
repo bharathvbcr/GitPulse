@@ -54,29 +54,39 @@ export function composeAgentMessage(signal: AttentionSignal | undefined, note: s
 export function messageProblem(text: string): string | null {
   if (!text.trim()) return "Write a note: there is nothing to send yet.";
   const bytes = new TextEncoder().encode(text).length;
-  if (bytes > AGENT_MESSAGE_MAX_BYTES) return `This message is ${bytes} bytes; at most ${AGENT_MESSAGE_MAX_BYTES} can be sent. Shorten the note.`;
+  if (bytes > AGENT_MESSAGE_MAX_BYTES)
+    return `This message is ${bytes} bytes; at most ${AGENT_MESSAGE_MAX_BYTES} can be sent. Shorten the note.`;
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text)) return "A message cannot contain control characters other than line breaks and tabs.";
+  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text))
+    return "A message cannot contain control characters other than line breaks and tabs.";
   return null;
 }
 
 /** A route in words: what it is called and what it will do. */
 export function routeTitle(route: AgentSendPreview["route"]): string {
   switch (route) {
-    case "mailbox": return "Live session";
-    case "resume": return "Resume the conversation";
-    case "managed": return "Managed follow-up";
-    case "unavailable": return "Can't be sent";
+    case "mailbox":
+      return "Live session";
+    case "resume":
+      return "Resume the conversation";
+    case "managed":
+      return "Managed follow-up";
+    case "unavailable":
+      return "Can't be sent";
   }
 }
 
 /** The Confirm button for a route. Unavailable has none. */
 export function confirmLabel(route: AgentSendPreview["route"]): string | null {
   switch (route) {
-    case "mailbox": return "Send to the live session";
-    case "resume": return "Resume and send";
-    case "managed": return "Send as the next turn";
-    case "unavailable": return null;
+    case "mailbox":
+      return "Send to the live session";
+    case "resume":
+      return "Resume and send";
+    case "managed":
+      return "Send as the next turn";
+    case "unavailable":
+      return null;
   }
 }
 
@@ -87,8 +97,14 @@ export function confirmLabel(route: AgentSendPreview["route"]): string | null {
  */
 export function describeSend(result: AgentSendResult): { tone: "note" | "error"; text: string } {
   if (result.route === "mailbox") {
-    if (result.status === "picked_up") return { tone: "note", text: "Handed to the session's hook, which shows it to the agent. Whether the agent has read it is not known." };
-    const until = result.expiresAtMs ? ` It is held until ${new Date(result.expiresAtMs).toLocaleTimeString()}, then dropped.` : "";
+    if (result.status === "picked_up")
+      return {
+        tone: "note",
+        text: "Handed to the session's hook, which shows it to the agent. Whether the agent has read it is not known.",
+      };
+    const until = result.expiresAtMs
+      ? ` It is held until ${new Date(result.expiresAtMs).toLocaleTimeString()}, then dropped.`
+      : "";
     return {
       tone: "note",
       text: result.listening
@@ -97,14 +113,28 @@ export function describeSend(result: AgentSendResult): { tone: "note" | "error";
     };
   }
   if (result.route === "managed") {
-    if (result.sent === true) return { tone: "note", text: "Delivered to the managed agent as its next turn. That the turn has begun is shown on the run." };
+    if (result.sent === true)
+      return {
+        tone: "note",
+        text: "Delivered to the managed agent as its next turn. That the turn has begun is shown on the run.",
+      };
     if (!wroteNothing(result)) {
       // The host's reason already says which kind of unknown this is. A status
       // the renderer cannot place gets the same caution, never "nothing was sent".
-      const unknown = result.status === "pending" || result.status === "unresolved" || result.status === "unconfirmed";
-      return { tone: "error", text: unknown ? result.reason : `${result.reason} Whether this reached the agent is not known.` };
+      const unknown =
+        result.status === "pending" ||
+        result.status === "unresolved" ||
+        result.status === "unconfirmed";
+      return {
+        tone: "error",
+        text: unknown
+          ? result.reason
+          : `${result.reason} Whether this reached the agent is not known.`,
+      };
     }
-    const again = result.retryable ? " Nothing was sent; you can send again." : " Nothing was sent.";
+    const again = result.retryable
+      ? " Nothing was sent; you can send again."
+      : " Nothing was sent.";
     return { tone: "error", text: `${result.reason}${again}` };
   }
   return { tone: "note", text: result.reason };
@@ -131,7 +161,12 @@ export const WROTE_NOTHING_CODES: readonly string[] = [
 /** Whether a managed result is known to have written nothing: `sent` is false and the cause is one Manvi says writes nothing. */
 export function wroteNothing(result: AgentSendResult): boolean {
   if (result.sent !== false) return false;
-  return result.status === "unsupported" || (result.status === "refused" && result.code !== undefined && WROTE_NOTHING_CODES.includes(result.code));
+  return (
+    result.status === "unsupported" ||
+    (result.status === "refused" &&
+      result.code !== undefined &&
+      WROTE_NOTHING_CODES.includes(result.code))
+  );
 }
 
 /**

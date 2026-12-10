@@ -67,14 +67,7 @@ describe("clampMenuPosition: hostile inputs fail closed", () => {
 
   it("collapses Infinity anchors sanely", () => {
     expect(
-      clampMenuPosition(
-        Number.POSITIVE_INFINITY,
-        Number.NEGATIVE_INFINITY,
-        150,
-        200,
-        1000,
-        800
-      )
+      clampMenuPosition(Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 150, 200, 1000, 800),
     ).toEqual({ left: 0, top: 0 });
   });
 
@@ -82,14 +75,7 @@ describe("clampMenuPosition: hostile inputs fail closed", () => {
     // One sanitizer rule for all hostile values: non-finite size means "no
     // correction possible", so an on-screen anchor survives untouched.
     expect(
-      clampMenuPosition(
-        10,
-        10,
-        Number.POSITIVE_INFINITY,
-        Number.NEGATIVE_INFINITY,
-        1000,
-        800
-      )
+      clampMenuPosition(10, 10, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1000, 800),
     ).toEqual({ left: 10, top: 10 });
   });
 
@@ -113,54 +99,58 @@ describe("clampMenuPosition: hostile inputs fail closed", () => {
 });
 
 describe("clampMenuPosition stress: randomized invariants", () => {
-  it("holds fit/containment invariants across 20k hostile combinations", () => {
-    const rand = mulberry32(0xbeef01);
-    const wild = (): number => {
-      const roll = rand();
-      if (roll < 0.15) return Number.NaN;
-      if (roll < 0.25) return Number.POSITIVE_INFINITY;
-      if (roll < 0.3) return Number.NEGATIVE_INFINITY;
-      if (roll < 0.45) return -(rand() * 2000);
-      if (roll < 0.7) return rand() * 2000;
-      if (roll < 0.85) return rand() * 200_000;
-      return rand() * 1e12;
-    };
+  it(
+    "holds fit/containment invariants across 20k hostile combinations",
+    () => {
+      const rand = mulberry32(0xbeef01);
+      const wild = (): number => {
+        const roll = rand();
+        if (roll < 0.15) return Number.NaN;
+        if (roll < 0.25) return Number.POSITIVE_INFINITY;
+        if (roll < 0.3) return Number.NEGATIVE_INFINITY;
+        if (roll < 0.45) return -(rand() * 2000);
+        if (roll < 0.7) return rand() * 2000;
+        if (roll < 0.85) return rand() * 200_000;
+        return rand() * 1e12;
+      };
 
-    for (let i = 0; i < 20_000; i += 1) {
-      const x = wild();
-      const y = wild();
-      const mw = wild();
-      const mh = wild();
-      const vw = rand() < 0.05 ? 0 : Math.floor(rand() * 1600);
-      const vh = rand() < 0.05 ? 0 : Math.floor(rand() * 1000);
+      for (let i = 0; i < 20_000; i += 1) {
+        const x = wild();
+        const y = wild();
+        const mw = wild();
+        const mh = wild();
+        const vw = rand() < 0.05 ? 0 : Math.floor(rand() * 1600);
+        const vh = rand() < 0.05 ? 0 : Math.floor(rand() * 1000);
 
-      const pos = clampMenuPosition(x, y, mw, mh, vw, vh);
+        const pos = clampMenuPosition(x, y, mw, mh, vw, vh);
 
-      // Output is always finite.
-      expect(Number.isFinite(pos.left)).toBe(true);
-      expect(Number.isFinite(pos.top)).toBe(true);
-      // Never off-screen left/top — even when the menu exceeds the viewport.
-      expect(pos.left).toBeGreaterThanOrEqual(0);
-      expect(pos.top).toBeGreaterThanOrEqual(0);
-      expect(pos.left).toBeLessThanOrEqual(Math.max(0, vw));
-      expect(pos.top).toBeLessThanOrEqual(Math.max(0, vh));
-      // Either the menu fits fully, or it is flush at the edge because it
-      // cannot fit (menu larger than viewport); non-finite/negative sizes
-      // sanitize to zero-size, leaving a sane anchor uncorrected.
-      if (Number.isFinite(mw) && mw >= 0) {
-        if (mw <= vw) {
-          expect(pos.left + mw).toBeLessThanOrEqual(vw + 1e-9);
-        } else {
-          expect(pos.left).toBe(0);
+        // Output is always finite.
+        expect(Number.isFinite(pos.left)).toBe(true);
+        expect(Number.isFinite(pos.top)).toBe(true);
+        // Never off-screen left/top — even when the menu exceeds the viewport.
+        expect(pos.left).toBeGreaterThanOrEqual(0);
+        expect(pos.top).toBeGreaterThanOrEqual(0);
+        expect(pos.left).toBeLessThanOrEqual(Math.max(0, vw));
+        expect(pos.top).toBeLessThanOrEqual(Math.max(0, vh));
+        // Either the menu fits fully, or it is flush at the edge because it
+        // cannot fit (menu larger than viewport); non-finite/negative sizes
+        // sanitize to zero-size, leaving a sane anchor uncorrected.
+        if (Number.isFinite(mw) && mw >= 0) {
+          if (mw <= vw) {
+            expect(pos.left + mw).toBeLessThanOrEqual(vw + 1e-9);
+          } else {
+            expect(pos.left).toBe(0);
+          }
+        }
+        if (Number.isFinite(mh) && mh >= 0) {
+          if (mh <= vh) {
+            expect(pos.top + mh).toBeLessThanOrEqual(vh + 1e-9);
+          } else {
+            expect(pos.top).toBe(0);
+          }
         }
       }
-      if (Number.isFinite(mh) && mh >= 0) {
-        if (mh <= vh) {
-          expect(pos.top + mh).toBeLessThanOrEqual(vh + 1e-9);
-        } else {
-          expect(pos.top).toBe(0);
-        }
-      }
-    }
-  }, STRESS_TIMEOUT_MS);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });

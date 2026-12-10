@@ -2,7 +2,12 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { openFileAtAnchor, PENDING_ANCHOR_TTL_MS, requestAnchor, takeAnchor } from "./pendingAnchor";
+import {
+  openFileAtAnchor,
+  PENDING_ANCHOR_TTL_MS,
+  requestAnchor,
+  takeAnchor,
+} from "./pendingAnchor";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const component = readFileSync(join(here, "../components/MarkdownContent.svelte"), "utf8");

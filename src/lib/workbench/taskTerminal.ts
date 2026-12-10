@@ -42,7 +42,13 @@ import {
 import { handOverDetachedRun, isAdoptedSession } from "../terminal/detachedSessions";
 import { focusTerminalSession } from "../terminal/sessionFocus";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-import { explainError, findConversation, launchManagedRun, WorkbenchError, type TaskRun } from "./client";
+import {
+  explainError,
+  findConversation,
+  launchManagedRun,
+  WorkbenchError,
+  type TaskRun,
+} from "./client";
 import { resolveGitRoot } from "../desktop/nativeShell";
 import { describeFailure } from "../ui/copy/describeFailure";
 import { identityKey, isCaseInsensitiveFs, normalizeRepoPath } from "../repos/paths";
@@ -102,14 +108,19 @@ export async function startTaskTerminal(run: RunRef): Promise<AttemptStart> {
   const unapproved = await lacksApproval(place.root);
   if (place.host) {
     queueAttempt(run, place, unapproved);
-    return unapproved ? { kind: "waiting", reason: "trust", checkout: place.root } : { kind: "started" };
+    return unapproved
+      ? { kind: "waiting", reason: "trust", checkout: place.root }
+      : { kind: "started" };
   }
   const refused = openRefusal(place.root);
   if (refused) return { kind: "failed", checkout: place.root, reason: refused };
   queueAttempt(run, place, unapproved);
   // Queued already, so an open still in progress at the bound is "waiting
   // for the checkout" — true, and the request starts when the tab opens.
-  const opened = await withDeadline(repoStore.openRepo(place.root, backgroundOpen()), ATTEMPT_HOST_STEP_MS).catch(fallbackOnDeadline(false));
+  const opened = await withDeadline(
+    repoStore.openRepo(place.root, backgroundOpen()),
+    ATTEMPT_HOST_STEP_MS,
+  ).catch(fallbackOnDeadline(false));
   return afterOpen(run, place.root, opened, "started", unapproved);
 }
 
@@ -133,7 +144,13 @@ function startFailure(object: string, reason: unknown): string {
   return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
 }
 
-function afterOpen(run: Pick<TaskRun, "id">, root: string, opened: boolean, success: "opened" | "started", unapproved: boolean): AttemptStart {
+function afterOpen(
+  run: Pick<TaskRun, "id">,
+  root: string,
+  opened: boolean,
+  success: "opened" | "started",
+  unapproved: boolean,
+): AttemptStart {
   const refused = openRefusal(root);
   if (refused) {
     consumeTaskTerminal(run.id);
@@ -174,7 +191,12 @@ function openRefusal(root: string): string | null {
  */
 async function lacksApproval(root: string): Promise<boolean> {
   try {
-    return !isFullyTrusted(await withDeadline(invoke<TrustPreview>("cmd_repository_trust", { repoPath: root }), ATTEMPT_HOST_STEP_MS));
+    return !isFullyTrusted(
+      await withDeadline(
+        invoke<TrustPreview>("cmd_repository_trust", { repoPath: root }),
+        ATTEMPT_HOST_STEP_MS,
+      ),
+    );
   } catch {
     return true;
   }
@@ -211,7 +233,8 @@ export async function trustAttemptCheckout(run: Pick<TaskRun, "cwd">): Promise<v
 
 /** Lifts the trust wait on `root` when a person's approval now covers it. */
 async function liftTrustWait(root: string): Promise<void> {
-  if (!(await lacksApproval(root))) clearTrustPending(root, { caseInsensitive: isCaseInsensitiveFs() });
+  if (!(await lacksApproval(root)))
+    clearTrustPending(root, { caseInsensitive: isCaseInsensitiveFs() });
 }
 
 // A grant made anywhere (the sidebar notice, the launch seam, a mutation's
@@ -220,7 +243,11 @@ async function liftTrustWait(root: string): Promise<void> {
 // alone: the grant may have been for a different checkout.
 trustGranted.subscribe((granted) => {
   if (!granted) return;
-  const roots = new Set(get(taskTerminalRequests).filter((request) => request.trustPending).map((request) => request.repoPath));
+  const roots = new Set(
+    get(taskTerminalRequests)
+      .filter((request) => request.trustPending)
+      .map((request) => request.repoPath),
+  );
   for (const root of roots) void liftTrustWait(root);
 });
 
@@ -247,9 +274,13 @@ interface Placement {
 async function hostFor(place: Placement): Promise<Placement> {
   if (tabFor(place.root) || get(repoStore).currentPath === null) return place;
   // Only a better host for the terminal: without an answer, the checkout's own tab.
-  const family = await withDeadline(repoStore.familyOf(place.root), ATTEMPT_HOST_STEP_MS).catch(fallbackOnDeadline(null));
+  const family = await withDeadline(repoStore.familyOf(place.root), ATTEMPT_HOST_STEP_MS).catch(
+    fallbackOnDeadline(null),
+  );
   if (!family) return place;
-  const host = hostTabFor({ repoPath: place.root, family }, openTabs(), { caseInsensitive: isCaseInsensitiveFs() });
+  const host = hostTabFor({ repoPath: place.root, family }, openTabs(), {
+    caseInsensitive: isCaseInsensitiveFs(),
+  });
   return host ? { ...place, family, host: host.path } : place;
 }
 
@@ -274,9 +305,13 @@ async function checkoutFor(cwd: string): Promise<Placement> {
     root = await bounded(resolveGitRoot(cwd), ATTEMPT_HOST_STEP_MS);
   } catch (cause) {
     if (cause instanceof WorkbenchError && cause.code === "transport_error") {
-      throw new Error(`Finding the Git checkout that contains ${cwd} did not finish in time, so its terminal did not start. Start it again from this task's Agents.`);
+      throw new Error(
+        `Finding the Git checkout that contains ${cwd} did not finish in time, so its terminal did not start. Start it again from this task's Agents.`,
+      );
     }
-    throw new Error(`No Git checkout contains ${cwd}, so its terminal cannot start. ${formatError(cause)}`);
+    throw new Error(
+      `No Git checkout contains ${cwd}, so its terminal cannot start. ${formatError(cause)}`,
+    );
   }
   const options = { caseInsensitive: isCaseInsensitiveFs() };
   const rootKey = identityKey(root, options);
@@ -285,7 +320,9 @@ async function checkoutFor(cwd: string): Promise<Placement> {
   if (cwdKey === rootKey) return { root };
   const normalizedRoot = normalizeRepoPath(root) ?? root;
   const normalizedCwd = normalizeRepoPath(cwd) ?? cwd;
-  const startDir = cwdKey.startsWith(`${rootKey}/`) ? relativeStartDir(normalizedCwd.slice(normalizedRoot.length + 1)) : null;
+  const startDir = cwdKey.startsWith(`${rootKey}/`)
+    ? relativeStartDir(normalizedCwd.slice(normalizedRoot.length + 1))
+    : null;
   return startDir ? { root, startDir } : { root };
 }
 
@@ -328,7 +365,9 @@ export async function showAttemptTerminal(run: RunRef): Promise<AttemptStart> {
     queueAttempt(run, place, unapproved);
     const shown = await showCheckout(place.host);
     if (unapproved) return { kind: "waiting", reason: "trust", checkout: place.root };
-    return shown === "opened" ? { kind: "opened" } : { kind: "waiting", reason: "checkout", checkout: place.host };
+    return shown === "opened"
+      ? { kind: "opened" }
+      : { kind: "waiting", reason: "checkout", checkout: place.host };
   }
   const refused = openRefusal(place.root);
   if (refused) return { kind: "failed", checkout: place.root, reason: refused };
@@ -350,11 +389,14 @@ export async function showTaskTerminal(run: RunRef): Promise<TaskTerminalOutcome
 /** What a row says about an outcome that is not "on screen" or "starting". */
 export function attemptStartNote(outcome: AttemptStart): string | null {
   switch (outcome.kind) {
-    case "failed": return openFailure(outcome.checkout, outcome.reason);
-    case "waiting": return outcome.reason === "trust"
-      ? `Waiting for you to trust ${checkoutLabel(outcome.checkout)}. Choose Trust checkout and the agent starts.`
-      : `Waiting for ${checkoutLabel(outcome.checkout)} to open.`;
-    default: return null;
+    case "failed":
+      return openFailure(outcome.checkout, outcome.reason);
+    case "waiting":
+      return outcome.reason === "trust"
+        ? `Waiting for you to trust ${checkoutLabel(outcome.checkout)}. Choose Trust checkout and the agent starts.`
+        : `Waiting for ${checkoutLabel(outcome.checkout)} to open.`;
+    default:
+      return null;
   }
 }
 
@@ -408,7 +450,11 @@ export async function resumeTaskConversation(
       return { outcome: "unavailable", reason: explainError(cause) };
     }
     if (get(terminalSessions).some((record) => record.continuesRunId === run.id)) {
-      return { outcome: "unavailable", reason: "A resumed conversation for this run is already running. Type the message in its terminal; sending it from here would not reach it." };
+      return {
+        outcome: "unavailable",
+        reason:
+          "A resumed conversation for this run is already running. Type the message in its terminal; sending it from here would not reach it.",
+      };
     }
   }
   const conversation = await findConversation(run.id);
@@ -422,7 +468,9 @@ export async function resumeTaskConversation(
     }
   }
   if (disposition === "show" && prompt === undefined) {
-    const live = get(terminalSessions).find((record) => record.continuesRunId === run.id && record.reveal);
+    const live = get(terminalSessions).find(
+      (record) => record.continuesRunId === run.id && record.reveal,
+    );
     if (live && (await focusTerminalSession(live)).ok) return { outcome: "opened" };
   }
   // Claude Code keeps the conversation under the directory it ran in, which
@@ -435,7 +483,12 @@ export async function resumeTaskConversation(
     repoPath: place.root,
     provider: resolvedProvider,
     title: run.task_title,
-    resume: { sessionId: conversation.sessionId, mode: conversation.mode, runId: run.id, ...(prompt !== undefined ? { prompt } : {}) },
+    resume: {
+      sessionId: conversation.sessionId,
+      mode: conversation.mode,
+      runId: run.id,
+      ...(prompt !== undefined ? { prompt } : {}),
+    },
     ...(place.startDir ? { startDir: place.startDir } : {}),
     ...(place.family ? { family: place.family } : {}),
   };
@@ -450,7 +503,9 @@ export async function resumeTaskConversation(
   }
   if (disposition === "show") return { outcome: await showCheckout(place.host ?? place.root) };
   if (place.host) return { outcome: "started" };
-  return { outcome: (await repoStore.openRepo(place.root, backgroundOpen())) ? "started" : "queued" };
+  return {
+    outcome: (await repoStore.openRepo(place.root, backgroundOpen())) ? "started" : "queued",
+  };
 }
 
 /**
@@ -466,7 +521,10 @@ function liveAttemptSession(runId: string): TerminalSessionRecord | undefined {
 
 function queueAttempt(run: RunRef, place: Placement, trustPending = false): void {
   enqueueTaskTerminal({
-    runId: run.id, repoPath: place.root, provider: run.provider, title: run.task_title,
+    runId: run.id,
+    repoPath: place.root,
+    provider: run.provider,
+    title: run.task_title,
     ...(trustPending ? { trustPending: true } : {}),
     ...(place.startDir ? { startDir: place.startDir } : {}),
     ...(place.family ? { family: place.family } : {}),
@@ -538,7 +596,8 @@ const DEPS: PreparedAttemptDeps = {
   clearTimer: (handle) => clearTimeout(handle),
 };
 
-export type PreparedAttemptResult = { ok: true; run: TaskRun } | { ok: false; run: TaskRun; error: string };
+export type PreparedAttemptResult =
+  { ok: true; run: TaskRun } | { ok: false; run: TaskRun; error: string };
 
 /** Watches still waiting for an attempt's process to start, by run. */
 const watches = new Map<string, (withdrawn: boolean) => void>();
@@ -584,12 +643,17 @@ export async function startPreparedAttempt(
     // `bypass`: a mode that turns off the agent's sandbox is chosen again,
     // with its acknowledgement, every time.
     const settings = options.remember;
-    deps.remember(settings.permission === "bypass" ? { ...settings, permission: defaultHandoff().permission } : settings);
+    deps.remember(
+      settings.permission === "bypass"
+        ? { ...settings, permission: defaultHandoff().permission }
+        : settings,
+    );
   }
   const label = PROVIDER_LABELS[run.provider] ?? run.provider;
   if (run.kind === "managed") {
     const maxContinuations =
-      options.maxContinuations ?? (options.remember?.keepWarm === true ? DEFAULT_MANAGED_CONTINUATIONS : 0);
+      options.maxContinuations ??
+      (options.remember?.keepWarm === true ? DEFAULT_MANAGED_CONTINUATIONS : 0);
     return startManaged(run, label, maxContinuations, deps);
   }
   return startTerminal(run, label, deps);
@@ -603,9 +667,10 @@ async function startManaged(
 ): Promise<PreparedAttemptResult> {
   noteAttempt(run.id, "starting", `Starting managed ${label}…`, deps.now());
   try {
-    const started = maxContinuations > 0
-      ? await deps.launchManaged(run.id, { maxContinuations })
-      : await deps.launchManaged(run.id);
+    const started =
+      maxContinuations > 0
+        ? await deps.launchManaged(run.id, { maxContinuations })
+        : await deps.launchManaged(run.id);
     if (started.state === "running") {
       noteAttempt(run.id, "running", `Managed ${label} is running.`, deps.now());
       deps.toast.success(`Managed ${label} started.`);
@@ -622,10 +687,20 @@ async function startManaged(
   }
 }
 
-async function startTerminal(run: TaskRun, label: string, deps: PreparedAttemptDeps): Promise<PreparedAttemptResult> {
+async function startTerminal(
+  run: TaskRun,
+  label: string,
+  deps: PreparedAttemptDeps,
+): Promise<PreparedAttemptResult> {
   const showAction: ToastAction = {
     label: "Show terminal",
-    onClick: () => deps.show(run).then(() => undefined, (cause: unknown) => { deps.toast.error(explainError(cause)); }),
+    onClick: () =>
+      deps.show(run).then(
+        () => undefined,
+        (cause: unknown) => {
+          deps.toast.error(explainError(cause));
+        },
+      ),
   };
   // Recorded and watched before anything is asked of the host: the tab can
   // report its process running before the open below even resolves.
@@ -662,7 +737,12 @@ async function startTerminal(run: TaskRun, label: string, deps: PreparedAttemptD
  * answered is the newer fact, and "waiting for the checkout" must not
  * overwrite it.
  */
-function noteIfStarting(runId: string, phase: AttemptNotice["phase"], text: string, deps: PreparedAttemptDeps): void {
+function noteIfStarting(
+  runId: string,
+  phase: AttemptNotice["phase"],
+  text: string,
+  deps: PreparedAttemptDeps,
+): void {
   const current = get(attemptNotices).get(runId);
   if (current && current.phase !== "starting" && current.phase !== "waiting") return;
   noteAttempt(runId, phase, text, deps.now());
@@ -678,13 +758,21 @@ function noteIfStarting(runId: string, phase: AttemptNotice["phase"], text: stri
  * is a spawn in flight, and is followed on until `MAX_WATCH_MS` — the host
  * answers a claim long before that, and the tab reports either way.
  */
-function watch(run: TaskRun, label: string, showAction: ToastAction, deps: PreparedAttemptDeps): { withdrawn: () => boolean } {
+function watch(
+  run: TaskRun,
+  label: string,
+  showAction: ToastAction,
+  deps: PreparedAttemptDeps,
+): { withdrawn: () => boolean } {
   watches.get(run.id)?.(false);
   let done = false;
   let withdrawn = false;
   let unsubscribe: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let toastId: string | null = deps.toast.info(`Starting ${label} on revision ${run.source_revision}…`, showAction);
+  let toastId: string | null = deps.toast.info(
+    `Starting ${label} on revision ${run.source_revision}…`,
+    showAction,
+  );
   const began = deps.now();
   const finish = (withdraw: boolean) => {
     if (done) return;
@@ -704,7 +792,12 @@ function watch(run: TaskRun, label: string, showAction: ToastAction, deps: Prepa
       if (done) return;
       if (hasTaskTerminalRequest(run.id)) {
         consumeTaskTerminal(run.id);
-        noteAttempt(run.id, "failed", "This run expired before its terminal could start, so it no longer holds its checkout. Prepare a new run.", deps.now());
+        noteAttempt(
+          run.id,
+          "failed",
+          "This run expired before its terminal could start, so it no longer holds its checkout. Prepare a new run.",
+          deps.now(),
+        );
         return;
       }
       const left = began + MAX_WATCH_MS - deps.now();

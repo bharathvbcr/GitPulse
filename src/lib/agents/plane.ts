@@ -219,7 +219,17 @@ export interface PlaneTask {
   repoPath: string;
   cwd: string;
   provider: string;
-  tone: "needs-you" | "error" | "signalled" | "finished" | "problem" | "starting" | "active" | "quiet" | "adopted" | null;
+  tone:
+    | "needs-you"
+    | "error"
+    | "signalled"
+    | "finished"
+    | "problem"
+    | "starting"
+    | "active"
+    | "quiet"
+    | "adopted"
+    | null;
   disconnected: boolean;
   unstarted: boolean;
   pendingCount: number;
@@ -437,7 +447,10 @@ export const UNREAD_REASONS = new Set<AttentionReason>(["unscanned", "unprobed",
 
 function clean(value: string, max = MAX_TEXT): string {
   // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
-  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  const text = value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
 }
@@ -464,7 +477,11 @@ function knownCwd(terminal: { cwd: string | null }, paths?: PathIdentityOptions)
  * counted as still in it. Anything else with a launcher name other than
  * Shell is an agent this window started, including one in the main tree.
  */
-export function terminalInScope(terminal: { label: string; repoPath: string; cwd: string | null }): boolean {
+export function terminalInScope(terminal: {
+  label: string;
+  repoPath: string;
+  cwd: string | null;
+}): boolean {
   if (agentKind(knownCwd(terminal) ?? terminal.repoPath)) return true;
   const label = terminal.label.trim().toLowerCase();
   return label !== "" && label !== "shell";
@@ -479,14 +496,20 @@ export function terminalInScope(terminal: { label: string; repoPath: string; cwd
  * known. A key counts once however many records repeat it.
  */
 export function liveAgentCount(
-  records: readonly { key?: string; label: string; status: string; repoPath: string; sessionId?: string | null }[],
+  records: readonly {
+    key?: string;
+    label: string;
+    status: string;
+    repoPath: string;
+    sessionId?: string | null;
+  }[],
   directories: ReadonlyMap<string, string> = new Map(),
 ): number {
   const seen = new Set<string>();
   let count = 0;
   for (const record of records) {
     if (!LIVE_STATUS.has(record.status)) continue;
-    const cwd = record.sessionId ? directories.get(record.sessionId) ?? null : null;
+    const cwd = record.sessionId ? (directories.get(record.sessionId) ?? null) : null;
     if (!terminalInScope({ label: record.label, repoPath: record.repoPath, cwd })) continue;
     if (record.key) {
       if (seen.has(record.key)) continue;
@@ -579,7 +602,10 @@ function collapseProbes(probes: readonly PlaneProbe[], paths: PathIdentityOption
   return order.map((key) => by.get(key)!);
 }
 
-function collisionPaths(snapshot: InsightsSnapshot, paths: PathIdentityOptions): Set<string> | null {
+function collisionPaths(
+  snapshot: InsightsSnapshot,
+  paths: PathIdentityOptions,
+): Set<string> | null {
   const facet = snapshot.collisions;
   if (!facet.ok || facet.unscanned_worktrees > 0 || facet.failed_worktrees > 0 || facet.truncated) {
     return null;
@@ -594,7 +620,11 @@ function collisionPaths(snapshot: InsightsSnapshot, paths: PathIdentityOptions):
   return found;
 }
 
-function checkoutReasons(item: WorktreeSummary, collisions: Set<string> | null, paths: PathIdentityOptions): Set<AttentionReason> {
+function checkoutReasons(
+  item: WorktreeSummary,
+  collisions: Set<string> | null,
+  paths: PathIdentityOptions,
+): Set<AttentionReason> {
   const reasons = new Set<AttentionReason>();
   if (collisions === null) reasons.add("unscanned");
   else if (collisions.has(keyOf(item.path, paths))) reasons.add("collision");
@@ -607,7 +637,10 @@ function checkoutReasons(item: WorktreeSummary, collisions: Set<string> | null, 
 
 function terminalReasons(terminal: PlaneTerminal): AttentionReason[] {
   if (terminal.attention === "needs-you") {
-    if (terminal.attentionUrgency === "informational" || terminal.attentionEvent === "idle_prompt") {
+    if (
+      terminal.attentionUrgency === "informational" ||
+      terminal.attentionEvent === "idle_prompt"
+    ) {
       return ["idle-waiting"];
     }
     return ["needs-you"];
@@ -637,7 +670,8 @@ function taskReasons(task: PlaneTask): AttentionReason[] {
   if (task.tone === "needs-you") reasons.push("needs-you");
   // `problem` is also how a running attempt with no session here is ranked.
   // That fact is `disconnected`. Calling it an error says the attempt stopped.
-  if (task.tone === "error" || (task.tone === "problem" && !task.disconnected)) reasons.push("error");
+  if (task.tone === "error" || (task.tone === "problem" && !task.disconnected))
+    reasons.push("error");
   if (task.tone === "signalled" && asksForReader("signalled")) reasons.push("signalled");
   if (task.tone === "finished") reasons.push("finished");
   // A capped page that reported no rows still has requests behind it.
@@ -665,7 +699,8 @@ function deriveTerminalUrgency(terminal: PlaneTerminal): SessionAttentionUrgency
   if (terminal.attention === "finished") return "informational";
   if (terminal.attention === "signalled") {
     const channel = terminal.attentionChannel?.toLowerCase();
-    if ((channel && channel !== "bell") || Boolean(terminal.attentionDetail)) return "informational";
+    if ((channel && channel !== "bell") || Boolean(terminal.attentionDetail))
+      return "informational";
   }
   return null;
 }
@@ -712,14 +747,20 @@ function attach(draft: Draft, terminal: PlaneTerminal): void {
       state: clean(sub.state || "working", 32),
       event: sub.event ? clean(sub.event, 64) : null,
       detail: sub.detail ? clean(sub.detail, 240) : null,
-      changedMs: typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs) ? sub.changedMs : null,
+      changedMs:
+        typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs) ? sub.changedMs : null,
     }));
   const title = clean(terminal.title || terminal.label, 80);
   if (title && draft.session === draft.kind) draft.session = title;
   else if (title && !draft.session) draft.session = title;
 }
 
-function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<string> | null, paths: PathIdentityOptions): Draft {
+function fromCheckout(
+  family: Family,
+  item: WorktreeSummary,
+  collisions: Set<string> | null,
+  paths: PathIdentityOptions,
+): Draft {
   const kind = clean(item.agent_kind, 40);
   return {
     repoPath: family.repoPath,
@@ -759,7 +800,12 @@ function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<str
   };
 }
 
-function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: ReadonlyMap<string, Place>, paths: PathIdentityOptions): Draft {
+function fromTerminal(
+  terminal: PlaneTerminal,
+  cwd: string | null,
+  places: ReadonlyMap<string, Place>,
+  paths: PathIdentityOptions,
+): Draft {
   // Kind, checkout and repository come from where the process is. The tab
   // it was opened from speaks only when that directory is unknown.
   const where = cwd ?? terminal.repoPath;
@@ -830,14 +876,20 @@ function foldTask(draft: Draft, task: PlaneTask): void {
   if (title) draft.session = title;
   for (const reason of taskReasons(task)) {
     if (reason === "disconnected" && draft.liveKey !== null) continue;
-    if (reason === "finished" && draft.liveKey !== null && draft.attention.has("idle-waiting")) continue;
+    if (reason === "finished" && draft.liveKey !== null && draft.attention.has("idle-waiting"))
+      continue;
     draft.attention.add(reason);
   }
 }
 
-function fromTask(task: PlaneTask, places: ReadonlyMap<string, Place>, paths: PathIdentityOptions): Draft {
-  const family = nearestContaining(places, task.repoPath, paths)?.family
-    ?? nearestContaining(places, task.cwd, paths)?.family;
+function fromTask(
+  task: PlaneTask,
+  places: ReadonlyMap<string, Place>,
+  paths: PathIdentityOptions,
+): Draft {
+  const family =
+    nearestContaining(places, task.repoPath, paths)?.family ??
+    nearestContaining(places, task.cwd, paths)?.family;
   const repoPath = family?.repoPath || task.repoPath;
   const kind = clean(task.provider, 40);
   return {
@@ -881,15 +933,23 @@ function completeRead(snapshot: InsightsSnapshot): boolean {
   return snapshot.agents.ok && !snapshot.agents.truncated && !snapshot.worktrees.truncated;
 }
 
-const EMPTY_ROLLUP: AgentRollup = Object.freeze({ descendants: 0, live: 0, attention: [] as AttentionReason[], unobserved: 0, subagents: 0 });
+const EMPTY_ROLLUP: AgentRollup = Object.freeze({
+  descendants: 0,
+  live: 0,
+  attention: [] as AttentionReason[],
+  unobserved: 0,
+  subagents: 0,
+});
 
 /** Most urgent first, then by repository, kind and name: the order rows and a row's children are shown in. */
 function compareRows(a: AgentRow, b: AgentRow): number {
-  return urgentRank(a.attention) - urgentRank(b.attention)
-    || a.repoLabel.localeCompare(b.repoLabel)
-    || a.kind.localeCompare(b.kind)
-    || a.session.localeCompare(b.session)
-    || a.id.localeCompare(b.id);
+  return (
+    urgentRank(a.attention) - urgentRank(b.attention) ||
+    a.repoLabel.localeCompare(b.repoLabel) ||
+    a.kind.localeCompare(b.kind) ||
+    a.session.localeCompare(b.session) ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 /** An agent process the process table showed, as the insights facet reports it. */
@@ -954,8 +1014,13 @@ function placeSessions(
   for (const row of rows) {
     const draft = draftOf.get(row);
     if (!draft) continue;
-    if (draft.sessionId && !byTree.has(`session:${draft.sessionId}`)) byTree.set(`session:${draft.sessionId}`, row);
-    if (draft.taskRunId && draft.runRole !== "continuation" && !byTree.has(`run:${draft.taskRunId}`)) {
+    if (draft.sessionId && !byTree.has(`session:${draft.sessionId}`))
+      byTree.set(`session:${draft.sessionId}`, row);
+    if (
+      draft.taskRunId &&
+      draft.runRole !== "continuation" &&
+      !byTree.has(`run:${draft.taskRunId}`)
+    ) {
       byTree.set(`run:${draft.taskRunId}`, row);
     }
   }
@@ -1105,9 +1170,10 @@ function settleRollups(row: AgentRow): AgentRollup {
     for (const reason of child.attention) if (asks(reason)) reasons.add(reason);
     for (const reason of below.attention) reasons.add(reason);
   }
-  row.rollup = descendants === 0 && subagents === 0
-    ? EMPTY_ROLLUP
-    : { descendants, live, attention: orderReasons(reasons), unobserved, subagents };
+  row.rollup =
+    descendants === 0 && subagents === 0
+      ? EMPTY_ROLLUP
+      : { descendants, live, attention: orderReasons(reasons), unobserved, subagents };
   return row.rollup;
 }
 
@@ -1145,9 +1211,10 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         repoPath: probe.path,
         label,
         kind: "skipped",
-        reason: probe.skipReason === "cap"
-          ? `Not read: the sweep stops at ${MAX_AGENT_REPOS} repositories.`
-          : "Not read: the sweep ran out of time.",
+        reason:
+          probe.skipReason === "cap"
+            ? `Not read: the sweep stops at ${MAX_AGENT_REPOS} repositories.`
+            : "Not read: the sweep ran out of time.",
       });
       continue;
     }
@@ -1193,13 +1260,17 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   for (const [familyKey, entries] of members) {
     // The repository is named for its main checkout when that was a tab;
     // otherwise for the first tab that read it.
-    const named = entries.find((entry) => keyOf(entry.probe.path, paths) === familyKey) ?? entries[0];
+    const named =
+      entries.find((entry) => keyOf(entry.probe.path, paths) === familyKey) ?? entries[0];
     const complete = entries.filter((entry) => completeRead(entry.snapshot));
     const counted = entries.filter((entry) => entry.snapshot.agents.ok);
     const family: Family = {
       repoPath: named.probe.path,
       repoLabel: clean(named.probe.label || named.probe.path, 80),
-      diskSessions: counted.length === 0 ? null : Math.max(...counted.map((entry) => entry.snapshot.agents.sessions)),
+      diskSessions:
+        counted.length === 0
+          ? null
+          : Math.max(...counted.map((entry) => entry.snapshot.agents.sessions)),
       floor: complete.length === 0,
       listed: 0,
     };
@@ -1210,7 +1281,8 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         repoPath: family.repoPath,
         label: family.repoLabel,
         kind: "partial",
-        reason: "Agent counts couldn't be read. The checkouts below are only the ones whose paths were listed.",
+        reason:
+          "Agent counts couldn't be read. The checkouts below are only the ones whose paths were listed.",
       });
     } else if (family.floor) {
       gaps.push({
@@ -1237,13 +1309,18 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     }
     for (const entry of entries) {
       const probeKey = keyOf(entry.probe.path, paths);
-      if (!places.has(probeKey)) places.set(probeKey, { family, path: entry.probe.path, checkout: "Checkout" });
+      if (!places.has(probeKey))
+        places.set(probeKey, { family, path: entry.probe.path, checkout: "Checkout" });
       for (const item of entry.snapshot.worktrees.items) {
         const key = keyOf(item.path, paths);
         if (!key) continue;
         const known = places.get(key);
         if (!known || known.checkout === "Checkout") {
-          places.set(key, { family, path: item.path, checkout: item.is_main ? "Main worktree" : checkoutLabel(item) });
+          places.set(key, {
+            family,
+            path: item.path,
+            checkout: item.is_main ? "Main worktree" : checkoutLabel(item),
+          });
         }
         // The rule `agent_summary` counts by, so a row here is a session there.
         if (!item.agent_kind || checkouts.has(key)) continue;
@@ -1385,7 +1462,8 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     }
   }
   for (const draft of drafts) {
-    if (draft.runRole !== "continuation" || draft.origin !== "terminal" || !draft.taskRunId) continue;
+    if (draft.runRole !== "continuation" || draft.origin !== "terminal" || !draft.taskRunId)
+      continue;
     const host = attemptRows.get(draft.taskRunId);
     if (host && host !== draft) draft.parent = host;
   }
@@ -1395,7 +1473,9 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   // a smaller number than the checkout beside it. An attempt whose repository
   // was not resolved is a repository of its own.
   const groups = new Map<string, { size: number; disk: number | null; floor: boolean }>();
-  const groupKeys = drafts.map((draft, index) => draft.repoPath ? keyOf(draft.repoPath, paths) : `\u0000${index}`);
+  const groupKeys = drafts.map((draft, index) =>
+    draft.repoPath ? keyOf(draft.repoPath, paths) : `\u0000${index}`,
+  );
   drafts.forEach((draft, index) => {
     const group = groups.get(groupKeys[index]) ?? { size: 0, disk: null, floor: false };
     group.size += 1;
@@ -1421,7 +1501,12 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     else if (wantsAttention(attention)) unread += 1;
     if (attention.some((reason) => NOTIFICATION_REASONS.has(reason))) notifications += 1;
     const id = uniqueRowId(
-      [keyOf(draft.repoPath, paths), keyOf(draft.worktreePath, paths), draft.liveKey ?? "", draft.taskRunId ?? ""].join("|"),
+      [
+        keyOf(draft.repoPath, paths),
+        keyOf(draft.worktreePath, paths),
+        draft.liveKey ?? "",
+        draft.taskRunId ?? "",
+      ].join("|"),
       used,
     );
     used.add(id);
@@ -1585,7 +1670,8 @@ export function applyAgentFilter(rows: readonly AgentRow[], filter: AgentFilter)
  */
 export function applyAgentTree(roots: readonly AgentRow[], filter: AgentFilter): AgentRow[] {
   if (filter === "all") return [...roots];
-  const keeps = (row: AgentRow): boolean => matchesAgentFilter(row, filter) || row.children.some(keeps);
+  const keeps = (row: AgentRow): boolean =>
+    matchesAgentFilter(row, filter) || row.children.some(keeps);
   return roots.filter(keeps);
 }
 
@@ -1615,7 +1701,10 @@ export interface AgentTreeEntry {
  * The rows in the order a tree is drawn, depth first. A row in `collapsed`
  * keeps its place and hides what is under it.
  */
-export function flattenAgentTree(roots: readonly AgentRow[], collapsed: ReadonlySet<string>): AgentTreeEntry[] {
+export function flattenAgentTree(
+  roots: readonly AgentRow[],
+  collapsed: ReadonlySet<string>,
+): AgentTreeEntry[] {
   const entries: AgentTreeEntry[] = [];
   const walk = (rows: readonly AgentRow[], level: number): void => {
     rows.forEach((row, index) => {
@@ -1638,7 +1727,8 @@ export function rollupSummary(row: AgentRow): { presence: string; attention: str
   const { descendants, live, attention, unobserved, subagents } = row.rollup;
   if (descendants === 0 && subagents === 0) return { presence: "", attention: "" };
   const presenceParts: string[] = [];
-  if (descendants > 0) presenceParts.push(`${live} of ${plural(descendants, "nested row", "nested rows")} live`);
+  if (descendants > 0)
+    presenceParts.push(`${live} of ${plural(descendants, "nested row", "nested rows")} live`);
   if (subagents > 0) presenceParts.push(plural(subagents, "active subagent", "active subagents"));
   const parts: string[] = [];
   if (attention.length > 0) parts.push(`Under it: ${attentionText(attention)}`);
@@ -1664,9 +1754,11 @@ export function scopeToRepository(
 ): AgentRow[] {
   const key = scope ? identityKey(scope, paths) : null;
   if (!key) return [...rows];
-  return rows.filter((row) =>
-    (row.repoPath !== "" && identityKey(row.repoPath, paths) === key) ||
-    (row.checkoutPath !== null && identityKey(row.checkoutPath, paths) === key));
+  return rows.filter(
+    (row) =>
+      (row.repoPath !== "" && identityKey(row.repoPath, paths) === key) ||
+      (row.checkoutPath !== null && identityKey(row.checkoutPath, paths) === key),
+  );
 }
 
 /** `1 agent checkout`, `2 agent checkouts` — the app's one pluralizer, re-exported for the view. */
@@ -1683,13 +1775,17 @@ export function planeHeadline(plane: AgentPlane, visible: number): string {
     plural(plane.live, "live terminal", "live terminals"),
   ];
   if (plane.tasksWatched) {
-    parts.push(plane.taskAttempts === null
-      ? "task runs not read"
-      : `${plane.tasksFloor ? "at least " : ""}${plural(plane.taskAttempts, "task run", "task runs")}`);
+    parts.push(
+      plane.taskAttempts === null
+        ? "task runs not read"
+        : `${plane.tasksFloor ? "at least " : ""}${plural(plane.taskAttempts, "task run", "task runs")}`,
+    );
   }
-  if (plane.childSessions > 0) parts.push(plural(plane.childSessions, "child session", "child sessions"));
+  if (plane.childSessions > 0)
+    parts.push(plural(plane.childSessions, "child session", "child sessions"));
   parts.push(`${plane.attention.needing} need attention`);
-  if (plane.notifications > 0) parts.push(plural(plane.notifications, "notification", "notifications"));
+  if (plane.notifications > 0)
+    parts.push(plural(plane.notifications, "notification", "notifications"));
   if (plane.attention.unread > 0) parts.push(`${plane.attention.unread} not fully read`);
   // Rows past the cap are not hidden by the filter. `visible` counts how many
   // of the returned rows the caller kept.

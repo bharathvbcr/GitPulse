@@ -27,20 +27,28 @@ describe("routing a repository change to the views that depend on it", () => {
 
   it("a source edit reaches the code index but not the document vault", () => {
     expect(route(change(["worktree"], ["src"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`,
+      `state:${REPO}`,
+      `metrics:${REPO}:true`,
+      `index:${REPO}`,
     ]);
   });
 
   it("a document edit reaches the vault", () => {
     expect(route(change(["worktree", "documents"], ["README.md"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+      `state:${REPO}`,
+      `metrics:${REPO}:true`,
+      `index:${REPO}`,
+      `docs:${REPO}`,
     ]);
   });
 
   it("an index write may have rewritten any tracked file, so it reaches every content view", () => {
     for (const kinds of [["index"], ["ignore"]] as ChangeKind[][]) {
       expect(route(change(kinds))).toEqual([
-        `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+        `state:${REPO}`,
+        `metrics:${REPO}:true`,
+        `index:${REPO}`,
+        `docs:${REPO}`,
       ]);
     }
   });
@@ -65,7 +73,10 @@ describe("the kind list is the watcher's", () => {
     // Transcribed, so derived here rather than trusted: a variant added in Rust
     // and missed here would make every event carrying it read as no
     // information — safe, but every view would refresh on it forever.
-    const rust = readFileSync(new URL("../../../src-tauri/src/watcher/mod.rs", import.meta.url), "utf8");
+    const rust = readFileSync(
+      new URL("../../../src-tauri/src/watcher/mod.rs", import.meta.url),
+      "utf8",
+    );
     const body = /pub enum ChangeKind \{([\s\S]*?)\n\}/.exec(rust)?.[1];
     expect(body, "ChangeKind not found in watcher/mod.rs").toBeDefined();
     const variants = [...(body ?? "").matchAll(/^\s{4}([A-Z][A-Za-z]*),$/gm)].map((m) =>
@@ -78,8 +89,9 @@ describe("the kind list is the watcher's", () => {
 
 describe("reading the change off the wire", () => {
   it("accepts the watcher's shape", () => {
-    expect(readRepoChange({ kinds: ["refs", "documents"], paths: ["a.md"], paths_truncated: true }))
-      .toEqual({ kinds: ["refs", "documents"], paths: ["a.md"], paths_truncated: true });
+    expect(
+      readRepoChange({ kinds: ["refs", "documents"], paths: ["a.md"], paths_truncated: true }),
+    ).toEqual({ kinds: ["refs", "documents"], paths: ["a.md"], paths_truncated: true });
   });
 
   it("treats anything it cannot trust as no information, which refreshes everything", () => {

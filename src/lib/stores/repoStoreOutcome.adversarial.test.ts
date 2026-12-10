@@ -20,7 +20,9 @@ const scan = (script: string) => discardedMutations(codeOnly(script), NAMES);
 
 describe("attack 3: shapes that discard a mutation outcome and must be flagged", () => {
   it("BREAK: .then() chain without await", () => {
-    expect(scan("repoStore.createBranch(name).then(() => toastStore.success('Created'));")).not.toEqual([]);
+    expect(
+      scan("repoStore.createBranch(name).then(() => toastStore.success('Created'));"),
+    ).not.toEqual([]);
   });
 
   it("BREAK: destructured method", () => {
@@ -48,7 +50,9 @@ describe("attack 3: shapes that discard a mutation outcome and must be flagged",
   });
 
   it("BREAK: comma expression drops the outcome", () => {
-    expect(scan("await repoStore.createBranch(name), toastStore.success('Created');")).not.toEqual([]);
+    expect(scan("await repoStore.createBranch(name), toastStore.success('Created');")).not.toEqual(
+      [],
+    );
   });
 
   it("BREAK: Promise.all over mutations drops every outcome", () => {
@@ -56,7 +60,9 @@ describe("attack 3: shapes that discard a mutation outcome and must be flagged",
   });
 
   it("BREAK: a floating, un-awaited, un-voided call (a lie-prone success toast can follow it)", () => {
-    expect(scan("closeMenu(); repoStore.checkoutBranch(row.id);\ntoastStore.success('Checked out');")).not.toEqual([]);
+    expect(
+      scan("closeMenu(); repoStore.checkoutBranch(row.id);\ntoastStore.success('Checked out');"),
+    ).not.toEqual([]);
   });
 
   it("BREAK: a new mutation written as a method shorthand is not derived, and is attributed to the member before it", () => {
@@ -105,7 +111,10 @@ describe("attack 3: the repository scan is blind where the real discards are", (
     const files = [...svelteFiles(SRC), ...tsSourceFiles(join(SRC, "lib"))];
     const offenders = files.flatMap((file) => {
       const text = readFileSync(file, "utf8");
-      return [...text.matchAll(call)].map((m) => `${relative(SRC, file).split(sep).join("/")}:${text.slice(0, m.index).split("\n").length}: ${m[0].trim()}`);
+      return [...text.matchAll(call)].map(
+        (m) =>
+          `${relative(SRC, file).split(sep).join("/")}:${text.slice(0, m.index).split("\n").length}: ${m[0].trim()}`,
+      );
     });
     expect(offenders).toEqual([]);
   });

@@ -39,7 +39,9 @@ describe("architecture documentation contract", () => {
       cwd: root,
       encoding: "utf8",
       timeout: 5_000,
-    }).split("\0").filter((name) => /^(docs\/|wiki\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/.test(name));
+    })
+      .split("\0")
+      .filter((name) => /^(docs\/|wiki\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/.test(name));
     const docs = new Set([
       ...tracked,
       "docs/README.md",

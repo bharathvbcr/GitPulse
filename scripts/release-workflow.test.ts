@@ -7,14 +7,21 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
-import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
+import {
+  BUNDLE_CHECK_BUDGET_MS,
+  COMMAND_TIMEOUT_MS,
+  DOWNLOAD_TIMEOUT_MS,
+  formatChecksumsManifest,
+  runReleaseStage,
+  type Runner,
+} from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 
 const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n"));
 /** Job ids in file order. */
-const jobNames = [...jobsSection.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map(match => match[1]);
+const jobNames = [...jobsSection.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map((match) => match[1]);
 /** One job's block: from its key up to the next job's key, or the end of the file. */
 function job(name: string): string {
   const start = jobsSection.indexOf(`\n  ${name}:\n`);
@@ -24,7 +31,11 @@ function job(name: string): string {
   return next < 0 ? rest : rest.slice(0, next + 1);
 }
 /** The job ids a job waits for. */
-const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
+const needs = (name: string) =>
+  /^ {4}needs: \[([^\]]*)\]$/m
+    .exec(job(name))?.[1]
+    .split(",")
+    .map((id) => id.trim()) ?? [];
 
 /**
  * Every way the `permissions:` key at `indent` spaces grants write access; null
@@ -40,8 +51,12 @@ function grantsAt(text: string, indent: number): string[] | null {
   const at = lines.findIndex((line) => line.startsWith(key));
   if (at < 0) return null;
   const grants: string[] = [];
-  const scalar = lines[at].slice(key.length).replace(/\s+#.*$/, "").trim();
-  if (scalar !== "" && scalar !== "read-all" && scalar !== "{}") grants.push(`permissions: ${scalar}`);
+  const scalar = lines[at]
+    .slice(key.length)
+    .replace(/\s+#.*$/, "")
+    .trim();
+  if (scalar !== "" && scalar !== "read-all" && scalar !== "{}")
+    grants.push(`permissions: ${scalar}`);
   for (const line of lines.slice(at + 1)) {
     const body = line.trim();
     if (body === "" || body.startsWith("#")) continue;
@@ -60,13 +75,18 @@ const writeGrants = (block: string) => grantsAt(block, 4) ?? [];
  * Workflow-level grants that are not read-only. A job with no permissions block
  * of its own inherits these, so one writable scope here reaches every such job.
  */
-const workflowWriteGrants = (text: string) => grantsAt(text, 0) ?? ["no workflow-level permissions block"];
+const workflowWriteGrants = (text: string) =>
+  grantsAt(text, 0) ?? ["no workflow-level permissions block"];
 
 /** True when a job block names a token: a secret, a token variable, or the `github.token` expression. */
 const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(block);
 
 /** A job's steps, in order. */
-const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
+const steps = (block: string) =>
+  block
+    .slice(block.indexOf("\n    steps:\n"))
+    .split(/\n(?= {6}- )/)
+    .slice(1);
 
 /**
  * True when the job's first step checks out the release tag and its second step
@@ -77,13 +97,15 @@ const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).sp
  */
 function pinsCheckoutFirst(block: string): boolean {
   const [first = "", second = ""] = steps(block);
-  return first.includes("uses: actions/checkout@")
-    && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
-    && second.includes("- name: Confirm Checkout Is The Preflight Commit")
-    && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
-    && exitsWhenHeadDiffers(second)
-    && !/^ {8}(?:if|continue-on-error):/m.test(second)
-    && !/^ {4}continue-on-error:/m.test(block);
+  return (
+    first.includes("uses: actions/checkout@") &&
+    first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}") &&
+    second.includes("- name: Confirm Checkout Is The Preflight Commit") &&
+    second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}") &&
+    exitsWhenHeadDiffers(second) &&
+    !/^ {8}(?:if|continue-on-error):/m.test(second) &&
+    !/^ {4}continue-on-error:/m.test(block)
+  );
 }
 
 /**
@@ -102,55 +124,122 @@ function exitsWhenHeadDiffers(step: string): boolean {
 describe("release workflow contracts", () => {
   it("reads workflow-level grants, token use and the order of the first steps", () => {
     expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\njobs:\n")).toEqual([]);
-    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
-    expect(workflowWriteGrants("name: X\npermissions: write-all\n\njobs:\n")).toEqual(["permissions: write-all"]);
-    expect(workflowWriteGrants("name: X\n\njobs:\n")).toEqual(["no workflow-level permissions block"]);
+    expect(
+      workflowWriteGrants("name: X\npermissions:\n  contents: read\n  id-token: write\n\njobs:\n"),
+    ).toEqual(["id-token: write"]);
+    expect(workflowWriteGrants("name: X\npermissions: write-all\n\njobs:\n")).toEqual([
+      "permissions: write-all",
+    ]);
+    expect(workflowWriteGrants("name: X\n\njobs:\n")).toEqual([
+      "no workflow-level permissions block",
+    ]);
     // A blank line inside the map does not end it.
-    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
+    expect(
+      workflowWriteGrants(
+        "name: X\npermissions:\n  contents: read\n\n  id-token: write\n\njobs:\n",
+      ),
+    ).toEqual(["id-token: write"]);
 
     expect(holdsToken("        with:\n          token: ${{ github.token }}\n")).toBe(true);
     expect(holdsToken("        env:\n          GH_TOKEN: x\n")).toBe(true);
     expect(holdsToken("        run: bun run check\n")).toBe(false);
 
-    const checkout = "      - name: Checkout Release Tag\n        uses: actions/checkout@abc # v7\n        with:\n          ref: refs/tags/${{ env.RELEASE_TAG }}\n";
-    const confirm = "      - name: Confirm Checkout Is The Preflight Commit\n        env:\n          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}\n        run: |\n          head=$(git rev-parse HEAD)\n          if [ \"$head\" != \"$PREFLIGHT_COMMIT\" ]; then\n            echo \"moved\"\n            exit 1\n          fi\n";
+    const checkout =
+      "      - name: Checkout Release Tag\n        uses: actions/checkout@abc # v7\n        with:\n          ref: refs/tags/${{ env.RELEASE_TAG }}\n";
+    const confirm =
+      '      - name: Confirm Checkout Is The Preflight Commit\n        env:\n          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}\n        run: |\n          head=$(git rev-parse HEAD)\n          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then\n            echo "moved"\n            exit 1\n          fi\n';
     const build = "      - name: Build\n        run: bun run build\n";
-    const jobOf = (...stepText: string[]) => `  example:\n    runs-on: ubuntu-latest\n    steps:\n${stepText.join("\n")}`;
+    const jobOf = (...stepText: string[]) =>
+      `  example:\n    runs-on: ubuntu-latest\n    steps:\n${stepText.join("\n")}`;
     expect(pinsCheckoutFirst(jobOf(checkout, confirm, build))).toBe(true);
     // Code from the checkout running before the comparison, and a comparison that does not stop the job.
     expect(pinsCheckoutFirst(jobOf(checkout, build, confirm))).toBe(false);
     expect(pinsCheckoutFirst(jobOf(build, checkout, confirm))).toBe(false);
-    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", ""), build))).toBe(false);
+    expect(
+      pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", ""), build)),
+    ).toBe(false);
     // An exit after the `fi` is not the comparison's.
-    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n          fi\n", "          fi\n          exit 1\n"), build))).toBe(false);
+    expect(
+      pinsCheckoutFirst(
+        jobOf(
+          checkout,
+          confirm.replace("            exit 1\n          fi\n", "          fi\n          exit 1\n"),
+          build,
+        ),
+      ),
+    ).toBe(false);
     // Thousands of blank lines where the exit should be: answered at once, where a
     // pattern skipping "any lines" up to the exit would try every way to split them.
-    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", "  \n".repeat(5000)), build))).toBe(false);
-    expect(pinsCheckoutFirst(jobOf(checkout.replace("refs/tags/${{ env.RELEASE_TAG }}", "${{ needs.preflight.outputs.commit }}"), confirm, build))).toBe(false);
+    expect(
+      pinsCheckoutFirst(
+        jobOf(checkout, confirm.replace("            exit 1\n", "  \n".repeat(5000)), build),
+      ),
+    ).toBe(false);
+    expect(
+      pinsCheckoutFirst(
+        jobOf(
+          checkout.replace(
+            "refs/tags/${{ env.RELEASE_TAG }}",
+            "${{ needs.preflight.outputs.commit }}",
+          ),
+          confirm,
+          build,
+        ),
+      ),
+    ).toBe(false);
     // A comparison that can be skipped, or whose failure does not fail the job.
-    const confirmWith = (key: string) => confirm.replace("        env:\n", `        ${key}\n        env:\n`);
-    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("if: github.event_name == 'push'"), build))).toBe(false);
-    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("continue-on-error: true"), build))).toBe(false);
-    expect(pinsCheckoutFirst(jobOf(checkout, confirm, build).replace("    runs-on:", "    continue-on-error: true\n    runs-on:"))).toBe(false);
+    const confirmWith = (key: string) =>
+      confirm.replace("        env:\n", `        ${key}\n        env:\n`);
+    expect(
+      pinsCheckoutFirst(jobOf(checkout, confirmWith("if: github.event_name == 'push'"), build)),
+    ).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("continue-on-error: true"), build))).toBe(
+      false,
+    );
+    expect(
+      pinsCheckoutFirst(
+        jobOf(checkout, confirm, build).replace(
+          "    runs-on:",
+          "    continue-on-error: true\n    runs-on:",
+        ),
+      ),
+    ).toBe(false);
   });
 
   it("recognises every form of a write grant on a job", () => {
-    const jobWith = (permissions: string) => `  example:\n    name: Example\n${permissions}    runs-on: ubuntu-latest\n`;
+    const jobWith = (permissions: string) =>
+      `  example:\n    name: Example\n${permissions}    runs-on: ubuntu-latest\n`;
     expect(writeGrants(jobWith(""))).toEqual([]);
     expect(writeGrants(jobWith("    permissions:\n      contents: read\n"))).toEqual([]);
     expect(writeGrants(jobWith("    permissions: read-all # every scope, read\n"))).toEqual([]);
     expect(writeGrants(jobWith("    permissions: {}\n"))).toEqual([]);
     expect(writeGrants(jobWith("    permissions:\n      contents: none\n"))).toEqual([]);
     // A `: write$` match on the block misses each of the next three.
-    expect(writeGrants(jobWith("    permissions: write-all\n"))).toEqual(["permissions: write-all"]);
-    expect(writeGrants(jobWith("    permissions: { contents: write }\n"))).toEqual(["permissions: { contents: write }"]);
-    expect(writeGrants(jobWith("    permissions:\n      contents: write # upload\n"))).toEqual(["contents: write"]);
-    expect(writeGrants(jobWith("    permissions:\n      # why\n      contents: read\n      id-token: write\n"))).toEqual(["id-token: write"]);
+    expect(writeGrants(jobWith("    permissions: write-all\n"))).toEqual([
+      "permissions: write-all",
+    ]);
+    expect(writeGrants(jobWith("    permissions: { contents: write }\n"))).toEqual([
+      "permissions: { contents: write }",
+    ]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: write # upload\n"))).toEqual([
+      "contents: write",
+    ]);
+    expect(
+      writeGrants(
+        jobWith("    permissions:\n      # why\n      contents: read\n      id-token: write\n"),
+      ),
+    ).toEqual(["id-token: write"]);
     // A blank line or an unindented comment inside the map does not end it, and
     // an entry that cannot be read counts as a grant.
-    expect(writeGrants(jobWith("    permissions:\n      contents: read\n\n      checks: write\n"))).toEqual(["checks: write"]);
-    expect(writeGrants(jobWith("    permissions:\n      contents: read\n# note\n      checks: write\n"))).toEqual(["checks: write"]);
-    expect(writeGrants(jobWith("    permissions:\n      contents : write\n"))).toEqual(["unreadable: contents : write"]);
+    expect(
+      writeGrants(jobWith("    permissions:\n      contents: read\n\n      checks: write\n")),
+    ).toEqual(["checks: write"]);
+    expect(
+      writeGrants(jobWith("    permissions:\n      contents: read\n# note\n      checks: write\n")),
+    ).toEqual(["checks: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents : write\n"))).toEqual([
+      "unreadable: contents : write",
+    ]);
   });
 
   it("runs every repository contract gate before any job that can write to the release", () => {
@@ -158,10 +247,18 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+    expect(tests).toContain(
+      "cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check",
+    );
+    expect(tests).toContain(
+      "cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings",
+    );
+    expect(tests).toContain(
+      "cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1",
+    );
+    expect(tests).toContain(
+      "cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1",
+    );
     // The version and changelog gates are all of preflight, the job every other
     // job needs: a wrong version stops the run before a build or a test starts.
     const preflight = job("preflight");
@@ -175,7 +272,18 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual([
+      "preflight",
+      "tests",
+      "prepare",
+      "release",
+      "macos-frontend",
+      "macos-arch",
+      "macos-bundle",
+      "publish",
+      "attest",
+      "verify",
+    ]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
@@ -190,7 +298,9 @@ describe("release workflow contracts", () => {
       // preflight, the tests themselves and the builds: read-only, and no token.
       const block = job(name);
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
-      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(
+        false,
+      );
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
@@ -216,7 +326,14 @@ describe("release workflow contracts", () => {
     expect(job("macos-bundle")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    for (const name of [
+      "release",
+      "macos-frontend",
+      "macos-arch",
+      "macos-bundle",
+      "publish",
+      "attest",
+    ]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -229,7 +346,9 @@ describe("release workflow contracts", () => {
 
   it("takes the release body from the changelog, not a literal block", () => {
     expect(workflow).toContain("bun run release:notes -- --tag");
-    expect(stateScript).toContain('extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag)');
+    expect(stateScript).toContain(
+      'extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag)',
+    );
     expect(stateScript).toContain("confirmed.body !== notes");
     // the old block described v0.0.3 whatever tag was being built
     expect(workflow).not.toContain("GitPulse v__VERSION__ introduces");
@@ -243,7 +362,7 @@ describe("release workflow contracts", () => {
   });
 
   it("fails preflight when the tag has no changelog section", () => {
-    expect(job("preflight")).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
+    expect(job("preflight")).toContain('run: bun run release:notes -- --tag "$RELEASE_TAG"');
   });
 
   it("uses tauri-action v1's uploadUpdaterJson input, not the v0 name", () => {
@@ -269,7 +388,10 @@ it("guards draft identity before uploads and verifies the notes round trip", () 
 });
 
 it("keeps compile jobs contents:read without tauri-action upload tokens and uploads into the prepared release id in publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+  const release = workflow.slice(
+    workflow.indexOf("\n  release:"),
+    workflow.indexOf("\n  publish:"),
+  );
   expect(release).toContain("contents: read");
   expect(release).not.toContain("contents: write");
   expect(release).not.toContain("GITHUB_TOKEN");
@@ -297,14 +419,21 @@ it("runs the macOS universal build through the package tauri script so PATH shim
   expect(pkg.scripts.tauri).toBe("node scripts/tauri.mjs");
 });
 
-
 it("supports hosted runners without an external devmap CLI and reports that absence", () => {
-  const line = workflow.split("\n").find(line => line.includes("run: bun run check:vendor-schema"));
+  const line = workflow
+    .split("\n")
+    .find((line) => line.includes("run: bun run check:vendor-schema"));
   expect(line).toBeDefined();
   const extra = line?.split(" -- ")[1]?.trim().split(/\s+/) ?? [];
-  const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check-vendor-schema.mjs", import.meta.url)), ...extra], {
-    encoding: "utf8", env: {...process.env, PATH: "", Path: ""}, timeout: 5_000,
-  });
+  const result = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("./check-vendor-schema.mjs", import.meta.url)), ...extra],
+    {
+      encoding: "utf8",
+      env: { ...process.env, PATH: "", Path: "" },
+      timeout: 5_000,
+    },
+  );
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout).toContain("CLI unavailable");
 });
@@ -339,7 +468,10 @@ it("does not persist credentials from any checkout", () => {
 });
 
 it("does not run dependency scripts in compile jobs and splits contents:write into publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+  const release = workflow.slice(
+    workflow.indexOf("\n  release:"),
+    workflow.indexOf("\n  publish:"),
+  );
   expect(release).toContain("contents: read");
   expect(release).not.toContain("contents: write");
   expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
@@ -392,7 +524,9 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   expect(verify).toContain("The dmg and both AppImages are not opened.");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
-  expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
+  expect(stateScript).toContain(
+    'declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")',
+  );
   expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
 });
 
@@ -406,7 +540,8 @@ function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
   const checksumsName = supplementNames("1.2.3").checksums;
   const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
-  const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
+  const rawDigest = (name: string) =>
+    `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
       expectedAssetNames("1.2.3")
@@ -416,30 +551,68 @@ function boundedCallsInFinalize(): number {
     "utf8",
   );
   const stubBytes = (name: string) => (name === checksumsName ? sumsBytes : rawBytes(name));
-  const digest = (name: string) => `sha256:${createHash("sha256").update(stubBytes(name)).digest("hex")}`;
+  const digest = (name: string) =>
+    `sha256:${createHash("sha256").update(stubBytes(name)).digest("hex")}`;
   let release: Record<string, unknown> = {
-    id: 42, tag_name: "v1.2.3", name: "Waylode v1.2.3", target_commitish: commit, draft: true, prerelease: false,
-    immutable: false, published_at: null, body: "pending",
-    assets: expectedAssetNames("1.2.3").map((name, index) => ({id: index + 1, name, size: stubBytes(name).length, state: "uploaded", digest: digest(name)})),
+    id: 42,
+    tag_name: "v1.2.3",
+    name: "Waylode v1.2.3",
+    target_commitish: commit,
+    draft: true,
+    prerelease: false,
+    immutable: false,
+    published_at: null,
+    body: "pending",
+    assets: expectedAssetNames("1.2.3").map((name, index) => ({
+      id: index + 1,
+      name,
+      size: stubBytes(name).length,
+      state: "uploaded",
+      digest: digest(name),
+    })),
   };
   let calls = 0;
   const run: Runner = (program, args, input) => {
     calls += 1;
-    if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? commit : `${commit}\trefs/tags/v1.2.3\n`};
-    if (args[3] === "PATCH") release = {...release, ...JSON.parse(input ?? "{}")};
-    return {status: 0, failed: false, stdout: `HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(release)}`};
+    if (program === "git")
+      return {
+        status: 0,
+        failed: false,
+        stdout: args[0] === "rev-parse" ? commit : `${commit}\trefs/tags/v1.2.3\n`,
+      };
+    if (args[3] === "PATCH") release = { ...release, ...JSON.parse(input ?? "{}") };
+    return {
+      status: 0,
+      failed: false,
+      stdout: `HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(release)}`,
+    };
   };
   const downloadDir = mkdtempSync(path.join(tmpdir(), "waylode-finalize-calls-"));
   try {
-    const result = runReleaseStage({
-      stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
-      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
-      fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
-      inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
-    }, run);
+    const result = runReleaseStage(
+      {
+        stage: "finalize",
+        repo: "owner/repo",
+        tag: "v1.2.3",
+        commit,
+        releaseId: "42",
+        notes: "notes",
+        downloadDir,
+        binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
+        fetchAsset: ({ asset, dest }) => writeFileSync(dest, stubBytes(asset.name)),
+        inspect: ({ files }) => ({
+          ok: true,
+          invalid: false,
+          violations: [],
+          opened: Object.keys(files),
+          coverage: "opened 7 of 12 installers",
+        }),
+      },
+      run,
+    );
     expect(result.stage).toBe("finalize");
   } finally {
-    rmSync(downloadDir, {recursive: true, force: true});
+    rmSync(downloadDir, { recursive: true, force: true });
   }
   return calls;
 }
@@ -458,9 +631,14 @@ it("sizes the bundle-check budget so it and the rest of the verify job fit insid
   const setupMinutes = 3;
   const callMinutes = (calls * COMMAND_TIMEOUT_MS) / 60_000;
   const total = budgetMinutes + setupMinutes + callMinutes;
-  expect(limit - total, `${budgetMinutes} + ${setupMinutes} + ${callMinutes} = ${total} min of ${limit}`).toBeGreaterThanOrEqual(2);
+  expect(
+    limit - total,
+    `${budgetMinutes} + ${setupMinutes} + ${callMinutes} = ${total} min of ${limit}`,
+  ).toBeGreaterThanOrEqual(2);
   // The documented sum is the measured one.
-  expect(stateScript).toContain(`${budgetMinutes} min + ${setupMinutes} min + ${callMinutes} min = ${total} min`);
+  expect(stateScript).toContain(
+    `${budgetMinutes} min + ${setupMinutes} min + ${callMinutes} min = ${total} min`,
+  );
   expect(workflow).toContain(`${budgetMinutes}-minute budget`);
   expect(workflow).toContain(`${callMinutes} minutes for the ${calls} bounded gh/git calls`);
   // Per call, 120 s caps stay: the budget is the overall bound, the cap is per call.
@@ -493,7 +671,9 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain(
+    "needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]",
+  );
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -533,8 +713,14 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in 47562712800).
   const slowestOtherLegMinutes = 57.5;
   for (const [platform, limit] of limits) {
-    expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
-    expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
+    expect(
+      limit,
+      `${platform} limit leaves under 25% over the slowest leg measured`,
+    ).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
+    expect(
+      limit,
+      `${platform} limit exceeds the 360-minute hosted-job ceiling`,
+    ).toBeLessThanOrEqual(360);
   }
   // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
   // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
@@ -555,7 +741,9 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
   // different frontend in each half of the app. The frontend is built once and shared.
   expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
-  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const conf = JSON.parse(
+    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+  );
   // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 
@@ -573,11 +761,17 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(arch).not.toMatch(/bun run build$/m);
   expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
   expect(arch).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
-  const compile = 'bun tauri build --target "$TRIPLE" --no-bundle --config \'{"build":{"beforeBuildCommand":""}}\' -- --locked';
+  const compile =
+    'bun tauri build --target "$TRIPLE" --no-bundle --config \'{"build":{"beforeBuildCommand":""}}\' -- --locked';
   expect(arch).toContain(compile);
   // The frontend is unpacked and fingerprinted before the compile and compared after it.
-  const order = ["- name: Unpack The Frontend", compile, "- name: Confirm The Build Did Not Rebuild The Frontend", "- name: Stage The Binaries"].map(step => arch.indexOf(step));
-  expect(order.every(index => index > 0)).toBe(true);
+  const order = [
+    "- name: Unpack The Frontend",
+    compile,
+    "- name: Confirm The Build Did Not Rebuild The Frontend",
+    "- name: Stage The Binaries",
+  ].map((step) => arch.indexOf(step));
+  expect(order.every((index) => index > 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   expect(arch).toContain('cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"');
   // Every declared binary is staged, each checked to be the one architecture.
@@ -591,20 +785,32 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
-  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
+  expect(bundle).toContain(
+    "node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal",
+  );
+  expect(bundle).toContain(
+    "node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd",
+  );
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. Only the bundle job's artifact matches what
   // publish downloads: an intermediate one under release-assets-* would be
   // uploaded to the draft as if it were an installer.
-  const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
+  const uploaded = (name: string) =>
+    [
+      ...job(name).matchAll(
+        /uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g,
+      ),
+    ].map((match) => match[1]);
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
   expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
-  expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
+  expect(arch).toContain(
+    `          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`,
+  );
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
-  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
+  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")])
+    expect(name.startsWith("release-assets-")).toBe(false);
 });
 
 it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
@@ -633,15 +839,22 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
 });
 
 it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
-  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
+  const prepare = workflow.slice(
+    workflow.indexOf("\n  prepare:"),
+    workflow.indexOf("\n  release:"),
+  );
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = job("release");
   expect(release).toContain("cache-on-failure: true");
   expect(job("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
-  expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
+  expect(job("macos-bundle")).toContain(
+    "node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal",
+  );
+  expect(release).toContain(
+    "node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd",
+  );
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs.preflight.result");
   expect(verify).toContain("needs.prepare.result");

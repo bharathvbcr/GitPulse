@@ -110,7 +110,9 @@
               <div class="flex items-center gap-2 text-meta">
                 <Server size={12} class="text-accent shrink-0" />
                 <span class="font-mono truncate">{server.base_url}</span>
-                <span class="gp-chip shrink-0" data-tone="neutral" data-kind="label">{server.runtime}</span>
+                <span class="gp-chip shrink-0" data-tone="neutral" data-kind="label">
+                  {server.runtime}
+                </span>
                 {#if server.version}
                   <span class="shrink-0 text-micro text-textMuted">v{server.version}</span>
                 {/if}
@@ -134,8 +136,14 @@
                   <span
                     class="gp-chip shrink-0"
                     data-kind="label"
-                    data-tone={!model.capabilities_known ? "unknown" : model.supports_tools ? "accent" : "neutral"}
-                  >{toolSupportLabel(model)}</span>
+                    data-tone={!model.capabilities_known
+                      ? "unknown"
+                      : model.supports_tools
+                        ? "accent"
+                        : "neutral"}
+                  >
+                    {toolSupportLabel(model)}
+                  </span>
                 </button>
               {/each}
             </div>
@@ -148,10 +156,10 @@
           <div class="min-w-0 flex-1">
             {ai.detail || "No local model server answered."}
             <p class="mt-1.5 text-textMuted">
-              Waylode talks to a model server on this machine only: the transport refuses
-              any address that is not loopback, so a diff cannot reach one through a
-              mistyped setting. Only choosing Claude in Manvi's model sends a diff
-              elsewhere: to the Claude API, through Manvi.
+              Waylode talks to a model server on this machine only: the transport refuses any
+              address that is not loopback, so a diff cannot reach one through a mistyped setting.
+              Only choosing Claude in Manvi's model sends a diff elsewhere: to the Claude API,
+              through Manvi.
             </p>
           </div>
         </div>
@@ -180,12 +188,7 @@
             </div>
           {/each}
           {#if preferred}
-            <button
-              onclick={() => pick(null)}
-              class="gp-btn"
-              data-variant="ghost"
-              data-size="sm"
-            >
+            <button onclick={() => pick(null)} class="gp-btn" data-variant="ghost" data-size="sm">
               Clear the pinned model and let discovery choose
             </button>
           {/if}
@@ -206,9 +209,27 @@
           </div>
           {#if ai.model_info.capabilities_known}
             <div class="flex flex-wrap gap-1 pt-1">
-              {#if ai.model_info.supports_tools}<span class="gp-chip" data-tone="neutral" data-kind="label">tools</span>{/if}
-              {#if ai.model_info.supports_vision}<span class="gp-chip" data-tone="neutral" data-kind="label">vision</span>{/if}
-              {#if ai.model_info.supports_reasoning}<span class="gp-chip" data-tone="neutral" data-kind="label">reasoning</span>{/if}
+              {#if ai.model_info.supports_tools}<span
+                  class="gp-chip"
+                  data-tone="neutral"
+                  data-kind="label"
+                >
+                  tools
+                </span>{/if}
+              {#if ai.model_info.supports_vision}<span
+                  class="gp-chip"
+                  data-tone="neutral"
+                  data-kind="label"
+                >
+                  vision
+                </span>{/if}
+              {#if ai.model_info.supports_reasoning}<span
+                  class="gp-chip"
+                  data-tone="neutral"
+                  data-kind="label"
+                >
+                  reasoning
+                </span>{/if}
             </div>
           {:else}
             <div class="text-textMuted">The server published no capability list.</div>

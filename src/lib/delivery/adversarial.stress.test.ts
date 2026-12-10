@@ -163,9 +163,7 @@ describe("the run vocabulary under fuzz", () => {
         expect(typeof value, key).toBe("string");
         // No line terminator may reach a row: one newline in a label pushes
         // every later row down the page.
-        expect(/[\n\r\u2028\u2029]/.test(value as string), `${key}: ${value}`).toBe(
-          false,
-        );
+        expect(/[\n\r\u2028\u2029]/.test(value as string), `${key}: ${value}`).toBe(false);
       }
       expect(row.label.length, "a row must always have a label").toBeGreaterThan(0);
       expect([...row.label].length).toBeLessThanOrEqual(MAX_LABEL_CHARS + 1);
@@ -351,9 +349,7 @@ describe("the scheduler under fuzz", () => {
       const decision = decidePoll({ anyInFlight: anyMoving, state, now, limits });
       kinds.add(decision.kind);
       expect(["poll", "idle", "exhausted"]).toContain(decision.kind);
-      expect(Number.isFinite(decision.delayMs), JSON.stringify({ limits, state, now })).toBe(
-        true,
-      );
+      expect(Number.isFinite(decision.delayMs), JSON.stringify({ limits, state, now })).toBe(true);
       expect(decision.delayMs).toBeGreaterThanOrEqual(0);
       expect(decision.reason.trim()).not.toBe("");
 
@@ -457,7 +453,11 @@ describe("the live loop under sustained churn", () => {
         live.reset();
         pollsThisSession = 0;
       }
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
       // Two turns: the poll awaits once internally before settling.
       await Promise.resolve();
       await Promise.resolve();
@@ -509,7 +509,11 @@ describe("the live loop under sustained churn", () => {
     });
     for (let i = 0; i < 10_000; i += 1) {
       live.sync(false);
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
       await Promise.resolve();
     }
     expect(polls).toBe(0);

@@ -173,7 +173,8 @@ export interface CollisionParty {
   agent_kind: string;
 }
 
-export type EntityCollisionKind = "shared_symbol" | "contended_line" | "disjoint_symbols" | "file_level";
+export type EntityCollisionKind =
+  "shared_symbol" | "contended_line" | "disjoint_symbols" | "file_level";
 
 export interface EntityCollisionVerdict {
   path: string;

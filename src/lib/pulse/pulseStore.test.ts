@@ -5,7 +5,10 @@ import { createRepoPanelCache } from "../panels/repoPanelCache";
 import { createPulseStore, DEFAULT_PULSE_WINDOW } from "./pulseStore";
 import type { DoraReport, KnowledgeReport, PulseReport } from "./types";
 
-type PulseState = ReturnType<typeof createPulseStore> extends { subscribe(run: (value: infer T) => void): unknown } ? T : never;
+type PulseState =
+  ReturnType<typeof createPulseStore> extends { subscribe(run: (value: infer T) => void): unknown }
+    ? T
+    : never;
 
 function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
   return {
@@ -16,7 +19,7 @@ function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
     total_commits_scanned: 0,
     truncated: false,
     payload_truncated: false,
-  payload_truncation_reason: null,
+    payload_truncation_reason: null,
     duration_ms: 12,
     ...overrides,
   };

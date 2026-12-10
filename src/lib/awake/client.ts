@@ -50,9 +50,7 @@ export async function awakeSettingsSave(
   return await invokeFn<AwakeConfig>("cmd_awake_settings_save", { config });
 }
 
-export async function awakeSetupCommands(
-  invokeFn: InvokeLike = invoke,
-): Promise<SudoersSetupInfo> {
+export async function awakeSetupCommands(invokeFn: InvokeLike = invoke): Promise<SudoersSetupInfo> {
   return await invokeFn<SudoersSetupInfo>("cmd_awake_setup_commands");
 }
 
@@ -86,9 +84,7 @@ export async function awakeHotspotSecretDelete(
   await invokeFn<void>("cmd_awake_hotspot_secret_delete", { ssid });
 }
 
-export async function awakeRunningApps(
-  invokeFn: InvokeLike = invoke,
-): Promise<RunningAppInfo[]> {
+export async function awakeRunningApps(invokeFn: InvokeLike = invoke): Promise<RunningAppInfo[]> {
   return await invokeFn<RunningAppInfo[]>("cmd_awake_running_apps");
 }
 

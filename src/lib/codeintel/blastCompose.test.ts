@@ -61,9 +61,7 @@ function layered(opts: {
         total: available ? 1 : 0,
         shown: available ? 1 : 0,
         truncated: false,
-        ...(opts.walk_incomplete
-          ? { walk_incomplete: opts.walk_incomplete }
-          : {}),
+        ...(opts.walk_incomplete ? { walk_incomplete: opts.walk_incomplete } : {}),
       },
     },
   };

@@ -26,7 +26,10 @@ import type { MenuState } from "../src/lib/desktop/menuState";
  * mirror. Drift on either side fails, and the failure names the value.
  */
 const state = readFileSync(new URL("../src-tauri/src/desktop/state.rs", import.meta.url), "utf8");
-const actions = readFileSync(new URL("../src-tauri/src/desktop/actions.rs", import.meta.url), "utf8");
+const actions = readFileSync(
+  new URL("../src-tauri/src/desktop/actions.rs", import.meta.url),
+  "utf8",
+);
 const mirror = readFileSync(new URL("../src/lib/desktop/menuContract.ts", import.meta.url), "utf8");
 
 /** `pub const NAME: &str = "value";` — the vocabulary both halves share. */
@@ -81,28 +84,43 @@ describe("the frontend mirror matches MenuState::validate", () => {
     const agents = state.match(/pub const MAX_AGENTS_WAITING: u32 = (\d[\d_]*);/);
     expect(agents, "state.rs no longer names MAX_AGENTS_WAITING").not.toBeNull();
     expect(state).toContain("self.agents_waiting > MAX_AGENTS_WAITING");
-    expect(MENU_LIMITS.agentsWaiting).toBe(Number((agents as RegExpMatchArray)[1].replace(/_/g, "")));
+    expect(MENU_LIMITS.agentsWaiting).toBe(
+      Number((agents as RegExpMatchArray)[1].replace(/_/g, "")),
+    );
 
     const requests = state.match(/pub const MAX_MENU_AGENT_REQUESTS: usize = (\d[\d_]*);/);
     expect(requests, "state.rs no longer names MAX_MENU_AGENT_REQUESTS").not.toBeNull();
     expect(state).toContain("self.agent_requests.len() > MAX_MENU_AGENT_REQUESTS");
-    expect(MENU_LIMITS.agentRequests).toBe(Number((requests as RegExpMatchArray)[1].replace(/_/g, "")));
+    expect(MENU_LIMITS.agentRequests).toBe(
+      Number((requests as RegExpMatchArray)[1].replace(/_/g, "")),
+    );
 
     const idBytes = state.match(/pub const MAX_AGENT_REQUEST_ID_BYTES: usize = (\d[\d_]*);/);
     expect(idBytes, "state.rs no longer names MAX_AGENT_REQUEST_ID_BYTES").not.toBeNull();
     expect(state).toContain("req.id.len() > MAX_AGENT_REQUEST_ID_BYTES");
-    expect(MENU_LIMITS.agentRequestIdBytes).toBe(Number((idBytes as RegExpMatchArray)[1].replace(/_/g, "")));
+    expect(MENU_LIMITS.agentRequestIdBytes).toBe(
+      Number((idBytes as RegExpMatchArray)[1].replace(/_/g, "")),
+    );
   });
 
   it("lets an older renderer omit the agent count and request fields", () => {
     // A renderer built before these fields existed omits them; serde must
     // default them rather than refuse the payload and freeze the menu.
-    const field = state.slice(state.indexOf("pub struct MenuState"), state.indexOf("impl Default for MenuState"));
+    const field = state.slice(
+      state.indexOf("pub struct MenuState"),
+      state.indexOf("impl Default for MenuState"),
+    );
     expect(field).toMatch(/#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agents_waiting: u32,/);
-    expect(field).toMatch(/#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agent_requests: Vec<MenuAgentRequest>,/);
-    expect(field).toMatch(/#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agent_requests_hidden: u32,/);
+    expect(field).toMatch(
+      /#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agent_requests: Vec<MenuAgentRequest>,/,
+    );
+    expect(field).toMatch(
+      /#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agent_requests_hidden: u32,/,
+    );
     expect(field).toMatch(/#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agents_running: u32,/);
-    expect(field).toMatch(/#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agents_informational: u32,/);
+    expect(field).toMatch(
+      /#\[serde\(default\)\]\s*(?:\/\/\/[^\n]*\n\s*)*pub agents_informational: u32,/,
+    );
   });
 
   it("agrees on the status-card enums", () => {
@@ -121,9 +139,12 @@ describe("the frontend mirror matches MenuState::validate", () => {
     const lines = state.slice(state.indexOf("self.tray_summary.id.as_str(),")).split("\n").slice(1);
     const end = lines.findIndex((line) => line.trim() === ")");
     expect(end, "the tray-summary matches! no longer closes on its own line").toBeGreaterThan(0);
-    const listed = [...lines.slice(0, end).join("\n").matchAll(/"([^"]*)"|actions::([A-Z_]+)/g)].map(
-      (match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)),
-    );
+    const listed = [
+      ...lines
+        .slice(0, end)
+        .join("\n")
+        .matchAll(/"([^"]*)"|actions::([A-Z_]+)/g),
+    ].map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
     expect(listed).toHaveLength(TRAY_SUMMARY_IDS.length);
     expect([...TRAY_SUMMARY_IDS].sort()).toEqual(listed.sort());
   });
@@ -138,7 +159,10 @@ describe("the frontend mirror matches MenuState::validate", () => {
     // `known` in validate() accepts an id only when it parses AND carries no
     // path, so the mirror's vocabulary has to be the parse table minus the two
     // path-carrying arms and minus the ids that deliberately parse to None.
-    const parse = actions.slice(actions.indexOf("pub fn parse(id: &str)"), actions.indexOf("pub fn event_id"));
+    const parse = actions.slice(
+      actions.indexOf("pub fn parse(id: &str)"),
+      actions.indexOf("pub fn event_id"),
+    );
     const arms = [...parse.matchAll(/^\s{12}([A-Z][A-Z0-9_]*) => Self::/gm)].map((match) =>
       constant(match[1] as string),
     );
@@ -154,14 +178,25 @@ describe("the frontend mirror matches MenuState::validate", () => {
 
   it("agrees on which ids carry a checkmark", () => {
     const body = state.slice(state.indexOf("pub fn checkable(id: &str) -> bool"));
-    const prefixes = [...body.slice(0, body.indexOf("matches!")).matchAll(/starts_with\((?:"([^"]*)"|actions::([A-Z_]+))\)/g)]
-      .map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
+    const prefixes = [
+      ...body
+        .slice(0, body.indexOf("matches!"))
+        .matchAll(/starts_with\((?:"([^"]*)"|actions::([A-Z_]+))\)/g),
+    ].map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
     expect(prefixes).toEqual(["tab-", "section:", REPOSITORY_PREFIX]);
     for (const prefix of prefixes) expect(isCheckable(`${prefix}anything`)).toBe(true);
 
-    const listed = [...body.slice(body.indexOf("matches!"), body.indexOf("}\n")).matchAll(/actions::([A-Z_]+)/g)]
-      .map((match) => constant(match[1] as string));
-    expect(listed).toEqual(["theme-system", "theme-light", "theme-dark", "fleet", "agents", "terminal-dock"]);
+    const listed = [
+      ...body.slice(body.indexOf("matches!"), body.indexOf("}\n")).matchAll(/actions::([A-Z_]+)/g),
+    ].map((match) => constant(match[1] as string));
+    expect(listed).toEqual([
+      "theme-system",
+      "theme-light",
+      "theme-dark",
+      "fleet",
+      "agents",
+      "terminal-dock",
+    ]);
     for (const id of listed) expect(isCheckable(id)).toBe(true);
     for (const id of ["fetch", "push", "open", "refresh", "check-updates"]) {
       expect(isCheckable(id), `${id} must not be checkable`).toBe(false);
@@ -169,9 +204,14 @@ describe("the frontend mirror matches MenuState::validate", () => {
   });
 
   it("returns the same refusal messages Rust does", () => {
-    const rust = [...state.slice(state.indexOf("pub fn validate")).matchAll(/return Err\("([^"]+)"\.into\(\)\)/g)]
-      .map((match) => match[1] as string);
-    const typescript = [...mirror.matchAll(/^\s*return "([^"]+)";$/gm)].map((match) => match[1] as string);
+    const rust = [
+      ...state
+        .slice(state.indexOf("pub fn validate"))
+        .matchAll(/return Err\("([^"]+)"\.into\(\)\)/g),
+    ].map((match) => match[1] as string);
+    const typescript = [...mirror.matchAll(/^\s*return "([^"]+)";$/gm)].map(
+      (match) => match[1] as string,
+    );
     expect(rust.length).toBeGreaterThanOrEqual(6);
     expect(new Set(typescript)).toEqual(new Set(rust));
     // The message the shipped build reported, kept spelled the same on both
@@ -184,7 +224,9 @@ describe("the frontend mirror matches MenuState::validate", () => {
       enabled: ["open"],
       checked: ["theme-system"],
       labels: [],
-      repositories: [{ path: "/r/a", label: "a", active: true, changed: 1, conflicts: null, busy: false }],
+      repositories: [
+        { path: "/r/a", label: "a", active: true, changed: 1, conflicts: null, busy: false },
+      ],
       repositoriesHidden: 0,
       activePath: "/r/a",
       showStatusIcon: false,
@@ -199,11 +241,24 @@ describe("the frontend mirror matches MenuState::validate", () => {
       agentsRunning: 0,
       agentsInformational: 0,
       status: {
-        repository: "Waylode", branch: "", changed: null, staged: null, conflicts: null,
-        ahead: null, behind: null, upstream: null, headline: "Your work, at a glance",
-        tone: "neutral", primaryLabel: "Open repository", watchStatus: "unknown",
-        reduceMotion: false, stashes: null, operation: null, activity: null,
-        elsewhere: 0, fetchedAt: null,
+        repository: "Waylode",
+        branch: "",
+        changed: null,
+        staged: null,
+        conflicts: null,
+        ahead: null,
+        behind: null,
+        upstream: null,
+        headline: "Your work, at a glance",
+        tone: "neutral",
+        primaryLabel: "Open repository",
+        watchStatus: "unknown",
+        reduceMotion: false,
+        stashes: null,
+        operation: null,
+        activity: null,
+        elsewhere: 0,
+        fetchedAt: null,
       },
     };
     expect(menuStateProblem(structuredClone(valid))).toBeNull();
@@ -225,8 +280,9 @@ describe("the frontend mirror matches MenuState::validate", () => {
         draft.activePath = "/r/missing";
       }),
     ).toBe("Native menu active repository is missing from the switcher");
-    expect(broken((draft) => draft.repositories.push({ ...draft.repositories[0], active: false })))
-      .toBe("Native menu state contains an invalid repository");
+    expect(
+      broken((draft) => draft.repositories.push({ ...draft.repositories[0], active: false })),
+    ).toBe("Native menu state contains an invalid repository");
     expect(broken((draft) => (draft.repositories[0].changed = MENU_LIMITS.count + 1))).toBe(
       "Native menu repository counts exceed their limit",
     );
@@ -247,9 +303,9 @@ describe("the frontend mirror matches MenuState::validate", () => {
     expect(broken((draft) => (draft.traySummary.id = "fetch"))).toBe(
       "Native menu state contains an unknown action",
     );
-    expect(broken((draft) => draft.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" }))).toBe(
-      "Native menu state contains an invalid label",
-    );
+    expect(
+      broken((draft) => draft.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" })),
+    ).toBe("Native menu state contains an invalid label");
     expect(broken((draft) => (draft.agentsWaiting = MENU_LIMITS.agentsWaiting + 1))).toBe(
       "Native menu agent count exceeds its limit",
     );
@@ -280,27 +336,35 @@ describe("the frontend mirror matches MenuState::validate", () => {
     expect(broken((draft) => draft.agentRequests.push({ ...req, id: "" }))).toBe(
       "Native menu state contains an invalid agent request",
     );
-    expect(broken((draft) => draft.agentRequests.push({ ...req, urgency: "action_needed" as never }))).toBe(
-      "Native menu state contains an invalid agent request",
+    expect(
+      broken((draft) => draft.agentRequests.push({ ...req, urgency: "action_needed" as never })),
+    ).toBe("Native menu state contains an invalid agent request");
+    expect(
+      broken((draft) =>
+        draft.agentRequests.push({ ...req, detail: "d".repeat(MENU_LIMITS.text + 1) }),
+      ),
+    ).toBe("Native menu state contains an invalid agent request");
+    expect(
+      broken((draft) =>
+        draft.agentRequests.push({ ...req, repoPath: "p".repeat(MENU_LIMITS.path + 1) }),
+      ),
+    ).toBe("Native menu state contains an invalid agent request");
+    expect(broken((draft) => (draft.status.tone = "excited"))).toBe(
+      "Invalid status card presentation",
     );
-    expect(broken((draft) => draft.agentRequests.push({ ...req, detail: "d".repeat(MENU_LIMITS.text + 1) }))).toBe(
-      "Native menu state contains an invalid agent request",
+    expect(broken((draft) => (draft.status.watchStatus = "wedged"))).toBe(
+      "Invalid status card presentation",
     );
-    expect(broken((draft) => draft.agentRequests.push({ ...req, repoPath: "p".repeat(MENU_LIMITS.path + 1) }))).toBe(
-      "Native menu state contains an invalid agent request",
-    );
-    expect(broken((draft) => (draft.status.tone = "excited"))).toBe("Invalid status card presentation");
-    expect(broken((draft) => (draft.status.watchStatus = "wedged"))).toBe("Invalid status card presentation");
-    expect(broken((draft) => (draft.trayDetails = Array(MENU_LIMITS.trayDetails + 1).fill("row")))).toBe(
-      "Native menu text exceeds its limit",
-    );
+    expect(
+      broken((draft) => (draft.trayDetails = Array(MENU_LIMITS.trayDetails + 1).fill("row"))),
+    ).toBe("Native menu text exceeds its limit");
     expect(broken((draft) => (draft.trayTitle = "x".repeat(MENU_LIMITS.trayTitleChars + 1)))).toBe(
       "Native menu text exceeds its limit",
     );
     // Rust counts bytes, not UTF-16 units: 2048 astral characters are 2048
     // JavaScript lengths and 8192 bytes, and only the byte count is refused.
-    expect(broken((draft) => (draft.status.headline = "\u{1f600}".repeat(MENU_LIMITS.text / 2)))).toBe(
-      "Invalid status card presentation",
-    );
+    expect(
+      broken((draft) => (draft.status.headline = "\u{1f600}".repeat(MENU_LIMITS.text / 2))),
+    ).toBe("Invalid status card presentation");
   });
 });

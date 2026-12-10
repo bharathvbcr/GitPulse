@@ -1,10 +1,6 @@
 import type { ViewTab } from "../repos/persist";
 import { VIEW_NAV, type ViewNavItem } from "./viewNav";
-import {
-  sanitizeHiddenViews,
-  visibleViewNav,
-  type ViewVisibilityContext,
-} from "./viewVisibility";
+import { sanitizeHiddenViews, visibleViewNav, type ViewVisibilityContext } from "./viewVisibility";
 
 /**
  * One-click "Agent Focus" layout preset over `viewVisibility.ts`.
@@ -63,8 +59,7 @@ export function enterAgentFocus(
   preferredTab: "work" | "mavi" = "work",
 ): FocusPresetState {
   if (state.active) return state;
-  const keepCurrent =
-    state.activeTab === "work" || state.activeTab === "mavi";
+  const keepCurrent = state.activeTab === "work" || state.activeTab === "mavi";
   return {
     active: true,
     hiddenViews: [...AGENT_FOCUS_HIDDEN_VIEWS],
@@ -99,9 +94,7 @@ export function toggleAgentFocus(
   state: FocusPresetState,
   preferredTab: "work" | "mavi" = "work",
 ): FocusPresetState {
-  return state.active
-    ? exitAgentFocus(state)
-    : enterAgentFocus(state, preferredTab);
+  return state.active ? exitAgentFocus(state) : enterAgentFocus(state, preferredTab);
 }
 
 /**

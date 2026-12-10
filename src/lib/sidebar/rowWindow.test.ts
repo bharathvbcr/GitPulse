@@ -229,7 +229,9 @@ describe("scrollOffsetToReveal", () => {
       for (const anchor of [0, 17, 60, 140, 222, 400]) {
         const next = scrollOffsetToReveal(offsets, index, anchor, viewport, 30) ?? anchor;
         // A row at the very top has nothing above to clear, so its inset is 0.
-        expect(rowTop(offsets, index) - next).toBeGreaterThanOrEqual(Math.min(30, rowTop(offsets, index)));
+        expect(rowTop(offsets, index) - next).toBeGreaterThanOrEqual(
+          Math.min(30, rowTop(offsets, index)),
+        );
         expect(next + viewport - rowBottom(offsets, index)).toBeGreaterThanOrEqual(30);
       }
     }
@@ -318,7 +320,9 @@ describe("sidebarRowHeight", () => {
     }
     // Compact must stay genuinely tighter than spacious in every layout.
     expect(BRANCH_ROW_HEIGHT_TWO_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
-    expect(BRANCH_ROW_HEIGHT_THREE_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
+    expect(BRANCH_ROW_HEIGHT_THREE_LINE.compact).toBeLessThan(
+      BRANCH_ROW_HEIGHT_THREE_LINE.spacious,
+    );
   });
 
   it("gives three lines at least the per-line room of two", () => {
@@ -350,9 +354,9 @@ describe("sidebarRowHeight", () => {
     expect(sidebarRowHeight("branch", "nonsense" as "spacious", "two-line")).toBe(
       BRANCH_ROW_HEIGHT_TWO_LINE.spacious,
     );
-    expect(
-      sidebarRowHeight("branch", undefined as unknown as "spacious", "two-line"),
-    ).toBe(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
+    expect(sidebarRowHeight("branch", undefined as unknown as "spacious", "two-line")).toBe(
+      BRANCH_ROW_HEIGHT_TWO_LINE.spacious,
+    );
     // An unknown layout is not "one-line": it must not silently shrink rows
     // whose markup is still several lines tall. It is the default's three.
     expect(sidebarRowHeight("branch", "spacious", "nonsense" as BranchRowLayout)).toBe(
@@ -361,9 +365,9 @@ describe("sidebarRowHeight", () => {
     expect(sidebarRowHeight("branch", "compact", "nonsense" as BranchRowLayout)).toBe(
       BRANCH_ROW_HEIGHT_THREE_LINE.compact,
     );
-    expect(
-      sidebarRowHeight("branch", "nonsense" as SidebarDensity, "three-line"),
-    ).toBe(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
+    expect(sidebarRowHeight("branch", "nonsense" as SidebarDensity, "three-line")).toBe(
+      BRANCH_ROW_HEIGHT_THREE_LINE.spacious,
+    );
   });
 });
 

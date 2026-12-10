@@ -12,7 +12,13 @@ import {
 
 describe("docsStatusHonesty", () => {
   it("does not mislabel every budget cap as a file-count overflow", () => {
-    const line = docsStatusHonesty({ noteCount: 32, truncated: true, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 });
+    const line = docsStatusHonesty({
+      noteCount: 32,
+      truncated: true,
+      skippedOversized: 0,
+      skippedUnreadable: 0,
+      notScanned: 0,
+    });
     expect(line).toContain("resource limit");
     expect(line).not.toContain("file list exceeded");
   });
@@ -45,7 +51,13 @@ describe("docsStatusHonesty", () => {
 });
 
 describe("docsRenameHonesty", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
+  const scan = {
+    noteCount: 2,
+    truncated: false,
+    skippedOversized: 0,
+    skippedUnreadable: 0,
+    notScanned: 0,
+  };
   const clean: DocRenameOutcome = {
     from: "a.md",
     to: "b.md",
@@ -110,7 +122,13 @@ describe("docsSearchHonesty", () => {
 });
 
 describe("docsRenameHonesty (adversarial)", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
+  const scan = {
+    noteCount: 2,
+    truncated: false,
+    skippedOversized: 0,
+    skippedUnreadable: 0,
+    notScanned: 0,
+  };
   const base: DocRenameOutcome = {
     from: "a.md",
     to: "b.md",
@@ -141,12 +159,13 @@ describe("docsRenameHonesty (adversarial)", () => {
 
   it("shows the first five of each list, says how many more, and keeps the true count", () => {
     const names = Array.from({ length: 8 }, (_, i) => `docs/n${i}.md`);
-    const line = docsRenameHonesty({
-      ...base,
-      complete: false,
-      skippedConflict: names,
-      failed: names.map((path) => ({ path, error: "e".repeat(500) })),
-    }) ?? "";
+    const line =
+      docsRenameHonesty({
+        ...base,
+        complete: false,
+        skippedConflict: names,
+        failed: names.map((path) => ({ path, error: "e".repeat(500) })),
+      }) ?? "";
     expect(line).toContain("8 note(s) changed during the rename");
     expect(line).toContain("docs/n4.md");
     expect(line).not.toContain("docs/n5.md");
@@ -237,7 +256,13 @@ describe("brokenLinksHonesty", () => {
 });
 
 describe("docsRenameHonesty escaped-name limit (adversarial)", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
+  const scan = {
+    noteCount: 2,
+    truncated: false,
+    skippedOversized: 0,
+    skippedUnreadable: 0,
+    notScanned: 0,
+  };
   const base: DocRenameOutcome = {
     from: "a.md",
     to: "b.md",

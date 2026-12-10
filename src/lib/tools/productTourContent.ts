@@ -112,19 +112,22 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
       id: "fleet",
       name: "Fleet",
       shortcut: shortcutTextLabel("⌘⇧F", os),
-      summary: "Multi-repository command center for dirty trees, sync counts, worktrees, and health.",
+      summary:
+        "Multi-repository command center for dirty trees, sync counts, worktrees, and health.",
     },
     {
       id: "agents",
       name: "Agents",
       shortcut: shortcutTextLabel("⌘⇧A", os),
-      summary: "Live session tree, overlapping-edit collision radar, peer inbox, and APFS worktrees.",
+      summary:
+        "Live session tree, overlapping-edit collision radar, peer inbox, and APFS worktrees.",
     },
     {
       id: "dock",
       name: "Terminal Dock",
       shortcut: shortcutTextLabel("⌃`", os),
-      summary: "Nested splits, Browser pane, and persistent waylode-ptyd shells across view switches.",
+      summary:
+        "Nested splits, Browser pane, and persistent waylode-ptyd shells across view switches.",
     },
   ];
 }
@@ -144,13 +147,15 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
     id: "mcp",
     name: "Connect your agent",
     badge: "Bundled · No Rust needed",
-    summary: "Links bundled waylode-mcp (86 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
+    summary:
+      "Links bundled waylode-mcp (86 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
   },
   {
     id: "devmap",
     name: "DevCouncil (DevMap + Analysis)",
     badge: "Optional CLI",
-    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
+    summary:
+      "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
   },
   {
     id: "manvi",
@@ -191,12 +196,14 @@ export function privacyLayers(os: HostOS): readonly PrivacyLayerCard[] {
     {
       id: "repo-trust",
       title: "2. Waylode Repository Trust",
-      summary: "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
+      summary:
+        "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
     },
     {
       id: "never-requested",
       title: "3. Never Requested",
-      summary: "No Camera, Microphone, Screen Recording, Accessibility/Keylogging, or remote Telemetry.",
+      summary:
+        "No Camera, Microphone, Screen Recording, Accessibility/Keylogging, or remote Telemetry.",
     },
   ];
 }
@@ -214,25 +221,29 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
       id: "palette",
       title: "Command Palette (8 modes)",
       keys: shortcutTextLabel("⌘K", os),
-      detail: "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
+      detail:
+        "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
     },
     {
       id: "nav-chords",
       title: "Tabs, Views & Lenses",
       keys: `${shortcutTextLabel("⌘1–9", os)} · ${platformChord("⌥⌘1–4", "Ctrl+Shift+1–4", os)} · ${shortcutTextLabel("⌥1–4", os)}`,
-      detail: "Jump repository tabs, switch views, or switch active-view sections without leaving the keyboard.",
+      detail:
+        "Jump repository tabs, switch views, or switch active-view sections without leaving the keyboard.",
     },
     {
       id: "undo",
       title: "Undo Snapshots & Reflog",
       keys: "History → Graph",
-      detail: "Pre-operation undo snapshots and HEAD-moves reflog recovery protect branch and rebase moves.",
+      detail:
+        "Pre-operation undo snapshots and HEAD-moves reflog recovery protect branch and rebase moves.",
     },
     {
       id: "appearance",
       title: "Host-Load Dot & 21 Themes",
       keys: "Status Bar · Settings",
-      detail: "Live host-load governor dot beside 21 themes, 11 wallpapers, and custom image backdrops.",
+      detail:
+        "Live host-load governor dot beside 21 themes, 11 wallpapers, and custom image backdrops.",
     },
   ];
 }

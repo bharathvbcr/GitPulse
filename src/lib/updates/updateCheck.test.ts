@@ -48,19 +48,15 @@ function result(overrides: Partial<UpdateCheck> = {}): UpdateCheck {
 
 describe("shouldAutoCheck", () => {
   it("never runs while the preference is off", () => {
-    expect(
-      shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 0 }, 1_000_000),
-    ).toBe(false);
+    expect(shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 0 }, 1_000_000)).toBe(
+      false,
+    );
     // Even with an ancient last-check, opting out wins.
-    expect(
-      shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 1 }, 1e12),
-    ).toBe(false);
+    expect(shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 1 }, 1e12)).toBe(false);
   });
 
   it("runs on the first enabled launch", () => {
-    expect(
-      shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: 0 }, 1_000_000),
-    ).toBe(true);
+    expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: 0 }, 1_000_000)).toBe(true);
   });
 
   it("throttles to one check per interval", () => {
@@ -79,17 +75,15 @@ describe("shouldAutoCheck", () => {
     // Matches Rust `updates::evaluate_with_backoff_mode`: a future timestamp
     // is not evidence of recency and must not lock out updates indefinitely.
     const now = 1_000_000_000;
-    expect(
-      shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: now + 5e9 }, now),
-    ).toBe(true);
+    expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: now + 5e9 }, now)).toBe(
+      true,
+    );
   });
 
   it("treats a corrupt timestamp as never checked", () => {
     const now = 1_000_000_000;
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
-      expect(
-        shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: bad }, now),
-      ).toBe(true);
+      expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: bad }, now)).toBe(true);
     }
   });
 });
@@ -102,9 +96,7 @@ describe("describeUpdateCheck", () => {
     expect(failed.kind).toBe("failed");
     expect(failed.message).toContain("host unreachable");
 
-    const current = describeUpdateCheck(
-      result({ updateAvailable: false, latestVersion: "0.0.3" }),
-    );
+    const current = describeUpdateCheck(result({ updateAvailable: false, latestVersion: "0.0.3" }));
     expect(current.kind).toBe("current");
     expect(current.message).not.toContain("Couldn't");
   });
@@ -192,7 +184,10 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     ).toContain("App Translocation");
     expect(
       describeInstallGuidance(
-        result({ installMethod: "linux_appimage", recommendedAsset: "Waylode_1.2.3_amd64.AppImage" }),
+        result({
+          installMethod: "linux_appimage",
+          recommendedAsset: "Waylode_1.2.3_amd64.AppImage",
+        }),
       )?.steps,
     ).toContain("chmod +x");
     expect(
@@ -206,13 +201,15 @@ describe("isBetaVersion, checksums, and install guidance", () => {
       )?.steps,
     ).toContain("dnf upgrade");
     expect(
-      describeInstallGuidance(
-        result({ installMethod: "linux_rpm", recommendedAsset: null }),
-      )?.title,
+      describeInstallGuidance(result({ installMethod: "linux_rpm", recommendedAsset: null }))
+        ?.title,
     ).toContain("stable-only");
     expect(
       describeInstallGuidance(
-        result({ installMethod: "windows_installer", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
+        result({
+          installMethod: "windows_installer",
+          recommendedAsset: "Waylode_1.2.3_x64-setup.exe",
+        }),
       )?.steps,
     ).toContain("upgrade in place");
     expect(
@@ -318,12 +315,18 @@ describe("checkForAppUpdate", () => {
     let resolveSlowStable!: (value: UpdateCheck) => void;
     let resolveFastBeta!: (value: UpdateCheck) => void;
     const slowStable = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveSlowStable = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveSlowStable = resolve;
+        }),
     );
 
     interfaceStore.setIncludeBetaUpdates(true);
     const fastBeta = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveFastBeta = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveFastBeta = resolve;
+        }),
     );
 
     const betaRes = result({ channel: "beta", latestVersion: "1.3.0-beta.2" });
@@ -340,10 +343,16 @@ describe("checkForAppUpdate", () => {
     let resolveOlder!: (value: UpdateCheck) => void;
     let resolveNewer!: (value: UpdateCheck) => void;
     const older = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveOlder = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveOlder = resolve;
+        }),
     );
     const newer = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveNewer = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveNewer = resolve;
+        }),
     );
     const newerRes = result({ channel: "beta", latestVersion: "1.3.0-beta.4" });
     resolveNewer(newerRes);
@@ -434,9 +443,9 @@ describe("maybeNotifyUpdate", () => {
 
   it("routes a failed check to diagnostics and does not burn the throttle", async () => {
     const d = deps({
-      check: vi.fn().mockResolvedValue(
-        result({ checked: false, updateAvailable: false, error: "offline" }),
-      ),
+      check: vi
+        .fn()
+        .mockResolvedValue(result({ checked: false, updateAvailable: false, error: "offline" })),
     });
     await expect(maybeNotifyUpdate(d)).resolves.toBe("failed");
     expect(d.onError).toHaveBeenCalledTimes(1);
@@ -447,9 +456,7 @@ describe("maybeNotifyUpdate", () => {
 
   it("never notifies when the running build is current", async () => {
     const d = deps({
-      check: vi
-        .fn()
-        .mockResolvedValue(result({ updateAvailable: false, latestVersion: "0.0.3" })),
+      check: vi.fn().mockResolvedValue(result({ updateAvailable: false, latestVersion: "0.0.3" })),
     });
     await expect(maybeNotifyUpdate(d)).resolves.toBe("current");
     expect(d.notify).not.toHaveBeenCalled();

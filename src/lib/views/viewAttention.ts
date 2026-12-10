@@ -48,7 +48,10 @@ export function sectionAttention(
     return {
       tone: "rose",
       count: n,
-      reason: n === 1 ? "1 file still carries conflict markers" : `${n} files still carry conflict markers`,
+      reason:
+        n === 1
+          ? "1 file still carries conflict markers"
+          : `${n} files still carry conflict markers`,
     };
   }
   if (context.verdictStatus === "blocked") {
@@ -68,7 +71,10 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "amber",
       count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      reason:
+        waiting === 1
+          ? "1 Mavi thread is waiting for your answer"
+          : `${waiting} Mavi threads are waiting for your answer`,
     };
   }
   const failed = context.maviFailed ?? 0;

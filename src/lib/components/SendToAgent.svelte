@@ -12,14 +12,36 @@
    */
   import { onDestroy, untrack } from "svelte";
   import { Send, CheckCircle2, AlertCircle, LoaderCircle } from "@lucide/svelte";
-  import { getTaskRun, newID, previewAgentMessage, sendAgentMessage, WorkbenchError, type AgentSendPreview, type AttentionSignal } from "../workbench/client";
+  import {
+    getTaskRun,
+    newID,
+    previewAgentMessage,
+    sendAgentMessage,
+    WorkbenchError,
+    type AgentSendPreview,
+    type AttentionSignal,
+  } from "../workbench/client";
   import { describeError, describeFailure } from "../ui/copy/describeFailure";
-  import { AGENT_NOTE_MAX_CHARS, composeAgentMessage, confirmLabel, describeResume, describeSend, messageProblem, routeTitle, unknownOutcome } from "../workbench/sendToAgent";
+  import {
+    AGENT_NOTE_MAX_CHARS,
+    composeAgentMessage,
+    confirmLabel,
+    describeResume,
+    describeSend,
+    messageProblem,
+    routeTitle,
+    unknownOutcome,
+  } from "../workbench/sendToAgent";
   import { resumeTaskConversation } from "../workbench/taskTerminal";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
 
-  let { runId, taskTitle, signal, label = "Send to agent" }: {
+  let {
+    runId,
+    taskTitle,
+    signal,
+    label = "Send to agent",
+  }: {
     /** The attempt whose agent hears it. */
     runId: string;
     /** The task's title, for a resumed conversation's tab. Read from the attempt when absent. */
@@ -96,11 +118,15 @@
     try {
       const next = await previewAgentMessage(runId, forText, id);
       if (disposed || ticket !== generation) return;
-      preview = next; previewedText = forText; previewError = "";
+      preview = next;
+      previewedText = forText;
+      previewError = "";
     } catch (cause) {
       if (disposed || ticket !== generation) return;
       // A route that could not be asked for is not a route. Nothing is offered.
-      preview = null; previewedText = null; previewError = failure("check", "where this would go", cause);
+      preview = null;
+      previewedText = null;
+      previewError = failure("check", "where this would go", cause);
     } finally {
       if (!disposed && ticket === generation) checking = false;
     }
@@ -108,22 +134,46 @@
 
   $effect(() => {
     if (!open) return;
-    const forText = text, id = requestId;
+    const forText = text,
+      id = requestId;
     if (timer) clearTimeout(timer);
     timer = null;
     if (messageProblem(forText)) {
       // Unsendable text is not asked about; the problem is on screen.
-      untrack(() => { generation += 1; checking = false; preview = null; previewedText = null; previewError = ""; });
+      untrack(() => {
+        generation += 1;
+        checking = false;
+        preview = null;
+        previewedText = null;
+        previewError = "";
+      });
       return;
     }
-    timer = setTimeout(() => { timer = null; void ask(forText, id); }, PREVIEW_DELAY_MS);
-    return () => { if (timer) clearTimeout(timer); timer = null; };
+    timer = setTimeout(() => {
+      timer = null;
+      void ask(forText, id);
+    }, PREVIEW_DELAY_MS);
+    return () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
   });
-  onDestroy(() => { disposed = true; generation += 1; if (timer) clearTimeout(timer); });
+  onDestroy(() => {
+    disposed = true;
+    generation += 1;
+    if (timer) clearTimeout(timer);
+  });
 
   function toggle() {
     open = !open;
-    if (!open) { outcome = null; done = false; closed = false; askAgain = false; maybeDelivered = false; requestId = newID(); }
+    if (!open) {
+      outcome = null;
+      done = false;
+      closed = false;
+      askAgain = false;
+      maybeDelivered = false;
+      requestId = newID();
+    }
   }
   function edited() {
     // New text is a new message: a request id that carried other text would be refused.
@@ -135,16 +185,33 @@
   }
 
   async function send() {
-    if (!preview || preview.route === "unavailable" || !settled || problem || sending || done || closed) return;
-    const route = preview.route, sentText = text, id = requestId, retried = askAgain;
-    sending = true; outcome = null;
+    if (
+      !preview ||
+      preview.route === "unavailable" ||
+      !settled ||
+      problem ||
+      sending ||
+      done ||
+      closed
+    )
+      return;
+    const route = preview.route,
+      sentText = text,
+      id = requestId,
+      retried = askAgain;
+    sending = true;
+    outcome = null;
     try {
       const result = await sendAgentMessage(runId, sentText, id, route);
       if (disposed) return;
       if (result.route === "resume" && result.action === "open_resume") {
         const title = taskTitle ?? (await getTaskRun(runId)).task_title;
         const resumed = await resumeTaskConversation(
-          { id: runId, task_title: title, ...(result.resumeProvider ? { provider: result.resumeProvider } : {}) },
+          {
+            id: runId,
+            task_title: title,
+            ...(result.resumeProvider ? { provider: result.resumeProvider } : {}),
+          },
           "background",
           sentText,
         );
@@ -152,7 +219,10 @@
         if (resumed.outcome === "unavailable") {
           outcome = { tone: "error", text: `Nothing was sent. ${resumed.reason}` };
         } else {
-          outcome = { tone: "note", text: describeResume(resumed.outcome === "queued" ? "queued" : "started") };
+          outcome = {
+            tone: "note",
+            text: describeResume(resumed.outcome === "queued" ? "queued" : "started"),
+          };
           done = true;
         }
       } else {
@@ -175,7 +245,10 @@
         outcome = { tone: "error", text: describeError(cause, "send-to-agent") };
         void ask(sentText, id);
       } else {
-        outcome = { tone: "error", text: `${failure("confirm", "the send", cause)} Press Confirm again to try the same message. It is not sent twice.` };
+        outcome = {
+          tone: "error",
+          text: `${failure("confirm", "the send", cause)} Press Confirm again to try the same message. It is not sent twice.`,
+        };
         // A managed follow-up gives up after MANAGED_CONTINUE_TIMEOUT (65 s) but
         // Manvi may have written it by then, so "not confirmed" is not "not sent":
         // editing the note must warn that the new text is sent in addition.
@@ -188,9 +261,23 @@
 </script>
 
 <div class="send-to-agent" data-testid="send-to-agent">
-  <button type="button" class="gp-btn open" data-size="sm" aria-expanded={open} onclick={toggle} data-testid="send-to-agent-open"><Send size={12} /> {label}</button>
+  <button
+    type="button"
+    class="gp-btn open"
+    data-size="sm"
+    aria-expanded={open}
+    onclick={toggle}
+    data-testid="send-to-agent-open"
+  >
+    <Send size={12} />
+    {label}
+  </button>
   {#if open}
-    <section class="panel gp-card" aria-label="Send a message to the agent" data-testid="send-to-agent-panel">
+    <section
+      class="panel gp-card"
+      aria-label="Send a message to the agent"
+      data-testid="send-to-agent-panel"
+    >
       <label class="note">
         <span>{signal ? "Add a note (optional)" : "Message"}</span>
         <textarea
@@ -205,7 +292,12 @@
         ></textarea>
       </label>
       {#if maybeDelivered}
-        <div class="gp-notice" data-tone="warn" role="note" data-testid="send-to-agent-edit-warning">
+        <div
+          class="gp-notice"
+          data-tone="warn"
+          role="note"
+          data-testid="send-to-agent-edit-warning"
+        >
           {outcome
             ? "This message may already have reached the agent. Editing the note starts a new message, sent in addition to it, with a new request id."
             : "An earlier message may already have reached the agent. This is a new message, sent in addition to it."}
@@ -220,17 +312,28 @@
         </div>
         <pre class="text" data-testid="send-to-agent-text">{text || "(nothing yet)"}</pre>
       </div>
-      {#if problem}<div class="gp-notice" data-tone="danger" role="alert" data-testid="send-to-agent-problem">{problem}</div>{/if}
+      {#if problem}<div
+          class="gp-notice"
+          data-tone="danger"
+          role="alert"
+          data-testid="send-to-agent-problem"
+        >
+          {problem}
+        </div>{/if}
       <div
         class="route"
         class:route-error={Boolean(previewError && !checking && !preview)}
         role="status"
         aria-live="polite"
         data-testid="send-to-agent-route"
-        data-route={settled && preview ? preview.route : (checking ? "checking" : "none")}
+        data-route={settled && preview ? preview.route : checking ? "checking" : "none"}
       >
         {#if checking || (preview && !settled)}
-          <LoaderCircle size={14} class="animate-spin text-accent shrink-0 mt-0.5" aria-hidden="true" />
+          <LoaderCircle
+            size={14}
+            class="animate-spin text-accent shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
           <div class="route-body">
             <span>Checking where this would go…</span>
           </div>
@@ -238,7 +341,11 @@
           {#if preview.route === "unavailable"}
             <AlertCircle size={14} class="text-warn shrink-0 mt-0.5" aria-hidden="true" />
           {:else}
-            <CheckCircle2 size={14} class="{preview.route === 'mailbox' ? 'text-ok' : 'text-accent'} shrink-0 mt-0.5" aria-hidden="true" />
+            <CheckCircle2
+              size={14}
+              class="{preview.route === 'mailbox' ? 'text-ok' : 'text-accent'} shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
           {/if}
           <div class="route-body">
             <strong>{routeTitle(preview.route)}</strong>
@@ -261,36 +368,159 @@
           disabled={!canConfirm}
           data-testid="send-to-agent-confirm"
         >
-          {sending ? "Sending…" : done ? "Sent" : closed ? "Not sent again" : askAgain ? "Ask again (same message)" : confirm ?? "Can't be sent"}
+          {sending
+            ? "Sending…"
+            : done
+              ? "Sent"
+              : closed
+                ? "Not sent again"
+                : askAgain
+                  ? "Ask again (same message)"
+                  : (confirm ?? "Can't be sent")}
         </button>
         <kbd class="gp-keycap">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</kbd>
-        <button type="button" class="gp-btn" data-size="sm" onclick={toggle} disabled={sending} data-testid="send-to-agent-cancel">Cancel</button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={toggle}
+          disabled={sending}
+          data-testid="send-to-agent-cancel"
+        >
+          Cancel
+        </button>
       </div>
-      {#if outcome}<div class="gp-notice" data-tone={outcome.tone === "error" ? "danger" : "info"} role={outcome.tone === "error" ? "alert" : "status"} data-testid="send-to-agent-outcome" data-outcome-tone={outcome.tone}>{outcome.text}</div>{/if}
+      {#if outcome}<div
+          class="gp-notice"
+          data-tone={outcome.tone === "error" ? "danger" : "info"}
+          role={outcome.tone === "error" ? "alert" : "status"}
+          data-testid="send-to-agent-outcome"
+          data-outcome-tone={outcome.tone}
+        >
+          {outcome.text}
+        </div>{/if}
     </section>
   {/if}
 </div>
 
 <style>
-  .send-to-agent{display:flex;flex-direction:column;gap:8px;flex-basis:100%;min-width:0}
-  .open{align-self:flex-start}
-  .panel{display:flex;flex-direction:column;gap:10px;padding:14px 16px;font-size:var(--text-xs)}
-  .note{display:flex;flex-direction:column;gap:4px;color:rgb(var(--c-text-muted))}
-  textarea{min-width:0;width:100%;font:inherit}
-  .preview-frame{min-width:0;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);overflow:hidden;background:var(--mac-fill-bg,rgb(var(--c-bg)))}
-  .preview-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;background:rgb(var(--c-surface) / 0.65)}
-  .caption{margin:0;color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
-  .char-count{color:rgb(var(--c-text-muted));font-size:var(--text-micro)}
-  .text{margin:0;padding:8px;color:rgb(var(--c-text));font:var(--text-meta) ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
-  .route{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:var(--gp-r-md);border:1px solid var(--gp-edge-soft);background:rgb(var(--c-bg) / 0.55);line-height:1.45;color:rgb(var(--c-text))}
-  .route:empty{display:none}
-  .route[data-route="mailbox"]{border-color:rgb(var(--c-ok) / 0.35);background-image:linear-gradient(rgb(var(--c-ok) / 0.06),rgb(var(--c-ok) / 0.06))}
-  .route[data-route="resume"],.route[data-route="managed"]{border-color:rgb(var(--c-accent) / 0.35);background-image:linear-gradient(rgb(var(--c-accent) / 0.06),rgb(var(--c-accent) / 0.06))}
-  .route[data-route="unavailable"]{border-color:rgb(var(--c-warn) / 0.35);background-image:linear-gradient(rgb(var(--c-warn) / 0.06),rgb(var(--c-warn) / 0.06))}
-  .route.route-error{border-color:rgb(var(--c-danger) / 0.35);background-image:linear-gradient(rgb(var(--c-danger) / 0.06),rgb(var(--c-danger) / 0.06))}
-  .route-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
-  .route-body strong{font-weight:600}
-  .route-body span{overflow-wrap:anywhere}
-  .actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-  .panel :global(.gp-notice){overflow-wrap:anywhere}
+  .send-to-agent {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-basis: 100%;
+    min-width: 0;
+  }
+  .open {
+    align-self: flex-start;
+  }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    font-size: var(--text-xs);
+  }
+  .note {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: rgb(var(--c-text-muted));
+  }
+  textarea {
+    min-width: 0;
+    width: 100%;
+    font: inherit;
+  }
+  .preview-frame {
+    min-width: 0;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-sm);
+    overflow: hidden;
+    background: var(--mac-fill-bg, rgb(var(--c-bg)));
+  }
+  .preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    background: rgb(var(--c-surface) / 0.65);
+  }
+  .caption {
+    margin: 0;
+    color: rgb(var(--c-text-muted));
+    font-size: var(--text-meta);
+  }
+  .char-count {
+    color: rgb(var(--c-text-muted));
+    font-size: var(--text-micro);
+  }
+  .text {
+    margin: 0;
+    padding: 8px;
+    color: rgb(var(--c-text));
+    font:
+      var(--text-meta) ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 180px;
+    overflow: auto;
+  }
+  .route {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--gp-r-md);
+    border: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-bg) / 0.55);
+    line-height: 1.45;
+    color: rgb(var(--c-text));
+  }
+  .route:empty {
+    display: none;
+  }
+  .route[data-route="mailbox"] {
+    border-color: rgb(var(--c-ok) / 0.35);
+    background-image: linear-gradient(rgb(var(--c-ok) / 0.06), rgb(var(--c-ok) / 0.06));
+  }
+  .route[data-route="resume"],
+  .route[data-route="managed"] {
+    border-color: rgb(var(--c-accent) / 0.35);
+    background-image: linear-gradient(rgb(var(--c-accent) / 0.06), rgb(var(--c-accent) / 0.06));
+  }
+  .route[data-route="unavailable"] {
+    border-color: rgb(var(--c-warn) / 0.35);
+    background-image: linear-gradient(rgb(var(--c-warn) / 0.06), rgb(var(--c-warn) / 0.06));
+  }
+  .route.route-error {
+    border-color: rgb(var(--c-danger) / 0.35);
+    background-image: linear-gradient(rgb(var(--c-danger) / 0.06), rgb(var(--c-danger) / 0.06));
+  }
+  .route-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .route-body strong {
+    font-weight: 600;
+  }
+  .route-body span {
+    overflow-wrap: anywhere;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .panel :global(.gp-notice) {
+    overflow-wrap: anywhere;
+  }
 </style>

@@ -127,7 +127,12 @@
           <div class="flex flex-col gap-2.5">
             <div class="flex flex-col gap-1">
               <span class="gp-label">Width</span>
-              <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Conversation width">
+              <div
+                class="gp-segmented w-full"
+                data-size="sm"
+                role="group"
+                aria-label="Conversation width"
+              >
                 {#each WIDTH_OPTIONS as opt (opt.value)}
                   <button
                     type="button"
@@ -144,7 +149,12 @@
 
             <div class="flex flex-col gap-1">
               <span class="gp-label">Density</span>
-              <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Conversation density">
+              <div
+                class="gp-segmented w-full"
+                data-size="sm"
+                role="group"
+                aria-label="Conversation density"
+              >
                 {#each DENSITY_OPTIONS as opt (opt.value)}
                   <button
                     type="button"

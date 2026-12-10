@@ -3,7 +3,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import FleetView, { agentKindsTitle, agentSessionsLabel, applyFilter, scanTargets, SEVERITY_STRIPE } from "./FleetView.svelte";
+import FleetView, {
+  agentKindsTitle,
+  agentSessionsLabel,
+  applyFilter,
+  scanTargets,
+  SEVERITY_STRIPE,
+} from "./FleetView.svelte";
 import FleetCell from "./FleetCell.svelte";
 import FleetLanguageBar from "./FleetLanguageBar.svelte";
 import FleetPulsePanel from "./FleetPulse.svelte";
@@ -343,7 +349,9 @@ describe("FleetTotals", () => {
     // no tally and no shortfall — but it still gets to say something.
     const { body } = render(FleetTotals, {
       props: {
-        totals: [{ key: "repos", label: "Repos", text: "4", tally: null, note: "3 need attention" }],
+        totals: [
+          { key: "repos", label: "Repos", text: "4", tally: null, note: "3 need attention" },
+        ],
       },
     });
     expect(body).toContain("4");

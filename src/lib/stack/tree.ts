@@ -59,9 +59,7 @@ export interface RestackStep {
 }
 
 /** Index of nodes by branch name, for the walks below. */
-function indexNodes(
-  nodes: readonly StackedBranchNode[],
-): Map<string, StackedBranchNode> {
+function indexNodes(nodes: readonly StackedBranchNode[]): Map<string, StackedBranchNode> {
   return new Map(nodes.map((node) => [node.branch_name, node]));
 }
 
@@ -74,9 +72,7 @@ function indexNodes(
  * one on the strength of this answer. Deriving from the pointer alone means
  * there is nothing to disagree with.
  */
-function childrenByParent(
-  nodes: readonly StackedBranchNode[],
-): Map<string, StackedBranchNode[]> {
+function childrenByParent(nodes: readonly StackedBranchNode[]): Map<string, StackedBranchNode[]> {
   const byName = indexNodes(nodes);
   const children = new Map<string, StackedBranchNode[]>();
   for (const node of nodes) {
@@ -104,9 +100,7 @@ function childrenByParent(
  * backend's own breadcrumb walk guards against separately) terminates here
  * too, and every node is emitted exactly once whatever the edges say.
  */
-export function stackTreeRows(
-  nodes: readonly StackedBranchNode[],
-): StackTreeRow[] {
+export function stackTreeRows(nodes: readonly StackedBranchNode[]): StackTreeRow[] {
   const byName = indexNodes(nodes);
   const children = childrenByParent(nodes);
   const emitted = new Set<string>();
@@ -180,21 +174,14 @@ export function descendantsOf(
  * recover it: the fork point has to be read before the first rewrite, which
  * is exactly what the reader was looking at when they pressed the button.
  */
-export function cascadePlan(
-  nodes: readonly StackedBranchNode[],
-  branch: string,
-): RestackStep[] {
+export function cascadePlan(nodes: readonly StackedBranchNode[], branch: string): RestackStep[] {
   const byName = indexNodes(nodes);
   const start = byName.get(branch);
   if (!start?.parent_branch_name) return [];
 
-  const steps: RestackStep[] = [
-    { branch, onto: start.parent_branch_name, forkPoint: null },
-  ];
+  const steps: RestackStep[] = [{ branch, onto: start.parent_branch_name, forkPoint: null }];
   for (const node of descendantsOf(nodes, branch)) {
-    const parent = node.parent_branch_name
-      ? byName.get(node.parent_branch_name)
-      : undefined;
+    const parent = node.parent_branch_name ? byName.get(node.parent_branch_name) : undefined;
     if (!parent) continue;
     steps.push({
       branch: node.branch_name,

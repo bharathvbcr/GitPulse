@@ -101,7 +101,9 @@ export function glanceState(phase: MonitorPhase): string {
 
 /** Full identity for the tooltip; every field is already bounded. */
 export function glanceTitle(row: TimelineRow): string {
-  return [row.label, row.stateLabel, row.branch, row.trigger].filter((part) => part.length > 0).join(" · ");
+  return [row.label, row.stateLabel, row.branch, row.trigger]
+    .filter((part) => part.length > 0)
+    .join(" · ");
 }
 
 /**

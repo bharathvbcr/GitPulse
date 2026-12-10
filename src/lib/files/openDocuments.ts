@@ -127,7 +127,9 @@ const inflight = new Map<string, Promise<DocumentLoad>>();
 let readTokens = 0;
 
 /** Every open document, replaced (never mutated) on each change. */
-export const openDocuments: Readable<ReadonlyMap<string, OpenDocument>> = { subscribe: state.subscribe };
+export const openDocuments: Readable<ReadonlyMap<string, OpenDocument>> = {
+  subscribe: state.subscribe,
+};
 
 export function documentIn(
   map: ReadonlyMap<string, OpenDocument>,
@@ -169,10 +171,7 @@ function emptyDocument(repo: string, path: string): OpenDocument {
 }
 
 /** True when `repo`/`path` is in read-only folder-browse mode and writes must be refused. */
-export function isDocumentReadOnly(
-  repo: string | null | undefined,
-  path?: string | null,
-): boolean {
+export function isDocumentReadOnly(repo: string | null | undefined, path?: string | null): boolean {
   if (!repo) return false;
   if (isExplorerBrowseFolder(repo)) return true;
   if (path) return getDocument(repo, path)?.readOnly ?? false;
@@ -323,19 +322,30 @@ export function loadDocument(
  * now, which after an external change is not the version this draft was made
  * from. Input that equals the baseline is not a draft.
  */
-export function editDocument(repo: string, path: string, content: string, sourceContent: string): void {
+export function editDocument(
+  repo: string,
+  path: string,
+  content: string,
+  sourceContent: string,
+): void {
   if (isDocumentReadOnly(repo, path)) return;
   patch(repo, path, (doc) => {
     if (doc.readOnly) return doc;
     const existing = doc.draft;
     const source = existing ? existing.sourceContent : sourceContent;
     if (content === source) {
-      return doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null };
+      return doc.draft === null && doc.refusal === null
+        ? doc
+        : { ...doc, draft: null, refusal: null };
     }
     // A refusal belongs to the draft it refused; a new draft starts clean.
     return {
       ...doc,
-      draft: { content, sourceContent: source, base: existing ? existing.base : doc.blob?.disk_base ?? null },
+      draft: {
+        content,
+        sourceContent: source,
+        base: existing ? existing.base : (doc.blob?.disk_base ?? null),
+      },
       refusal: existing ? doc.refusal : null,
     };
   });
@@ -344,7 +354,9 @@ export function editDocument(repo: string, path: string, content: string, source
 
 /** Called only after the user explicitly confirms discarding this draft. */
 export function discardDraft(repo: string, path: string): void {
-  patch(repo, path, (doc) => (doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null }));
+  patch(repo, path, (doc) =>
+    doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null },
+  );
   settle(repo, path);
 }
 
@@ -385,9 +397,10 @@ export function documentConflict(doc: OpenDocument | undefined): DocumentConflic
 function completeSave(repo: string, path: string, savedContent: string, savedBase: string): void {
   patch(repo, path, (doc) => {
     const draft = doc.draft;
-    const kept = draft && draft.content !== savedContent
-      ? { ...draft, sourceContent: savedContent, base: savedBase }
-      : null;
+    const kept =
+      draft && draft.content !== savedContent
+        ? { ...draft, sourceContent: savedContent, base: savedBase }
+        : null;
     // The blob now is what was written, so its base is the saved one: left
     // stale it would read as an external change to the next keystroke.
     const blob = doc.blob ? { ...doc.blob, text: savedContent, disk_base: savedBase } : null;
@@ -418,7 +431,11 @@ export async function saveDocument(
     await editorFileSaveQueue.run(fileSaveKey(repo, target), async () => {
       options.beforeWrite?.();
       const doc = documents.get(documentKey(repo, target));
-      const judged = saveBase(doc?.draft ?? undefined, doc?.blob?.disk_base ?? null, options.overrideBase);
+      const judged = saveBase(
+        doc?.draft ?? undefined,
+        doc?.blob?.disk_base ?? null,
+        options.overrideBase,
+      );
       if (judged === "unbased") throw new UnbasedDraft(target);
       const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
         repoPath: repo,

@@ -164,7 +164,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_status");
 
     await setProvisionBudget(5000);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_budget_set", { monthlyCapCents: 5000 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_budget_set", {
+      monthlyCapCents: 5000,
+    });
 
     const req = {
       alias: "vm-1",
@@ -219,7 +221,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     });
 
     await revokeRunnerApproval("abc");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_revoke", { approvalId: "abc" });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_revoke", {
+      approvalId: "abc",
+    });
     await setRunnerMacSignin("abc", true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
       approvalId: "abc",
@@ -249,9 +253,13 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       account: "work",
     });
     await removeRunnerMacSigninToken();
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", { account: null });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", {
+      account: null,
+    });
     await removeRunnerMacSigninToken("alt");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", { account: "alt" });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", {
+      account: "alt",
+    });
   });
 
   it("signinAccountNameError matches the backend's rule", () => {
@@ -328,15 +336,28 @@ describe("runner panel helpers", () => {
 
   it("probeNotice names the required checks that did not pass, and advisory ones on a Ready host", () => {
     const failing = probeNotice(
-      probe([{ id: "tmux", status: "fail", detail: "x", required: true }, { id: "disk", status: "not_run", detail: "", required: true }], false),
+      probe(
+        [
+          { id: "tmux", status: "fail", detail: "x", required: true },
+          { id: "disk", status: "not_run", detail: "", required: true },
+        ],
+        false,
+      ),
     );
     expect(failing).toContain("tmux, disk");
-    const ready = probeNotice(probe([{ id: "claude_signin", status: "fail", detail: "y", required: false }]));
+    const ready = probeNotice(
+      probe([{ id: "claude_signin", status: "fail", detail: "y", required: false }]),
+    );
     expect(ready).toContain("Advisory: claude_signin");
   });
 
   it("truncationNotice carries both numbers and the command, and is null for a whole list", () => {
-    const base = { files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }], files_total: 900, merge_base: "m", quarantine_ref: "q" };
+    const base = {
+      files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }],
+      files_total: 900,
+      merge_base: "m",
+      quarantine_ref: "q",
+    };
     expect(truncationNotice({ ...base, files_truncated: true })).toBe(
       "Showing first 1 of 900 files. Inspect the rest with git diff m..q",
     );

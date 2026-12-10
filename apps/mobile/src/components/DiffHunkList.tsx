@@ -1,10 +1,7 @@
 import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { FlashList } from "@shopify/flash-list";
-import {
-  parseUnifiedDiffToFlatLines,
-  type AnnotatedDiffLine,
-} from "../diff/mobileDiff";
+import { parseUnifiedDiffToFlatLines, type AnnotatedDiffLine } from "../diff/mobileDiff";
 import type { DiffHunkFile } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 

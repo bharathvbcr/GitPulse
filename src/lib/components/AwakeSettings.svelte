@@ -100,10 +100,26 @@
   ] as const;
 
   const SERIOUS_TIMEOUT_OPTIONS = [
-    { value: "300", label: "5m", title: "End lid-closed session after 5 minutes at Serious thermal state" },
-    { value: "600", label: "10m", title: "End lid-closed session after 10 minutes at Serious thermal state" },
-    { value: "900", label: "15m", title: "End lid-closed session after 15 minutes at Serious thermal state" },
-    { value: "1800", label: "30m", title: "End lid-closed session after 30 minutes at Serious thermal state" },
+    {
+      value: "300",
+      label: "5m",
+      title: "End lid-closed session after 5 minutes at Serious thermal state",
+    },
+    {
+      value: "600",
+      label: "10m",
+      title: "End lid-closed session after 10 minutes at Serious thermal state",
+    },
+    {
+      value: "900",
+      label: "15m",
+      title: "End lid-closed session after 15 minutes at Serious thermal state",
+    },
+    {
+      value: "1800",
+      label: "30m",
+      title: "End lid-closed session after 30 minutes at Serious thermal state",
+    },
   ] as const;
 
   const any = (ids: readonly string[]) => ids.some((id) => shown(id));
@@ -439,7 +455,9 @@
       : "120",
   );
   const seriousTimeoutValue = $derived(
-    SERIOUS_TIMEOUT_OPTIONS.some((o) => o.value === String(config.sustained_serious_lid_closed_secs))
+    SERIOUS_TIMEOUT_OPTIONS.some(
+      (o) => o.value === String(config.sustained_serious_lid_closed_secs),
+    )
       ? String(config.sustained_serious_lid_closed_secs)
       : "900",
   );
@@ -458,7 +476,9 @@
     <div class="gp-notice" data-tone="warn" role="note" data-testid="awake-ventilation-notice">
       <AlertTriangle size={14} class="shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">
-        <strong>Thermal &amp; ventilation safety:</strong> {VENTILATION_SAFETY_NOTICE}. Lid-closed operation keeps the CPU/GPU active with restricted airflow; Waylode ends the session automatically if battery or thermal safety floors trip.
+        <strong>Thermal &amp; ventilation safety:</strong>
+        {VENTILATION_SAFETY_NOTICE}. Lid-closed operation keeps the CPU/GPU active with restricted
+        airflow; Waylode ends the session automatically if battery or thermal safety floors trip.
       </div>
     </div>
   {/if}
@@ -496,15 +516,15 @@
       </button>
     </div>
 
-    <div data-setting="awake-session-control" hidden={!shown("awake-session-control")} class="flex flex-col gap-3">
+    <div
+      data-setting="awake-session-control"
+      hidden={!shown("awake-session-control")}
+      class="flex flex-col gap-3"
+    >
       <div class="rounded-xl border border-edge bg-surfaceHover/40 p-3 flex flex-col gap-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <span
-              class="gp-chip"
-              data-tone={snapshot?.active ? "ok" : "neutral"}
-              data-kind="label"
-            >
+            <span class="gp-chip" data-tone={snapshot?.active ? "ok" : "neutral"} data-kind="label">
               {snapshot?.active ? "Awake active" : "Inactive"}
             </span>
             {#if snapshot?.active}
@@ -539,9 +559,15 @@
               <span>Thermal: {describeThermal(snapshot.thermalState)}</span>
             </div>
             <div>
-              LPM: {snapshot.lowPowerMode === null ? "Unknown" : snapshot.lowPowerMode ? "On" : "Off"}
-              {#if snapshot.frozenCount > 0} · {snapshot.frozenCount} frozen{/if}
-              {#if snapshot.dockerFrozen} · Docker paused{/if}
+              LPM: {snapshot.lowPowerMode === null
+                ? "Unknown"
+                : snapshot.lowPowerMode
+                  ? "On"
+                  : "Off"}
+              {#if snapshot.frozenCount > 0}
+                · {snapshot.frozenCount} frozen{/if}
+              {#if snapshot.dockerFrozen}
+                · Docker paused{/if}
             </div>
           </div>
 
@@ -549,7 +575,8 @@
             <div class="gp-notice" data-tone="warn" role="status">
               <ShieldAlert size={13} class="shrink-0 mt-0.5" />
               <div class="min-w-0 flex-1">
-                <code>SleepDisabled</code> is already set to <code>1</code> outside Waylode. Waylode will not overwrite foreign sleep configuration.
+                <code>SleepDisabled</code> is already set to <code>1</code> outside Waylode. Waylode will
+                not overwrite foreign sleep configuration.
               </div>
             </div>
           {/if}
@@ -557,7 +584,8 @@
           {#if snapshot.lastEndReason}
             <div class="text-micro text-textMuted">
               Last session: {describeEndReason(snapshot.lastEndReason)}
-              {#if snapshot.lastEndOutcome} — {describeEndOutcome(snapshot.lastEndOutcome)}{/if}
+              {#if snapshot.lastEndOutcome}
+                — {describeEndOutcome(snapshot.lastEndOutcome)}{/if}
             </div>
           {/if}
 
@@ -629,7 +657,9 @@
     data-group="setup"
   >
     <div class="flex items-center justify-between gap-2">
-      <h3 class="gp-label flex items-center gap-1.5"><ShieldCheck size={13} /> Privileged lid-closed setup</h3>
+      <h3 class="gp-label flex items-center gap-1.5">
+        <ShieldCheck size={13} /> Privileged lid-closed setup
+      </h3>
       <button
         type="button"
         class="gp-btn inline-flex items-center gap-1"
@@ -644,7 +674,11 @@
 
     <div data-setting="awake-setup" hidden={!shown("awake-setup")} class="flex flex-col gap-2.5">
       <p class="text-micro text-textMuted">
-        {osDisplayName("macos")} requires root <code>pmset</code> privileges to stay awake with the lid closed when no external display is connected. Waylode never runs an interactive privilege prompt and never stores an admin password — instead you can install a narrow 4-command sudoers rule at <code>{effectiveSetup?.sudoersPath ?? "/etc/sudoers.d/waylode-awake"}</code>.
+        {osDisplayName("macos")} requires root <code>pmset</code> privileges to stay awake with the
+        lid closed when no external display is connected. Waylode never runs an interactive
+        privilege prompt and never stores an admin password — instead you can install a narrow
+        4-command sudoers rule at
+        <code>{effectiveSetup?.sudoersPath ?? "/etc/sudoers.d/waylode-awake"}</code>.
       </p>
 
       <div class="flex flex-wrap items-center gap-2 text-micro">
@@ -657,10 +691,15 @@
         </span>
         <span
           class="gp-chip"
-          data-tone={effectiveSetup?.backstopInstalled && effectiveSetup?.backstopCurrent ? "ok" : "neutral"}
+          data-tone={effectiveSetup?.backstopInstalled && effectiveSetup?.backstopCurrent
+            ? "ok"
+            : "neutral"}
           data-kind="label"
         >
-          {keepAwakeBackstopLabel(effectiveSetup?.backstopInstalled ?? false, effectiveSetup?.backstopCurrent ?? false)}
+          {keepAwakeBackstopLabel(
+            effectiveSetup?.backstopInstalled ?? false,
+            effectiveSetup?.backstopCurrent ?? false,
+          )}
         </span>
         {#if snapshot?.backstopArmed}
           <span class="gp-chip" data-tone="info" data-kind="label">Backstop armed</span>
@@ -673,14 +712,17 @@
 
       {#if effectiveSetup?.foreignSleepDisabled}
         <p class="text-micro text-warn" role="status">
-          <code>SleepDisabled</code> is currently enabled externally; restore normal system sleep before removing the rule.
+          <code>SleepDisabled</code> is currently enabled externally; restore normal system sleep before
+          removing the rule.
         </p>
       {/if}
 
       {#if effectiveSetup?.installCommand}
         <div class="flex flex-col gap-1">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-meta font-medium text-textPrimary">Install command (run in Terminal)</span>
+            <span class="text-meta font-medium text-textPrimary">
+              Install command (run in Terminal)
+            </span>
             <button
               type="button"
               class="gp-btn inline-flex items-center gap-1"
@@ -691,7 +733,8 @@
               {copiedCmd === "install" ? "Copied" : "Copy install"}
             </button>
           </div>
-          <pre class="rounded-lg border border-edge bg-surfaceHover/40 p-2 font-mono text-micro text-textPrimary overflow-x-auto select-text">{effectiveSetup.installCommand}</pre>
+          <pre
+            class="rounded-lg border border-edge bg-surfaceHover/40 p-2 font-mono text-micro text-textPrimary overflow-x-auto select-text">{effectiveSetup.installCommand}</pre>
         </div>
       {/if}
 
@@ -717,7 +760,8 @@
               {copiedCmd === "uninstall" ? "Copied" : "Copy uninstall"}
             </button>
           </div>
-          <pre class="rounded-lg border border-edge bg-surfaceHover/40 p-2 font-mono text-micro text-textPrimary overflow-x-auto select-text">{effectiveSetup.uninstallCommand}</pre>
+          <pre
+            class="rounded-lg border border-edge bg-surfaceHover/40 p-2 font-mono text-micro text-textPrimary overflow-x-auto select-text">{effectiveSetup.uninstallCommand}</pre>
         </div>
       {/if}
     </div>
@@ -726,12 +770,21 @@
   <!-- 3. Session & Screen -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["awake-default-duration", "awake-auto-agents", "awake-keep-screen", "awake-tray-countdown"])}
+    hidden={!any([
+      "awake-default-duration",
+      "awake-auto-agents",
+      "awake-keep-screen",
+      "awake-tray-countdown",
+    ])}
     data-group="session-screen"
   >
     <h3 class="gp-label flex items-center gap-1.5"><Clock size={13} /> Session &amp; Screen</h3>
 
-    <div data-setting="awake-default-duration" hidden={!shown("awake-default-duration")} class="flex flex-col gap-2">
+    <div
+      data-setting="awake-default-duration"
+      hidden={!shown("awake-default-duration")}
+      class="flex flex-col gap-2"
+    >
       <div class="text-meta font-medium text-textPrimary">Default duration</div>
       <SettingSegment
         ariaLabel="Default Keep Awake duration"
@@ -741,7 +794,9 @@
         onselect={(v) => void savePatch({ default_duration_secs: Number(v) })}
       />
       <div class="flex items-center gap-2">
-        <label class="text-micro text-textMuted" for="awake-custom-duration-mins">Custom (minutes, 1–1440)</label>
+        <label class="text-micro text-textMuted" for="awake-custom-duration-mins">
+          Custom (minutes, 1–1440)
+        </label>
         <input
           id="awake-custom-duration-mins"
           type="number"
@@ -764,7 +819,11 @@
       </div>
     </div>
 
-    <div data-setting="awake-auto-agents" hidden={!shown("awake-auto-agents")} class="flex flex-col gap-2">
+    <div
+      data-setting="awake-auto-agents"
+      hidden={!shown("awake-auto-agents")}
+      class="flex flex-col gap-2"
+    >
       <SettingToggle
         label="Auto-keep-awake while agents run"
         description="Automatically start and maintain a Keep Awake session whenever managed runs or agent terminals are active."
@@ -838,7 +897,11 @@
   >
     <h3 class="gp-label">When lid closes</h3>
 
-    <div data-setting="awake-darken-display" hidden={!shown("awake-darken-display")} class="flex flex-col gap-1.5">
+    <div
+      data-setting="awake-darken-display"
+      hidden={!shown("awake-darken-display")}
+      class="flex flex-col gap-1.5"
+    >
       <SettingToggle
         label="Darken display & keyboard backlight"
         description="Saves current display and keyboard brightness and dims them to 0 while the lid is closed, restoring on lid open."
@@ -851,7 +914,10 @@
         <div class="gp-notice" data-tone="warn" role="status">
           <AlertTriangle size={13} class="shrink-0 mt-0.5" />
           <div class="min-w-0 flex-1">
-            {keepAwakeBrightnessRestoreRefused(snapshot.displayRestoreRefused, snapshot.keyboardRestoreRefused)}
+            {keepAwakeBrightnessRestoreRefused(
+              snapshot.displayRestoreRefused,
+              snapshot.keyboardRestoreRefused,
+            )}
           </div>
         </div>
       {/if}
@@ -868,7 +934,11 @@
       />
     </div>
 
-    <div data-setting="awake-mute-audio" hidden={!shown("awake-mute-audio")} class="flex flex-col gap-2">
+    <div
+      data-setting="awake-mute-audio"
+      hidden={!shown("awake-mute-audio")}
+      class="flex flex-col gap-2"
+    >
       <SettingToggle
         label="Mute audio on lid close"
         description="Mutes active CoreAudio outputs when the lid closes and restores each device's volume and mute state when the lid opens or the device reconnects."
@@ -878,14 +948,19 @@
         onchange={(next) => void savePatch({ mute_on_lid_close: next })}
       />
       {#if snapshot && snapshot.waitingAudioDevices.length > 0}
-        <div class="rounded-lg border border-edge bg-surfaceHover/40 p-2.5 flex flex-col gap-1.5" data-testid="awake-waiting-audio">
+        <div
+          class="rounded-lg border border-edge bg-surfaceHover/40 p-2.5 flex flex-col gap-1.5"
+          data-testid="awake-waiting-audio"
+        >
           <div class="flex items-center gap-1.5 text-meta font-medium text-textPrimary">
             <VolumeX size={12} />
             <span>Disconnected audio devices waiting to restore</span>
           </div>
           {#each snapshot.waitingAudioDevices as dev (dev.saveId)}
             <div class="flex items-center justify-between gap-2 text-micro">
-              <span class="min-w-0 truncate text-textMuted">{dev.name} (<code class="font-mono">{dev.deviceUid}</code>)</span>
+              <span class="min-w-0 truncate text-textMuted">
+                {dev.name} (<code class="font-mono">{dev.deviceUid}</code>)
+              </span>
               <button
                 type="button"
                 class="gp-btn shrink-0"
@@ -912,12 +987,19 @@
       />
     </div>
 
-    <div data-setting="awake-freeze-apps" hidden={!shown("awake-freeze-apps")} class="flex flex-col gap-2">
+    <div
+      data-setting="awake-freeze-apps"
+      hidden={!shown("awake-freeze-apps")}
+      class="flex flex-col gap-2"
+    >
       <div class="flex items-center justify-between gap-2">
         <div>
-          <div class="text-meta font-medium text-textPrimary">Freeze background apps on lid close</div>
+          <div class="text-meta font-medium text-textPrimary">
+            Freeze background apps on lid close
+          </div>
           <div class="text-micro text-textMuted">
-            Sends <code>SIGSTOP</code> while the lid is closed and <code>SIGCONT</code> on open/end. System apps, Waylode, terminals, browsers, and active agents are always protected.
+            Sends <code>SIGSTOP</code> while the lid is closed and <code>SIGCONT</code> on open/end. System
+            apps, Waylode, terminals, browsers, and active agents are always protected.
           </div>
         </div>
         <button
@@ -942,7 +1024,10 @@
       />
 
       {#if runningApps.length > 0}
-        <div class="max-h-44 overflow-y-auto rounded-lg border border-edge bg-surfaceHover/40 p-2 flex flex-col gap-1" data-testid="awake-running-apps">
+        <div
+          class="max-h-44 overflow-y-auto rounded-lg border border-edge bg-surfaceHover/40 p-2 flex flex-col gap-1"
+          data-testid="awake-running-apps"
+        >
           {#each runningApps as app (app.pid)}
             {@const isAgentProtected = config.agent_list.includes(app.bundleId)}
             <div class="flex items-center justify-between gap-2 py-0.5 text-micro">
@@ -1007,10 +1092,18 @@
     hidden={!any(["awake-battery-floors", "awake-thermal-rules"])}
     data-group="safety-floors"
   >
-    <h3 class="gp-label flex items-center gap-1.5"><BatteryCharging size={13} /> Battery &amp; Thermal Safety Floors</h3>
+    <h3 class="gp-label flex items-center gap-1.5">
+      <BatteryCharging size={13} /> Battery &amp; Thermal Safety Floors
+    </h3>
 
-    <div data-setting="awake-battery-floors" hidden={!shown("awake-battery-floors")} class="flex flex-col gap-2">
-      <div class="text-meta font-medium text-textPrimary">Battery thresholds (on battery power)</div>
+    <div
+      data-setting="awake-battery-floors"
+      hidden={!shown("awake-battery-floors")}
+      class="flex flex-col gap-2"
+    >
+      <div class="text-meta font-medium text-textPrimary">
+        Battery thresholds (on battery power)
+      </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="flex flex-col gap-1 text-micro text-textMuted">
           <span>Enable Low Power Mode at (%)</span>
@@ -1040,11 +1133,16 @@
         </label>
       </div>
       <p class="text-micro text-textMuted">
-        If battery telemetry becomes unreadable for two consecutive checks while active, Keep Awake fails closed and restores system sleep.
+        If battery telemetry becomes unreadable for two consecutive checks while active, Keep Awake
+        fails closed and restores system sleep.
       </p>
     </div>
 
-    <div data-setting="awake-thermal-rules" hidden={!shown("awake-thermal-rules")} class="flex flex-col gap-2">
+    <div
+      data-setting="awake-thermal-rules"
+      hidden={!shown("awake-thermal-rules")}
+      class="flex flex-col gap-2"
+    >
       <SettingToggle
         label="Thermal safety rules"
         description="Enables Low Power Mode at Serious thermal state and ends the session immediately at Critical thermal state."
@@ -1062,7 +1160,9 @@
         onchange={(next) => void savePatch({ thermal_hold_until_nominal: next })}
       />
       <div class="flex flex-col gap-1">
-        <div class="text-meta font-medium text-textPrimary">Sustained Serious lid-closed timeout</div>
+        <div class="text-meta font-medium text-textPrimary">
+          Sustained Serious lid-closed timeout
+        </div>
         <SettingSegment
           ariaLabel="Sustained Serious lid-closed timeout"
           size="sm"
@@ -1072,7 +1172,8 @@
           onselect={(v) => void savePatch({ sustained_serious_lid_closed_secs: Number(v) })}
         />
         <p class="text-micro text-textMuted">
-          Ends the session and sleeps if the Mac remains in Serious thermal state with the lid closed past this limit.
+          Ends the session and sleeps if the Mac remains in Serious thermal state with the lid
+          closed past this limit.
         </p>
       </div>
     </div>
@@ -1084,18 +1185,34 @@
     hidden={!any(["awake-browser-throttling"])}
     data-group="browser-throttling"
   >
-    <h3 class="gp-label flex items-center gap-1.5"><Globe size={13} /> Browser Occlusion Throttling</h3>
-    <div data-setting="awake-browser-throttling" hidden={!shown("awake-browser-throttling")} class="flex flex-col gap-2">
+    <h3 class="gp-label flex items-center gap-1.5">
+      <Globe size={13} /> Browser Occlusion Throttling
+    </h3>
+    <div
+      data-setting="awake-browser-throttling"
+      hidden={!shown("awake-browser-throttling")}
+      class="flex flex-col gap-2"
+    >
       <p class="text-micro text-textMuted">
-        Detects Chromium-based browsers (Chrome, Arc, Brave, Edge, Vivaldi, Comet) launched without <code>--disable-backgrounding-occluded-windows</code> and <code>--disable-renderer-backgrounding</code>, which {osDisplayName("macos")} throttles when the lid is closed.
+        Detects Chromium-based browsers (Chrome, Arc, Brave, Edge, Vivaldi, Comet) launched without <code>
+          --disable-backgrounding-occluded-windows
+        </code>
+        and <code>--disable-renderer-backgrounding</code>, which {osDisplayName("macos")} throttles when
+        the lid is closed.
       </p>
       {#if snapshot && snapshot.throttledBrowsers.length > 0}
         <div class="flex flex-col gap-2" data-testid="awake-throttled-browsers">
           {#each snapshot.throttledBrowsers as browser (`${browser.pid}-${browser.bundleId}`)}
-            <div class="rounded-lg border border-edge bg-surfaceHover/40 p-2.5 flex items-center justify-between gap-2">
+            <div
+              class="rounded-lg border border-edge bg-surfaceHover/40 p-2.5 flex items-center justify-between gap-2"
+            >
               <div class="min-w-0">
-                <div class="text-meta font-medium text-textPrimary">{browser.name} (PID {browser.pid})</div>
-                <div class="text-micro text-textMuted font-mono truncate">Missing: {browser.flags.join(" ")}</div>
+                <div class="text-meta font-medium text-textPrimary">
+                  {browser.name} (PID {browser.pid})
+                </div>
+                <div class="text-micro text-textMuted font-mono truncate">
+                  Missing: {browser.flags.join(" ")}
+                </div>
               </div>
               <button
                 type="button"
@@ -1110,7 +1227,9 @@
           {/each}
         </div>
       {:else}
-        <p class="text-micro text-textMuted">All running Chromium browsers have occlusion throttling disabled.</p>
+        <p class="text-micro text-textMuted">
+          All running Chromium browsers have occlusion throttling disabled.
+        </p>
       {/if}
     </div>
   </section>
@@ -1122,7 +1241,11 @@
     data-group="hotspot"
   >
     <h3 class="gp-label flex items-center gap-1.5"><Wifi size={13} /> iPhone Hotspot Failover</h3>
-    <div data-setting="awake-hotspot" hidden={!shown("awake-hotspot")} class="flex flex-col gap-2.5">
+    <div
+      data-setting="awake-hotspot"
+      hidden={!shown("awake-hotspot")}
+      class="flex flex-col gap-2.5"
+    >
       <SettingToggle
         label="Enable iPhone Hotspot failover"
         description="Switches Wi-Fi to your WPA2/WPA3 iPhone Hotspot when primary connectivity drops during a Keep Awake session."

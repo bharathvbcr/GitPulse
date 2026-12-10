@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  readCliSchema,
-  readVendoredSchema,
-  versionToken,
-} from "./check-vendor-schema.mjs";
+import { readCliSchema, readVendoredSchema, versionToken } from "./check-vendor-schema.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(REPO, "scripts", "check-vendor-schema.mjs");
@@ -51,10 +47,16 @@ describe("check-vendor-schema", () => {
 
   test("versionToken parses standalone tokens and rejects glued or conflicting tokens", () => {
     expect(
-      versionToken("devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)", "extract schema"),
+      versionToken(
+        "devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)",
+        "extract schema",
+      ),
     ).toBe(102);
     expect(
-      versionToken("devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)", "stack lease format"),
+      versionToken(
+        "devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)",
+        "stack lease format",
+      ),
     ).toBe(2);
     expect(versionToken("/tmp/extract schema 102/bin", "extract schema")).toBeNull();
     expect(versionToken("stack lease format 2a", "stack lease format")).toBeNull();
@@ -62,8 +64,10 @@ describe("check-vendor-schema", () => {
     expect(versionToken("extract schema 102, extract schema 102", "extract schema")).toBe(102);
   });
 
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
-    const { bin } = makeFakeDevmap(`
+  test.skipIf(FAKE_BIN_UNSUPPORTED)(
+    "readCliSchema prefers doctor --json and augments extract/lease from --version",
+    () => {
+      const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
   echo '{"expected_schema_version": 29, "code_graph_schema_version": 4, "version": "0.9.1"}'
   exit 0
@@ -74,16 +78,19 @@ if [ "$1" = "--version" ]; then
 fi
 exit 1
 `);
-    const cli = readCliSchema(bin);
-    expect(cli.available).toBe(true);
-    expect(cli.expected).toBe(29);
-    expect(cli.extract).toBe(102);
-    expect(cli.lease).toBe(2);
-    expect(cli.source).toBe("doctor");
-  });
+      const cli = readCliSchema(bin);
+      expect(cli.available).toBe(true);
+      expect(cli.expected).toBe(29);
+      expect(cli.extract).toBe(102);
+      expect(cli.lease).toBe(2);
+      expect(cli.source).toBe("doctor");
+    },
+  );
 
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema falls back to --version when doctor fails", () => {
-    const { bin } = makeFakeDevmap(`
+  test.skipIf(FAKE_BIN_UNSUPPORTED)(
+    "readCliSchema falls back to --version when doctor fails",
+    () => {
+      const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
   exit 2
 fi
@@ -93,31 +100,35 @@ if [ "$1" = "--version" ]; then
 fi
 exit 1
 `);
-    const cli = readCliSchema(bin);
-    expect(cli.available).toBe(true);
-    expect(cli.expected).toBe(27);
-    expect(cli.extract).toBe(99);
-    expect(cli.lease).toBeNull();
-    expect(cli.source).toBe("version");
-  });
+      const cli = readCliSchema(bin);
+      expect(cli.available).toBe(true);
+      expect(cli.expected).toBe(27);
+      expect(cli.extract).toBe(99);
+      expect(cli.lease).toBeNull();
+      expect(cli.source).toBe("version");
+    },
+  );
 
   test("readCliSchema reports unavailable when the binary is missing", () => {
     const missing = readCliSchema("/nonexistent/path/to/devmap-missing");
     expect(missing.available).toBe(false);
   });
 
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema reports unavailable when the output is unparseable", () => {
-    const { bin } = makeFakeDevmap(`
+  test.skipIf(FAKE_BIN_UNSUPPORTED)(
+    "readCliSchema reports unavailable when the output is unparseable",
+    () => {
+      const { bin } = makeFakeDevmap(`
 if [ "$1" = "--version" ]; then
   echo 'devmap unknown'
   exit 0
 fi
 exit 1
 `);
-    const bad = readCliSchema(bin);
-    expect(bad.available).toBe(false);
-    expect(bad.reason).toContain("could not parse schema");
-  });
+      const bad = readCliSchema(bin);
+      expect(bad.available).toBe(false);
+      expect(bad.reason).toContain("could not parse schema");
+    },
+  );
 
   test.skipIf(FAKE_BIN_UNSUPPORTED)("CLI exits 0 on schema match and 1 on schema mismatch", () => {
     const vendored = readVendoredSchema();

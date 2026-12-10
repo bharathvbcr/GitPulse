@@ -228,10 +228,16 @@ try {
   if (scenario === "all" || scenario === "toast") {
     toastStore.info("Sync completed cleanly");
     toastStore.error("Hook reply timed out", { label: "Retry", onClick: () => {} });
-    await until(() => toastHost.querySelectorAll(".toast").length >= 1, "toast pile did not render");
+    await until(
+      () => toastHost.querySelectorAll(".toast").length >= 1,
+      "toast pile did not render",
+    );
     const pile = toastHost.querySelector('[data-testid="toast-pile"]');
     pile?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-    await until(() => toastHost.querySelectorAll(".toast").length >= 2, "expanded toasts did not render");
+    await until(
+      () => toastHost.querySelectorAll(".toast").length >= 2,
+      "expanded toasts did not render",
+    );
   }
 
   if (scenario === "all" || scenario === "session-missed") {
@@ -286,29 +292,33 @@ try {
     });
 
     const info = inspectLogoIn(toastEl);
-    check("ToastContainer renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "ToastContainer renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "native-activation" || scenario === "native-error") {
     const info = inspectLogoIn(nativeEl);
-    check("NativeNotificationBridgeView renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "NativeNotificationBridgeView renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "session-missed") {
     const info = inspectLogoIn(sessionEl);
-    check("SessionNotificationBridge renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "SessionNotificationBridge renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "inbox") {
     const info = inspectLogoIn(inboxEl);
-    check("AttentionInbox renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "AttentionInbox renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
@@ -339,9 +349,13 @@ const payload = {
   diagnostics: JSON.stringify({ scenario, surfaces: surfaceSummary }),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
-document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
+document.documentElement.setAttribute(
+  "data-gp-result",
+  encodeURIComponent(JSON.stringify(payload)),
+);
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {
   await fetch(report, { method: "POST", body: document.documentElement.outerHTML });

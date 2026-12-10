@@ -147,7 +147,10 @@ export interface FitScheduler {
  * happens. It never decides whether the terminal may be resized: that is
  * `run`'s own check, so every path here is guarded the same way.
  */
-export function createFitScheduler(run: (cause: ResizeCause) => void, options: FitSchedulerOptions = {}): FitScheduler {
+export function createFitScheduler(
+  run: (cause: ResizeCause) => void,
+  options: FitSchedulerOptions = {},
+): FitScheduler {
   const minInterval = options.minIntervalMs ?? FIT_MIN_INTERVAL_MS;
   const dragSettle = options.dragSettleMs ?? FIT_DRAG_SETTLE_MS;
   const observedDefer = options.observedDeferMs ?? 0;
@@ -155,7 +158,9 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   let fittedViewport = viewport?.();
   const now = options.now ?? (() => performance.now());
   const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
-  const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const clearTimer =
+    options.clearTimer ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const frames = createFrameScheduler(options.raf, options.caf);
   const afterFit = new Set<() => void>();
   let lastRun = Number.NEGATIVE_INFINITY;
@@ -261,7 +266,10 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       // defer's deadline: the report came with the final box as often as not (a tile, a Zoom that
       // keeps the height), and restarting a whole quiet window would double the wait. Events that
       // keep coming (a live resize) extend the hold as before.
-      const bound = resizeCause === "window-resize" && deferUntil !== null ? Math.max(0, deferUntil - now()) : null;
+      const bound =
+        resizeCause === "window-resize" && deferUntil !== null
+          ? Math.max(0, deferUntil - now())
+          : null;
       if (bound !== null) quietMs = Math.min(quietMs, bound);
       holdCause = resizeCause;
       pendingCause = resizeCause;
@@ -297,7 +305,13 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
           return;
         }
         scheduler.hold("observer", FIT_BURST_QUIET_MS);
-      } else if (observedDefer > 0 && !held && !dragging && timer === null && (!viewport || viewport() !== fittedViewport)) {
+      } else if (
+        observedDefer > 0 &&
+        !held &&
+        !dragging &&
+        timer === null &&
+        (!viewport || viewport() !== fittedViewport)
+      ) {
         // Leave room for a window event that follows this report; its `hold` drops the wait.
         pendingCause = "observer";
         const wait = Math.max(observedDefer, lastRun + minInterval - at);
@@ -338,7 +352,11 @@ export interface MoveCoalescer<T> {
   cancel(): void;
 }
 
-export function createMoveCoalescer<T>(apply: (latest: T) => void, raf?: Raf, caf?: Caf): MoveCoalescer<T> {
+export function createMoveCoalescer<T>(
+  apply: (latest: T) => void,
+  raf?: Raf,
+  caf?: Caf,
+): MoveCoalescer<T> {
   const frames = createFrameScheduler(raf, caf);
   let latest: { value: T } | null = null;
   const run = () => {

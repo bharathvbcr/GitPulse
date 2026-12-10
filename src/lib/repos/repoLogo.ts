@@ -117,7 +117,8 @@ const SUBPROJECT_DIRS: ReadonlySet<string> = new Set([
 ]);
 
 /** Words in a file name that mean "not the logo" (marketing art, variants for one theme). */
-const NOT_A_LOGO = /(banner|screenshot|screen-shot|social|og[-_]image|opengraph|preview|background|backdrop|splash|wallpaper|hero|cover|demo|header|footer|badge|sponsor|placeholder|example)/;
+const NOT_A_LOGO =
+  /(banner|screenshot|screen-shot|social|og[-_]image|opengraph|preview|background|backdrop|splash|wallpaper|hero|cover|demo|header|footer|badge|sponsor|placeholder|example)/;
 
 export function logoExtension(path: string): string | null {
   const name = path.slice(path.lastIndexOf("/") + 1);
@@ -173,15 +174,24 @@ export function scoreLogoPath(path: string, options: { anyImage?: boolean } = {}
   const dirPath = dirs.join("/");
 
   let base: number | null = null;
-  if (dirPath === ".idea" && stem === "icon") base = 140; // JetBrains' own project-icon convention
-  else if (/^square\d+x\d+logo$/.test(stem) || stem === "storelogo") base = 70; // Windows tile renditions of the app icon
-  else if (/(^|[-_.])logo([-_.]?(icon|mark|square|small|192|512|\d+))?$/.test(stem) || stem === "logomark") base = 100;
+  if (dirPath === ".idea" && stem === "icon")
+    base = 140; // JetBrains' own project-icon convention
+  else if (/^square\d+x\d+logo$/.test(stem) || stem === "storelogo")
+    base = 70; // Windows tile renditions of the app icon
+  else if (
+    /(^|[-_.])logo([-_.]?(icon|mark|square|small|192|512|\d+))?$/.test(stem) ||
+    stem === "logomark"
+  )
+    base = 100;
   else if (/^logo/.test(stem) || /logo$/.test(stem)) base = 88;
   else if (/^(app[-_]?)?icon([-_.]?\d+(x\d+)?)?(@\dx)?$/.test(stem)) base = 80;
-  else if (/^\d{2,4}x\d{2,4}(@\dx)?$/.test(stem) && dirs[dirs.length - 1] === "icons") base = 78; // Tauri's icons/128x128.png
+  else if (/^\d{2,4}x\d{2,4}(@\dx)?$/.test(stem) && dirs[dirs.length - 1] === "icons")
+    base = 78; // Tauri's icons/128x128.png
   else if (stem === "apple-touch-icon" || /^android-chrome-\d+/.test(stem)) base = 72;
-  else if (/(^|[-_.])mark([-_.]?\d+)?$/.test(stem)) base = 72; // published brand marks (e.g. assets/manvi-mark.svg)
-  else if (dirPath.endsWith(".appiconset")) base = 70; // an Xcode AppIcon set
+  else if (/(^|[-_.])mark([-_.]?\d+)?$/.test(stem))
+    base = 72; // published brand marks (e.g. assets/manvi-mark.svg)
+  else if (dirPath.endsWith(".appiconset"))
+    base = 70; // an Xcode AppIcon set
   else if (stem === "ic_launcher") base = 66;
   else if (stem === "ic_launcher_round") base = 62;
   else if (/^favicon/.test(stem)) base = 60;
@@ -197,7 +207,16 @@ export function scoreLogoPath(path: string, options: { anyImage?: boolean } = {}
   if (dirs.length === 0) score += 20;
   else if (dirs.length === 1 && ART_DIRS.has(dirs[0])) score += 14;
   else if (dirs.some((dir) => ART_DIRS.has(dir))) score += 6;
-  if (dirs.some((dir) => dir === "src-tauri" || dir.endsWith(".xcassets") || dir === "mipmap-xxhdpi" || dir === "mipmap-xhdpi")) score += 4;
+  if (
+    dirs.some(
+      (dir) =>
+        dir === "src-tauri" ||
+        dir.endsWith(".xcassets") ||
+        dir === "mipmap-xxhdpi" ||
+        dir === "mipmap-xhdpi",
+    )
+  )
+    score += 4;
   // Each level deeper is a little less likely to be the project's own mark.
   score -= Math.max(0, dirs.length - 1) * 4;
   if (dirs.some((dir) => SUBPROJECT_DIRS.has(dir))) score -= 14;
@@ -251,10 +270,14 @@ export interface LogoImageList {
  * for a person to browse. Unlike {@link rankLogoCandidates} nothing is
  * excluded by where it sits: a person who goes looking in `tests/` means it.
  */
-export function logoImagePaths(listing: readonly string[], limit = MAX_BROWSE_IMAGES): LogoImageList {
+export function logoImagePaths(
+  listing: readonly string[],
+  limit = MAX_BROWSE_IMAGES,
+): LogoImageList {
   const seen = new Set<string>();
   for (const raw of listing) {
-    if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024 || raw.includes("\0")) continue;
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024 || raw.includes("\0"))
+      continue;
     const path = raw.replace(/\\/g, "/").replace(/^\/+/, "");
     if (path.length === 0 || path.endsWith("/") || !logoExtension(path)) continue;
     seen.add(path);
@@ -284,7 +307,10 @@ function underDir(dir: string): string {
 }
 
 /** The direct children of one folder: subfolder names with their image counts, and its own files. */
-function children(images: readonly string[], dir: string): { folders: Map<string, number>; files: string[] } {
+function children(
+  images: readonly string[],
+  dir: string,
+): { folders: Map<string, number>; files: string[] } {
   const prefix = underDir(dir);
   const folders = new Map<string, number>();
   const files: string[] = [];
@@ -397,7 +423,8 @@ function leadingBytes(base64: string, count: number): number[] | null {
 /** Whether the first bytes are an image the format claims to be. */
 function signatureMatches(ext: string, bytes: readonly number[]): boolean {
   const at = (i: number) => bytes[i] ?? -1;
-  const ascii = (from: number, text: string) => [...text].every((ch, i) => at(from + i) === ch.charCodeAt(0));
+  const ascii = (from: number, text: string) =>
+    [...text].every((ch, i) => at(from + i) === ch.charCodeAt(0));
   switch (ext) {
     case "png":
       return at(0) === 0x89 && ascii(1, "PNG");
@@ -454,7 +481,10 @@ export function logoDataUrl(path: string, blob: LogoBlob): string | null {
  * first letter alone (`gusset` → `G`).
  */
 export function logoInitials(name: string): string {
-  const cleaned = name.normalize("NFC").replace(/\.git$/i, "").trim();
+  const cleaned = name
+    .normalize("NFC")
+    .replace(/\.git$/i, "")
+    .trim();
   const words = cleaned
     .replace(/([\p{Ll}\d])(\p{Lu})/gu, "$1 $2")
     .split(/[\s\-_.]+/u)

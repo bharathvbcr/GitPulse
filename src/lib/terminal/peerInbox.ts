@@ -22,7 +22,8 @@ export interface PeerTab {
   providerSessionId: string | null;
 }
 
-const str = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+const str = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null;
 
 /** Reads one wake from an event or command payload; `null` when it names no message. */
 export function parsePeerWake(raw: unknown): PeerWake | null {
@@ -45,8 +46,8 @@ export function peerWakeMatchesTab(wake: PeerWake, tab: PeerTab): boolean {
   if (tab.sessionId && wake.sessionId === tab.sessionId) return true;
   return Boolean(
     tab.providerSessionId &&
-      wake.providerSessionId &&
-      tab.providerSessionId.toLowerCase() === wake.providerSessionId.toLowerCase(),
+    wake.providerSessionId &&
+    tab.providerSessionId.toLowerCase() === wake.providerSessionId.toLowerCase(),
   );
 }
 
@@ -81,6 +82,10 @@ export async function fetchPeerInboxPending(
 }
 
 /** Stores the pill's Auto-wake choice on the tab's peer record. Resolves the stored value. */
-export async function persistPeerAutoWake(repoPath: string, sessionId: string, enabled: boolean): Promise<boolean> {
+export async function persistPeerAutoWake(
+  repoPath: string,
+  sessionId: string,
+  enabled: boolean,
+): Promise<boolean> {
   return invoke<boolean>("cmd_peer_set_auto_wake", { repoPath, sessionId, enabled });
 }

@@ -56,7 +56,9 @@ describe("PulseDora component", () => {
     // believed.
     expect(source).toContain("dora.is_cfr_approximation ?");
     const pill = source.indexOf("Change failure rate");
-    expect(pill, "the tile label must exist, or the search below proves nothing").toBeGreaterThan(-1);
+    expect(pill, "the tile label must exist, or the search below proves nothing").toBeGreaterThan(
+      -1,
+    );
     const literal = source.indexOf(">\n            Heuristic\n", pill);
     expect(literal, "the hard-coded pill must be gone").toBe(-1);
   });
@@ -86,7 +88,9 @@ describe("PulseDora failure state", () => {
   });
 
   it("renders the failure headline and reason without a delivery figure", () => {
-    const rendered = render(PulseDora, { props: { dora: null, error: "git exited with status 128" } }).body;
+    const rendered = render(PulseDora, {
+      props: { dora: null, error: "git exited with status 128" },
+    }).body;
     expect(rendered).toContain("Couldn't scan release tags.");
     expect(rendered).toContain("git exited with status 128");
     expect(rendered).toContain("not a delivery frequency of zero");
@@ -104,7 +108,9 @@ describe("PulseDora rating chips", () => {
   it("maps the four published ratings onto status roles", () => {
     expect(body({ deploy_rating: "Elite" })).toContain('data-tone="ok"');
     expect(body({ deploy_rating: "High", lead_time_rating: "High" })).toContain('data-tone="info"');
-    expect(body({ deploy_rating: "Medium", lead_time_rating: "Medium" })).toContain('data-tone="warn"');
+    expect(body({ deploy_rating: "Medium", lead_time_rating: "Medium" })).toContain(
+      'data-tone="warn"',
+    );
     expect(body({ deploy_rating: "Low", lead_time_rating: "Low" })).toContain('data-tone="danger"');
   });
 });
@@ -176,10 +182,7 @@ describe("PulseDora commit-scan truncation", () => {
     // leave the restore time reading as if it had seen the whole window.
     const rendered = body({ ...truncated, mttr_hours: 6 });
     const occurrences = rendered.split("not all of it").length - 1;
-    expect(
-      occurrences,
-      "both the change-failure and restore tiles must carry the caveat",
-    ).toBe(2);
+    expect(occurrences, "both the change-failure and restore tiles must carry the caveat").toBe(2);
     expect(rendered).toContain("Time to follow-up patch (heuristic)");
   });
 

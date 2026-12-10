@@ -52,7 +52,7 @@ function fnv1a(input: string): number {
  * exact in float64 (2^32 × 137.508 < 2^53).
  */
 function hueFromHash(hash: number): number {
-  return (((hash >>> 0) * 137.508) % 360 + 360) % 360;
+  return ((((hash >>> 0) * 137.508) % 360) + 360) % 360;
 }
 
 /** Grapheme splitter with a code-point fallback for runtimes without Segmenter. */
@@ -61,12 +61,16 @@ interface SegmenterLike {
 }
 const graphemeSegmenter: SegmenterLike | null =
   typeof Intl !== "undefined" &&
-  typeof (Intl as { Segmenter?: new (locale?: string, options?: { granularity?: string }) => SegmenterLike })
-    .Segmenter === "function"
-    ? new (Intl as { Segmenter: new (locale?: string, options?: { granularity?: string }) => SegmenterLike }).Segmenter(
-        undefined,
-        { granularity: "grapheme" },
-      )
+  typeof (
+    Intl as {
+      Segmenter?: new (locale?: string, options?: { granularity?: string }) => SegmenterLike;
+    }
+  ).Segmenter === "function"
+    ? new (
+        Intl as {
+          Segmenter: new (locale?: string, options?: { granularity?: string }) => SegmenterLike;
+        }
+      ).Segmenter(undefined, { granularity: "grapheme" })
     : null;
 
 function firstClusters(text: string, count: number): string[] {
@@ -126,7 +130,10 @@ function emailLocalPart(email: string): string {
 const IDENTITY_CACHE_CAP = 512;
 const identityCache = new Map<string, AuthorIdentity>();
 
-export function authorIdentity(name: string | null | undefined, email: string | null | undefined): AuthorIdentity {
+export function authorIdentity(
+  name: string | null | undefined,
+  email: string | null | undefined,
+): AuthorIdentity {
   const safeName = typeof name === "string" ? name : "";
   const safeEmail = typeof email === "string" ? email : "";
   const trimmedName = safeName.trim().slice(0, 512);

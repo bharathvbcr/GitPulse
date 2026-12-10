@@ -89,7 +89,9 @@
   async function copyCommands(id: string, commands: string[]) {
     commandsNote = {
       id,
-      text: (await copyText(commands.join("\n"))) ? "Copied. Run it in a terminal, then Rescan." : "Couldn't copy. Try again.",
+      text: (await copyText(commands.join("\n")))
+        ? "Copied. Run it in a terminal, then Rescan."
+        : "Couldn't copy. Try again.",
     };
   }
 
@@ -105,7 +107,13 @@
 <div class="space-y-2" data-testid="agent-connect">
   <div class="flex items-center justify-between gap-2">
     <h4 class="text-textPrimary text-meta font-medium">Connect your agent</h4>
-    <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void refresh()}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-size="sm"
+      disabled={loading}
+      onclick={() => void refresh()}
+    >
       <RefreshCw size={10} class={loading ? "animate-spin" : undefined} />
       Rescan
     </button>
@@ -113,8 +121,8 @@
 
   <p class="text-textMuted text-micro leading-snug">
     Lets Claude Code, Codex, Cursor, and Antigravity start Waylode's MCP server. Links the bundled
-    binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
-    agent's own command or config. Previewed first; nothing is written until you confirm.
+    binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each agent's
+    own command or config. Previewed first; nothing is written until you confirm.
   </p>
 
   {#if error}
@@ -124,17 +132,23 @@
   {#if loading && !plan}
     <Skeleton variant="text" count={3} />
   {:else if plan}
-    <p class="text-textMuted text-micro leading-snug" data-testid="connect-summary">{connectSummary(plan)}</p>
+    <p class="text-textMuted text-micro leading-snug" data-testid="connect-summary">
+      {connectSummary(plan)}
+    </p>
     {#if plan.agents_found.length === 0 && plan.available}
       <p class="text-textMuted text-micro leading-snug" data-testid="connect-no-agents">
-        No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the setup prompt and give it to your agent instead.
+        No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the
+        setup prompt and give it to your agent instead.
       </p>
     {/if}
     {#if plan.actions.length > 0}
       <ul class="space-y-1.5">
         {#each plan.actions as action (action.id)}
           {@const result = resultFor(action.id)}
-          <li class="rounded-xl bg-background/60 p-2 text-micro leading-snug" data-testid="connect-action">
+          <li
+            class="rounded-xl bg-background/60 p-2 text-micro leading-snug"
+            data-testid="connect-action"
+          >
             <span class="flex items-center gap-1.5">
               {#if action.state === "blocked" || (result && !result.ok)}
                 <AlertTriangle size={11} class="text-warn shrink-0" />
@@ -148,7 +162,11 @@
             {#if action.commands.length > 0}
               <!-- Lines for the user to run; Connect never runs them. -->
               <span class="mt-1 flex items-start gap-1.5" data-testid="connect-commands">
-                <code class="text-textPrimary block min-w-0 flex-1 font-mono break-all whitespace-pre-wrap">{action.commands.join("\n")}</code>
+                <code
+                  class="text-textPrimary block min-w-0 flex-1 font-mono break-all whitespace-pre-wrap"
+                >
+                  {action.commands.join("\n")}
+                </code>
                 <button
                   type="button"
                   class="gp-btn shrink-0 inline-flex items-center gap-1"
@@ -164,7 +182,12 @@
               {/if}
             {/if}
             {#if result}
-              <span class={result.ok ? "text-ok block" : "text-warn block"} data-testid="connect-result">{result.message}</span>
+              <span
+                class={result.ok ? "text-ok block" : "text-warn block"}
+                data-testid="connect-result"
+              >
+                {result.message}
+              </span>
             {/if}
           </li>
         {/each}

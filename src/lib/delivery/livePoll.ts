@@ -139,9 +139,7 @@ export function createLivePoll(options: {
     }
     stopTimer();
     publish(
-      next.kind === "idle"
-        ? { kind: "idle", reason: "" }
-        : { kind: "paused", reason: next.reason },
+      next.kind === "idle" ? { kind: "idle", reason: "" } : { kind: "paused", reason: next.reason },
     );
   }
 

@@ -8,11 +8,27 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import {
+    Columns2,
+    Plus,
+    Server,
+    Laptop,
+    Trash2,
+    Pencil,
+    Search,
+    X,
+    MessagesSquare,
+  } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    statusTone,
+    targetLabel,
+    type ThreadRecord,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -20,7 +36,8 @@
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } =
+    $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -45,9 +62,13 @@
       byTarget.set(key, group);
     }
     // Each status once, not once per comparison.
-    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
+    const rank = new Map(
+      maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]),
+    );
     for (const group of byTarget.values()) {
-      group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
+      group.records.sort(
+        (a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt,
+      );
     }
     return [...byTarget.values()];
   });
@@ -123,7 +144,9 @@
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
         ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (record.conversationId
+          ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.`
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -150,14 +173,23 @@
     {#if maviStore.records.length > 0}
       <span class="gp-chip" data-kind="count" data-tone="neutral">{maviStore.records.length}</span>
     {/if}
-    <button class="gp-btn ml-auto" data-variant="primary" onclick={onNew} title="Start a new thread">
+    <button
+      class="gp-btn ml-auto"
+      data-variant="primary"
+      onclick={onNew}
+      title="Start a new thread"
+    >
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
   {#if maviStore.records.length >= 6}
     <div class="mavi-rail-search">
       <div class="relative flex items-center">
-        <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
+        <Search
+          size={12}
+          class="mavi-search-icon text-faint pointer-events-none"
+          aria-hidden="true"
+        />
         <input
           type="text"
           bind:value={query}
@@ -190,17 +222,24 @@
           <MessagesSquare size={16} aria-hidden="true" />
         </span>
         <p class="text-xs font-medium text-textPrimary">No threads yet</p>
-        <p class="text-meta text-textMuted">A thread is one conversation with an agent in one repository or on one host.</p>
+        <p class="text-meta text-textMuted">
+          A thread is one conversation with an agent in one repository or on one host.
+        </p>
       </div>
     {:else if groups.length === 0}
       <div class="px-3 py-4 text-meta text-textMuted">
         <p>No threads match “{query.trim()}”.</p>
-        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear filter</button>
+        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>
+          Clear filter
+        </button>
       </div>
     {/if}
     {#each groups as group (group.label + group.ssh)}
       <div class="mavi-group-label flex items-center gap-1.5 gp-label">
-        {#if group.ssh}<Server size={11} aria-hidden="true" />{:else}<Laptop size={11} aria-hidden="true" />{/if}
+        {#if group.ssh}<Server size={11} aria-hidden="true" />{:else}<Laptop
+            size={11}
+            aria-hidden="true"
+          />{/if}
         <span class="truncate" title={group.label}>{group.label}</span>
       </div>
       <ul>
@@ -210,7 +249,8 @@
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
-            class:mavi-thread-shown={maviStore.openKey !== record.key && !!maviStore.paneShowing(record.key)}
+            class:mavi-thread-shown={maviStore.openKey !== record.key &&
+              !!maviStore.paneShowing(record.key)}
           >
             {#if renaming === record.key}
               <form
@@ -247,11 +287,23 @@
                 }}
                 ondblclick={() => void startRename(record)}
               >
-                <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+                <span
+                  class="mavi-dot mt-1.5"
+                  class:animate-pulse={tone === "accent"}
+                  data-tone={tone}
+                  aria-hidden="true"
+                ></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span
+                    class="block text-micro"
+                    class:text-warn={tone === "warn"}
+                    class:text-danger={tone === "danger"}
+                    class:text-textMuted={tone !== "warn" && tone !== "danger"}
+                  >
+                    {STATUS_LABEL[status]}{record.lastActivityAt
+                      ? ` · ${age(record.lastActivityAt)}`
+                      : ""}
                   </span>
                 </span>
               </button>

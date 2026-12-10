@@ -52,11 +52,20 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
   const lines = body === "" ? 0 : body.split(/\r\n|\r|\n/).length;
   if (injected || controls > 0) {
     const parts: string[] = [];
-    if (injected) parts.push("It contained a sequence that ends a paste early, which would make the rest run as typed commands; that sequence was removed.");
-    if (controls > 0) parts.push(`It holds ${plural(controls, "control character", "control characters")}, which act on the shell rather than type into it.`);
+    if (injected)
+      parts.push(
+        "It contained a sequence that ends a paste early, which would make the rest run as typed commands; that sequence was removed.",
+      );
+    if (controls > 0)
+      parts.push(
+        `It holds ${plural(controls, "control character", "control characters")}, which act on the shell rather than type into it.`,
+      );
     return {
       text,
-      question: { title: "Paste text with control characters?", message: `${parts.join(" ")} Paste only if you trust where this came from.` },
+      question: {
+        title: "Paste text with control characters?",
+        message: `${parts.join(" ")} Paste only if you trust where this came from.`,
+      },
     };
   }
   if (!bracketed && lines > 1) {
@@ -64,7 +73,8 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
       text,
       question: {
         title: `Paste ${plural(lines, "line", "lines")}?`,
-        message: "This shell is not in bracketed-paste mode, so each line runs as a command the moment it arrives.",
+        message:
+          "This shell is not in bracketed-paste mode, so each line runs as a command the moment it arrives.",
       },
     };
   }
@@ -72,8 +82,7 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
 }
 
 export type InsertPlan =
-  | { kind: "input" | "paste"; text: string }
-  | { kind: "refuse"; reason: string };
+  { kind: "input" | "paste"; text: string } | { kind: "refuse"; reason: string };
 
 /**
  * How text GitPulse itself inserts (a reference, a code block) reaches a
@@ -83,18 +92,26 @@ export type InsertPlan =
  * send a half-written message. A session that has not asked for bracketed
  * paste gets nothing, and the reason, instead.
  */
-export function planInsert(raw: string, session: { bracketed: boolean; shell: boolean }): InsertPlan {
+export function planInsert(
+  raw: string,
+  session: { bracketed: boolean; shell: boolean },
+): InsertPlan {
   const text = stripPasteMarkers(raw);
   if (!/[\r\n]/.test(text)) {
     return { kind: session.shell && session.bracketed ? "paste" : "input", text };
   }
   if (text.match(CONTROL)) {
-    return { kind: "refuse", reason: "The text holds control characters, which would act on the session instead of being typed into it." };
+    return {
+      kind: "refuse",
+      reason:
+        "The text holds control characters, which would act on the session instead of being typed into it.",
+    };
   }
   if (!session.bracketed) {
     return {
       kind: "refuse",
-      reason: "This session is not in bracketed-paste mode, so a block of several lines would be submitted line by line. Nothing was inserted.",
+      reason:
+        "This session is not in bracketed-paste mode, so a block of several lines would be submitted line by line. Nothing was inserted.",
     };
   }
   return { kind: "paste", text };

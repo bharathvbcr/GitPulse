@@ -45,7 +45,11 @@ describe("terminal output credit", () => {
 
   it("acknowledges immediately when the view is already gone, without painting", () => {
     const credit = createOutputCredit();
-    expect(credit.accept(chunk(3), "native-a", gone)).toEqual({ action: "ack", sessionId: "native-a", bytes: 3 });
+    expect(credit.accept(chunk(3), "native-a", gone)).toEqual({
+      action: "ack",
+      sessionId: "native-a",
+      bytes: 3,
+    });
     expect(credit.pending()).toBe(0);
     expect(credit.flush()).toEqual([]);
   });
@@ -64,7 +68,11 @@ describe("terminal output credit", () => {
 
   it("does not acknowledge an empty chunk", () => {
     const credit = createOutputCredit();
-    expect(credit.accept(new Uint8Array(), "native-a", open)).toEqual({ action: "ack", sessionId: "native-a", bytes: 0 });
+    expect(credit.accept(new Uint8Array(), "native-a", open)).toEqual({
+      action: "ack",
+      sessionId: "native-a",
+      bytes: 0,
+    });
     expect(credit.pending()).toBe(0);
   });
 
@@ -79,7 +87,9 @@ describe("terminal output credit", () => {
     const overflow = credit.accept(piece, "native-a", waiting);
     expect(overflow.action).toBe("overflow");
     if (overflow.action !== "overflow") return;
-    expect(overflow.owed).toEqual([{ sessionId: "native-a", bytes: OUTPUT_CREDIT_WINDOW + piece.length }]);
+    expect(overflow.owed).toEqual([
+      { sessionId: "native-a", bytes: OUTPUT_CREDIT_WINDOW + piece.length },
+    ]);
     expect(credit.pending()).toBe(0);
     expect(credit.releaseAll()).toEqual([]);
   });
@@ -176,7 +186,11 @@ describe("output message length", () => {
 
   it("acknowledges an empty message as zero and holds nothing for it", () => {
     const credit = createOutputCredit();
-    expect(planTerminalOutput(credit, new Uint8Array(), "native-a", open)).toEqual({ action: "ack", bytes: 0, failure: null });
+    expect(planTerminalOutput(credit, new Uint8Array(), "native-a", open)).toEqual({
+      action: "ack",
+      bytes: 0,
+      failure: null,
+    });
     expect(credit.pending()).toBe(0);
   });
 
@@ -262,7 +276,10 @@ describe("acknowledgement coalescing", () => {
     h.acks.flush();
     expect(maxOwed).toBeLessThan(2 * ACK_FLUSH_THRESHOLD);
     for (const [, bytes] of h.sent) expect(bytes).toBeLessThanOrEqual(ACK_FLUSH_THRESHOLD);
-    expect(h.sent.reduce((sum, [, bytes]) => sum + bytes, 0), "no credit lost or doubled").toBe(total);
+    expect(
+      h.sent.reduce((sum, [, bytes]) => sum + bytes, 0),
+      "no credit lost or doubled",
+    ).toBe(total);
   });
 
   it("flushes synchronously on teardown, so released credit is not left behind", () => {

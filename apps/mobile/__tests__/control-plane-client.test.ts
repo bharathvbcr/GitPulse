@@ -249,7 +249,9 @@ describe("ControlPlaneClient state machine", () => {
         session_key: "agy:repo:1",
         expect_route: "queued_next_turn",
         text: "Injected text",
-        signed: undefined as unknown as Parameters<ControlPlaneClient["confirmSteering"]>[0]["signed"],
+        signed: undefined as unknown as Parameters<
+          ControlPlaneClient["confirmSteering"]
+        >[0]["signed"],
       }),
     ).rejects.toThrow(/Opus #23 P1/i);
 

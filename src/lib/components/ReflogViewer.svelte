@@ -1,7 +1,6 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
 
-
   // Survives the per-tab remount so revisiting the reflog view renders the
   // last-known table instantly; the fetch then refreshes it in place.
   const reflogCache = createRepoPanelCache<ReflogEntry[]>();
@@ -39,7 +38,11 @@
   type ReflogMode = "reflog" | "ops";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
+    {
+      value: "ops",
+      label: "Agent ops",
+      title: "Pre-write snapshots recorded under refs/gitpulse/ops",
+    },
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
@@ -256,7 +259,8 @@
       // repository it had not cached): its arrival is not a move, and the
       // repository effect below already loads for it.
       if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();
-      if (prev && prev.repo === repo && prev.head && head && prev.head !== head && mode === "ops") void loadOps();
+      if (prev && prev.repo === repo && prev.head && head && prev.head !== head && mode === "ops")
+        void loadOps();
     });
   });
 
@@ -324,7 +328,12 @@
         {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
           {shownOps.length} of {plural(opEntries.length, "snapshot", "snapshots")} match
         {:else}
-          Agent ops · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
+          Agent ops · {plural(
+            opEntries.length,
+            "snapshot",
+            "snapshots",
+          )}{#if opTotal > opEntries.length}
+            (of {opTotal}){/if}
         {/if}
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
@@ -332,88 +341,104 @@
         HEAD's reflog · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
-    <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
+    <button
+      type="button"
+      onclick={() => (mode === "ops" ? void loadOps() : void load())}
+      class="gp-btn"
+      data-size="sm"
+    >
+      Refresh
+    </button>
   </div>
 
   <div class="flex-1 min-h-0 flex flex-col">
     {#if mode === "reflog"}
-    {#if loading && entries.length === 0}
-      <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
-    {:else if errorMsg}
-      <div class="p-4">
-        <div class="gp-notice" data-tone="unknown" role="alert">
-          <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-          <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>Try again</button>
-        </div>
-      </div>
-    {:else if entries.length === 0}
-      <EmptyState
-        icon={History}
-        title="No reflog entries"
-        hint="Reference updates (commits, checkouts, resets, merges) will appear here."
-      />
-    {:else if shown.length === 0}
-      <EmptyState
-        icon={History}
-        title="No reflog entries match"
-        hint="The commit filter narrows the entries already loaded. Clear it to see them all."
-      />
-    {:else}
-      {#if entries.length >= REFLOG_ENTRY_LIMIT}
-        <div class="shrink-0 px-3 pt-2">
-          <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
+      {#if loading && entries.length === 0}
+        <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
+      {:else if errorMsg}
+        <div class="p-4">
+          <div class="gp-notice" data-tone="unknown" role="alert">
+            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>
+              Try again
+            </button>
           </div>
         </div>
-      {/if}
-      <div class="flex-1 min-h-0 overflow-auto">
-        <table class="w-full text-left">
-          <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
-            <tr>
-              <th class="gp-label px-3 py-2">Selector</th>
-              <th class="gp-label px-3 py-2">SHA</th>
-              <th class="gp-label px-3 py-2">Action</th>
-              <th class="gp-label px-3 py-2">Message</th>
-              <th class="gp-label px-3 py-2">When</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each shown as entry (entry.selector)}
-              {@const current = entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
-              <tr
-                aria-current={current ? "true" : undefined}
-                class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {current ? 'bg-accent/10' : ''}"
-              >
-                <td class="px-3 py-1.5 font-mono rounded-l-lg">
-                  <button
-                    type="button"
-                    aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
-                    title="Show this commit below, where it can be branched from or reset to"
-                    onclick={() => inspectEntry(entry)}
-                    class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
-                    data-variant="ghost"
-                    data-size="sm"
-                  >
-                    {entry.selector}
-                  </button>
-                </td>
-                <td class="px-3 py-1.5 font-mono whitespace-nowrap">
-                  {shortHash(entry.commit_id, 8)}
-                  {#if marks.get(entry.commit_id)}
-                    {@const mark = marks.get(entry.commit_id)!}
-                    <span class="gp-chip ml-1 font-sans" data-tone="danger" title={mark.title}>suspect #{mark.rank}</span>
-                  {/if}
-                </td>
-                <td class="px-3 py-1.5 text-textPrimary">{entry.action}</td>
-                <td class="px-3 py-1.5 text-textMuted truncate max-w-md">{entry.message}</td>
-                <td class="px-3 py-1.5 text-textMuted whitespace-nowrap rounded-r-lg">{formatDate(entry.timestamp)}</td>
+      {:else if entries.length === 0}
+        <EmptyState
+          icon={History}
+          title="No reflog entries"
+          hint="Reference updates (commits, checkouts, resets, merges) will appear here."
+        />
+      {:else if shown.length === 0}
+        <EmptyState
+          icon={History}
+          title="No reflog entries match"
+          hint="The commit filter narrows the entries already loaded. Clear it to see them all."
+        />
+      {:else}
+        {#if entries.length >= REFLOG_ENTRY_LIMIT}
+          <div class="shrink-0 px-3 pt-2">
+            <div class="gp-notice text-meta" data-tone="warn" role="status">
+              Showing the 200 most recent reflog entries. Older reflog history may exist.
+            </div>
+          </div>
+        {/if}
+        <div class="flex-1 min-h-0 overflow-auto">
+          <table class="w-full text-left">
+            <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
+              <tr>
+                <th class="gp-label px-3 py-2">Selector</th>
+                <th class="gp-label px-3 py-2">SHA</th>
+                <th class="gp-label px-3 py-2">Action</th>
+                <th class="gp-label px-3 py-2">Message</th>
+                <th class="gp-label px-3 py-2">When</th>
               </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
+            </thead>
+            <tbody>
+              {#each shown as entry (entry.selector)}
+                {@const current =
+                  entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
+                <tr
+                  aria-current={current ? "true" : undefined}
+                  class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {current
+                    ? 'bg-accent/10'
+                    : ''}"
+                >
+                  <td class="px-3 py-1.5 font-mono rounded-l-lg">
+                    <button
+                      type="button"
+                      aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
+                      title="Show this commit below, where it can be branched from or reset to"
+                      onclick={() => inspectEntry(entry)}
+                      class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
+                      data-variant="ghost"
+                      data-size="sm"
+                    >
+                      {entry.selector}
+                    </button>
+                  </td>
+                  <td class="px-3 py-1.5 font-mono whitespace-nowrap">
+                    {shortHash(entry.commit_id, 8)}
+                    {#if marks.get(entry.commit_id)}
+                      {@const mark = marks.get(entry.commit_id)!}
+                      <span class="gp-chip ml-1 font-sans" data-tone="danger" title={mark.title}>
+                        suspect #{mark.rank}
+                      </span>
+                    {/if}
+                  </td>
+                  <td class="px-3 py-1.5 text-textPrimary">{entry.action}</td>
+                  <td class="px-3 py-1.5 text-textMuted truncate max-w-md">{entry.message}</td>
+                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap rounded-r-lg">
+                    {formatDate(entry.timestamp)}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
     {:else}
       {#if undoSuccess}
         <div class="shrink-0 px-3 pt-2">
@@ -423,7 +448,11 @@
         </div>
       {/if}
       {#if reviewingOp}
-        <div class="gp-card mx-3 mt-2 p-3 flex flex-col gap-2 shrink-0" role="region" aria-label={`Review undo for snapshot #${reviewingOp.seq}`}>
+        <div
+          class="gp-card mx-3 mt-2 p-3 flex flex-col gap-2 shrink-0"
+          role="region"
+          aria-label={`Review undo for snapshot #${reviewingOp.seq}`}
+        >
           <div class="flex items-start gap-2">
             <div class="min-w-0 flex-1">
               <div class="text-textPrimary font-medium truncate">
@@ -433,12 +462,28 @@
               <div class="text-textMuted font-mono truncate">{reviewingOp.command}</div>
               {#if reviewingOp.stash_oid}
                 <div class="text-meta text-textMuted mt-0.5">
-                  Pre-op worktree stash preserved at <span class="font-mono">{shortHash(reviewingOp.stash_oid, 8)}</span>
+                  Pre-op worktree stash preserved at <span class="font-mono">
+                    {shortHash(reviewingOp.stash_oid, 8)}
+                  </span>
                 </div>
               {/if}
             </div>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={cancelReviewUndo} disabled={undoing}>Cancel</button>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={confirmUndo} disabled={undoing}>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={cancelReviewUndo}
+              disabled={undoing}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={confirmUndo}
+              disabled={undoing}
+            >
               {undoing ? "Restoring…" : "Confirm undo"}
             </button>
           </div>
@@ -449,17 +494,26 @@
             </div>
           {/if}
           {#if reviewingOp.refs.length === 0}
-            <div class="text-meta text-textMuted">No branch or tag references were recorded in this snapshot.</div>
+            <div class="text-meta text-textMuted">
+              No branch or tag references were recorded in this snapshot.
+            </div>
           {:else}
             <div class="max-h-36 overflow-auto flex flex-col gap-1">
               {#each reviewingOp.refs as refEntry (refEntry.refname)}
                 {@const status = diffRefStatus(refEntry)}
                 <div class="flex items-center gap-2 text-meta font-mono">
                   <span class="min-w-0 flex-1 truncate text-textPrimary">{refEntry.refname}</span>
-                  <span class="shrink-0 text-textMuted">{refEntry.current_oid ? shortHash(refEntry.current_oid, 8) : "deleted"}</span>
+                  <span class="shrink-0 text-textMuted">
+                    {refEntry.current_oid ? shortHash(refEntry.current_oid, 8) : "deleted"}
+                  </span>
                   <span class="shrink-0 text-textMuted">→</span>
                   <span class="shrink-0 text-textPrimary">{shortHash(refEntry.oid, 8)}</span>
-                  <span class="gp-chip font-sans shrink-0" data-tone={status === "unchanged" ? "neutral" : "warn"}>{status}</span>
+                  <span
+                    class="gp-chip font-sans shrink-0"
+                    data-tone={status === "unchanged" ? "neutral" : "warn"}
+                  >
+                    {status}
+                  </span>
                 </div>
               {/each}
             </div>
@@ -481,7 +535,9 @@
           <div class="gp-notice" data-tone="unknown" role="alert">
             <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
             <span class="min-w-0 flex-1 break-words">{opErrorMsg}</span>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadOps}>Try again</button>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadOps}>
+              Try again
+            </button>
           </div>
         </div>
       {:else if opEntries.length === 0}
@@ -514,19 +570,35 @@
                 {@const reviewing = reviewingOp?.seq === snap.seq}
                 <tr
                   aria-current={reviewing ? "true" : undefined}
-                  class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {reviewing ? 'bg-accent/10' : ''}"
+                  class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {reviewing
+                    ? 'bg-accent/10'
+                    : ''}"
                 >
-                  <td class="px-3 py-1.5 font-mono whitespace-nowrap rounded-l-lg" title={snap.op_ref}>
+                  <td
+                    class="px-3 py-1.5 font-mono whitespace-nowrap rounded-l-lg"
+                    title={snap.op_ref}
+                  >
                     #{snap.seq}
                     {#if snap.stash_oid}
-                      <span class="gp-chip ml-1 font-sans" title={`Worktree snapshot ${snap.stash_oid}`}>worktree stash</span>
+                      <span
+                        class="gp-chip ml-1 font-sans"
+                        title={`Worktree snapshot ${snap.stash_oid}`}
+                      >
+                        worktree stash
+                      </span>
                     {/if}
                   </td>
-                  <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">{snap.command}</td>
-                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
-                    {changed > 0 ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}` : `${snap.refs.length} matching`}
+                  <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">
+                    {snap.command}
                   </td>
-                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">{formatDate(snap.created_at)}</td>
+                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
+                    {changed > 0
+                      ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}`
+                      : `${snap.refs.length} matching`}
+                  </td>
+                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
+                    {formatDate(snap.created_at)}
+                  </td>
                   <td class="px-3 py-1.5 whitespace-nowrap rounded-r-lg">
                     <button
                       type="button"

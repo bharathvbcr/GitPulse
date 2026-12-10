@@ -109,10 +109,9 @@ describe("IPC and event payloads are named, not inlined", () => {
         offenders.push(`${path.relative(COMPONENT_ROOT, file)}:${line}`);
       }
     }
-    expect(
-      offenders,
-      "name the payload in a types module so check:types can compare it",
-    ).toEqual([]);
+    expect(offenders, "name the payload in a types module so check:types can compare it").toEqual(
+      [],
+    );
   });
 
   it("detects an inline payload when there is one", () => {
@@ -147,7 +146,10 @@ describe("a wire type has one declaring module", () => {
       ["a.ts", "export interface Dup {\n  commit_id: string;\n}\n"],
       ["b.ts", "interface Dup {\n  commit_id: string;\n}\n"],
       ["c.ts", "export interface Solo {\n  commit_id: string;\n}\n"],
-      ["d.ts", "export interface Plain {\n  commitId: string;\n}\nexport interface Plain2 {\n  commitId: string;\n}\n"],
+      [
+        "d.ts",
+        "export interface Plain {\n  commitId: string;\n}\nexport interface Plain2 {\n  commitId: string;\n}\n",
+      ],
       ["e.ts", "export interface Plain {\n  commitId: string;\n}\n"],
     ]);
     expect([...duplicateWireTypes(sources)]).toEqual([["Dup", ["a.ts", "b.ts"]]]);
@@ -179,15 +181,21 @@ describe("wire types live in modules, not components", () => {
     // Guards the heuristic itself: without this, a broken regex would report
     // a clean tree forever.
     expect(
-      wireShapedTypesIn("<script>\n  interface P {\n    a_b: string;\n    c_d: number;\n  }\n</script>"),
+      wireShapedTypesIn(
+        "<script>\n  interface P {\n    a_b: string;\n    c_d: number;\n  }\n</script>",
+      ),
     ).toEqual(["P"]);
     // A single snake_case field is enough, as RebaseStep would have.
     expect(
-      wireShapedTypesIn("<script>\n  interface R {\n    commit_id: string;\n    action: string;\n  }\n</script>"),
+      wireShapedTypesIn(
+        "<script>\n  interface R {\n    commit_id: string;\n    action: string;\n  }\n</script>",
+      ),
     ).toEqual(["R"]);
     // camelCase is the frontend's own vocabulary and must not trip it.
     expect(
-      wireShapedTypesIn("<script>\n  interface Q {\n    aB: string;\n    cD: number;\n  }\n</script>"),
+      wireShapedTypesIn(
+        "<script>\n  interface Q {\n    aB: string;\n    cD: number;\n  }\n</script>",
+      ),
     ).toEqual([]);
   });
 

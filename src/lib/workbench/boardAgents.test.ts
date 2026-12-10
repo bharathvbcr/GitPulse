@@ -10,17 +10,49 @@ import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 const NOW = 1_800_000_000_000;
 const SECONDS = NOW / 1000;
 const run = (fields: Partial<TaskRun> & { id: string }): TaskRun => ({
-  revision: 1, updated_at: SECONDS, kind: "external_terminal", task_id: "t1", source_revision: 1, task_title: "Fix",
-  repository_id: "r1", provider: "claude", permission_mode: "ask", state: "running", cwd: "/work/repo", created_at: SECONDS,
-  expires_at: SECONDS + 600, session_id: null, exit_code: null, reason: "", outcome_uncertain: false, ...fields,
+  revision: 1,
+  updated_at: SECONDS,
+  kind: "external_terminal",
+  task_id: "t1",
+  source_revision: 1,
+  task_title: "Fix",
+  repository_id: "r1",
+  provider: "claude",
+  permission_mode: "ask",
+  state: "running",
+  cwd: "/work/repo",
+  created_at: SECONDS,
+  expires_at: SECONDS + 600,
+  session_id: null,
+  exit_code: null,
+  reason: "",
+  outcome_uncertain: false,
+  ...fields,
 });
-const record = (fields: Partial<TerminalSessionRecord> & { key: string }): TerminalSessionRecord =>
-  ({ repoPath: "/work/repo", label: "Claude Code", status: "running", close: async () => {}, ...fields });
+const record = (
+  fields: Partial<TerminalSessionRecord> & { key: string },
+): TerminalSessionRecord => ({
+  repoPath: "/work/repo",
+  label: "Claude Code",
+  status: "running",
+  close: async () => {},
+  ...fields,
+});
 const context = (fields: Partial<MonitorContext> = {}): MonitorContext => ({
-  records: [], requests: [], capacityFull: false, activity: () => undefined, pending: () => undefined, now: NOW, clock: NOW, ...fields,
+  records: [],
+  requests: [],
+  capacityFull: false,
+  activity: () => undefined,
+  pending: () => undefined,
+  now: NOW,
+  clock: NOW,
+  ...fields,
 });
-const asking = (label = "Needs your permission"): SessionActivity =>
-  ({ lastOutputAt: NOW, title: null, attention: { kind: "needs-you", label, detail: null, at: NOW } });
+const asking = (label = "Needs your permission"): SessionActivity => ({
+  lastOutputAt: NOW,
+  title: null,
+  attention: { kind: "needs-you", label, detail: null, at: NOW },
+});
 
 describe("taskAgentSummaries", () => {
   it("counts each task's working attempts and the ones that need the reader", () => {
@@ -31,11 +63,17 @@ describe("taskAgentSummaries", () => {
       run({ id: "d", task_id: "t2", state: "exited" }),
       run({ id: "e", task_id: "t3", state: "prepared", expires_at: SECONDS - 1 }),
     ];
-    const summaries = taskAgentSummaries(runs, context({
-      records: [record({ key: "k-a", taskRunId: "a", sessionId: "term-a" }), record({ key: "k-c", taskRunId: "c", sessionId: "term-c" })],
-      activity: (id) => (id === "term-a" ? asking() : undefined),
-      pending: (id) => (id === "b" ? { count: 2, more: false } : undefined),
-    }));
+    const summaries = taskAgentSummaries(
+      runs,
+      context({
+        records: [
+          record({ key: "k-a", taskRunId: "a", sessionId: "term-a" }),
+          record({ key: "k-c", taskRunId: "c", sessionId: "term-c" }),
+        ],
+        activity: (id) => (id === "term-a" ? asking() : undefined),
+        pending: (id) => (id === "b" ? { count: 2, more: false } : undefined),
+      }),
+    );
     expect(summaries.get("t1")).toEqual({ working: 2, asking: 2, tone: "needs-you" });
     expect(summaries.get("t2")).toEqual({ working: 1, asking: 0, tone: "quiet" });
     // Ended and expired attempts are not working on anything.
@@ -44,11 +82,29 @@ describe("taskAgentSummaries", () => {
 
   it("judges an attempt exactly as the task's own pane does", () => {
     const disconnected = run({ id: "x" });
-    expect(monitorAttempt(disconnected, context())).toMatchObject({ disconnected: true, tone: "problem" });
-    expect(taskAgentSummaries([disconnected], context()).get("t1")).toEqual({ working: 1, asking: 0, tone: "problem" });
-    const failing: SessionActivity = { lastOutputAt: NOW, title: null, attention: { kind: "error", label: "Stopped on an error", detail: null, at: NOW } };
-    const ctx = context({ records: [record({ key: "k", taskRunId: "x", sessionId: "s" })], activity: () => failing });
-    expect(taskAgentSummaries([disconnected], ctx).get("t1")).toEqual({ working: 1, asking: 1, tone: "error" });
+    expect(monitorAttempt(disconnected, context())).toMatchObject({
+      disconnected: true,
+      tone: "problem",
+    });
+    expect(taskAgentSummaries([disconnected], context()).get("t1")).toEqual({
+      working: 1,
+      asking: 0,
+      tone: "problem",
+    });
+    const failing: SessionActivity = {
+      lastOutputAt: NOW,
+      title: null,
+      attention: { kind: "error", label: "Stopped on an error", detail: null, at: NOW },
+    };
+    const ctx = context({
+      records: [record({ key: "k", taskRunId: "x", sessionId: "s" })],
+      activity: () => failing,
+    });
+    expect(taskAgentSummaries([disconnected], ctx).get("t1")).toEqual({
+      working: 1,
+      asking: 1,
+      tone: "error",
+    });
   });
 });
 
@@ -57,25 +113,53 @@ function harness(fields: Partial<BoardAgentsDeps> = {}) {
   const timers: { run: () => void; ms: number; id: number }[] = [];
   let next = 0;
   let background = false;
-  const reads: { resolve: (value: { runs: TaskRun[]; complete: boolean }) => void; reject: (cause: unknown) => void }[] = [];
+  const reads: {
+    resolve: (value: { runs: TaskRun[]; complete: boolean }) => void;
+    reject: (cause: unknown) => void;
+  }[] = [];
   const deps: Partial<BoardAgentsDeps> = {
-    listRuns: () => new Promise((resolve, reject) => { reads.push({ resolve, reject }); }),
+    listRuns: () =>
+      new Promise((resolve, reject) => {
+        reads.push({ resolve, reject });
+      }),
     listPending: async () => ({ items: [], has_more: false }),
     clock: () => NOW,
     background: () => background,
     lag: () => 0,
-    setTimer: (fn, ms) => { const id = ++next; timers.push({ run: fn, ms, id }); return id as unknown as ReturnType<typeof setTimeout>; },
-    clearTimer: (handle) => { const index = timers.findIndex((timer) => timer.id === (handle as unknown as number)); if (index !== -1) timers.splice(index, 1); },
+    setTimer: (fn, ms) => {
+      const id = ++next;
+      timers.push({ run: fn, ms, id });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle) => {
+      const index = timers.findIndex((timer) => timer.id === (handle as unknown as number));
+      if (index !== -1) timers.splice(index, 1);
+    },
     ...fields,
   };
   const watch = createBoardAgents(deps);
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
   return {
-    watch, timers, reads, flush,
-    setBackground(value: boolean) { background = value; },
-    async answer(runs: TaskRun[], complete = true) { reads.shift()?.resolve({ runs, complete }); await flush(); },
-    async fail(cause: unknown) { reads.shift()?.reject(cause); await flush(); },
-    async tick() { const timer = timers.shift(); timer?.run(); await flush(); },
+    watch,
+    timers,
+    reads,
+    flush,
+    setBackground(value: boolean) {
+      background = value;
+    },
+    async answer(runs: TaskRun[], complete = true) {
+      reads.shift()?.resolve({ runs, complete });
+      await flush();
+    },
+    async fail(cause: unknown) {
+      reads.shift()?.reject(cause);
+      await flush();
+    },
+    async tick() {
+      const timer = timers.shift();
+      timer?.run();
+      await flush();
+    },
   };
 }
 
@@ -190,7 +274,11 @@ describe("createBoardAgents", () => {
   it("reads requests only for managed attempts with a session, and omits a count it could not read", async () => {
     const asked: string[] = [];
     const host = harness({
-      listPending: async (id) => { asked.push(id); if (id === "m2") throw new Error("denied"); return { items: [{ state: "pending", actionable: true }], has_more: false }; },
+      listPending: async (id) => {
+        asked.push(id);
+        if (id === "m2") throw new Error("denied");
+        return { items: [{ state: "pending", actionable: true }], has_more: false };
+      },
     });
     host.watch.start();
     await host.answer([

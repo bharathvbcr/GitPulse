@@ -13,11 +13,7 @@ import {
 } from "./walkIncomplete";
 
 /** Per-file marker for the diff rail, sourced from the shared preview call. */
-export type PreviewMarkerKind =
-  | "breaks"
-  | "unreliable"
-  | "clean"
-  | "unavailable";
+export type PreviewMarkerKind = "breaks" | "unreliable" | "clean" | "unavailable";
 
 export interface PreviewMarker {
   kind: PreviewMarkerKind;
@@ -96,9 +92,7 @@ export function fileHonesty(result: DevmapPreviewFileResult): PreviewFileHonesty
       broken_total: report?.broken_callers.total ?? 0,
       broken_shown: report?.broken_callers.shown ?? 0,
       broken_truncated: report?.broken_callers.truncated ?? false,
-      walk_incomplete: summarizeWalkIncomplete([
-        report?.broken_callers.walk_incomplete,
-      ]),
+      walk_incomplete: summarizeWalkIncomplete([report?.broken_callers.walk_incomplete]),
       unreliable: true,
       claim_clean: false,
     };
@@ -336,9 +330,7 @@ export function summarizePreview(
 }
 
 /** Build a path → marker map from one preview batch (shared A1 path). */
-export function markersByPath(
-  files: DevmapPreviewFileResult[],
-): Map<string, PreviewMarker> {
+export function markersByPath(files: DevmapPreviewFileResult[]): Map<string, PreviewMarker> {
   const map = new Map<string, PreviewMarker>();
   for (const file of files) {
     map.set(file.file_path, markerForHonesty(fileHonesty(file)));

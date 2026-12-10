@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  moveRebaseItem,
+  rebasePlanProblem,
+  seedRebasePlan,
+  shouldReseed,
+  shouldSeed,
+  type PlannerAction,
+} from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -23,7 +30,10 @@ function row(id: string): VisualCommitRow {
 
 describe("rebasePlanProblem against the table the backend and real git are also held to", () => {
   it.each(planCases)("$plan", ({ plan, accepted }) => {
-    const items = plan.map((action, index) => ({ id: `c${index}00000000`, action: action as PlannerAction }));
+    const items = plan.map((action, index) => ({
+      id: `c${index}00000000`,
+      action: action as PlannerAction,
+    }));
     expect(rebasePlanProblem(items) === null).toBe(accepted);
   });
 });
@@ -90,7 +100,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "a,b",
         seededSignature: "a",
-      })
+      }),
     ).toBe(true);
     expect(
       shouldReseed({
@@ -99,7 +109,7 @@ describe("shouldReseed", () => {
         dirty: true,
         currentSignature: "a,b",
         seededSignature: "a",
-      })
+      }),
     ).toBe(false);
   });
 
@@ -111,7 +121,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "a,b",
         seededSignature: "a,b",
-      })
+      }),
     ).toBe(false);
   });
 
@@ -123,7 +133,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "z",
         seededSignature: "a",
-      })
+      }),
     ).toBe(false);
   });
 });

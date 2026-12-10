@@ -135,18 +135,20 @@
         }
         const firstNew = firstBody?.newNo ?? nums.new_start;
         const firstOld = firstBody?.oldNo ?? nums.old_start;
-        const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
-        const lastOld = lastBody?.oldNo ?? (nums.old_start + Math.max(0, nums.old_lines - 1));
+        const lastNew = lastBody?.newNo ?? nums.new_start + Math.max(0, nums.new_lines - 1);
+        const lastOld = lastBody?.oldNo ?? nums.old_start + Math.max(0, nums.old_lines - 1);
 
         const key = `${activePath}\u0000${hunkIdxInFile}`;
         const minNewAbove = Math.max(1, prevHunkEndNew + 1);
         const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
-        const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
+        const fileLines =
+          activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
 
         const gapOld = firstOld > 0 ? firstOld - 1 : 0;
         const reqAbove = expandedAbove.get(key) ?? 0;
         const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
-        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
+        const remainingAbove =
+          isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
 
         const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
         const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
@@ -250,14 +252,15 @@
   import type { CommitFileChange } from "../stores/graphStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import DiffFileRail from "./DiffFileRail.svelte";
-  import {
-    buildFileRail,
-    railPosition,
-    stepFile,
-    type RailEntry,
-  } from "../diff/fileRail";
+  import { buildFileRail, railPosition, stepFile, type RailEntry } from "../diff/fileRail";
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
-  import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
+  import {
+    commitLabel,
+    compareLabel,
+    toggleHistoryView,
+    toggleTurnsView,
+    type RailTab,
+  } from "../diff/historyRail";
   import { shortHash } from "../format";
   import type { CompareFiles } from "../diff/compareTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
@@ -309,15 +312,8 @@
     replacementBlock,
     type ReplacementBlock,
   } from "../diff/wordDiff";
-  import {
-    isSvgFile,
-    svgBlobToPreviewResult,
-    type SvgCanvasSurface,
-  } from "../files/svgPreview";
-  import {
-    buildFilePatchForHunk,
-    buildFilePatchFromLines,
-  } from "../diff/patchBuilder";
+  import { isSvgFile, svgBlobToPreviewResult, type SvgCanvasSurface } from "../files/svgPreview";
+  import { buildFilePatchForHunk, buildFilePatchFromLines } from "../diff/patchBuilder";
   import {
     buildSplitRows,
     lineForSplitRow,
@@ -379,7 +375,11 @@
   import { capFanout, omittedLayeredImpact } from "../codeintel/fanout";
   import { hedgedCount } from "../codeintel/blastGlance";
   import { rungParam } from "../codeintel/rungFilter";
-  import { boundText, summarizeWalkIncomplete, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
+  import {
+    boundText,
+    summarizeWalkIncomplete,
+    tooltipWalkIncomplete,
+  } from "../codeintel/walkIncomplete";
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
@@ -405,7 +405,10 @@
   // half-million-line agent diff render exactly like a twenty-line one.
   // Row height follows both Density and UI font scale so zoomed code never clips.
   let ROW_HEIGHT = $derived(
-    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+    scaledRowHeight(
+      rowHeight("diff", $densityStore),
+      Math.round(($interfaceStore.uiFontScale || 1) * 100),
+    ),
   );
   /**
    * How many diff lines may be wrapped at once.
@@ -515,7 +518,9 @@
   const imageStatus = $derived<"loading" | "ready" | "failed">(
     imageLoading
       ? "loading"
-      : !resolvedOldImage.src && !resolvedNewImage.src && (resolvedNewImage.error || resolvedOldImage.error)
+      : !resolvedOldImage.src &&
+          !resolvedNewImage.src &&
+          (resolvedNewImage.error || resolvedOldImage.error)
         ? "failed"
         : "ready",
   );
@@ -661,9 +666,7 @@
   // lockout — follows from that fact rather than from which cut caused it.
   let cutByBackend = $derived($repoStore.selectedDiffTruncated);
   /** Falls back to the cause-neutral phrasing rather than inventing one. */
-  let backendCutReason = $derived(
-    $repoStore.selectedDiffTruncationReason ?? "is incomplete",
-  );
+  let backendCutReason = $derived($repoStore.selectedDiffTruncationReason ?? "is incomplete");
   let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
   /**
@@ -701,7 +704,13 @@
   });
 
   let expandedDiff = $derived(
-    expandDiffLinesWithContext(baseLines, currentFilePath, fileContextCache, expandedAbove, expandedBelow),
+    expandDiffLinesWithContext(
+      baseLines,
+      currentFilePath,
+      fileContextCache,
+      expandedAbove,
+      expandedBelow,
+    ),
   );
   let lines = $derived(expandedDiff.lines);
   // Only add/del/ctx rows are diff lines: hdr/meta/binary are chrome, so the
@@ -711,8 +720,8 @@
     lines.reduce(
       (count, line) =>
         line.type === "add" || line.type === "del" || line.type === "ctx" ? count + 1 : count,
-      0
-    )
+      0,
+    ),
   );
 
   /**
@@ -755,7 +764,9 @@
     ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
-  const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
+  const singleSection = $derived(
+    outline.files.length === 1 && !outline.headerless ? outline.files[0] : null,
+  );
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
   const splitModel = $derived(buildSplitRows(lines));
@@ -872,7 +883,11 @@
       setCaseSensitive: (next) => (searchCase = next),
       regex: () => searchRegex,
       setRegex: (next) => (searchRegex = next),
-      status: () => ({ text: matchLabel(search, searchIndex), invalid: search.invalid, hasMatches: search.matches.length > 0 }),
+      status: () => ({
+        text: matchLabel(search, searchIndex),
+        invalid: search.invalid,
+        hasMatches: search.matches.length > 0,
+      }),
       step: stepSearch,
     });
   });
@@ -936,9 +951,7 @@
   const activeScroll = $derived(viewMode === "split" ? splitScroll : unifiedScroll);
 
   /** The band on the minimap marking what is currently on screen. */
-  const band = $derived(
-    viewportBand(activeScroll, viewportHeight, renderedRowCount, ROW_HEIGHT),
-  );
+  const band = $derived(viewportBand(activeScroll, viewportHeight, renderedRowCount, ROW_HEIGHT));
 
   function setScroll(next: number): void {
     if (viewMode === "split") splitScroll = next;
@@ -948,13 +961,14 @@
   /** Topmost rendered row, as an index into the source line list. */
   const topLineIndex = $derived.by(() => {
     const row = Math.floor(activeScroll / ROW_HEIGHT);
-    return viewMode === "split" ? lineForSplitRow(splitModel, row) : Math.min(row, Math.max(0, lines.length - 1));
+    return viewMode === "split"
+      ? lineForSplitRow(splitModel, row)
+      : Math.min(row, Math.max(0, lines.length - 1));
   });
 
   /** Scrolls so a source line is centred, in whichever view is on screen. */
   function scrollToLine(lineIndex: number): void {
-    const row =
-      viewMode === "split" ? splitRowForLine(splitModel, lineIndex) : lineIndex;
+    const row = viewMode === "split" ? splitRowForLine(splitModel, lineIndex) : lineIndex;
     setScroll(scrollForRow(row, renderedRowCount, ROW_HEIGHT, viewportHeight));
   }
 
@@ -986,13 +1000,17 @@
    * never invent groups from a stale generation.
    */
   let hunkSymbols = $state<Map<string, string>>(new Map());
-  let hunkSymbolCounts = $state<Map<string, { callers: number; callees: number; incomplete: boolean }>>(new Map());
+  let hunkSymbolCounts = $state<
+    Map<string, { callers: number; callees: number; incomplete: boolean }>
+  >(new Map());
   const currentHunkSymbol = $derived.by(() => {
     if (!currentSection || !currentHunk) return "";
     const key = `${currentSection.path}#${currentHunk.index}`;
     return hunkSymbols.get(key) ?? "";
   });
-  const currentHunkCounts = $derived(currentHunkSymbol ? (hunkSymbolCounts.get(currentHunkSymbol) ?? null) : null);
+  const currentHunkCounts = $derived(
+    currentHunkSymbol ? (hunkSymbolCounts.get(currentHunkSymbol) ?? null) : null,
+  );
 
   /**
    * Last (repo, path, commit, hunk headers) the symbol lookup ran for. A plain
@@ -1017,7 +1035,15 @@
     const index = indexRevision;
     const key =
       repo && section?.path
-        ? [repo, section.path, commitId ?? "", compareBase ?? "", head, String(index), ...section.hunks.map((h) => h.header)].join("\u0000")
+        ? [
+            repo,
+            section.path,
+            commitId ?? "",
+            compareBase ?? "",
+            head,
+            String(index),
+            ...section.hunks.map((h) => h.header),
+          ].join("\u0000")
         : null;
     if (key === hunkSymbolsKey) return;
     hunkSymbolsKey = key;
@@ -1061,16 +1087,19 @@
               .then((rows) => {
                 if (!guard.isLive()) return;
                 // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
-                const nextCounts = new Map<string, { callers: number; callees: number; incomplete: boolean }>();
+                const nextCounts = new Map<
+                  string,
+                  { callers: number; callees: number; incomplete: boolean }
+                >();
                 for (const row of rows) {
                   nextCounts.set(row.target, {
                     callers: row.callers.total,
                     callees: row.callees.total,
                     incomplete: Boolean(
                       row.callers.walk_incomplete ||
-                        row.callers.truncated ||
-                        row.callees.walk_incomplete ||
-                        row.callees.truncated,
+                      row.callers.truncated ||
+                      row.callees.walk_incomplete ||
+                      row.callees.truncated,
                     ),
                   });
                 }
@@ -1103,7 +1132,7 @@
 
   let isWorkingTreeFile = $derived(
     $repoStore.selectedCommitId === null &&
-      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
+      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath),
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
 
@@ -1148,10 +1177,13 @@
   } | null {
     const line = lines[index];
     if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
-    const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
+    const filePath =
+      languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
     if (!filePath) return null;
-    const side: ReviewCommentSide = line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
-    const lineNumber = side === "old" ? (line.oldNo ?? line.newNo ?? 0) : (line.newNo ?? line.oldNo ?? 0);
+    const side: ReviewCommentSide =
+      line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
+    const lineNumber =
+      side === "old" ? (line.oldNo ?? line.newNo ?? 0) : (line.newNo ?? line.oldNo ?? 0);
     if (lineNumber <= 0) return null;
     return { filePath, lineNumber, side, snippet: line.content };
   }
@@ -1172,7 +1204,9 @@
   function openCommentForSelection(): void {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
-    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
+    const infos = indices
+      .map((idx) => lineAnchorInfo(idx))
+      .filter((v): v is NonNullable<typeof v> => v !== null);
     if (infos.length === 0) return;
     const first = infos[0];
     const sameFile = infos.filter((i) => i.filePath === first.filePath);
@@ -1286,7 +1320,10 @@
     Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
   );
 
-  async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
+  async function expandHunkContext(
+    meta: HunkExpansionMeta,
+    direction: "above" | "below",
+  ): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
     const repoPath = $currentRepoPath;
     if (!repoPath) return;
@@ -1447,7 +1484,13 @@
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              compareBase !== null
+                ? "the files of the compared commits"
+                : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1510,7 +1553,9 @@
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
 
-  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
+  const hasRail = $derived(
+    rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null,
+  );
 
   // A3: layered blast over the files in this change set (no min_rung).
   let changeSetPathsKey = $derived(
@@ -1601,10 +1646,15 @@
     repoStore.setActiveTab("code");
   }
 
-  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+  function handleDiffTokenClick(
+    event: MouseEvent,
+    line: AnnotatedDiffLine,
+    spanText: string,
+  ): void {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
     const body =
-      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
+      line.content.length > 0 &&
+      (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
         ? line.content.slice(1)
         : line.content;
     const ident =
@@ -1712,10 +1762,17 @@
     const nothingFocused = target === document.body;
     const inPane = target instanceof Node && rootEl?.contains(target) === true;
     const onControl =
-      target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
+      target?.closest?.(
+        'button, a, input, textarea, select, [role="button"], [contenteditable="true"]',
+      ) != null;
 
     // As a page's pane, ⌘F is the view bar field's (App routes it there).
-    if (!searchScope && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+    if (
+      !searchScope &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      event.key.toLowerCase() === "f"
+    ) {
       if (showingImage) {
         if (!isTextSvgDiff) return;
         svgDiffView = "code";
@@ -1802,7 +1859,15 @@
         }
       }
     }
-    if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && (nothingFocused || inPane)) {
+    if (
+      event.key === "F12" &&
+      !typing &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
       const ident = activeDiffIdentifier();
       if (ident) {
         event.preventDefault();
@@ -1913,7 +1978,8 @@
    */
   const pickCommitId = createCommitPicker({
     repo: () => $repoStore.currentPath,
-    listFiles: (repo, commitId) => invoke<CommitFileChange[]>("cmd_get_commit_files", { repoPath: repo, commitId }),
+    listFiles: (repo, commitId) =>
+      invoke<CommitFileChange[]>("cmd_get_commit_files", { repoPath: repo, commitId }),
     cached: (commitId) => (fetchedFiles?.commitId === commitId ? fetchedFiles.files : null),
     remember: (read) => (fetchedFiles = read),
     openFile: (commitId, path) => void repoStore.selectCommitFileDiff(commitId, path),
@@ -2078,13 +2144,12 @@
       .map((index) => {
         const line = lines[index];
         if (!line) return "";
-        return line.type === "add" || line.type === "del"
-          ? line.content.slice(1)
-          : line.content;
+        return line.type === "add" || line.type === "del" ? line.content.slice(1) : line.content;
       })
       .join("\n");
     const copied = await copyText(text);
-    if (copied) toastStore.success(`Copied ${selectedLines.size} line${selectedLines.size === 1 ? "" : "s"}`);
+    if (copied)
+      toastStore.success(`Copied ${selectedLines.size} line${selectedLines.size === 1 ? "" : "s"}`);
     else toastStore.error("Couldn't reach the clipboard");
   }
 
@@ -2122,8 +2187,10 @@
   });
   let emptyCopy = $derived(
     emptyDiffCopy(
-      $repoStore.selectedCommitId !== null && compareBase === null && selectedGraphRow?.is_merge === true,
-    )
+      $repoStore.selectedCommitId !== null &&
+        compareBase === null &&
+        selectedGraphRow?.is_merge === true,
+    ),
   );
 
   let lastBoundsBlock: (ReplacementBlock & { source: AnnotatedDiffLine[] }) | null = null;
@@ -2263,7 +2330,8 @@
     const row = next === "split" ? splitRowForLine(splitModel, anchor) : anchor;
     const count = next === "split" ? splitRows.length : lines.length;
     const offset = Math.max(0, row * ROW_HEIGHT);
-    if (next === "split") splitScroll = Math.min(offset, Math.max(0, count * ROW_HEIGHT - viewportHeight));
+    if (next === "split")
+      splitScroll = Math.min(offset, Math.max(0, count * ROW_HEIGHT - viewportHeight));
     else unifiedScroll = Math.min(offset, Math.max(0, count * ROW_HEIGHT - viewportHeight));
   }
 
@@ -2362,7 +2430,9 @@
   const pending = $derived($repoStore.selectedDiffPending);
   /** Why the selected diff could not be read; per selection, not the repository's `error`. */
   const diffError = $derived($repoStore.selectedDiffError);
-  const diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
+  const diffFailure = $derived(
+    diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,
+  );
   const showEmpty = $derived(!pending && !diffError && lines.length === 0);
 
   /** Asks again for the selection whose read failed, through the same store call that failed. */
@@ -2433,7 +2503,9 @@
       <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
     {/if}
     {#if contentLineCount > 0}
-      <span class="shrink-0 text-micro text-textMuted">{contentLineCount.toLocaleString()} lines</span>
+      <span class="shrink-0 text-micro text-textMuted">
+        {contentLineCount.toLocaleString()} lines
+      </span>
     {/if}
     {#if isWorkingTreeFile}
       <span class="gp-chip shrink-0" data-kind="label" data-tone={isStaged ? "ok" : "neutral"}>
@@ -2441,7 +2513,12 @@
       </span>
     {/if}
     {#if !impactAvailable}
-      <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
+      <span
+        class="gp-chip shrink-0"
+        data-kind="label"
+        data-tone="unknown"
+        title={impactUnavailableTitle}
+      >
         Impact unavailable
       </span>
     {:else if impactEdges > 0}
@@ -2516,9 +2593,7 @@
        has to shed labels at a narrow width. Wraps for the identity row's
        reason: at a 420px pane the controls measured 694px wide and the
        layout toggles ran off an edge no scrollbar reaches. -->
-  <div
-    class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 font-sans"
-  >
+  <div class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 font-sans">
     {#if !railOpen && hasRail}
       <button
         type="button"
@@ -2543,7 +2618,12 @@
         aria-pressed={historyShowing}
         onclick={toggleHistory}
         aria-label="Commit history"
-        title="{historyShowing ? 'Back to the file list' : 'Commit history — pick or compare commits'} ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
+        title="{historyShowing
+          ? 'Back to the file list'
+          : 'Commit history — pick or compare commits'} ({shortcutTextLabel(
+          '⌥H',
+          $hostPlatform.os,
+        )})"
         data-diff-history-toggle
       >
         <GitBranch size={13} />
@@ -2559,7 +2639,9 @@
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
         aria-label="Turn checkpoints"
-        title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
+        title="{turnsShowing
+          ? 'Back to the file list'
+          : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >
         <History size={13} />
@@ -2569,21 +2651,21 @@
 
     {#if !showingImage}
       {#if !searchScope}
-      <FindField
-        bind:open={searchOpen}
-        bind:query={searchQuery}
-        bind:caseSensitive={searchCase}
-        bind:regex={searchRegex}
-        bind:input={searchInput}
-        label="Find in this diff"
-        placeholder="Find in this diff…"
-        shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
-        status={matchLabel(search, searchIndex)}
-        invalid={search.invalid}
-        hasMatches={search.matches.length > 0}
-        onstep={stepSearch}
-        onclose={closeSearch}
-      />
+        <FindField
+          bind:open={searchOpen}
+          bind:query={searchQuery}
+          bind:caseSensitive={searchCase}
+          bind:regex={searchRegex}
+          bind:input={searchInput}
+          label="Find in this diff"
+          placeholder="Find in this diff…"
+          shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
+          status={matchLabel(search, searchIndex)}
+          invalid={search.invalid}
+          hasMatches={search.matches.length > 0}
+          onstep={stepSearch}
+          onclose={closeSearch}
+        />
       {/if}
 
       <div class="flex items-center gap-1">
@@ -2656,7 +2738,9 @@
           {:else}
             <Copy size={13} />
           {/if}
-          <span class="hidden md:inline">{copiedPatch ? "Copied" : cutByBackend ? "Copy partial patch" : "Copy patch"}</span>
+          <span class="hidden md:inline">
+            {copiedPatch ? "Copied" : cutByBackend ? "Copy partial patch" : "Copy patch"}
+          </span>
         </button>
       {/if}
 
@@ -2664,7 +2748,8 @@
         <button
           type="button"
           onclick={() => void openActiveInPreferredEditor()}
-          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+          disabled={!$currentRepoPath ||
+            !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
           title="Open in preferred editor (O)"
           class="gp-btn text-textMuted"
           data-size="sm"
@@ -2680,7 +2765,9 @@
             type="button"
             onclick={() => (commentsDrawerOpen = !commentsDrawerOpen)}
             aria-pressed={commentsDrawerOpen}
-            class="gp-btn {commentsDrawerOpen ? `${PRESSED} font-semibold` : 'border-accent/35 bg-accent/10 text-accent'}"
+            class="gp-btn {commentsDrawerOpen
+              ? `${PRESSED} font-semibold`
+              : 'border-accent/35 bg-accent/10 text-accent'}"
             data-size="sm"
             data-testid="diff-review-comments-count"
             title="Show or hide anchored review comments"
@@ -2699,7 +2786,9 @@
             title="Format anchored review comments and send to the active agent"
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+            </span>
           </button>
         {/if}
 
@@ -2743,7 +2832,9 @@
           <span class="hidden md:inline">Wrap</span>
         </button>
 
-        <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
+        <label
+          class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary"
+        >
           <Checkbox
             checked={$repoStore.selectedIgnoreWhitespace}
             onchange={(next) => repoStore.setIgnoreWhitespace(next)}
@@ -2808,9 +2899,11 @@
     >
       <span>
         {#if wrapping}
-          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
+          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line
+          windowing cap); scrolling renders all rows.
         {:else}
-          Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
+          Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()}
+          rows) to keep virtual scrolling fast.
         {/if}
       </span>
       <button
@@ -2829,7 +2922,11 @@
   {/if}
 
   {#if truncatedSource}
-    <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
+    <div
+      class="gp-notice flex shrink-0 items-center gap-2 font-sans"
+      data-tone="warn"
+      role="status"
+    >
       <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span>
         {#if cutByBackend}
@@ -2837,11 +2934,11 @@
                go" for every backend cut, including a diff the engine failed to
                read to the end — which sends the reader after the wrong remedy. -->
           This diff {backendCutReason} — showing the first
-          {contentLineCount.toLocaleString()} lines. Open individual files from the
-          rail to see the rest. Staging is disabled here because a partial diff
-          would stage less than these rows show.
+          {contentLineCount.toLocaleString()} lines. Open individual files from the rail to see the rest.
+          Staging is disabled here because a partial diff would stage less than these rows show.
         {:else}
-          Diff exceeds {MAX_RENDER_LINES.toLocaleString()} lines — showing the first {MAX_RENDER_LINES.toLocaleString()}. Use the filter bar or open specific files instead of one massive commit.
+          Diff exceeds {MAX_RENDER_LINES.toLocaleString()} lines — showing the first {MAX_RENDER_LINES.toLocaleString()}.
+          Use the filter bar or open specific files instead of one massive commit.
         {/if}
       </span>
     </div>
@@ -2869,13 +2966,19 @@
        whole pane, so a clean merge or a `.png` left the reader with no way to
        reach the next file except by leaving for the Graph. -->
   {#if filesError}
-    <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="unknown" role="status">
+    <div
+      class="gp-notice flex shrink-0 items-center gap-2 font-sans"
+      data-tone="unknown"
+      role="status"
+    >
       <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 truncate">
         {filesFailure?.headline}
         {filesFailure?.detail ?? ""}
       </span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryCommitFiles}>Try again</button>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryCommitFiles}>
+        Try again
+      </button>
     </div>
   {/if}
   <div class="relative flex min-h-0 flex-1 overflow-hidden">
@@ -2927,15 +3030,24 @@
           class="flex shrink-0 select-none items-center gap-2 px-3 py-0.5 font-sans text-micro text-textMuted"
         >
           {#if currentSection.path}
-            <span class="min-w-0 truncate font-medium text-textPrimary/80">{currentSection.path}</span>
+            <span class="min-w-0 truncate font-medium text-textPrimary/80">
+              {currentSection.path}
+            </span>
           {/if}
           {#if currentHunk}
             <span class="shrink-0 font-mono opacity-70">{currentHunk.header}</span>
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
               {#if currentHunkCounts}
-                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
-                  ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
+                <span
+                  class="gp-chip shrink-0 px-1.5! py-0! text-micro!"
+                  data-tone="neutral"
+                  data-testid="diff-symbol-pills"
+                  title="DevMap callers / callees for {currentHunkSymbol}"
+                >
+                  ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete
+                    ? "+"
+                    : ""}
                 </span>
               {/if}
               <!-- The symbol this hunk changes, as a symptom: which commit
@@ -2948,7 +3060,9 @@
                 onclick={() => openSuspectsFor(currentHunkSymbol)}
                 title="Find suspects for {currentHunkSymbol}: which commit since the last known good could have broken it"
                 aria-label="Find suspects for {currentHunkSymbol}"
-              >suspects</button>
+              >
+                suspects
+              </button>
             {:else if currentHunk.heading}
               <span class="min-w-0 truncate font-mono opacity-60">{currentHunk.heading}</span>
             {/if}
@@ -2982,7 +3096,9 @@
                 {diffFailure?.headline}
                 {diffFailure?.detail ?? ""}
               </span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>Try again</button>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>
+                Try again
+              </button>
             </div>
           </div>
         {:else if showingImage}
@@ -3010,7 +3126,12 @@
           />
         {:else if showEmpty}
           <div class="flex flex-1 items-center justify-center">
-            <EmptyState icon={FileCode} title={emptyCopy.title} hint={emptyCopy.hint} action={emptyAction} />
+            <EmptyState
+              icon={FileCode}
+              title={emptyCopy.title}
+              hint={emptyCopy.hint}
+              action={emptyAction}
+            />
           </div>
         {:else if viewMode === "unified"}
           <VirtualList
@@ -3075,7 +3196,9 @@
             {/if}
             {#each ticks as tick (tick.key)}
               <div
-                class="pointer-events-none absolute left-0.5 right-0.5 rounded-sm {toneClass(tick.tone)}"
+                class="pointer-events-none absolute left-0.5 right-0.5 rounded-sm {toneClass(
+                  tick.tone,
+                )}"
                 style="top: {tick.topPct}%; height: {tick.heightPct}%;"
               ></div>
             {/each}
@@ -3099,7 +3222,10 @@
     >
       <div class="flex items-center justify-between gap-2">
         <span class="font-mono text-meta text-accent">
-          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
+          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine >
+          commentComposer.startLine
+            ? `-${commentComposer.endLine}`
+            : ""}
         </span>
         <button
           type="button"
@@ -3112,7 +3238,8 @@
         </button>
       </div>
       {#if commentComposer.snippet}
-        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
+        <pre
+          class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
       {/if}
       <textarea
         class="gp-field-multi w-full min-h-14 font-sans text-xs"
@@ -3127,8 +3254,7 @@
             e.preventDefault();
             commentComposer = null;
           }
-        }}
-      ></textarea>
+        }}></textarea>
       <div class="flex items-center justify-end gap-2">
         <button
           type="button"
@@ -3165,7 +3291,9 @@
             onclick={() => void sendReviewComments("terminal")}
           >
             <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+            </span>
           </button>
           <button
             type="button"
@@ -3192,12 +3320,18 @@
         </div>
       </div>
       {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
+        <div
+          class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5"
+        >
           <div class="min-w-0 flex-1">
             <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine
+                ? `-${comment.endLine}`
+                : ""}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">
+              {comment.note}
+            </p>
           </div>
           <button
             type="button"
@@ -3236,18 +3370,37 @@
           <MessageSquarePlus size={12} />
           <span>Comment</span>
         </button>
-        <button onclick={copySelectedLines} class="gp-btn" data-size="sm" title="Copy the selected lines without their diff markers">
+        <button
+          onclick={copySelectedLines}
+          class="gp-btn"
+          data-size="sm"
+          title="Copy the selected lines without their diff markers"
+        >
           <Copy size={12} />
           <span>Copy</span>
         </button>
         {#if isWorkingTreeFile}
           {#if isStaged}
-            <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(false)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+            >
               <Check size={12} />
               <span>Unstage selected ({selectedLines.size})</span>
             </button>
           {:else}
-            <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(true)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+            >
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
             </button>
@@ -3267,8 +3420,12 @@
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
-  <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span, _idx (_idx)}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
+  <span
+    class="gp-diff-text min-w-0 {wrapping
+      ? 'whitespace-pre-wrap wrap-break-word'
+      : 'whitespace-pre'}"
+  >
+    {#each rowSpans(line, index) as span, _idx (_idx)}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
             ? 'rounded-sm bg-danger/35 font-semibold'
@@ -3277,10 +3434,17 @@
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
             : 'rounded-sm bg-warn/30'
-          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
-      >{/each}</span
-  >
+          : ''} {span.token === 'variable' ||
+        span.token === 'property' ||
+        span.token === 'type' ||
+        span.token === 'function'
+          ? 'hover:underline decoration-accent/50'
+          : ''}"
+        onclick={(e) => handleDiffTokenClick(e, line, span.text)}
+      >
+        {span.text}
+      </span>{/each}
+  </span>
 {/snippet}
 
 {#snippet stageBox(index: number)}
@@ -3320,7 +3484,11 @@
   <div
     class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
-      : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
+      : ''} {line.type === 'add'
+      ? 'hover:bg-ok/25'
+      : line.type === 'del'
+        ? 'hover:bg-danger/25'
+        : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
     role="presentation"
     onpointerdown={(e) => onLinePointerDown(index, e)}
@@ -3331,7 +3499,10 @@
          the line numbers with it. The outer span is opaque and the tint rides
          on top of it: a sticky layer with a 12%-alpha background lets the code
          scroll visibly underneath the numbers. -->
-    <span class="sticky left-0 flex shrink-0 self-stretch bg-background" style="z-index: {LAYERS.STICKY}">
+    <span
+      class="sticky left-0 flex shrink-0 self-stretch bg-background"
+      style="z-index: {LAYERS.STICKY}"
+    >
       <span class="flex select-none items-center gap-1 self-stretch px-2 {tint}">
         {#if isWorkingTreeFile}
           {#if line.type === "add" || line.type === "del"}
@@ -3349,12 +3520,15 @@
               openCommentForLine(index);
             }}
             onpointerdown={(e) => e.stopPropagation()}
-            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments >
+            0
               ? 'bg-accent/20 text-accent opacity-100'
               : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
             data-testid="diff-line-comment-btn"
             aria-label="Add review comment on line"
-            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+            title={rowComments > 0
+              ? `${rowComments} anchored comment(s) — click to add another`
+              : "Add review comment on this line"}
           >
             {#if rowComments > 0}
               <span class="font-mono text-micro leading-none">{rowComments}</span>
@@ -3365,20 +3539,25 @@
         {/if}
         <span
           class="shrink-0 text-right text-micro tabular-nums text-faint"
-          style="width: {gutterDigits}ch">{line.oldNo ?? ""}</span
+          style="width: {gutterDigits}ch"
         >
+          {line.oldNo ?? ""}
+        </span>
         <span
           class="shrink-0 text-right text-micro tabular-nums text-faint"
-          style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
+          style="width: {gutterDigits}ch"
         >
+          {line.newNo ?? ""}
+        </span>
         <span
           class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
             ? 'text-ok'
             : line.type === 'del'
               ? 'text-danger'
               : 'text-transparent'}"
-          >{line.type === "add" ? "+" : line.type === "del" ? "-" : " "}</span
         >
+          {line.type === "add" ? "+" : line.type === "del" ? "-" : " "}
+        </span>
       </span>
     </span>
 
@@ -3414,7 +3593,9 @@
               data-size="sm"
               data-variant="ghost"
             >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+              ↓ +{hunkMeta.canExpandBelowCount !== null
+                ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount)
+                : CONTEXT_EXPAND_STEP}
             </button>
           {/if}
         {/if}
@@ -3423,7 +3604,8 @@
             onclick={() => stageHunk(index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro"
+            data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}
@@ -3440,7 +3622,10 @@
             <span class="shrink-0 text-micro text-textMuted">← {section.oldPath}</span>
           {/if}
           <span class="ml-auto flex shrink-0 items-center gap-2">
-            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+            <label
+              class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary"
+              data-testid="diff-file-viewed-toggle"
+            >
               <Checkbox
                 checked={viewedFiles.has(section.path)}
                 onchange={(next) => setFileViewed(section.path, next)}
@@ -3479,28 +3664,23 @@
   </div>
 {/snippet}
 
-{#snippet splitSide(
-  line: AnnotatedDiffLine | null,
-  index: number,
-  side: "old" | "new",
-)}
+{#snippet splitSide(line: AnnotatedDiffLine | null, index: number, side: "old" | "new")}
   {@const selected = index >= 0 && selectedLines.has(index)}
   <!-- No sticky gutter here, deliberately: both columns share one horizontal
        scrollbar (which is what keeps the two sides aligned), and two gutters
        pinned to the same scrollport edge would stack on top of each other.
        Unified is the view for reading long lines, and it pins its gutter. -->
-  {@const tint =
-    !line
-      ? "bg-surfaceHover/25"
-      : line.type === "add"
-        ? "bg-ok/15"
-        : line.type === "del"
-          ? "bg-danger/15"
-          : ""}
+  {@const tint = !line
+    ? "bg-surfaceHover/25"
+    : line.type === "add"
+      ? "bg-ok/15"
+      : line.type === "del"
+        ? "bg-danger/15"
+        : ""}
   <div
-    class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
-      ? 'ring-1 ring-inset ring-accent/60'
-      : ''}"
+    class="group/diffrow flex min-w-0 flex-1 {wrapping
+      ? 'items-start'
+      : 'items-center'} {tint} {selected ? 'ring-1 ring-inset ring-accent/60' : ''}"
     role="presentation"
     onpointerdown={(e) => index >= 0 && onLinePointerDown(index, e)}
     onpointerenter={() => index >= 0 && onLinePointerEnter(index)}
@@ -3523,11 +3703,14 @@
             openCommentForLine(index);
           }}
           onpointerdown={(e) => e.stopPropagation()}
-          class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+          class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments >
+          0
             ? 'bg-accent/20 text-accent opacity-100'
             : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
           aria-label="Add review comment on line"
-          title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+          title={rowComments > 0
+            ? `${rowComments} anchored comment(s) — click to add another`
+            : "Add review comment on this line"}
         >
           {#if rowComments > 0}
             <span class="font-mono text-micro leading-none">{rowComments}</span>
@@ -3539,16 +3722,18 @@
       <span
         class="shrink-0 text-right text-micro tabular-nums text-faint"
         style="width: {gutterDigits}ch"
-        >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >
+        {(side === "old" ? line?.oldNo : line?.newNo) ?? ""}
+      </span>
       <span
         class="w-2 shrink-0 text-center font-semibold {line?.type === 'add'
           ? 'text-ok'
           : line?.type === 'del'
             ? 'text-danger'
             : 'text-transparent'}"
-        >{line?.type === "add" ? "+" : line?.type === "del" ? "-" : " "}</span
       >
+        {line?.type === "add" ? "+" : line?.type === "del" ? "-" : " "}
+      </span>
     </span>
     {#if line}
       <span
@@ -3577,9 +3762,14 @@
         {@const section = sectionAt(outline, row.index)}
         {#if section?.path}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
-          <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
+          <span class="truncate font-sans text-meta font-semibold text-textPrimary">
+            {section.path}
+          </span>
           <span class="ml-auto flex shrink-0 items-center gap-2">
-            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+            <label
+              class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary"
+              data-testid="diff-file-viewed-toggle"
+            >
               <Checkbox
                 checked={viewedFiles.has(section.path)}
                 onchange={(next) => setFileViewed(section.path, next)}
@@ -3625,7 +3815,9 @@
               data-size="sm"
               data-variant="ghost"
             >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+              ↓ +{hunkMeta.canExpandBelowCount !== null
+                ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount)
+                : CONTEXT_EXPAND_STEP}
             </button>
           {/if}
         {/if}
@@ -3634,7 +3826,8 @@
             onclick={() => stageHunk(row.index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro"
+            data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}

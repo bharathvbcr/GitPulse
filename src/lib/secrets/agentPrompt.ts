@@ -1,4 +1,9 @@
-import { AGENT_CONTEXT_CLIP_NOTE, boundAgentPrompt, safeBlock, safeText } from "../terminal/agentPromptText";
+import {
+  AGENT_CONTEXT_CLIP_NOTE,
+  boundAgentPrompt,
+  safeBlock,
+  safeText,
+} from "../terminal/agentPromptText";
 import { LOCATION_COPY, capNote, engineLabel, groupSizes, verdict } from "./summary";
 import type { SecretsReport } from "./types";
 
@@ -54,7 +59,10 @@ export function formatSecretsScanSnapshot(report: SecretsReport): string {
  * as a clean result. Findings are named by rule, path, line and location
  * only: the agent is never asked for, or shown, a secret value.
  */
-export function formatSecretsAgentPrompt(repoPath: string, report: SecretsReport | null = null): string {
+export function formatSecretsAgentPrompt(
+  repoPath: string,
+  report: SecretsReport | null = null,
+): string {
   const instructions = [
     "Find and remediate committed or exposed secrets in this repository without revealing them.",
     "",

@@ -102,8 +102,7 @@ export function runTimelineRow(run: WorkflowRunInfo): TimelineRow {
   return {
     id: String(run.id),
     label: displayText(run.title) || displayText(run.name) || `Run ${run.id}`,
-    sublabel:
-      run.title && run.name && run.title !== run.name ? displayText(run.name) : "",
+    sublabel: run.title && run.name && run.title !== run.name ? displayText(run.name) : "",
     phase: runPhase(run),
     stateLabel: runStateLabel(run),
     startedAt: run.started_at ?? "",

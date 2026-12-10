@@ -221,7 +221,14 @@ describe("rollout as a timeline row", () => {
       error: null,
       commit: null,
     });
-    for (const key of ["sublabel", "startedAt", "endedAt", "commitSha", "branch", "trigger"] as const) {
+    for (const key of [
+      "sublabel",
+      "startedAt",
+      "endedAt",
+      "commitSha",
+      "branch",
+      "trigger",
+    ] as const) {
       expect(bare[key], key).toBe("");
     }
     expect(bare.label).toBe("r2");

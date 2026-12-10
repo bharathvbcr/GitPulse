@@ -23,7 +23,14 @@ import { MANAGED_PROVIDERS, supportsManaged } from "./vocabulary";
  * ever expired again.
  */
 
-const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"];
+const POLLUTION = [
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+];
 const NOT_LIVE = ["exited", "cancelled", "failed", "unresolved", "starting", "running"];
 
 /** The store's own predicate, restated as the oracle to test against. */

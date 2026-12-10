@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { createFrameProbe, handleFrameProbeCommand } from "../src/lib/diagnostics/frameProbe";
-import { countDsrReplies, frame, MIN_RUNS, parseClock, parseFrameReplies, parseThreads, verdict } from "./tui-redraw-bench.mjs";
+import {
+  countDsrReplies,
+  frame,
+  MIN_RUNS,
+  parseClock,
+  parseFrameReplies,
+  parseThreads,
+  verdict,
+} from "./tui-redraw-bench.mjs";
 
 // Shaped from a real `ps -M -p <pid>` of a WebContent process on 2026-10-14:
 // only the first row carries USER and COMMAND, and the thread rows end in a
@@ -29,7 +37,9 @@ describe("tui-redraw bench: sampling", () => {
   });
 
   it("reports nothing rather than zero for a process ps did not list", () => {
-    expect(parseThreads("USER      PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND\n")).toBeNull();
+    expect(
+      parseThreads("USER      PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND\n"),
+    ).toBeNull();
   });
 
   it("counts cursor-position replies, including several in one chunk", () => {
@@ -42,11 +52,27 @@ describe("tui-redraw bench: sampling", () => {
     // Produced by the module TerminalSession runs, so a change to the OSC
     // number or the reply's shape on either side fails here.
     let pending: ((time: number) => void) | null = null;
-    const probe = createFrameProbe({ raf: (callback) => { pending = callback; return 1; }, cancel: () => { pending = null; } });
+    const probe = createFrameProbe({
+      raf: (callback) => {
+        pending = callback;
+        return 1;
+      },
+      cancel: () => {
+        pending = null;
+      },
+    });
     handleFrameProbeCommand(probe, "frames-start;period=16.67");
-    for (const time of [0, 16.67, 33.34, 66.68]) { const run = pending as ((time: number) => void) | null; pending = null; run?.(time); }
+    for (const time of [0, 16.67, 33.34, 66.68]) {
+      const run = pending as ((time: number) => void) | null;
+      pending = null;
+      run?.(time);
+    }
     const reply = handleFrameProbeCommand(probe, "frames-stop") ?? "";
-    const empty = handleFrameProbeCommand(createFrameProbe({ raf: () => 1, cancel: () => {} }), "frames-stop") ?? "";
+    const empty =
+      handleFrameProbeCommand(
+        createFrameProbe({ raf: () => 1, cancel: () => {} }),
+        "frames-stop",
+      ) ?? "";
     const replies = parseFrameReplies(`\u001b[3;1R${reply}\u001b[4;1R${empty}`);
     expect(replies).toEqual([
       { n: 3, dropped: 1, fraction: 0.3333, period: 16.67, p50: 16.67, p95: 33.34, ms: 67 },
@@ -64,8 +90,19 @@ describe("tui-redraw bench: sampling", () => {
   });
 });
 
-type Run = { mode: string; arm: string; transparency: boolean; main_thread_cpu_s: number; wall_s: number;
-  dsr_n: number; dsr_p95_ms: number | null; dsr_lost: number; mb_per_s?: number; dropped_frame_fraction?: number; at: string };
+type Run = {
+  mode: string;
+  arm: string;
+  transparency: boolean;
+  main_thread_cpu_s: number;
+  wall_s: number;
+  dsr_n: number;
+  dsr_p95_ms: number | null;
+  dsr_lost: number;
+  mb_per_s?: number;
+  dropped_frame_fraction?: number;
+  at: string;
+};
 
 /** N interleaved runs of every mode and arm, with the figures given per arm. */
 function runs(figures: Record<string, Partial<Run>>, n = MIN_RUNS): Run[] {
@@ -75,9 +112,17 @@ function runs(figures: Record<string, Partial<Run>>, n = MIN_RUNS): Run[] {
     for (const mode of ["redraw", "flood", "idle"]) {
       for (const arm of i % 2 ? ["webgl", "dom"] : ["dom", "webgl"]) {
         out.push({
-          mode, arm, transparency: true, wall_s: mode === "idle" ? 60 : 30, dsr_n: mode === "idle" ? 0 : 100,
-          dsr_p95_ms: mode === "idle" ? null : 20, dsr_lost: 0, main_thread_cpu_s: 10, mb_per_s: 50,
-          dropped_frame_fraction: 0.01, at: new Date(Date.UTC(2026, 9, 14, 0, 0, clock++)).toISOString(),
+          mode,
+          arm,
+          transparency: true,
+          wall_s: mode === "idle" ? 60 : 30,
+          dsr_n: mode === "idle" ? 0 : 100,
+          dsr_p95_ms: mode === "idle" ? null : 20,
+          dsr_lost: 0,
+          main_thread_cpu_s: 10,
+          mb_per_s: 50,
+          dropped_frame_fraction: 0.01,
+          at: new Date(Date.UTC(2026, 9, 14, 0, 0, clock++)).toISOString(),
           ...figures[`${mode}/${arm}`],
         });
       }
@@ -87,7 +132,12 @@ function runs(figures: Record<string, Partial<Run>>, n = MIN_RUNS): Run[] {
 }
 
 describe("tui-redraw bench: the win rule", () => {
-  const winning = { "redraw/dom": { main_thread_cpu_s: 12 }, "redraw/webgl": { main_thread_cpu_s: 5 }, "idle/dom": { main_thread_cpu_s: 0.6 }, "idle/webgl": { main_thread_cpu_s: 0.9 } };
+  const winning = {
+    "redraw/dom": { main_thread_cpu_s: 12 },
+    "redraw/webgl": { main_thread_cpu_s: 5 },
+    "idle/dom": { main_thread_cpu_s: 0.6 },
+    "idle/webgl": { main_thread_cpu_s: 0.9 },
+  };
 
   it("ships when main-thread CPU halves and nothing else is worse", () => {
     const result = verdict(runs(winning));
@@ -101,11 +151,26 @@ describe("tui-redraw bench: the win rule", () => {
   });
 
   it("does not ship when any guard metric is worse", () => {
-    expect(verdict(runs({ ...winning, "redraw/webgl": { main_thread_cpu_s: 5, dsr_p95_ms: 21 } })).reasons.join()).toContain("echo p95");
-    expect(verdict(runs({ ...winning, "redraw/webgl": { main_thread_cpu_s: 5, dropped_frame_fraction: 0.02 } })).reasons.join()).toContain("dropped-frame");
-    expect(verdict(runs({ ...winning, "flood/webgl": { mb_per_s: 49 } })).reasons.join()).toContain("flood");
+    expect(
+      verdict(
+        runs({ ...winning, "redraw/webgl": { main_thread_cpu_s: 5, dsr_p95_ms: 21 } }),
+      ).reasons.join(),
+    ).toContain("echo p95");
+    expect(
+      verdict(
+        runs({
+          ...winning,
+          "redraw/webgl": { main_thread_cpu_s: 5, dropped_frame_fraction: 0.02 },
+        }),
+      ).reasons.join(),
+    ).toContain("dropped-frame");
+    expect(verdict(runs({ ...winning, "flood/webgl": { mb_per_s: 49 } })).reasons.join()).toContain(
+      "flood",
+    );
     // 1 pp of a core over 60 s is 0.6 CPU-s; 1.3 s more is over it.
-    expect(verdict(runs({ ...winning, "idle/webgl": { main_thread_cpu_s: 1.9 } })).reasons.join()).toContain("idle");
+    expect(
+      verdict(runs({ ...winning, "idle/webgl": { main_thread_cpu_s: 1.9 } })).reasons.join(),
+    ).toContain("idle");
   });
 
   it("is undecided, never a pass, without the dropped-frame fraction", () => {
@@ -124,7 +189,9 @@ describe("tui-redraw bench: the win rule", () => {
     const lost = runs(winning);
     lost[0].dsr_lost = 1;
     expect(verdict(lost).decided).toBe(false);
-    const blocked = runs(winning).sort((a, b) => a.arm.localeCompare(b.arm)).map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
+    const blocked = runs(winning)
+      .sort((a, b) => a.arm.localeCompare(b.arm))
+      .map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
     expect(verdict(blocked).reasons.join()).toContain("not interleaved");
   });
 });

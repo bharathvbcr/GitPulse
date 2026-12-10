@@ -52,7 +52,9 @@ export function emptyTaskChrome(): TaskChrome {
 export const taskChrome = writable<TaskChrome>(emptyTaskChrome());
 
 function asCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), 10_000) : 0;
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.min(Math.floor(value), 10_000)
+    : 0;
 }
 
 export function publishTaskChrome(next: TaskChrome): void {
@@ -60,7 +62,7 @@ export function publishTaskChrome(next: TaskChrome): void {
 }
 
 export function taskTabLabel(tab: TaskTab): string {
-  const title = tab.draft ? (tab.title.trim() || "New task") : tab.title;
+  const title = tab.draft ? tab.title.trim() || "New task" : tab.title;
   return displayTitle(title, 28);
 }
 
@@ -79,7 +81,9 @@ export function openTaskTab(state: TaskTabState, tab: TaskTab): TaskTabState {
   if (!tab.id) return state;
   const existing = state.tabs.findIndex((item) => item.id === tab.id);
   if (existing >= 0) {
-    const tabs = state.tabs.map((item, index) => (index === existing ? { ...item, ...tab, id: item.id } : item));
+    const tabs = state.tabs.map((item, index) =>
+      index === existing ? { ...item, ...tab, id: item.id } : item,
+    );
     return { tabs, activeId: tab.id };
   }
   if (state.tabs.length >= MAX_TASK_TABS) return state;

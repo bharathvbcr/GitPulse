@@ -32,7 +32,9 @@ describe("launch metadata set on a freshly opened tab", () => {
   it("records the requested permission mode on one tab and ignores an unknown id", () => {
     const state = openTab(initialState(), "claude");
     const id = state.activeId!;
-    expect(setTabPermissionMode(state, id, "inspect").tabs.find((t) => t.id === id)?.permissionMode).toBe("inspect");
+    expect(
+      setTabPermissionMode(state, id, "inspect").tabs.find((t) => t.id === id)?.permissionMode,
+    ).toBe("inspect");
     expect(setTabPermissionMode(state, "missing", "inspect")).toBe(state);
   });
 
@@ -68,10 +70,20 @@ describe("tabFor finds the tab already showing a resumed session", () => {
   it("matches a reopened ledger row by its row id, whatever session it carries", () => {
     const opened = openTab(initialState(), "claude");
     const id = opened.activeId!;
-    const state = setTabResume(opened, id, { sessionId: SESSION, mode: null, ledgerRowId: "row-1" });
-    const launch = { runId: "r", title: "t", resume: { sessionId: SESSION, mode: null, ledgerRowId: "row-1" } };
+    const state = setTabResume(opened, id, {
+      sessionId: SESSION,
+      mode: null,
+      ledgerRowId: "row-1",
+    });
+    const launch = {
+      runId: "r",
+      title: "t",
+      resume: { sessionId: SESSION, mode: null, ledgerRowId: "row-1" },
+    };
     expect(tabFor(state, launch)?.id).toBe(id);
-    expect(tabFor(state, { ...launch, resume: { ...launch.resume, ledgerRowId: "row-2" } })).toBeUndefined();
+    expect(
+      tabFor(state, { ...launch, resume: { ...launch.resume, ledgerRowId: "row-2" } }),
+    ).toBeUndefined();
   });
 
   it("matches a fork only to a fork of the same session in the same checkout", () => {
@@ -80,9 +92,13 @@ describe("tabFor finds the tab already showing a resumed session", () => {
     const fork = { sessionId: SESSION, mode: null, fork: true };
     const state = setTabResume(opened, id, fork);
     expect(tabFor(state, { runId: "r", title: "t", resume: fork })?.id).toBe(id);
-    expect(tabFor(state, { runId: "r", title: "t", resume: fork, checkout: "feature-x" })).toBeUndefined();
+    expect(
+      tabFor(state, { runId: "r", title: "t", resume: fork, checkout: "feature-x" }),
+    ).toBeUndefined();
     // A plain resume of the same session is not the fork's tab.
-    expect(tabFor(state, { runId: "r", title: "t", resume: { sessionId: SESSION, mode: null } })).toBeUndefined();
+    expect(
+      tabFor(state, { runId: "r", title: "t", resume: { sessionId: SESSION, mode: null } }),
+    ).toBeUndefined();
   });
 });
 
@@ -102,7 +118,10 @@ describe("re-adopting an attached child tab", () => {
     expect(child.parentSessionId).toBe("term-1-parent");
     expect(child.childAlias).toBe("reviewer");
     // Nothing new to record hands back the same state.
-    const same = openAttachedChildTab(again.state, { sessionId: "term-5-child", parentSessionId: "term-1-parent" });
+    const same = openAttachedChildTab(again.state, {
+      sessionId: "term-5-child",
+      parentSessionId: "term-1-parent",
+    });
     expect(same.state).toBe(again.state);
     expect(activeTab(again.state).id).toBe(activeTab(first.state).id);
   });

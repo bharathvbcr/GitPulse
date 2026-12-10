@@ -2,7 +2,15 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS } from "./inputQueue";
+import {
+  CONTEXT_READ_MS,
+  CONTROL_QUICK_MS,
+  FAMILY_LOOKUP_MS,
+  KEEP_MS,
+  KILL_HARD_MS,
+  KILL_SOFT_MS,
+  RENDERER_DRAIN_MS,
+} from "./inputQueue";
 
 /**
  * The arithmetic written above `KILL_HARD_MS` (inputQueue.ts) is about the
@@ -14,7 +22,10 @@ import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..", "..");
 const rust = readFileSync(join(root, "src-tauri", "src", "terminal", "mod.rs"), "utf8");
-const hostClient = readFileSync(join(root, "src-tauri", "src", "terminal", "host", "client.rs"), "utf8");
+const hostClient = readFileSync(
+  join(root, "src-tauri", "src", "terminal", "host", "client.rs"),
+  "utf8",
+);
 
 /** Text of a Rust item from `start` to the first closing brace in column 0. */
 function item(start: string): string {
@@ -37,7 +48,9 @@ function killSleepsMs(): number {
   const facade = item("pub fn kill_session_as(");
   expect(facade).toContain("state.host.kill(session_id)");
   expect(facade).toContain("engine_kill_session(&state.engine, session_id)");
-  const grace = /pub\(crate\) const HANGUP_GRACE: Duration = Duration::from_millis\((\d+)\);/.exec(rust);
+  const grace = /pub\(crate\) const HANGUP_GRACE: Duration = Duration::from_millis\((\d+)\);/.exec(
+    rust,
+  );
   expect(grace, "HANGUP_GRACE moved or changed shape").not.toBeNull();
   const poll = /Instant::now\(\) \+ Duration::from_secs\((\d+)\)/.exec(
     item("pub(in crate::terminal) fn engine_kill_session("),
@@ -48,7 +61,9 @@ function killSleepsMs(): number {
 
 function hostKillDeadlineMs(): number {
   const kill = /const KILL_DEADLINE: Duration = Duration::from_secs\((\d+)\);/.exec(hostClient);
-  const exit = /const EXIT_RECORD_DEADLINE: Duration = Duration::from_secs\((\d+)\);/.exec(hostClient);
+  const exit = /const EXIT_RECORD_DEADLINE: Duration = Duration::from_secs\((\d+)\);/.exec(
+    hostClient,
+  );
   expect(kill, "KILL_DEADLINE moved or changed shape in host/client.rs").not.toBeNull();
   expect(exit, "EXIT_RECORD_DEADLINE moved or changed shape in host/client.rs").not.toBeNull();
   return (Number(kill![1]) + Number(exit![1])) * 1000;
@@ -59,13 +74,17 @@ function deadlineArguments(source: string): string[][] {
   const calls: string[][] = [];
   for (const start of source.matchAll(/terminalDeadline\(/g)) {
     const args: string[] = [];
-    let depth = 1, current = "";
+    let depth = 1,
+      current = "";
     for (let i = start.index + start[0].length; i < source.length && depth > 0; i++) {
       const ch = source[i];
       if ("([{".includes(ch)) depth++;
       else if (")]}".includes(ch)) depth--;
       if (depth === 0) break;
-      if (ch === "," && depth === 1) { args.push(current); current = ""; } else current += ch;
+      if (ch === "," && depth === 1) {
+        args.push(current);
+        current = "";
+      } else current += ch;
     }
     args.push(current);
     calls.push(args);
@@ -81,7 +100,9 @@ describe("the terminal command bounds against the backend they wait for", () => 
     expect(KILL_HARD_MS).toBeGreaterThanOrEqual(sleeps + SCANS_ON_KILL_PATH * MEASURED_SCAN_MS);
     expect(KILL_HARD_MS).toBeGreaterThan(hostKillDeadlineMs());
     // Headroom, not just coverage: the worst case is not a measurement.
-    expect(KILL_HARD_MS).toBeGreaterThanOrEqual(2.5 * (sleeps + SCANS_ON_KILL_PATH * MEASURED_SCAN_MS) - 1);
+    expect(KILL_HARD_MS).toBeGreaterThanOrEqual(
+      2.5 * (sleeps + SCANS_ON_KILL_PATH * MEASURED_SCAN_MS) - 1,
+    );
   });
 
   it("every other bound clears its measured or computed worst case with room", () => {
@@ -100,13 +121,17 @@ describe("the terminal command bounds against the backend they wait for", () => 
       join(root, "src", "lib", "components", "TerminalSession.svelte"),
     ];
     for (const file of files) {
-      const found = deadlineArguments(readFileSync(file, "utf8")).filter((args) => /^\s*\d[\d_]*\s*$/.test(args[1] ?? ""));
+      const found = deadlineArguments(readFileSync(file, "utf8")).filter((args) =>
+        /^\s*\d[\d_]*\s*$/.test(args[1] ?? ""),
+      );
       expect(found, `${file} has a numeric terminal deadline`).toEqual([]);
     }
   });
 
   it("the scan sees the calls it is looking at, including one with nested parentheses", () => {
-    const calls = deadlineArguments('await terminalDeadline(Promise.resolve(hooks.reset()), 5000, "Draining", { a: 1 });');
+    const calls = deadlineArguments(
+      'await terminalDeadline(Promise.resolve(hooks.reset()), 5000, "Draining", { a: 1 });',
+    );
     expect(calls).toHaveLength(1);
     expect(calls[0][1].trim()).toBe("5000");
   });

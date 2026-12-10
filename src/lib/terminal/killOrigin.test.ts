@@ -6,7 +6,8 @@ describe("protectedSkipOf", () => {
     expect(protectedSkipOf(new ProtectedSkip("term-4-a"))).toBe("term-4-a");
   });
   it("never recognises a refusal by its wording", () => {
-    const text = "session term-4-a is protected and was not closed by batch_close; close its tab directly to stop it";
+    const text =
+      "session term-4-a is protected and was not closed by batch_close; close its tab directly to stop it";
     expect(protectedSkipOf(text)).toBeNull();
     expect(protectedSkipOf(new Error(text))).toBeNull();
   });
@@ -23,7 +24,11 @@ describe("settleKill", () => {
   });
   it("throws the typed skip for a protected session", () => {
     let caught: unknown;
-    try { settleKill("term-1", "skipped_protected"); } catch (error) { caught = error; }
+    try {
+      settleKill("term-1", "skipped_protected");
+    } catch (error) {
+      caught = error;
+    }
     expect(protectedSkipOf(caught)).toBe("term-1");
   });
 });

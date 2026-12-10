@@ -21,7 +21,9 @@ describe("Live pulse visibility preference", () => {
     expect(readLivePulsePrefs(null)).toEqual({ visible: true });
     expect(readLivePulsePrefs(memoryStorage())).toEqual({ visible: true });
     for (const raw of ["not json", "[]", "null", "42", '{"visible":"no"}']) {
-      expect(readLivePulsePrefs(memoryStorage({ [LIVE_PULSE_STORAGE_KEY]: raw }))).toEqual({ visible: true });
+      expect(readLivePulsePrefs(memoryStorage({ [LIVE_PULSE_STORAGE_KEY]: raw }))).toEqual({
+        visible: true,
+      });
     }
   });
 

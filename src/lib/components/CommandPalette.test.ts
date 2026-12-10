@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 // Commands and query behavior now live in the typed palette modules; preserve
 // these entry-point contracts across the component and its canonical owners.
 const source = ["CommandPalette.svelte", "../palette/catalog.ts", "../palette/model.ts"]
-  .map(path => readFileSync(join(dirname(fileURLToPath(import.meta.url)), path), "utf8")).join("\n");
+  .map((path) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), path), "utf8"))
+  .join("\n");
 
 describe("CommandPalette", () => {
   // Rendered in harness/paletteChecks.js: "fuzzy aliases find Quick Commit",

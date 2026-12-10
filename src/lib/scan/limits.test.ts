@@ -13,7 +13,12 @@ describe("observedTotal", () => {
   });
 
   it("uses notice totals when they are usable and not below retained count", () => {
-    const report = { limit_notices: [{ resource: "files", kept: 10, total: 42 }, { resource: "commits", kept: 2, total: 3 }] };
+    const report = {
+      limit_notices: [
+        { resource: "files", kept: 10, total: 42 },
+        { resource: "commits", kept: 2, total: 3 },
+      ],
+    };
     expect(observedTotal(report, "files", 10)).toBe(42);
   });
 

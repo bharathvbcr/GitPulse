@@ -42,14 +42,24 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
-      host.started.push(request);
-      host.nextId += 1;
-      const id = `s${host.nextId}`;
-      host.modes.set(id, request.mode);
-      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
-    }),
+    start: vi.fn(
+      async (request: {
+        repoPath?: string;
+        host?: string;
+        dir?: string;
+        mode: string;
+        resume?: string;
+      }) => {
+        host.started.push(request);
+        host.nextId += 1;
+        const id = `s${host.nextId}`;
+        host.modes.set(id, request.mode);
+        const target = request.repoPath
+          ? { kind: "local", root: request.repoPath }
+          : { kind: "ssh", host: request.host, dir: request.dir };
+        return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      },
+    ),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
       summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
@@ -151,8 +161,14 @@ afterEach(() => {
 describe("maviStore", () => {
   it("starts a thread, sends its first message and replays what the host kept", async () => {
     const store = await freshStore();
-    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "hello", turn: 1 }) }] });
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "Fix the build" });
+    host.replays.set("s1", {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "hello", turn: 1 }) }],
+    });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "Fix the build",
+    });
     expect(store.record(key)).toMatchObject({ sessionId: "s1", title: "Fix the build" });
     expect(host.sent).toEqual([{ id: "s1", text: "Fix the build" }]);
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user"]);
@@ -166,7 +182,11 @@ describe("maviStore", () => {
   it("keeps the thread when its first message cannot be sent, with the message as its draft", async () => {
     const store = await freshStore();
     host.sendError = new Error("The agent has ended.");
-    const key = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "Profile it" });
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/x" },
+      mode: "ask",
+      firstMessage: "Profile it",
+    });
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
     expect(store.errors[key]).toBe("The agent has ended.");
@@ -174,7 +194,11 @@ describe("maviStore", () => {
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     host.status!(summary("s1", { phase: "working" }));
     await store.send(key, "one");
     await store.send(key, "two");
@@ -196,11 +220,17 @@ describe("maviStore", () => {
 
   it("turns a queue left when the agent ends into the draft, and keeps drafts across a restart", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     host.status!(summary("s1", { phase: "working" }));
     await store.send(key, "queued words");
     store.setDraft(key, "half typed");
-    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({ [key]: "queued words\n\nhalf typed" });
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({
+      [key]: "queued words\n\nhalf typed",
+    });
     host.status!(summary("s1", { phase: "ended", exit_ok: true }));
     expect(store.queues[key]).toBeUndefined();
     expect(store.drafts[key]).toBe("queued words\n\nhalf typed");
@@ -215,7 +245,11 @@ describe("maviStore", () => {
 
   it("resumes a saved conversation from its replay, and a new one after this run's turns", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "go", turn: 1 }) }]);
     host.status!(summary("s1", { phase: "ended" }));
 
@@ -229,7 +263,9 @@ describe("maviStore", () => {
     // A saved conversation: the timeline is rebuilt from the host's replay.
     host.status!(summary("s2", { phase: "idle", conversation_id: "c-1" }));
     host.status!(summary("s2", { phase: "ended", conversation_id: "c-1" }));
-    host.replays.set("s3", { entries: [{ seq: 1, line: line({ type: "mavi_history", available: true, turns: 2 }) }] });
+    host.replays.set("s3", {
+      entries: [{ seq: 1, line: line({ type: "mavi_history", available: true, turns: 2 }) }],
+    });
     await store.resume(key, true);
     expect(host.started.at(-1)).toMatchObject({ resume: "c-1", acknowledged: true });
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
@@ -237,23 +273,44 @@ describe("maviStore", () => {
 
   it("adopts a terminal's conversation under its first prompt's title, and reuses the thread it came from", async () => {
     const store = await freshStore();
-    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "Refactor the parser", turn: 1 }) }] });
+    host.replays.set("s1", {
+      entries: [
+        { seq: 1, line: line({ type: "mavi_user", text: "Refactor the parser", turn: 1 }) },
+      ],
+    });
     const key = await store.adopt({ root: "/repo", conversationId: "ABC", mode: "ask" });
-    expect(store.record(key)).toMatchObject({ title: "Refactor the parser", conversationId: "abc", sessionId: "s1" });
+    expect(store.record(key)).toMatchObject({
+      title: "Refactor the parser",
+      conversationId: "abc",
+      sessionId: "s1",
+    });
 
     store.markMoved(key, true);
     expect(store.record(key)?.movedToTerminalAt).not.toBeNull();
     host.status!(summary("s1", { phase: "ended", conversation_id: "abc" }));
-    const back = await store.adopt({ root: "/repo", conversationId: "abc", mode: "edit", title: "Named" });
+    const back = await store.adopt({
+      root: "/repo",
+      conversationId: "abc",
+      mode: "edit",
+      title: "Named",
+    });
     expect(back).toBe(key);
-    expect(store.record(key)).toMatchObject({ mode: "edit", movedToTerminalAt: null, sessionId: "s2" });
+    expect(store.record(key)).toMatchObject({
+      mode: "edit",
+      movedToTerminalAt: null,
+      sessionId: "s2",
+    });
     expect(store.records).toHaveLength(1);
   });
 
   it("answers, interrupts, stops, renames and forgets", async () => {
     const store = await freshStore();
     const { maviClient } = await import("./client");
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     await store.answer(key, "r1", "deny", "no");
     expect(maviClient.answer).toHaveBeenCalledWith("s1", "r1", "deny", "no");
     await store.interrupt(key);
@@ -280,7 +337,11 @@ describe("maviStore", () => {
   it("names the owning thread to the host on create, resume and adopt, and closes its tabs only on forget", async () => {
     closed.keys = [];
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     expect(host.started[0]).toMatchObject({ threadKey: key });
     host.status!(summary("s1", { phase: "ended" }));
     await store.resume(key);
@@ -298,12 +359,24 @@ describe("maviStore", () => {
 
   it("counts attention, lists touched files and marks a thread seen only while it is on screen", async () => {
     const store = await freshStore();
-    const a = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "a" });
-    const b = await store.create({ target: { kind: "local", repoPath: "/repo/" }, mode: "ask", firstMessage: "b" });
+    const a = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "a",
+    });
+    const b = await store.create({
+      target: { kind: "local", repoPath: "/repo/" },
+      mode: "ask",
+      firstMessage: "b",
+    });
     host.status!(summary("s1", { phase: "approval", touched: ["src/a.ts"] }));
-    host.status!(summary("s2", { phase: "ended", exit_ok: false, last_activity_ms: Date.now() + 10_000 }));
+    host.status!(
+      summary("s2", { phase: "ended", exit_ok: false, last_activity_ms: Date.now() + 10_000 }),
+    );
     expect(store.attention()).toEqual({ needsYou: 1, failed: 1, firstNeedsYou: a });
-    expect(store.touchedIn("/repo/")).toEqual([{ path: "src/a.ts", key: a, title: "a", working: true }]);
+    expect(store.touchedIn("/repo/")).toEqual([
+      { path: "src/a.ts", key: a, title: "a", working: true },
+    ]);
 
     // Not on screen: opening a thread is not seeing it.
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -320,12 +393,20 @@ describe("maviStore", () => {
 
   it("follows edits to files in a local thread for the dock, and stops when asked", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     const seen: string[] = [];
     const off = store.onFileChanged((record, path) => seen.push(`${record.key}:${path}`));
-    host.entries!("s1", [{ seq: 5, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/a.ts" } }) }]);
+    host.entries!("s1", [
+      { seq: 5, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/a.ts" } }) },
+    ]);
     off();
-    host.entries!("s1", [{ seq: 6, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/b.ts" } }) }]);
+    host.entries!("s1", [
+      { seq: 6, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/b.ts" } }) },
+    ]);
     expect(seen).toEqual([`${key}:src/a.ts`]);
     // Lines for a session no record holds are ignored.
     host.entries!("nobody", [{ seq: 1, line: line({ type: "mavi_user", text: "x", turn: 1 }) }]);
@@ -333,7 +414,11 @@ describe("maviStore", () => {
 
   it("waits for an agent to end, and gives up after the limit", async () => {
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
     expect(await store.waitForEnd(key, 0)).toBe(false);
     host.status!(summary("s1", { phase: "ended" }));
     expect(await store.waitForEnd(key)).toBe(true);
@@ -344,14 +429,32 @@ describe("maviStore", () => {
     store.requestCompose("Look at the tests");
     const first = store.composeRequest!.id;
     store.requestCompose("And the docs", { newWorktree: true });
-    expect(store.composeRequest).toEqual({ id: first + 1, message: "And the docs", newWorktree: true });
+    expect(store.composeRequest).toEqual({
+      id: first + 1,
+      message: "And the docs",
+      newWorktree: true,
+    });
   });
 
   it("keeps sessions as they were when the host cannot be asked, and can try again", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     storage.setItem(
       THREADS_STORAGE_KEY,
-      JSON.stringify([{ key: "k", sessionId: "mavi-9", title: "t", target: { kind: "local", root: "/r" }, mode: "ask", model: null, conversationId: null, createdAt: 1, lastActivityAt: 1, seenAt: 1, movedToTerminalAt: null }]),
+      JSON.stringify([
+        {
+          key: "k",
+          sessionId: "mavi-9",
+          title: "t",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
     );
     vi.resetModules();
     const { maviClient } = await import("./client");
@@ -390,7 +493,15 @@ describe("maviStore", () => {
     expect(host.sent[0]).toEqual({
       id: "s1",
       text: "",
-      attachments: [{ path: "/repo/shot.png", name: "shot.png", kind: "image", mimeType: "image/png", sizeBytes: 1200 }],
+      attachments: [
+        {
+          path: "/repo/shot.png",
+          name: "shot.png",
+          kind: "image",
+          mimeType: "image/png",
+          sizeBytes: 1200,
+        },
+      ],
     });
 
     host.sendError = new Error("Agent ended");
@@ -439,7 +550,11 @@ describe("maviStore", () => {
       sizeBytes: 30,
     };
 
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "start" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "start",
+    });
     host.status!(summary("s1", { phase: "working" }));
 
     await store.send(key, "first", [fileA]);
@@ -468,9 +583,28 @@ describe("maviStore", () => {
       id: "s1",
       text: "third",
       attachments: [
-        { path: null, name: "paste.png", kind: "image", mimeType: "image/png", dataBase64: "RAW64", sizeBytes: 20 },
-        { path: "/repo/c.ts", name: "c.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 30 },
-        { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 10 },
+        {
+          path: null,
+          name: "paste.png",
+          kind: "image",
+          mimeType: "image/png",
+          dataBase64: "RAW64",
+          sizeBytes: 20,
+        },
+        {
+          path: "/repo/c.ts",
+          name: "c.ts",
+          kind: "file",
+          mimeType: "text/typescript",
+          sizeBytes: 30,
+        },
+        {
+          path: "/repo/a.ts",
+          name: "a.ts",
+          kind: "file",
+          mimeType: "text/typescript",
+          sizeBytes: 10,
+        },
       ],
     });
     expect(store.queues[key]).toEqual([]);
@@ -495,7 +629,11 @@ describe("maviStore", () => {
   it("updates permission mode live on running threads, locally on ended threads, and syncs from mavi-status", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
 
     // Same-mode call is a no-op.
     await store.setMode(key, "ask");
@@ -559,7 +697,11 @@ describe("maviStore", () => {
     expect(store.record("stale-mode")?.mode).toBe("ask");
 
     const { maviClient } = await import("./client");
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "go",
+    });
 
     // 1. Late ended summary must NOT overwrite a user's pre-resume mode selection.
     host.status!(summary("s1", { phase: "ended", mode: "ask", last_activity_ms: 10 }));
@@ -583,7 +725,10 @@ describe("maviStore", () => {
     // 3. Stale setMode IPC reply arriving after phase="ended" must NOT resurrect the session or overwrite mode.
     let resolveStale!: (value: MaviSummary) => void;
     vi.mocked(maviClient.setMode).mockImplementationOnce(
-      () => new Promise<MaviSummary>((resolve) => { resolveStale = resolve; }),
+      () =>
+        new Promise<MaviSummary>((resolve) => {
+          resolveStale = resolve;
+        }),
     );
     const inFlight = store.setMode(key, "inspect");
     host.status!(summary("s2", { phase: "ended", mode: "edit", last_activity_ms: 50 }));
@@ -599,7 +744,10 @@ describe("maviStore", () => {
     expect(store.record(key)?.sessionId).toBe("s3");
     let resolveOldSession!: (value: MaviSummary) => void;
     vi.mocked(maviClient.setMode).mockImplementationOnce(
-      () => new Promise<MaviSummary>((resolve) => { resolveOldSession = resolve; }),
+      () =>
+        new Promise<MaviSummary>((resolve) => {
+          resolveOldSession = resolve;
+        }),
     );
     const oldInFlight = store.setMode(key, "inspect");
     host.status!(summary("s3", { phase: "ended", mode: "auto_review", last_activity_ms: 60 }));
@@ -625,7 +773,9 @@ describe("maviStore", () => {
         turn: 1,
         text: "",
         at: 1,
-        attachments: [{ path: null, name: "clip.png", kind: "image", mimeType: "image/png", sizeBytes: 100 }],
+        attachments: [
+          { path: null, name: "clip.png", kind: "image", mimeType: "image/png", sizeBytes: 100 },
+        ],
       },
       {
         kind: "user",
@@ -634,7 +784,13 @@ describe("maviStore", () => {
         text: "Check this",
         at: 2,
         attachments: [
-          { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 20 },
+          {
+            path: "/repo/a.ts",
+            name: "a.ts",
+            kind: "file",
+            mimeType: "text/typescript",
+            sizeBytes: 20,
+          },
           { path: "/repo/docs", name: "docs", kind: "directory", mimeType: null, sizeBytes: null },
         ],
       },
@@ -651,7 +807,11 @@ describe("maviStore panes and shared context", () => {
   it("splits into side-by-side panes, keeps a thread in at most one, and caps the count", async () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
-    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    const b = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/b" },
+      mode: "ask",
+      firstMessage: "b",
+    });
     expect(store.panes).toHaveLength(1);
     expect(store.openKey).toBe(b);
 
@@ -693,7 +853,11 @@ describe("maviStore panes and shared context", () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
     await store.split(null);
-    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    const b = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/b" },
+      mode: "ask",
+      firstMessage: "b",
+    });
     expect(store.panes.map((p) => p.key)).toEqual([a, b]);
     store.forget(a);
     expect(store.panes.map((p) => p.key)).toEqual([null, b]);
@@ -715,7 +879,11 @@ describe("maviStore panes and shared context", () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
     await store.split(null);
-    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    const b = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/b" },
+      mode: "ask",
+      firstMessage: "b",
+    });
     store.setViewing(true);
     expect(store.openKey).toBe(b);
     expect(store.isShown(a)).toBe(true);
@@ -746,10 +914,20 @@ describe("maviStore panes and shared context", () => {
       seenAt: 1,
       movedToTerminalAt: null,
     });
-    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([record("a", "mavi-1"), record("b", "mavi-2")]));
-    host.live = [summary("mavi-1", { target: { kind: "local", root: "/r" } }), summary("mavi-2", { target: { kind: "local", root: "/r" } })];
-    host.replays.set("mavi-1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "left", turn: 1 }) }] });
-    host.replays.set("mavi-2", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "right", turn: 1 }) }] });
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([record("a", "mavi-1"), record("b", "mavi-2")]),
+    );
+    host.live = [
+      summary("mavi-1", { target: { kind: "local", root: "/r" } }),
+      summary("mavi-2", { target: { kind: "local", root: "/r" } }),
+    ];
+    host.replays.set("mavi-1", {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "left", turn: 1 }) }],
+    });
+    host.replays.set("mavi-2", {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "right", turn: 1 }) }],
+    });
 
     let store = await freshStore();
     await store.open("a");
@@ -760,12 +938,19 @@ describe("maviStore panes and shared context", () => {
     expect(store.panes.map((p) => p.key)).toEqual(["a", "b"]);
     expect(store.openKey).toBe("b");
     // Both restored panes replay, not only the focused one: live lines reach only loaded timelines.
-    await vi.waitFor(() => expect(store.timelines.a?.items.some((i) => i.kind === "user")).toBe(true));
-    await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
+    await vi.waitFor(() =>
+      expect(store.timelines.a?.items.some((i) => i.kind === "user")).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true),
+    );
   });
 
   it("restores a forgotten or duplicated thread in the layout as an empty pane", async () => {
-    storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: ["gone", "gone", 7], focused: 9 }));
+    storage.setItem(
+      "gitpulse.mavi.panes",
+      JSON.stringify({ keys: ["gone", "gone", 7], focused: 9 }),
+    );
     const store = await freshStore();
     expect(store.panes.map((p) => p.key)).toEqual([null, null, null]);
     expect(store.focusedPaneId).toBe(store.panes[0]!.id);
@@ -774,16 +959,29 @@ describe("maviStore panes and shared context", () => {
   it("shares one thread's conversation into another's next message, and drops it once delivered", async () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "Map the parser" });
-    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "Map the parser", turn: 1 }) }]);
-    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    host.entries!("s1", [
+      { seq: 1, line: line({ type: "mavi_user", text: "Map the parser", turn: 1 }) },
+    ]);
+    const b = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/b" },
+      mode: "ask",
+      firstMessage: "b",
+    });
 
-    expect(await store.shareContext(b, b)).toEqual({ ok: false, reason: "A thread cannot share context with itself." });
+    expect(await store.shareContext(b, b)).toEqual({
+      ok: false,
+      reason: "A thread cannot share context with itself.",
+    });
     expect((await store.shareContext(a, b, "summary")).ok).toBe(false);
 
     const shared = await store.shareContext(a, b);
     expect(shared.ok).toBe(true);
     expect(store.sharedContext[b]).toHaveLength(1);
-    expect(store.sharedContext[b]![0]).toMatchObject({ fromKey: a, fromTitle: "Map the parser", kind: "transcript" });
+    expect(store.sharedContext[b]![0]).toMatchObject({
+      fromKey: a,
+      fromTitle: "Map the parser",
+      kind: "transcript",
+    });
     // A second share from the same thread replaces the first.
     await store.shareContext(a, b);
     expect(store.sharedContext[b]).toHaveLength(1);
@@ -806,8 +1004,17 @@ describe("maviStore panes and shared context", () => {
   it("holds a share while the message waits in the queue, and sends it with the flushed turn", async () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
-    store.record(a)!.workSummary = { text: "Parser mapped; tokenizer is the hot spot.", model: "m", engine: "claude", createdAt: 1 };
-    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    store.record(a)!.workSummary = {
+      text: "Parser mapped; tokenizer is the hot spot.",
+      model: "m",
+      engine: "claude",
+      createdAt: 1,
+    };
+    const b = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/b" },
+      mode: "ask",
+      firstMessage: "b",
+    });
     const shared = await store.shareContext(a, b);
     expect(shared.ok && shared.context.kind).toBe("summary");
 
@@ -829,11 +1036,21 @@ describe("maviStore panes and shared context", () => {
     const target = await store.create({ target: local, mode: "ask", firstMessage: "target" });
     const sources: string[] = [];
     for (let i = 0; i < MAX_SHARES + 1; i++) {
-      const key = await store.create({ target: { kind: "ssh", host: `h${i}`, dir: "~" }, mode: "ask", firstMessage: `s${i}` });
-      store.record(key)!.workSummary = { text: `summary ${i}`, model: "m", engine: "claude", createdAt: 1 };
+      const key = await store.create({
+        target: { kind: "ssh", host: `h${i}`, dir: "~" },
+        mode: "ask",
+        firstMessage: `s${i}`,
+      });
+      store.record(key)!.workSummary = {
+        text: `summary ${i}`,
+        model: "m",
+        engine: "claude",
+        createdAt: 1,
+      };
       sources.push(key);
     }
-    for (const key of sources.slice(0, MAX_SHARES)) expect((await store.shareContext(key, target)).ok).toBe(true);
+    for (const key of sources.slice(0, MAX_SHARES))
+      expect((await store.shareContext(key, target)).ok).toBe(true);
     const over = await store.shareContext(sources[MAX_SHARES]!, target);
     expect(over.ok).toBe(false);
     store.removeSharedContext(target, store.sharedContext[target]![0]!.id);
@@ -849,7 +1066,11 @@ describe("maviStore panes and shared context", () => {
     const wide = "漢".repeat(30_000);
     const keys: string[] = [];
     for (let i = 0; i < 3; i++) {
-      const key = await store.create({ target: { kind: "ssh", host: `w${i}`, dir: "~" }, mode: "ask", firstMessage: `w${i}` });
+      const key = await store.create({
+        target: { kind: "ssh", host: `w${i}`, dir: "~" },
+        mode: "ask",
+        firstMessage: `w${i}`,
+      });
       store.record(key)!.workSummary = { text: wide, model: "m", engine: "claude", createdAt: 1 };
       keys.push(key);
     }

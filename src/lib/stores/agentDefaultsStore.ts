@@ -108,7 +108,9 @@ function adopt(raw: Partial<AgentDefaultsView> | null | undefined): AgentDefault
     (mode): mode is PermissionMode => PERMISSION_MODES.includes(mode as PermissionMode),
   );
   const modelFields = adoptModelFields(raw?.model_fields);
-  const effortLevels = (Array.isArray(raw?.effort_levels) ? raw.effort_levels : EFFORT_LEVELS).filter(isEffortLevel);
+  const effortLevels = (
+    Array.isArray(raw?.effort_levels) ? raw.effort_levels : EFFORT_LEVELS
+  ).filter(isEffortLevel);
   return {
     defaults: sanitizeAgentDefaults(raw?.defaults, launchers, modelFields),
     modes: modes.length ? modes : PERMISSION_MODES,

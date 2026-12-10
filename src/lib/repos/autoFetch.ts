@@ -51,7 +51,10 @@ export function parseAutoFetchOutcome(value: unknown): AutoFetchOutcome {
 }
 
 export function clampMinutes(minutes: unknown): number {
-  const value = typeof minutes === "number" && Number.isFinite(minutes) ? Math.round(minutes) : DEFAULT_AUTO_FETCH_MINUTES;
+  const value =
+    typeof minutes === "number" && Number.isFinite(minutes)
+      ? Math.round(minutes)
+      : DEFAULT_AUTO_FETCH_MINUTES;
   return Math.min(MAX_AUTO_FETCH_MINUTES, Math.max(MIN_AUTO_FETCH_MINUTES, value));
 }
 
@@ -77,7 +80,10 @@ export function loadAutoFetchPrefs(storage: StorageLike | null = browserStorage(
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const prefs: AutoFetchPrefs = {};
-    for (const [path, setting] of Object.entries(parsed as Record<string, unknown>).slice(0, MAX_AUTO_FETCH_REPOS)) {
+    for (const [path, setting] of Object.entries(parsed as Record<string, unknown>).slice(
+      0,
+      MAX_AUTO_FETCH_REPOS,
+    )) {
       if (!path || !setting || typeof setting !== "object") continue;
       const record = setting as Record<string, unknown>;
       if (record.enabled !== true) continue;
@@ -93,19 +99,28 @@ export function loadAutoFetchPrefs(storage: StorageLike | null = browserStorage(
  * Returns the preferences with `path` set. Only enabled repositories are
  * kept: "off" is the default and needs no entry.
  */
-export function withAutoFetchSetting(prefs: AutoFetchPrefs, path: string, setting: AutoFetchSetting): AutoFetchPrefs {
+export function withAutoFetchSetting(
+  prefs: AutoFetchPrefs,
+  path: string,
+  setting: AutoFetchSetting,
+): AutoFetchPrefs {
   const next: AutoFetchPrefs = { ...prefs };
   delete next[path];
   if (setting.enabled) {
     if (Object.keys(next).length >= MAX_AUTO_FETCH_REPOS) {
-      throw new Error(`Auto-fetch can be enabled for at most ${MAX_AUTO_FETCH_REPOS} repositories.`);
+      throw new Error(
+        `Auto-fetch can be enabled for at most ${MAX_AUTO_FETCH_REPOS} repositories.`,
+      );
     }
     next[path] = { enabled: true, minutes: clampMinutes(setting.minutes) };
   }
   return next;
 }
 
-export function saveAutoFetchPrefs(prefs: AutoFetchPrefs, storage: StorageLike | null = browserStorage()): void {
+export function saveAutoFetchPrefs(
+  prefs: AutoFetchPrefs,
+  storage: StorageLike | null = browserStorage(),
+): void {
   storage?.setItem(AUTO_FETCH_STORAGE_KEY, JSON.stringify(prefs));
 }
 
@@ -130,14 +145,19 @@ export function pickDueRepository(
   for (const candidate of candidates) {
     const setting = prefs[candidate.path];
     if (!setting?.enabled || candidate.skip) continue;
-    const period = clampMinutes(setting.minutes) * 60_000 * (candidate.active ? 1 : BACKGROUND_MULTIPLIER);
+    const period =
+      clampMinutes(setting.minutes) * 60_000 * (candidate.active ? 1 : BACKGROUND_MULTIPLIER);
     const last = lastAttempt.get(candidate.path);
     // A repository never attempted is due one full period after it was first
     // seen, not immediately: opening a tab must not fire a network call.
     if (last === undefined) continue;
     const overdue = now - last - period;
     if (overdue < 0) continue;
-    if (!best || (candidate.active && !best.active) || (candidate.active === best.active && overdue > best.overdue)) {
+    if (
+      !best ||
+      (candidate.active && !best.active) ||
+      (candidate.active === best.active && overdue > best.overdue)
+    ) {
       best = { path: candidate.path, active: candidate.active, overdue };
     }
   }
@@ -175,7 +195,8 @@ export function createAutoFetchScheduler(deps: AutoFetchDeps): AutoFetchSchedule
         if (!open.has(path) || !prefs[path]?.enabled) lastAttempt.delete(path);
       }
       for (const candidate of candidates) {
-        if (prefs[candidate.path]?.enabled && !lastAttempt.has(candidate.path)) lastAttempt.set(candidate.path, now);
+        if (prefs[candidate.path]?.enabled && !lastAttempt.has(candidate.path))
+          lastAttempt.set(candidate.path, now);
       }
       const due = pickDueRepository(candidates, prefs, lastAttempt, now);
       if (!due) return;

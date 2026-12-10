@@ -12,10 +12,20 @@ import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 import type { AttemptNotice, TaskTerminalRequest } from "../terminal/taskLaunches";
 import { writable, type Readable } from "svelte/store";
 import { identityKey, type PathIdentityOptions } from "../repos/paths";
-import { explainError, listRepositories, type Page, type Repository, type TaskRun } from "../workbench/client";
+import {
+  explainError,
+  listRepositories,
+  type Page,
+  type Repository,
+  type TaskRun,
+} from "../workbench/client";
 import { identityCommonDir, tabMatchesRegistered } from "../workbench/openMembership";
 import { currentLocation } from "../workbench/repositoryRelink";
-import { monitorAttempt, type MonitorContext, type PendingRequests } from "../workbench/taskSessions";
+import {
+  monitorAttempt,
+  type MonitorContext,
+  type PendingRequests,
+} from "../workbench/taskSessions";
 import type { PlaneTask, TaskProbe } from "./plane";
 
 export interface TaskBoardRead {
@@ -59,7 +69,9 @@ export function repositoryPaths(
 ): Map<string, string> {
   const found = new Map<string, string>();
   for (const repository of repositories) {
-    const tab = tabs.find((item) => tabMatchesRegistered(item.path, repository.identity_key, paths));
+    const tab = tabs.find((item) =>
+      tabMatchesRegistered(item.path, repository.identity_key, paths),
+    );
     if (tab) {
       found.set(repository.id, tab.path);
       continue;
@@ -123,7 +135,8 @@ export interface RegisteredRepositories extends Readable<readonly Repository[]> 
  * once by `refresh`.
  */
 export function createRegisteredRepositories(
-  read: () => Promise<{ repositories: Repository[]; complete?: boolean }> = () => readRegisteredRepositories(),
+  read: () => Promise<{ repositories: Repository[]; complete?: boolean }> = () =>
+    readRegisteredRepositories(),
   now: () => number = () => Date.now(),
 ): RegisteredRepositories {
   const store = writable<readonly Repository[]>([]);

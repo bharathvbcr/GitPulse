@@ -138,7 +138,9 @@ describe("hostLoadStore", () => {
   });
 
   it("rereads the status on a pulse when the startup read failed, so the profile is not left unknown", async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(new Error("backend not ready")).mockResolvedValue(status());
+    vi.mocked(invoke)
+      .mockRejectedValueOnce(new Error("backend not ready"))
+      .mockResolvedValue(status());
     startHostLoad();
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(listen).toHaveBeenCalledTimes(1));
@@ -166,7 +168,13 @@ describe("hostLoadStore", () => {
 
   it("derives the pulse from a status exactly as the backend does", () => {
     const stale = status({
-      sensor: { state: "stale_old", age_ms: 400_000, level: "critical", enabled: true, reason: null },
+      sensor: {
+        state: "stale_old",
+        age_ms: 400_000,
+        level: "critical",
+        enabled: true,
+        reason: null,
+      },
       pressure: "unavailable",
     });
     expect(pulseOf(stale)).toEqual({
@@ -205,11 +213,33 @@ describe("hostLoadStore", () => {
       thermal: { status: "value" as const, value: "fair" as const },
     };
     const sample = (over: object) =>
-      ({ pressure: unread, swap_used: unread, swap_total: unread, compressor: unread, compressed_bytes: unread, memsize: unread, open_files: unread, max_files: unread, free_disk: unread, ...host, ...over }) as never;
+      ({
+        pressure: unread,
+        swap_used: unread,
+        swap_total: unread,
+        compressor: unread,
+        compressed_bytes: unread,
+        memsize: unread,
+        open_files: unread,
+        max_files: unread,
+        free_disk: unread,
+        ...host,
+        ...over,
+      }) as never;
     expect(hostRoomOf(undefined)).toEqual({ power: null, thermal: null, load_per_core: null });
     expect(hostRoomOf(sample({}))).toEqual({ power: "ac", thermal: "fair", load_per_core: 0.75 });
-    expect(hostRoomOf(sample({ cores: { status: "value", value: { logical: 0, levels: 0, perf0: 0, perf1: 0 } } })).load_per_core).toBeNull();
-    expect(hostRoomOf(sample({ load: unread, power: unread, thermal: unread }))).toEqual({ power: null, thermal: null, load_per_core: null });
+    expect(
+      hostRoomOf(
+        sample({
+          cores: { status: "value", value: { logical: 0, levels: 0, perf0: 0, perf1: 0 } },
+        }),
+      ).load_per_core,
+    ).toBeNull();
+    expect(hostRoomOf(sample({ load: unread, power: unread, thermal: unread }))).toEqual({
+      power: null,
+      thermal: null,
+      load_per_core: null,
+    });
   });
 
   it("sends the orphan's identity under the names the command takes, then rereads", async () => {
@@ -225,26 +255,67 @@ describe("hostLoadStore", () => {
   });
 
   it("saves the kill switch and returns what was stored", async () => {
-    const stored = { enabled: false, govern_launches: true, hook_mode: "enforce" as const, leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: DEFAULT_THRESHOLDS, profile: "auto" as const, supervisor: "advise" as const, supervisor_terminate: false };
+    const stored = {
+      enabled: false,
+      govern_launches: true,
+      hook_mode: "enforce" as const,
+      leases: DEFAULT_LEASES,
+      idle: DEFAULT_IDLE,
+      thresholds: DEFAULT_THRESHOLDS,
+      profile: "auto" as const,
+      supervisor: "advise" as const,
+      supervisor_terminate: false,
+    };
     vi.mocked(invoke).mockResolvedValue(stored);
     await expect(saveHostLoadSettings(stored)).resolves.toEqual(stored);
     expect(invoke).toHaveBeenCalledWith("cmd_host_load_settings_save", { settings: stored });
   });
 
   it("saves one row's change on top of the latest settings, not a stale copy", async () => {
-    const first = { enabled: true, govern_launches: true, hook_mode: "enforce" as const, leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: DEFAULT_THRESHOLDS, profile: "auto" as const, supervisor: "act" as const, supervisor_terminate: false };
+    const first = {
+      enabled: true,
+      govern_launches: true,
+      hook_mode: "enforce" as const,
+      leases: DEFAULT_LEASES,
+      idle: DEFAULT_IDLE,
+      thresholds: DEFAULT_THRESHOLDS,
+      profile: "auto" as const,
+      supervisor: "act" as const,
+      supervisor_terminate: false,
+    };
     vi.mocked(invoke).mockResolvedValueOnce(first);
     await ensureHostLoadSettings();
     // A row saves a new swap rule; the store takes what the backend returns.
     const swap = { mode: "shed" as const, elevated_at: 0.4, severe_at: 0.9 };
-    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
-    await updateHostLoadSettings({ leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: { ...DEFAULT_THRESHOLDS, swap } });
+    vi.mocked(invoke).mockImplementationOnce(
+      async (_cmd, args) => (args as { settings: unknown }).settings,
+    );
+    await updateHostLoadSettings({
+      leases: DEFAULT_LEASES,
+      idle: DEFAULT_IDLE,
+      thresholds: { ...DEFAULT_THRESHOLDS, swap },
+    });
     // A toggle elsewhere carries only its own change: the swap edit survives.
-    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
+    vi.mocked(invoke).mockImplementationOnce(
+      async (_cmd, args) => (args as { settings: unknown }).settings,
+    );
     await updateHostLoadSettings({ govern_launches: false });
-    expect(lastSave()).toEqual(["cmd_host_load_settings_save", {
-      settings: { enabled: true, govern_launches: false, hook_mode: "enforce", leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: { ...DEFAULT_THRESHOLDS, swap }, profile: "auto", supervisor: "act", supervisor_terminate: false },
-    }]);
+    expect(lastSave()).toEqual([
+      "cmd_host_load_settings_save",
+      {
+        settings: {
+          enabled: true,
+          govern_launches: false,
+          hook_mode: "enforce",
+          leases: DEFAULT_LEASES,
+          idle: DEFAULT_IDLE,
+          thresholds: { ...DEFAULT_THRESHOLDS, swap },
+          profile: "auto",
+          supervisor: "act",
+          supervisor_terminate: false,
+        },
+      },
+    ]);
     expect(get(hostLoadSettings)?.thresholds.swap).toEqual(swap);
   });
 
@@ -253,33 +324,66 @@ describe("hostLoadStore", () => {
     const first = { ...DEFAULT_HOST_LOAD_SETTINGS };
     vi.mocked(invoke).mockResolvedValueOnce(first);
     await ensureHostLoadSettings();
-    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
+    vi.mocked(invoke).mockImplementationOnce(
+      async (_cmd, args) => (args as { settings: unknown }).settings,
+    );
     await updateHostLoadSettings({ supervisor_terminate: true });
-    expect(lastSave()).toEqual(["cmd_host_load_settings_save", {
-      settings: { ...first, supervisor_terminate: true },
-    }]);
+    expect(lastSave()).toEqual([
+      "cmd_host_load_settings_save",
+      {
+        settings: { ...first, supervisor_terminate: true },
+      },
+    ]);
     expect(get(hostLoadSettings)?.supervisor_terminate).toBe(true);
     expect(get(hostLoadSettings)?.supervisor).toBe("act");
   });
 
   it("saves the command gate's mode on top of the latest settings, and defaults to enforcing", async () => {
     expect(DEFAULT_HOST_LOAD_SETTINGS.hook_mode).toBe("enforce");
-    const first = { enabled: true, govern_launches: false, hook_mode: "enforce" as const, leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: DEFAULT_THRESHOLDS, profile: "auto" as const, supervisor: "act" as const, supervisor_terminate: false };
+    const first = {
+      enabled: true,
+      govern_launches: false,
+      hook_mode: "enforce" as const,
+      leases: DEFAULT_LEASES,
+      idle: DEFAULT_IDLE,
+      thresholds: DEFAULT_THRESHOLDS,
+      profile: "auto" as const,
+      supervisor: "act" as const,
+      supervisor_terminate: false,
+    };
     vi.mocked(invoke).mockResolvedValueOnce(first);
     await ensureHostLoadSettings();
-    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
+    vi.mocked(invoke).mockImplementationOnce(
+      async (_cmd, args) => (args as { settings: unknown }).settings,
+    );
     await updateHostLoadSettings({ hook_mode: "advise" });
-    expect(lastSave()).toEqual(["cmd_host_load_settings_save", {
-      settings: { ...first, hook_mode: "advise" },
-    }]);
+    expect(lastSave()).toEqual([
+      "cmd_host_load_settings_save",
+      {
+        settings: { ...first, hook_mode: "advise" },
+      },
+    ]);
     expect(get(hostLoadSettings)?.hook_mode).toBe("advise");
   });
 
   it("reads the settings once however many rows ask at the same time", async () => {
     vi.mocked(invoke).mockClear();
-    vi.mocked(invoke).mockResolvedValue({ enabled: true, govern_launches: true, hook_mode: "enforce", leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: DEFAULT_THRESHOLDS });
-    await Promise.all([ensureHostLoadSettings(), ensureHostLoadSettings(), ensureHostLoadSettings()]);
-    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_host_load_settings")).toHaveLength(1);
+    vi.mocked(invoke).mockResolvedValue({
+      enabled: true,
+      govern_launches: true,
+      hook_mode: "enforce",
+      leases: DEFAULT_LEASES,
+      idle: DEFAULT_IDLE,
+      thresholds: DEFAULT_THRESHOLDS,
+    });
+    await Promise.all([
+      ensureHostLoadSettings(),
+      ensureHostLoadSettings(),
+      ensureHostLoadSettings(),
+    ]);
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_host_load_settings"),
+    ).toHaveLength(1);
   });
 
   it("has no resource profile until a status arrives, then carries the backend's", async () => {
@@ -365,7 +469,14 @@ describe("hostLoadStore", () => {
       ({
         payload: {
           ...pulseOf(status()),
-          governor: { ...calmPulse, admit: false, binding: "memory_pressure", refusing_for_s: 1_800, notice, largest_foreign: 12 * 1024 ** 3 },
+          governor: {
+            ...calmPulse,
+            admit: false,
+            binding: "memory_pressure",
+            refusing_for_s: 1_800,
+            notice,
+            largest_foreign: 12 * 1024 ** 3,
+          },
         },
       }) as never;
     handler(refusing(false));
@@ -380,7 +491,9 @@ describe("hostLoadStore", () => {
     expect(toasts[0].duration).toBe(0);
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
-      cmd === "cmd_host_load_settings" ? { enabled: true, govern_launches: true } : { enabled: true, govern_launches: false },
+      cmd === "cmd_host_load_settings"
+        ? { enabled: true, govern_launches: true }
+        : { enabled: true, govern_launches: false },
     );
     await toasts[0].action!.onClick();
     expect(invoke).toHaveBeenCalledWith("cmd_host_load_settings_save", {
@@ -488,11 +601,21 @@ describe("hostLoadStore", () => {
 
   it("keeps the automatic disk floors on a round trip that never touched them", async () => {
     // The backend shows the automatic floors as numbers for this computer.
-    const shown = { ...DEFAULT_THRESHOLDS, disk: { mode: "refuse" as const, elevated_at: 32, severe_at: 16 } };
-    const first = { enabled: true, govern_launches: true, hook_mode: "enforce" as const, thresholds: shown };
+    const shown = {
+      ...DEFAULT_THRESHOLDS,
+      disk: { mode: "refuse" as const, elevated_at: 32, severe_at: 16 },
+    };
+    const first = {
+      enabled: true,
+      govern_launches: true,
+      hook_mode: "enforce" as const,
+      thresholds: shown,
+    };
     vi.mocked(invoke).mockResolvedValueOnce(first);
     await ensureHostLoadSettings();
-    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
+    vi.mocked(invoke).mockImplementationOnce(
+      async (_cmd, args) => (args as { settings: unknown }).settings,
+    );
     const swap = { mode: "shed" as const, elevated_at: 0.4, severe_at: 0.9 };
     await updateHostLoadSettings({ thresholds: { ...get(hostLoadSettings)!.thresholds, swap } });
     const saved = get(hostLoadSettings)!.thresholds;
@@ -503,13 +626,19 @@ describe("hostLoadStore", () => {
 
   it("calls the thresholds default by what is stored, never by the numbers the automatic floors show", () => {
     expect(thresholdsAreDefault(DEFAULT_THRESHOLDS)).toBe(true);
-    const shown = { ...DEFAULT_THRESHOLDS, disk: { mode: "refuse" as const, elevated_at: 32, severe_at: 16 } };
+    const shown = {
+      ...DEFAULT_THRESHOLDS,
+      disk: { mode: "refuse" as const, elevated_at: 32, severe_at: 16 },
+    };
     expect(thresholdsAreDefault(shown)).toBe(true);
     expect(thresholdsAreDefault({ ...shown, disk: { ...shown.disk, mode: "shed" } })).toBe(false);
     // The same numbers a person set are theirs, and not the default.
     expect(thresholdsAreDefault({ ...shown, disk_auto: false })).toBe(false);
     expect(thresholdsAreDefault({ ...DEFAULT_THRESHOLDS, disk_auto: false })).toBe(false);
-    const guard = { ...DEFAULT_THRESHOLDS.disk_guard, coverage: { mode: "refuse" as const, headroom_gib: 80 } };
+    const guard = {
+      ...DEFAULT_THRESHOLDS.disk_guard,
+      coverage: { mode: "refuse" as const, headroom_gib: 80 },
+    };
     expect(thresholdsAreDefault({ ...shown, disk_guard: guard })).toBe(false);
   });
 
@@ -535,8 +664,20 @@ describe("hostLoadStore", () => {
           thermal: value("fair"),
           power: value("ac"),
           cpu_usage: value({ total_pct: 41.2, user_pct: 30.1, system_pct: 11.1 }),
-          gpu: value({ utilization_pct: 19.5, renderer_pct: 16.0, tiler_pct: 4.0, memory_in_use: 1024, memory_allocated: 2048 }),
-          memory: value({ used_bytes: 32 * 2 ** 30, app_bytes: 18 * 2 ** 30, wired_bytes: 6 * 2 ** 30, compressed_bytes: 4 * 2 ** 30, cached_bytes: 10 * 2 ** 30 }),
+          gpu: value({
+            utilization_pct: 19.5,
+            renderer_pct: 16.0,
+            tiler_pct: 4.0,
+            memory_in_use: 1024,
+            memory_allocated: 2048,
+          }),
+          memory: value({
+            used_bytes: 32 * 2 ** 30,
+            app_bytes: 18 * 2 ** 30,
+            wired_bytes: 6 * 2 ** 30,
+            compressed_bytes: 4 * 2 ** 30,
+            cached_bytes: 10 * 2 ** 30,
+          }),
           total_disk: value(926 * 2 ** 30),
           thermal_temp_c: value(67.8),
         },
@@ -657,9 +798,30 @@ describe("hostLoadStore", () => {
           free_disk: { status: "value", value: 100 << 30 },
           thermal: { status: "value", value: "nominal" },
           power: { status: "value", value: "ac" },
-          cpu_usage: { status: "value", value: { total_pct: 33.3, user_pct: 20.0, system_pct: 13.3 } },
-          gpu: { status: "value", value: { utilization_pct: 15.0, renderer_pct: null, tiler_pct: null, memory_in_use: null, memory_allocated: null } },
-          memory: { status: "value", value: { used_bytes: 8 << 30, app_bytes: 4 << 30, wired_bytes: 2 << 30, compressed_bytes: 2 << 30, cached_bytes: 1 << 30 } },
+          cpu_usage: {
+            status: "value",
+            value: { total_pct: 33.3, user_pct: 20.0, system_pct: 13.3 },
+          },
+          gpu: {
+            status: "value",
+            value: {
+              utilization_pct: 15.0,
+              renderer_pct: null,
+              tiler_pct: null,
+              memory_in_use: null,
+              memory_allocated: null,
+            },
+          },
+          memory: {
+            status: "value",
+            value: {
+              used_bytes: 8 << 30,
+              app_bytes: 4 << 30,
+              wired_bytes: 2 << 30,
+              compressed_bytes: 2 << 30,
+              cached_bytes: 1 << 30,
+            },
+          },
           total_disk: { status: "value", value: 500 << 30 },
           thermal_temp_c: { status: "value", value: 58.0 },
         },
@@ -681,9 +843,21 @@ describe("hostLoadStore", () => {
     ).toBe(33.3);
 
     for (const nonLive of [
-      { ...liveStatus, pressure: "critical" as const, sensor: { ...liveStatus.sensor, state: "stale_old" as const } },
-      { ...liveStatus, pressure: "warn" as const, sensor: { ...liveStatus.sensor, state: "dead" as const } },
-      { ...liveStatus, pressure: "critical" as const, sensor: { ...liveStatus.sensor, enabled: false } },
+      {
+        ...liveStatus,
+        pressure: "critical" as const,
+        sensor: { ...liveStatus.sensor, state: "stale_old" as const },
+      },
+      {
+        ...liveStatus,
+        pressure: "warn" as const,
+        sensor: { ...liveStatus.sensor, state: "dead" as const },
+      },
+      {
+        ...liveStatus,
+        pressure: "critical" as const,
+        sensor: { ...liveStatus.sensor, enabled: false },
+      },
     ]) {
       expect(pulseOf(nonLive)).toMatchObject({
         pressure: "unavailable",
@@ -703,9 +877,7 @@ describe("hostLoadStore", () => {
     }
 
     // `hostMetricsOf` also returns nulls when snapshot.enabled === false.
-    expect(
-      hostMetricsOf({ ...liveStatus.snapshot!, enabled: false }).cpu_pct,
-    ).toBeNull();
+    expect(hostMetricsOf({ ...liveStatus.snapshot!, enabled: false }).cpu_pct).toBeNull();
 
     // Seed live seq=100 into history.
     vi.mocked(invoke).mockResolvedValueOnce(liveStatus);
@@ -788,7 +960,9 @@ describe("hostLoadStore", () => {
     vi.mocked(invoke).mockResolvedValueOnce(first);
     await ensureHostLoadSettings();
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
-      cmd === "cmd_host_load_settings_save" ? ((args as { settings: unknown }).settings as never) : (status() as never),
+      cmd === "cmd_host_load_settings_save"
+        ? ((args as { settings: unknown }).settings as never)
+        : (status() as never),
     );
     await updateHostLoadSettings({ profile: "compact" });
     expect(invoke).toHaveBeenCalledWith("cmd_host_load_settings_save", {
@@ -839,7 +1013,10 @@ describe("hostLoadStore", () => {
       expect(invoke).toHaveBeenCalledTimes(1);
 
       await pulseFor(handler, PROFILE_RETRY_BASE_MS / 1000 + 2);
-      expect(vi.mocked(invoke).mock.calls.length, "a reread was made once the backoff had passed").toBeGreaterThan(1);
+      expect(
+        vi.mocked(invoke).mock.calls.length,
+        "a reread was made once the backoff had passed",
+      ).toBeGreaterThan(1);
 
       vi.mocked(invoke).mockResolvedValue(status());
       await pulseFor(handler, 120);

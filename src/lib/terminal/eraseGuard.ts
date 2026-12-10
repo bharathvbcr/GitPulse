@@ -135,7 +135,9 @@ function none(generation: number): EraseDecision {
  * `isImeComposition` treats 229 as composition. The proxy reports keyCode 0
  * so Ctrl+Shift+T / Ctrl+Tab still match, while preventDefault hits the real event.
  */
-export function webkit229ChordEvent<T extends { type?: string; key?: string; keyCode?: number; isComposing?: boolean }>(event: T): T | null {
+export function webkit229ChordEvent<
+  T extends { type?: string; key?: string; keyCode?: number; isComposing?: boolean },
+>(event: T): T | null {
   if (event.type !== "keydown" || event.keyCode !== 229 || event.isComposing === true) return null;
   if (!event.key || event.key === "Unidentified" || event.key === "Process") return null;
   return new Proxy(event, {
@@ -144,7 +146,9 @@ export function webkit229ChordEvent<T extends { type?: string; key?: string; key
       // Host getters and methods throw Illegal invocation when `this` is the
       // proxy. Read them against the real event, and bind methods to it too.
       const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
     },
   });
 }
@@ -180,7 +184,14 @@ export function xtermCommitsKeydown(event: TerminalInputEvent): boolean {
   if (event.metaKey) return false;
   if (event.altKey && !event.ctrlKey) return false;
   if (key === "Enter" || key === "Tab" || key === "Escape") return true;
-  if (key.startsWith("Arrow") || key === "Home" || key === "End" || key === "PageUp" || key === "PageDown") return true;
+  if (
+    key.startsWith("Arrow") ||
+    key === "Home" ||
+    key === "End" ||
+    key === "PageUp" ||
+    key === "PageDown"
+  )
+    return true;
   if (/^F(?:[1-9]|1[0-2])$/.test(key)) return true;
   if (event.ctrlKey && !event.altKey && !event.shiftKey && key.length === 1) return true;
   if (!event.ctrlKey && !event.altKey && !event.metaKey && key.length === 1) {
@@ -194,20 +205,34 @@ export function xtermCommitsKeydown(event: TerminalInputEvent): boolean {
 }
 
 function modifierMask(event: TerminalInputEvent): number {
-  return (event.shiftKey ? 1 : 0) | (event.altKey ? 2 : 0) | (event.ctrlKey ? 4 : 0) | (event.metaKey ? 8 : 0);
+  return (
+    (event.shiftKey ? 1 : 0) |
+    (event.altKey ? 2 : 0) |
+    (event.ctrlKey ? 4 : 0) |
+    (event.metaKey ? 8 : 0)
+  );
 }
 
 /**
  * xterm 6.1 `Keyboard.ts`: Ctrl+[ \ ] are keyCodes 219-221, and Ctrl+/ is
  * matched by `key` (xtermjs/xterm.js#5457; 6.0.0 wrote nothing for it).
  */
-const CTRL_229: Readonly<Record<string, string>> = { "[": ESC, "\\": "\x1c", "]": "\x1d", "/": "\x1f" };
+const CTRL_229: Readonly<Record<string, string>> = {
+  "[": ESC,
+  "\\": "\x1c",
+  "]": "\x1d",
+  "/": "\x1f",
+};
 /**
  * xterm 6.1 `Keyboard.ts`: with Ctrl and Shift held, `^@`, `^_` and `^^` are
  * matched by the physical key. 6.0.0 matched `^@` and `^_` by `key` and had
  * no `^^`.
  */
-const CTRL_SHIFT_229: Readonly<Record<string, string>> = { Digit2: "\0", Minus: "\x1f", Digit6: "\x1e" };
+const CTRL_SHIFT_229: Readonly<Record<string, string>> = {
+  Digit2: "\0",
+  Minus: "\x1f",
+  Digit6: "\x1e",
+};
 
 /**
  * Bytes for a non-composing keyCode 229 key that must not reach
@@ -223,10 +248,14 @@ function direct229Bytes(event: TerminalInputEvent): string | null {
   const arrow = (letter: string): string =>
     modified ? `${ESC}[1;${mask + 1}${letter}` : app ? `${ESC}O${letter}` : `${ESC}[${letter}`;
   switch (event.key) {
-    case "ArrowLeft": return arrow("D");
-    case "ArrowRight": return arrow("C");
-    case "ArrowUp": return arrow("A");
-    case "ArrowDown": return arrow("B");
+    case "ArrowLeft":
+      return arrow("D");
+    case "ArrowRight":
+      return arrow("C");
+    case "ArrowUp":
+      return arrow("A");
+    case "ArrowDown":
+      return arrow("B");
     case "Home":
       return modified ? `${ESC}[1;${mask + 1}H` : app ? `${ESC}OH` : `${ESC}[H`;
     case "End":
@@ -250,7 +279,8 @@ function direct229Bytes(event: TerminalInputEvent): string | null {
     const punctuation = event.shiftKey ? CTRL_SHIFT_229[event.code ?? ""] : CTRL_229[event.key];
     if (punctuation !== undefined) return punctuation;
   }
-  if (event.altKey || event.shiftKey || !event.ctrlKey || !event.key || event.key.length !== 1) return null;
+  if (event.altKey || event.shiftKey || !event.ctrlKey || !event.key || event.key.length !== 1)
+    return null;
   const c = event.key.toLowerCase();
   if (c >= "a" && c <= "z") return String.fromCharCode(c.charCodeAt(0) - 96);
   if (event.key === " ") return "\0";
@@ -370,7 +400,12 @@ export function createEraseGuard() {
    */
   function trailsAKey(event: TerminalInputEvent): boolean {
     if (!keySeen) return false;
-    if (lastKeyAt === null || typeof event.timeStamp !== "number" || !Number.isFinite(event.timeStamp)) return true;
+    if (
+      lastKeyAt === null ||
+      typeof event.timeStamp !== "number" ||
+      !Number.isFinite(event.timeStamp)
+    )
+      return true;
     return event.timeStamp - lastKeyAt < KEYLESS_INSERT_QUIET_MS;
   }
 
@@ -427,18 +462,21 @@ export function createEraseGuard() {
     if (deliver) owed.push({ deliver, key: event.key ?? "", generation });
     // A keydown the guard stopped never reaches xterm, so there is nothing
     // to observe. Any other one xterm may write, cancel, or leave to keypress.
-    observable = suppressKeydown ? null : {
-      generation,
-      key: event.key ?? "",
-      // Only a key that can still produce a character: not a Command chord,
-      // not a plain Ctrl chord. Ctrl+Alt is AltGr on Windows and is one.
-      candidate: !event.metaKey && (!event.ctrlKey || event.altKey === true),
-    };
-    const detail = trace === "echo" && send
-      ? `echo units=${dataLength(send)} gen=${generation}`
-      : trace === "suppress"
-        ? `block keyCode=229 gen=${generation}`
-        : "";
+    observable = suppressKeydown
+      ? null
+      : {
+          generation,
+          key: event.key ?? "",
+          // Only a key that can still produce a character: not a Command chord,
+          // not a plain Ctrl chord. Ctrl+Alt is AltGr on Windows and is one.
+          candidate: !event.metaKey && (!event.ctrlKey || event.altKey === true),
+        };
+    const detail =
+      trace === "echo" && send
+        ? `echo units=${dataLength(send)} gen=${generation}`
+        : trace === "suppress"
+          ? `block keyCode=229 gen=${generation}`
+          : "";
     return {
       suppress: suppressKeydown,
       cancelDefault: suppressKeydown && cancelDefault,
@@ -473,7 +511,10 @@ export function createEraseGuard() {
       if (type === "keydown" || type === "keyup") {
         if (!isModifierOnly(event)) {
           keySeen = true;
-          lastKeyAt = typeof event.timeStamp === "number" && Number.isFinite(event.timeStamp) ? event.timeStamp : null;
+          lastKeyAt =
+            typeof event.timeStamp === "number" && Number.isFinite(event.timeStamp)
+              ? event.timeStamp
+              : null;
         }
       }
       if (type === "compositionstart" || (type === "keydown" && event.isComposing === true)) {
@@ -523,7 +564,8 @@ export function createEraseGuard() {
           // carries the character Caps Lock actually produced.
           return armEcho(event, null, true, false, "suppress", "self");
         }
-        if (event.metaKey || xtermCommitsKeydown(event)) return armEcho(event, null, false, false, null, null);
+        if (event.metaKey || xtermCommitsKeydown(event))
+          return armEcho(event, null, false, false, null, null);
         if (deferredToKeypress(event)) return armEcho(event, null, false, false, null, "xterm");
         return armEcho(event, null, false, false, null, null);
       }
@@ -532,7 +574,8 @@ export function createEraseGuard() {
         compositionTail = false;
         const kind = eraseKind(event);
         if (armed === "erase" && kind !== null && kind === armedKind) return release();
-        if (armed === "echo" && sameKey({ key: armedKey, code: armedCode }, event)) return release();
+        if (armed === "echo" && sameKey({ key: armedKey, code: armedCode }, event))
+          return release();
         return none(generation);
       }
       if (event.screenReader === true && type !== "keydown") {
@@ -541,9 +584,14 @@ export function createEraseGuard() {
         return none(generation);
       }
       if (type === "keypress") {
-        const character = isTypedGrapheme(event.key) ? event.key! : isTypedGrapheme(event.data) ? event.data! : "";
+        const character = isTypedGrapheme(event.key)
+          ? event.key!
+          : isTypedGrapheme(event.data)
+            ? event.data!
+            : "";
         const altGr = event.ctrlKey === true && event.altKey === true && event.metaKey !== true;
-        if (!character || event.metaKey || (event.ctrlKey && !altGr)) return armed ? suppress(event) : none(generation);
+        if (!character || event.metaKey || (event.ctrlKey && !altGr))
+          return armed ? suppress(event) : none(generation);
         const slot = owed[0];
         // keypress carries the real character in charCode. Passing it through
         // lets xterm write once. Sending it here as well would type it twice.
@@ -554,23 +602,45 @@ export function createEraseGuard() {
         if (armed) return suppress(event);
         return none(generation);
       }
-      if (type === "beforeinput" || type === "input" || type === "compositionupdate" || type === "compositionend") {
-        if (armed === "echo" && (event.inputType === "insertFromPaste" || event.inputType?.startsWith("delete"))) {
+      if (
+        type === "beforeinput" ||
+        type === "input" ||
+        type === "compositionupdate" ||
+        type === "compositionend"
+      ) {
+        if (
+          armed === "echo" &&
+          (event.inputType === "insertFromPaste" || event.inputType?.startsWith("delete"))
+        ) {
           return none(generation);
         }
-        if ((type === "beforeinput" || type === "input") && owed[0]?.deliver === "self" && isPayload(event)) {
+        if (
+          (type === "beforeinput" || type === "input") &&
+          owed[0]?.deliver === "self" &&
+          isPayload(event)
+        ) {
           owed.shift();
           return echoSend(event.data ?? "");
         }
-        if (armed && (type === "compositionupdate" || type === "compositionend" || isReinsertion(event.inputType))) {
+        if (
+          armed &&
+          (type === "compositionupdate" ||
+            type === "compositionend" ||
+            isReinsertion(event.inputType))
+        ) {
           return suppress(event);
         }
         if (!armed && event.inputType === "insertReplacementText") return suppress(event);
         // A keyless multi-character insert is dictation, the emoji picker, or
         // an accessibility tool, and xterm's `_inputEvent` writes it. One that
         // trails a key closely is the WebKit textarea tail instead.
-        if (!armed && (type === "beforeinput" || type === "input") && event.inputType === "insertText"
-          && !isSingleGrapheme(event.data) && trailsAKey(event)) {
+        if (
+          !armed &&
+          (type === "beforeinput" || type === "input") &&
+          event.inputType === "insertText" &&
+          !isSingleGrapheme(event.data) &&
+          trailsAKey(event)
+        ) {
           return suppress(event);
         }
         return none(generation);
@@ -592,7 +662,9 @@ export function createEraseGuard() {
       const seen = observable;
       observable = null;
       if (!seen || seen.generation !== generation) return;
-      const index = owed.findIndex((slot) => slot.generation === seen.generation && slot.deliver === "xterm");
+      const index = owed.findIndex(
+        (slot) => slot.generation === seen.generation && slot.deliver === "xterm",
+      );
       if (cancelled) {
         if (index >= 0) owed.splice(index, 1);
       } else if (index < 0 && seen.candidate) {

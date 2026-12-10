@@ -12,7 +12,10 @@ import {
 
 // Drafts are the open-file store's (`openDocuments.test.ts`); the tabs are
 // told which paths are dirty.
-const dirtyAmong = (...paths: string[]) => (path: string) => paths.includes(path);
+const dirtyAmong =
+  (...paths: string[]) =>
+  (path: string) =>
+    paths.includes(path);
 
 describe("editorTabs", () => {
   it("reuses a single preview tab on browse", () => {
@@ -85,7 +88,10 @@ describe("editorTabs", () => {
     const dirty = dirtyAmong("a.ts", "b.ts");
 
     expect(dirtyEditorTabPaths(state, ["clean.ts"], dirty)).toEqual([]);
-    expect(dirtyEditorTabPaths(state, ["b.ts", "clean.ts", "a.ts"], dirty)).toEqual(["a.ts", "b.ts"]);
+    expect(dirtyEditorTabPaths(state, ["b.ts", "clean.ts", "a.ts"], dirty)).toEqual([
+      "a.ts",
+      "b.ts",
+    ]);
     // A path with no tab is not a tab to close, dirty or not.
     expect(dirtyEditorTabPaths(state, ["gone.ts"], () => true)).toEqual([]);
     expect(closeEditorTab(state, "a.ts").tabs.map((tab) => tab.path)).toEqual(["b.ts", "clean.ts"]);

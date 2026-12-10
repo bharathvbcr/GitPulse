@@ -34,7 +34,11 @@
 </script>
 
 {#if loading || error || summary}
-  <section class="mavi-summary gp-card" data-testid="mavi-session-summary" aria-label="Session summary">
+  <section
+    class="mavi-summary gp-card"
+    data-testid="mavi-session-summary"
+    aria-label="Session summary"
+  >
     <header class="mavi-summary-head flex items-center gap-2">
       <Sparkles size={13} class="text-accent shrink-0" aria-hidden="true" />
       <span class="text-xs font-medium text-textPrimary">Session summary</span>
@@ -91,7 +95,9 @@
         <div class="gp-notice flex items-center gap-2" data-tone="danger" role="alert">
           <TriangleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
           <span class="text-meta flex-1 min-w-0">{error}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRegenerate}>Try again</button>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRegenerate}>
+            Try again
+          </button>
         </div>
       {:else if summary}
         <MarkdownBody source={summary.text} class="text-xs text-textPrimary select-text" />

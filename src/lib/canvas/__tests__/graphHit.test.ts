@@ -97,10 +97,9 @@ describe("in-flight closing connectors are hoverable", () => {
     const laneX = renderer.getLaneX(1);
     for (const probe of [2, 4, 6, 7]) {
       const hit = renderer.getCommitAtPoint(laneX, probeY(renderer, probe), rows, 0, rows.length);
-      expect(
-        hit?.id,
-        `row ${probe}: the drawn descent must attribute to its owning commit`,
-      ).toBe("closer");
+      expect(hit?.id, `row ${probe}: the drawn descent must attribute to its owning commit`).toBe(
+        "closer",
+      );
     }
   });
 
@@ -192,7 +191,13 @@ describe("in-flight closing connectors are hoverable", () => {
       }),
       baseRow(1, { lane: 0, active_lanes: [0, 2], active_lane_colors: [0, 2] }),
       baseRow(2, { lane: 0, active_lanes: [0, 2], active_lane_colors: [0, 2] }),
-      baseRow(3, { id: "p", lane: 2, active_lanes: [0, 2], active_lane_colors: [0, 2], is_root: true }),
+      baseRow(3, {
+        id: "p",
+        lane: 2,
+        active_lanes: [0, 2],
+        active_lane_colors: [0, 2],
+        is_root: true,
+      }),
     ];
     const stub = renderer.getGraphHitAtPoint(
       renderer.getLaneX(1),

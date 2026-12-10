@@ -30,7 +30,9 @@ describe("pinCellAdvance", () => {
     for (const dpr of [1, 1.25, 1.5, 2, 3]) {
       for (const advance of [7.2267, 7.8261, 8.4297, 9.0333, 9.6339, 7, 8.5]) {
         const snapped = snapAdvance(advance, dpr);
-        expect(webglDeviceWidth(snapped, dpr), `advance ${advance} at ${dpr}`).toBe(Math.floor(advance * dpr + 1e-9));
+        expect(webglDeviceWidth(snapped, dpr), `advance ${advance} at ${dpr}`).toBe(
+          Math.floor(advance * dpr + 1e-9),
+        );
         expect(snapped * dpr - Math.floor(advance * dpr)).toBeLessThan(0.01);
       }
     }
@@ -63,10 +65,13 @@ describe("pinCellAdvance", () => {
     const { term, service } = fakeTerm(7.8266, 1);
     pinCellAdvance(term);
     expect(webglDeviceWidth(service.width, 1)).toBe(7);
-    const browser = (term as unknown as { _core: { _coreBrowserService: { dpr: number } } })._core._coreBrowserService;
+    const browser = (term as unknown as { _core: { _coreBrowserService: { dpr: number } } })._core
+      ._coreBrowserService;
     browser.dpr = 2;
     service.measure();
-    expect(webglDeviceWidth(service.width, 2), "a pin that kept the old ratio would give 14").toBe(15);
+    expect(webglDeviceWidth(service.width, 2), "a pin that kept the old ratio would give 14").toBe(
+      15,
+    );
     browser.dpr = 1;
     service.measure();
     expect(webglDeviceWidth(service.width, 1)).toBe(7);
@@ -74,15 +79,28 @@ describe("pinCellAdvance", () => {
 
   it("declines when xterm no longer has the seam", () => {
     expect(pinCellAdvance({} as Terminal)).toBe(false);
-    expect(pinCellAdvance({ _core: { _charSizeService: { measure() {} } } } as unknown as Terminal)).toBe(false);
+    expect(
+      pinCellAdvance({ _core: { _charSizeService: { measure() {} } } } as unknown as Terminal),
+    ).toBe(false);
   });
 });
 
 /** What xterm's two renderers report for the same pinned cell: WebGL's CSS cell is device/dpr, the DOM renderer's is rounded over the whole canvas. */
-function dims(renderer: "webgl" | "dom", deviceWidth: number, deviceHeight: number, dpr: number, cols: number, rows: number) {
+function dims(
+  renderer: "webgl" | "dom",
+  deviceWidth: number,
+  deviceHeight: number,
+  dpr: number,
+  cols: number,
+  rows: number,
+) {
   const guard = renderer === "dom" ? 1e-3 : 0;
-  const width = renderer === "dom" ? Math.round(((deviceWidth + guard) * cols) / dpr) / cols : deviceWidth / dpr;
-  const height = renderer === "dom" ? Math.round((deviceHeight * rows) / dpr) / rows : deviceHeight / dpr;
+  const width =
+    renderer === "dom"
+      ? Math.round(((deviceWidth + guard) * cols) / dpr) / cols
+      : deviceWidth / dpr;
+  const height =
+    renderer === "dom" ? Math.round((deviceHeight * rows) / dpr) / rows : deviceHeight / dpr;
   const device = { width: (deviceWidth + guard) * cols, height: deviceHeight * rows };
   const cssCanvas = { width: width * cols, height: height * rows };
   return {
@@ -94,9 +112,19 @@ function dims(renderer: "webgl" | "dom", deviceWidth: number, deviceHeight: numb
 describe("dimensionsAreCurrent", () => {
   it("accepts dimensions cut at the live ratio, under either renderer and any grid", () => {
     for (const renderer of ["webgl", "dom"] as const) {
-      for (const [cols, rows] of [[2, 1], [61, 13], [200, 60]]) {
-        expect(dimensionsAreCurrent(dims(renderer, 19, 33, 2, cols, rows), 2), `${renderer} ${cols}x${rows}`).toBe(true);
-        expect(dimensionsAreCurrent(dims(renderer, 14, 30, 1, cols, rows), 1), `${renderer} ${cols}x${rows}`).toBe(true);
+      for (const [cols, rows] of [
+        [2, 1],
+        [61, 13],
+        [200, 60],
+      ]) {
+        expect(
+          dimensionsAreCurrent(dims(renderer, 19, 33, 2, cols, rows), 2),
+          `${renderer} ${cols}x${rows}`,
+        ).toBe(true);
+        expect(
+          dimensionsAreCurrent(dims(renderer, 14, 30, 1, cols, rows), 1),
+          `${renderer} ${cols}x${rows}`,
+        ).toBe(true);
       }
     }
   });
@@ -134,18 +162,31 @@ describe("fitCell", () => {
     // cells are equal and it cannot. This test covers the fractional ratios: a 11 device pixel cell in a 343 px box holds
     // 38 columns by the device cell and 39 by the DOM renderer's CSS cell at 1.25 and 2.5. The grid is fitted from the grid
     // held, as a fit after a renderer swap or a widening does.
-    const fitted = (renderer: "webgl" | "dom", cell: number, dpr: number, box: number, held: number, cssCell: boolean) => {
+    const fitted = (
+      renderer: "webgl" | "dom",
+      cell: number,
+      dpr: number,
+      box: number,
+      held: number,
+      cssCell: boolean,
+    ) => {
       const d = dims(renderer, cell, 33, dpr, held, 13);
       return Math.floor(box / (cssCell ? d.css.cell.width : fitCell(d, dpr).width));
     };
-    expect(fitted("dom", 11, 1.25, 343, 38, true), "the CSS cell of the DOM renderer moves the grid").toBe(39);
+    expect(
+      fitted("dom", 11, 1.25, 343, 38, true),
+      "the CSS cell of the DOM renderer moves the grid",
+    ).toBe(39);
     let checked = 0;
     for (const dpr of [1.25, 2.5]) {
       for (let cell = 8; cell <= 40; cell++) {
         for (let box = 300; box <= 1500; box += 7) {
           const held = Math.floor((box * dpr) / cell);
           const gl = fitted("webgl", cell, dpr, box, held, false);
-          expect(fitted("dom", cell, dpr, box, held, false), `dpr ${dpr} cell ${cell} box ${box}`).toBe(gl);
+          expect(
+            fitted("dom", cell, dpr, box, held, false),
+            `dpr ${dpr} cell ${cell} box ${box}`,
+          ).toBe(gl);
           checked++;
         }
       }
@@ -154,17 +195,25 @@ describe("fitCell", () => {
   });
 
   it("shows why the CSS cell cannot be used: it differs between renderers at an odd device width", () => {
-    expect(dims("dom", 19, 33, 2, 61, 13).css.cell.width).not.toBe(dims("webgl", 19, 33, 2, 61, 13).css.cell.width);
+    expect(dims("dom", 19, 33, 2, 61, 13).css.cell.width).not.toBe(
+      dims("webgl", 19, 33, 2, 61, 13).css.cell.width,
+    );
   });
 
   it("keeps the CSS cell of an unpinned DOM renderer (a fractional device width)", () => {
-    const unpinned = { device: { cell: { width: 15.65, height: 33 } }, css: { cell: { width: 7.83, height: 16.5 } } };
+    const unpinned = {
+      device: { cell: { width: 15.65, height: 33 } },
+      css: { cell: { width: 7.83, height: 16.5 } },
+    };
     expect(fitCell(unpinned, 2)).toEqual({ width: 7.83, height: 16.5 });
   });
 
   it("falls back to the CSS cell with no device cell or no pixel ratio", () => {
     const css = { cell: { width: 7, height: 15 } };
     expect(fitCell({ css }, 2)).toEqual({ width: 7, height: 15 });
-    expect(fitCell({ css, device: { cell: { width: 14, height: 30 } } }, 0)).toEqual({ width: 7, height: 15 });
+    expect(fitCell({ css, device: { cell: { width: 14, height: 30 } } }, 0)).toEqual({
+      width: 7,
+      height: 15,
+    });
   });
 });

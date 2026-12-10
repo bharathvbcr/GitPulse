@@ -18,7 +18,11 @@ describe("confirmAndUninstall", () => {
     await expect(confirmAndUninstall("devmap", d)).resolves.toBe(true);
     expect(d.uninstallExternalTool).toHaveBeenCalledExactlyOnceWith("devmap");
     expect(d.askConfirm).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Remove devmap?", confirmLabel: "Remove", destructive: true }),
+      expect.objectContaining({
+        title: "Remove devmap?",
+        confirmLabel: "Remove",
+        destructive: true,
+      }),
     );
   });
 
@@ -30,7 +34,11 @@ describe("confirmAndUninstall", () => {
 
   it("still uninstalls where window.confirm answers null, as WKWebView does", async () => {
     const confirm = vi.fn(() => null);
-    Object.defineProperty(globalThis, "window", { value: { confirm }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { confirm },
+      configurable: true,
+      writable: true,
+    });
     const d = deps(true);
     await expect(confirmAndUninstall("devmap", d)).resolves.toBe(true);
     expect(d.uninstallExternalTool).toHaveBeenCalledTimes(1);

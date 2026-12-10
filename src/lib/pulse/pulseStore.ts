@@ -97,10 +97,7 @@ export function defaultFetchSnapshots(
   });
 }
 
-export function defaultSaveSnapshot(
-  repoPath: string,
-  snapshot: PulseSnapshotInput,
-): Promise<void> {
+export function defaultSaveSnapshot(repoPath: string, snapshot: PulseSnapshotInput): Promise<void> {
   return invoke<void>("cmd_record_pulse_snapshot", {
     repoPath,
     snapshot,
@@ -326,4 +323,3 @@ export function createPulseStore(deps?: PulseStoreDeps): PulseStore {
 }
 
 export const pulseStore = createPulseStore();
-

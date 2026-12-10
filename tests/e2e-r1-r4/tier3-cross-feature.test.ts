@@ -18,10 +18,7 @@ import {
   sendableMenuState,
 } from "../../src/lib/desktop/menuContract";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import { createRepoStore, repoStore, type RepoState } from "../../src/lib/stores/repoStore";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
 import {
@@ -323,7 +320,12 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
       expect(withBlocking.agentsWaiting).toBe(1);
       expect(withBlocking.agentRequests).toBeDefined();
       expect(withBlocking.agentRequests?.length).toBe(1);
-      assertMenuRequestMatches(withBlocking.agentRequests?.[0], sPerm, "blocking", "Allow Bash: cargo test");
+      assertMenuRequestMatches(
+        withBlocking.agentRequests?.[0],
+        sPerm,
+        "blocking",
+        "Allow Bash: cargo test",
+      );
       expect(withBlocking.agentsInformational).toBeGreaterThanOrEqual(2);
 
       sessionActivity.announce({
@@ -593,9 +595,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
       });
       expect(verdict.crashes).toEqual([]);
       expect(verdict.unexpected).toEqual([]);
-      const focusClick = verdict.results.find((r) =>
-        r.name.includes("focus-agent:<id>"),
-      );
+      const focusClick = verdict.results.find((r) => r.name.includes("focus-agent:<id>"));
       expect(focusClick?.pass, JSON.stringify(verdict.results)).toBe(true);
 
       const menuWithRequest = makeMenuStateWithRequests([
@@ -618,7 +618,11 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
         currentBranch: "main",
         isLoading: false,
       };
-      const event = { id: "focus-agent", path: "term:pty-claude-1", repo_path: "/Projects/GitPulse" };
+      const event = {
+        id: "focus-agent",
+        path: "term:pty-claude-1",
+        repo_path: "/Projects/GitPulse",
+      };
       expect(canDispatchMenuEvent(event, menuWithRequest, repoState, PATHS)).toBe(true);
 
       let focusedId: string | null = null;
@@ -933,11 +937,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
   describe("[Tier 3] [R2] Pair 14 (F4 <-> F10): status-popover 4-command ACL + MenuState bounded agentRequests", () => {
     it("enforces strict 4-command popover ACL and bounded agentRequests in Rust & TS contracts", async () => {
       const aclRes = await execCargoSuite(
-        [
-          "--test",
-          "acl_contract",
-          "the_status_popover_is_granted_only_the_commands_it_calls",
-        ],
+        ["--test", "acl_contract", "the_status_popover_is_granted_only_the_commands_it_calls"],
         { timeoutMs: 280_000 },
       );
       assertCargoPassed(aclRes, "cargo test --test acl_contract");

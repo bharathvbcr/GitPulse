@@ -5,10 +5,7 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "../ipc/invoke";
 import { clearEditorDraftRegistryForTests, unsavedEditorDrafts } from "./editorDraftRegistry";
-import {
-  clearExplorerBrowseFolder,
-  setExplorerBrowseFolder,
-} from "./explorerFolder";
+import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "./explorerFolder";
 import { UnbasedDraft } from "./fileWrite";
 import {
   claimDocuments,
@@ -162,7 +159,11 @@ describe("two hosts on one file", () => {
 
     const doc = getDocument(REPO, "a.ts");
     expect(get(openDocuments).size).toBe(1);
-    expect(doc?.draft).toEqual({ content: "one\ntwo\nthree\n", sourceContent: "one\n", base: "b1" });
+    expect(doc?.draft).toEqual({
+      content: "one\ntwo\nthree\n",
+      sourceContent: "one\n",
+      base: "b1",
+    });
     expect(draftPaths(REPO)).toEqual(["a.ts"]);
     expect(unsavedEditorDrafts()).toEqual([{ repo: REPO, paths: ["a.ts"] }]);
     code();
@@ -179,7 +180,11 @@ describe("two hosts on one file", () => {
     await saveDocument(REPO, "a.ts", "one\ntwo\n");
 
     expect(host.writes).toHaveLength(1);
-    expect(host.writes[0]).toMatchObject({ filePath: "a.ts", content: "one\ntwo\n", expectedBase: "b1" });
+    expect(host.writes[0]).toMatchObject({
+      filePath: "a.ts",
+      content: "one\ntwo\n",
+      expectedBase: "b1",
+    });
     // Only Overwrite asks the host to skip its encoder check.
     expect(host.writes[0]).not.toHaveProperty("overwrite");
     const doc = getDocument(REPO, "a.ts");
@@ -197,7 +202,9 @@ describe("two hosts on one file", () => {
     editDocument(REPO, "a.ts", "mine\n", "one\n");
     files[`${REPO}:a.ts`] = { text: "agent\n", base: "b2" };
 
-    await expect(saveDocument(REPO, "a.ts", "mine\n")).rejects.toMatchObject({ code: "changed_on_disk" });
+    await expect(saveDocument(REPO, "a.ts", "mine\n")).rejects.toMatchObject({
+      code: "changed_on_disk",
+    });
     await flush();
 
     const doc = getDocument(REPO, "a.ts");
@@ -207,7 +214,11 @@ describe("two hosts on one file", () => {
     expect(doc?.blob?.text).toBe("agent\n");
 
     await saveDocument(REPO, "a.ts", "mine\n", { overrideBase: "b2", overwrite: true });
-    expect(host.writes.at(-1)).toMatchObject({ expectedBase: "b2", overwrite: true, content: "mine\n" });
+    expect(host.writes.at(-1)).toMatchObject({
+      expectedBase: "b2",
+      overwrite: true,
+      content: "mine\n",
+    });
     expect(documentConflict(getDocument(REPO, "a.ts"))).toBeNull();
     expect(getDocument(REPO, "a.ts")?.draft).toBeNull();
   });
@@ -311,7 +322,10 @@ describe("save lifecycle", () => {
     const seen: Array<{ draft: unknown; pending: number }> = [];
     await saveDocument(REPO, "a.ts", "two\n", {
       afterSave: async () => {
-        seen.push({ draft: getDocument(REPO, "a.ts")?.draft, pending: editorFileSaveQueue.pending });
+        seen.push({
+          draft: getDocument(REPO, "a.ts")?.draft,
+          pending: editorFileSaveQueue.pending,
+        });
       },
     });
     expect(seen).toEqual([{ draft: null, pending: 1 }]);
@@ -329,7 +343,11 @@ describe("save lifecycle", () => {
     expect(documentConflict(getDocument(REPO, "a.ts"))).toEqual({ actual: "b2" });
     // The draft's own base is untouched by a later keystroke.
     editDocument(REPO, "a.ts", "mine!\n", "agent\n");
-    expect(getDocument(REPO, "a.ts")?.draft).toEqual({ content: "mine!\n", sourceContent: "one\n", base: "b1" });
+    expect(getDocument(REPO, "a.ts")?.draft).toEqual({
+      content: "mine!\n",
+      sourceContent: "one\n",
+      base: "b1",
+    });
     expect(host.writes).toHaveLength(0);
   });
 });
@@ -365,7 +383,10 @@ describe("drafts", () => {
     editDocument(REPO, "a.ts", "mine", "v1 text");
     const doc = getDocument(REPO, "a.ts");
     if (!doc?.blob) throw new Error("document not loaded");
-    const reloaded = (disk_base: string | null | undefined) => ({ ...doc, blob: { ...doc.blob!, disk_base } });
+    const reloaded = (disk_base: string | null | undefined) => ({
+      ...doc,
+      blob: { ...doc.blob!, disk_base },
+    });
     expect(documentConflict(reloaded("9:v2"))).toEqual({ actual: "9:v2" });
     expect(documentConflict(reloaded("3:v1"))).toBeNull();
     expect(documentConflict(reloaded(null))).toBeNull();
@@ -373,7 +394,9 @@ describe("drafts", () => {
     expect(documentConflict(undefined)).toBeNull();
     expect(documentConflict({ ...doc, draft: null })).toBeNull();
     // A draft with no recorded base has nothing to compare, until a save refuses it.
-    expect(documentConflict({ ...reloaded("9:v2"), draft: { ...doc.draft!, base: null } })).toBeNull();
+    expect(
+      documentConflict({ ...reloaded("9:v2"), draft: { ...doc.draft!, base: null } }),
+    ).toBeNull();
   });
 
   it("goes only when discarded, with its refusal", async () => {
@@ -593,9 +616,9 @@ describe("read-only browse folder mode", () => {
     expect(getDocument(FOLDER, "notes.md")?.draft).toBeNull();
 
     await expect(saveDocument(FOLDER, "notes.md", "changed\n")).rejects.toThrow(/read-only/i);
-    await expect(
-      saveDocument(REPO, "a.ts", "changed\n", { folderMode: true }),
-    ).rejects.toThrow(/read-only/i);
+    await expect(saveDocument(REPO, "a.ts", "changed\n", { folderMode: true })).rejects.toThrow(
+      /read-only/i,
+    );
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 });

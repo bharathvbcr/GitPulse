@@ -27,7 +27,9 @@ export interface BootStepDeps {
   syncRecentMenu(paths: string[]): Promise<unknown>;
   /** The effect of a repo-changed event (`routeRepoChange`). */
   handleRepoChanged(path?: string, change?: RepoChange | null): void;
-  listenRepoChanged(handler: (path?: string, change?: RepoChange | null) => void): Promise<() => void>;
+  listenRepoChanged(
+    handler: (path?: string, change?: RepoChange | null) => void,
+  ): Promise<() => void>;
   track(unlisten: () => void): void;
   onError(step: BootStepName, err: unknown): void;
 }

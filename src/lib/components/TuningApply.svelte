@@ -11,11 +11,7 @@
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import type { TuningAdvice, TuningChange, TuningScope } from "../storage/types";
-  import {
-    createTuningApplyFlow,
-    offersTuning,
-    type TuningApplyStep,
-  } from "../health/tuningApply";
+  import { createTuningApplyFlow, offersTuning, type TuningApplyStep } from "../health/tuningApply";
 
   let {
     advice,
@@ -105,8 +101,8 @@
       {/if}
     {:else if current.phase === "confirming"}
       <p class="text-meta text-textMuted">
-        These commands run in this repository. Nothing else is written, and each can be undone
-        with the command shown under it. Stops after {current.plan.timeout_secs} s.
+        These commands run in this repository. Nothing else is written, and each can be undone with
+        the command shown under it. Stops after {current.plan.timeout_secs} s.
       </p>
       <ol class="space-y-2">
         {#each current.plan.steps as step (step.change)}
@@ -118,8 +114,10 @@
             {:else}
               <code
                 class="block select-all font-mono text-meta text-textPrimary"
-                data-testid="tuning-step-argv">{step.argv.join(" ")}</code
+                data-testid="tuning-step-argv"
               >
+                {step.argv.join(" ")}
+              </code>
               <ul class="text-meta text-textMuted">
                 {#each step.writes as write, _idx (_idx)}
                   <li data-testid="tuning-step-write">
@@ -134,8 +132,10 @@
               {#each step.undo as undo, _idx (_idx)}
                 <code
                   class="block select-all font-mono text-meta text-textPrimary"
-                  data-testid="tuning-step-undo">{undo.join(" ")}</code
+                  data-testid="tuning-step-undo"
                 >
+                  {undo.join(" ")}
+                </code>
               {/each}
               {#if step.undo_note}
                 <p class="text-meta text-textMuted" data-testid="tuning-step-undo-note">
@@ -189,28 +189,20 @@
       <ul class="text-meta text-textMuted">
         {#each current.outcome.results as result, _idx (_idx)}
           <li data-testid="tuning-result" data-status={result.status}>
-            {result.status.replace("_", " ")}: {result.argv.length > 0 ? result.argv.join(" ") : result.change}{result.detail ? ` (${result.detail})` : ""}
+            {result.status.replace("_", " ")}: {result.argv.length > 0
+              ? result.argv.join(" ")
+              : result.change}{result.detail ? ` (${result.detail})` : ""}
           </li>
         {/each}
       </ul>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => flow.dismiss()}
-      >
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}>
         Dismiss
       </button>
     {:else}
       <p class="text-meta text-danger" role="alert" data-testid="tuning-apply-error">
         {current.message}
       </p>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => flow.dismiss()}
-      >
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}>
         Dismiss
       </button>
     {/if}

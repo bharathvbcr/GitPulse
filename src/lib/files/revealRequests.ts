@@ -69,8 +69,7 @@ export function requestReveal(
   if (!path || path.length > MAX_REVEAL_PATH) return false;
   if (line === null) return false;
   if (!Number.isInteger(line) || line < 1 || line > MAX_REVEAL_LINE) return false;
-  const usableColumn =
-    column !== null && Number.isInteger(column) && column >= 1 ? column : null;
+  const usableColumn = column !== null && Number.isInteger(column) && column >= 1 ? column : null;
   pending.set({ path, line, column: usableColumn, at: now });
   return true;
 }
@@ -178,7 +177,6 @@ export function parseColonLineJump(
   if (parsed.target === null) return null;
   return { line: parsed.target, column: parsed.column };
 }
-
 
 /** Drops any pending request. For teardown and tests. */
 export function clearReveal(): void {

@@ -12,7 +12,11 @@
   import { repoStore } from "../stores/repoStore";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviSectionId } from "../ui/manviFocus";
-  import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "../harness/availability";
+  import {
+    harnessPermissionMode,
+    harnessPermissionSummary,
+    harnessPostureLabel,
+  } from "../harness/availability";
   import { NOTICE_TONE, scopedRunnerPresentation } from "../harness/policyPresentation";
   import {
     RefreshCw,
@@ -109,12 +113,14 @@
       <div class="gp-notice" data-tone="ok">
         <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="font-medium">Connected · protocol {harness.protocol}{#if postureLabel}, {postureLabel}{/if}</div>
+          <div class="font-medium">
+            Connected · protocol {harness.protocol}{#if postureLabel}, {postureLabel}{/if}
+          </div>
           <div class="font-mono text-meta text-textMuted break-all">{harness.binary}</div>
           <p class="text-textMuted leading-relaxed">
-            Commits, pushes, merges, rebases, branch deletions, discards and conflict-editor
-            saves are put to Manvi's gates before they run. Hard rules — force pushes,
-            verification bypass flags, writes to credential paths — are refused here.
+            Commits, pushes, merges, rebases, branch deletions, discards and conflict-editor saves
+            are put to Manvi's gates before they run. Hard rules — force pushes, verification bypass
+            flags, writes to credential paths — are refused here.
           </p>
           <div class="flex flex-wrap gap-1 pt-1">
             {#each harness.ops as op, _idx (_idx)}
@@ -150,8 +156,8 @@
           <div class="font-medium">Policy gate failed — mutations blocked</div>
           <p class="text-textMuted leading-relaxed">{harnessPermissionSummary(harness)}</p>
           <p class="text-textMuted leading-relaxed">
-            Press Reconnect after resolving the failure. Waylode will not treat a timed-out,
-            busy, unavailable, or incompatible policy check as approval.
+            Press Reconnect after resolving the failure. Waylode will not treat a timed-out, busy,
+            unavailable, or incompatible policy check as approval.
           </p>
         </div>
       </div>
@@ -169,8 +175,9 @@
     <div class="space-y-1">
       <h3 class="gp-label">Capability boundary</h3>
       <p class="text-textMuted leading-relaxed">
-        No autonomous PTY or app-control API is exposed by <span class="font-mono">manvi serve</span>.
-        Waylode adds narrow, explicit controls around the planes Manvi actually provides.
+        No autonomous PTY or app-control API is exposed by <span class="font-mono">
+          manvi serve
+        </span>. Waylode adds narrow, explicit controls around the planes Manvi actually provides.
       </p>
     </div>
 
@@ -182,7 +189,8 @@
           <span class="gp-chip ml-auto" data-tone="warn" data-kind="label">User only</span>
         </div>
         <p class="text-textMuted leading-relaxed">
-          Manvi never receives the PTY handle or keystrokes. Shell commands are typed and owned by you.
+          Manvi never receives the PTY handle or keystrokes. Shell commands are typed and owned by
+          you.
         </p>
       </div>
       <div class="gp-notice" data-tone={NOTICE_TONE[runnerPresentation.tone]}>
@@ -194,7 +202,9 @@
               <ShieldAlert size={13} class={runnerPresentation.badgeClass} />
             {/if}
             <span>Scoped action runner</span>
-            <span class="ml-auto text-micro {runnerPresentation.badgeClass}">{runnerPresentation.label}</span>
+            <span class="ml-auto text-micro {runnerPresentation.badgeClass}">
+              {runnerPresentation.label}
+            </span>
           </div>
           <p class="text-textMuted leading-relaxed">
             {runnerPresentation.detail}

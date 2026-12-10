@@ -11,7 +11,15 @@
  */
 
 import { nextLabels } from "./taskActions";
-import { MAX_ATTEMPTED, MAX_WAVE_SIZE, MAX_WAVES, type MemberPhase, type WaveMember, type WaveRecord, type WaveState } from "./waveLaunch";
+import {
+  MAX_ATTEMPTED,
+  MAX_WAVE_SIZE,
+  MAX_WAVES,
+  type MemberPhase,
+  type WaveMember,
+  type WaveRecord,
+  type WaveState,
+} from "./waveLaunch";
 import type { Task, TaskCard, TaskDraft, TaskStatus } from "./client";
 
 export const WAVE_MARK = "[gitpulse-wave] ";
@@ -23,11 +31,31 @@ export interface WaveTaskApi {
   getTask(id: string): Promise<Task>;
   /** Saves at `revision`; rejects when the card moved. */
   saveTask(id: string, revision: number, draft: TaskDraft): Promise<Task>;
-  listCards(status: TaskStatus, cursor?: string): Promise<{ items: TaskCard[]; has_more: boolean; next_cursor: string | null }>;
+  listCards(
+    status: TaskStatus,
+    cursor?: string,
+  ): Promise<{ items: TaskCard[]; has_more: boolean; next_cursor: string | null }>;
 }
 
-const PHASES: readonly MemberPhase[] = ["launching", "running", "verifying", "ready", "merging", "verifying_merge", "merged", "held", "stopped"];
-const STATES: readonly WaveState[] = ["running", "done", "cancelled", "halted", "failed", "refused"];
+const PHASES: readonly MemberPhase[] = [
+  "launching",
+  "running",
+  "verifying",
+  "ready",
+  "merging",
+  "verifying_merge",
+  "merged",
+  "held",
+  "stopped",
+];
+const STATES: readonly WaveState[] = [
+  "running",
+  "done",
+  "cancelled",
+  "halted",
+  "failed",
+  "refused",
+];
 const MAX_TEXT = 4096;
 
 export const waveLabel = (id: string) => `${WAVE_LABEL_PREFIX}${id}`;
@@ -36,21 +64,57 @@ export function encodeWave(record: WaveRecord): string {
   return `${WAVE_MARK}${JSON.stringify(record)}`;
 }
 
-const str = (value: unknown, max = MAX_TEXT): string | null => (typeof value === "string" && value.length <= max ? value : null);
-const int = (value: unknown, lo: number, hi: number): number | null => (typeof value === "number" && Number.isInteger(value) && value >= lo && value <= hi ? value : null);
+const str = (value: unknown, max = MAX_TEXT): string | null =>
+  typeof value === "string" && value.length <= max ? value : null;
+const int = (value: unknown, lo: number, hi: number): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= lo && value <= hi ? value : null;
 
-const nullable = (value: unknown, max: number): { ok: true; value: string | null } | { ok: false } =>
-  value === null ? { ok: true, value: null } : typeof value === "string" && value.length <= max ? { ok: true, value } : { ok: false };
+const nullable = (
+  value: unknown,
+  max: number,
+): { ok: true; value: string | null } | { ok: false } =>
+  value === null
+    ? { ok: true, value: null }
+    : typeof value === "string" && value.length <= max
+      ? { ok: true, value }
+      : { ok: false };
 
 function decodeMember(value: unknown): WaveMember | null {
   if (typeof value !== "object" || value === null) return null;
   const m = value as Record<string, unknown>;
   const phase = PHASES.find((p) => p === m.phase);
-  const taskId = str(m.taskId, 128), title = str(m.title), runId = str(m.runId, 128), requestId = str(m.requestId, 128), detail = str(m.detail);
-  const cwd = nullable(m.cwd, 4096), head = nullable(m.head, 128);
-  const startedAt = typeof m.startedAt === "number" && Number.isFinite(m.startedAt) ? m.startedAt : null;
-  if (!phase || !taskId || title === null || !runId || !requestId || detail === null || !cwd.ok || !head.ok || startedAt === null) return null;
-  const decoded: WaveMember = { taskId, title, phase, runId, requestId, cwd: cwd.value, head: head.value, detail, startedAt };
+  const taskId = str(m.taskId, 128),
+    title = str(m.title),
+    runId = str(m.runId, 128),
+    requestId = str(m.requestId, 128),
+    detail = str(m.detail);
+  const cwd = nullable(m.cwd, 4096),
+    head = nullable(m.head, 128);
+  const startedAt =
+    typeof m.startedAt === "number" && Number.isFinite(m.startedAt) ? m.startedAt : null;
+  if (
+    !phase ||
+    !taskId ||
+    title === null ||
+    !runId ||
+    !requestId ||
+    detail === null ||
+    !cwd.ok ||
+    !head.ok ||
+    startedAt === null
+  )
+    return null;
+  const decoded: WaveMember = {
+    taskId,
+    title,
+    phase,
+    runId,
+    requestId,
+    cwd: cwd.value,
+    head: head.value,
+    detail,
+    startedAt,
+  };
   // Written with `verifying_merge`; a record from before the gate has neither, and still decodes. A present but malformed value does not.
   for (const key of ["mergeBefore", "mergeAfter"] as const) {
     if (m[key] === undefined) continue;
@@ -67,19 +131,57 @@ export function decodeWave(logs: string | undefined): WaveRecord | null {
   const line = logs.split("\n").find((entry) => entry.startsWith(WAVE_MARK));
   if (!line) return null;
   let raw: unknown;
-  try { raw = JSON.parse(line.slice(WAVE_MARK.length)); } catch { return null; }
+  try {
+    raw = JSON.parse(line.slice(WAVE_MARK.length));
+  } catch {
+    return null;
+  }
   if (typeof raw !== "object" || raw === null) return null;
   const r = raw as Record<string, unknown>;
   const state = STATES.find((s) => s === r.state);
-  const id = str(r.id, 128), repositoryId = str(r.repositoryId, 128), note = str(r.note);
-  const n = int(r.n, 1, MAX_WAVE_SIZE), batchesLeft = int(r.batchesLeft, 0, MAX_WAVES), batch = int(r.batch, 0, 1_000), seq = int(r.seq, 0, Number.MAX_SAFE_INTEGER);
-  if (r.v !== 1 || !state || !id || !repositoryId || note === null || n === null || batchesLeft === null || batch === null || seq === null) return null;
-  if (!Array.isArray(r.members) || r.members.length > MAX_WAVE_SIZE || !Array.isArray(r.attempted) || r.attempted.length > MAX_ATTEMPTED) return null;
+  const id = str(r.id, 128),
+    repositoryId = str(r.repositoryId, 128),
+    note = str(r.note);
+  const n = int(r.n, 1, MAX_WAVE_SIZE),
+    batchesLeft = int(r.batchesLeft, 0, MAX_WAVES),
+    batch = int(r.batch, 0, 1_000),
+    seq = int(r.seq, 0, Number.MAX_SAFE_INTEGER);
+  if (
+    r.v !== 1 ||
+    !state ||
+    !id ||
+    !repositoryId ||
+    note === null ||
+    n === null ||
+    batchesLeft === null ||
+    batch === null ||
+    seq === null
+  )
+    return null;
+  if (
+    !Array.isArray(r.members) ||
+    r.members.length > MAX_WAVE_SIZE ||
+    !Array.isArray(r.attempted) ||
+    r.attempted.length > MAX_ATTEMPTED
+  )
+    return null;
   const members = r.members.map(decodeMember);
   const attempted = r.attempted.map((entry) => str(entry, 128));
   if (members.some((m) => m === null) || attempted.some((a) => a === null)) return null;
   if (r.acceptUnchecked !== undefined && typeof r.acceptUnchecked !== "boolean") return null;
-  const decoded: WaveRecord = { v: 1, id, repositoryId, n, batchesLeft, batch, state, members: members as WaveMember[], attempted: attempted as string[], note, seq };
+  const decoded: WaveRecord = {
+    v: 1,
+    id,
+    repositoryId,
+    n,
+    batchesLeft,
+    batch,
+    state,
+    members: members as WaveMember[],
+    attempted: attempted as string[],
+    note,
+    seq,
+  };
   if (r.acceptUnchecked !== undefined) decoded.acceptUnchecked = r.acceptUnchecked;
   if (r.maxPriority !== undefined) {
     const priority = int(r.maxPriority, 0, 9);
@@ -95,20 +197,36 @@ function withLine(logs: string | undefined, line: string): string {
   return [...kept, line].join("\n");
 }
 
-async function stamp(api: WaveTaskApi, taskId: string, change: (task: Task) => { labels: string[]; logs: string }): Promise<void> {
+async function stamp(
+  api: WaveTaskApi,
+  taskId: string,
+  change: (task: Task) => { labels: string[]; logs: string },
+): Promise<void> {
   // One re-read for a card that moved under the write; a second conflict is real and stops the wave.
   for (let attempt = 0; ; attempt += 1) {
     const task = await api.getTask(taskId);
     const next = change(task);
-    try { await api.saveTask(taskId, task.revision, { ...stripStamps(task), labels: next.labels, logs: next.logs }); return; }
-    catch (cause) {
+    try {
+      await api.saveTask(taskId, task.revision, {
+        ...stripStamps(task),
+        labels: next.labels,
+        logs: next.logs,
+      });
+      return;
+    } catch (cause) {
       if (attempt >= 1) throw cause;
     }
   }
 }
 
 function stripStamps(task: Task): TaskDraft {
-  const { id: _id, revision: _revision, updated_at: _updated, completed_at: _completed, ...draft } = task;
+  const {
+    id: _id,
+    revision: _revision,
+    updated_at: _updated,
+    completed_at: _completed,
+    ...draft
+  } = task;
   return draft;
 }
 
@@ -117,25 +235,39 @@ function stripStamps(task: Task): TaskDraft {
  * batch; cards that left the batch, or every card once the wave stops
  * running, lose the label (their last record stays in their logs as history).
  */
-export function createWavePersister(api: WaveTaskApi, held: Iterable<string> = []): (record: WaveRecord) => Promise<void> {
+export function createWavePersister(
+  api: WaveTaskApi,
+  held: Iterable<string> = [],
+): (record: WaveRecord) => Promise<void> {
   const labelled = new Set<string>(held);
   return async (record) => {
-    const label = waveLabel(record.id), line = encodeWave(record);
+    const label = waveLabel(record.id),
+      line = encodeWave(record);
     const active = record.state === "running";
     const current = new Set(record.members.map((m) => m.taskId));
     for (const taskId of current) {
-      await stamp(api, taskId, (task) => ({ labels: nextLabels(task.labels, label, active), logs: withLine(task.logs, line) }));
-      if (active) labelled.add(taskId); else labelled.delete(taskId);
+      await stamp(api, taskId, (task) => ({
+        labels: nextLabels(task.labels, label, active),
+        logs: withLine(task.logs, line),
+      }));
+      if (active) labelled.add(taskId);
+      else labelled.delete(taskId);
     }
     for (const taskId of [...labelled]) {
       if (active && current.has(taskId)) continue;
-      await stamp(api, taskId, (task) => ({ labels: nextLabels(task.labels, label, false), logs: task.logs ?? "" }));
+      await stamp(api, taskId, (task) => ({
+        labels: nextLabels(task.labels, label, false),
+        logs: task.logs ?? "",
+      }));
       labelled.delete(taskId);
     }
   };
 }
 
-export interface ActiveWave { record: WaveRecord | null; complete: boolean }
+export interface ActiveWave {
+  record: WaveRecord | null;
+  complete: boolean;
+}
 
 /**
  * The running wave a restart should continue, found by its label among the
@@ -154,7 +286,10 @@ export async function findActiveWave(api: WaveTaskApi): Promise<ActiveWave> {
         if (!label) continue;
         const record = decodeWave((await api.getTask(card.id)).logs);
         // The label is only on a card of a running wave. A record this build cannot read (a phase from a newer build, a damaged line) may be that wave: it is never "no wave".
-        if (!record) { complete = false; continue; }
+        if (!record) {
+          complete = false;
+          continue;
+        }
         if (record.state !== "running" || waveLabel(record.id) !== label) continue;
         const best = found.get(record.id);
         if (!best || record.seq > best.seq) found.set(record.id, record);

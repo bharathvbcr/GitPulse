@@ -18,7 +18,9 @@
       placeholder="Search file contents"
       aria-label="Search file contents"
       bind:value={pattern}
-      onkeydown={(event) => { if (event.key === "Enter") void search?.run(); }}
+      onkeydown={(event) => {
+        if (event.key === "Enter") void search?.run();
+      }}
     />
   </div>
   <ContentSearch bind:this={search} bind:pattern />

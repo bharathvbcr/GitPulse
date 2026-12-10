@@ -1,7 +1,10 @@
 import type { MenuState } from "./menuState";
 
 /** One in-flight update and one latest value. A failure never becomes a successful dedup key. */
-export function createMenuSync<T = MenuState>(send: (state: T) => Promise<void>, failed: (error: unknown) => void) {
+export function createMenuSync<T = MenuState>(
+  send: (state: T) => Promise<void>,
+  failed: (error: unknown) => void,
+) {
   let pending: T | null = null;
   let running = false;
   let disposed = false;
@@ -31,12 +34,17 @@ export function createMenuSync<T = MenuState>(send: (state: T) => Promise<void>,
           // Retry transient startup failures twice. New state supersedes the retry.
           if (++attempts <= 2) {
             pending ??= state;
-            retry = setTimeout(() => { retry = null; void drain(); }, 500 * attempts);
+            retry = setTimeout(() => {
+              retry = null;
+              void drain();
+            }, 500 * attempts);
           }
           return;
         }
       }
-    } finally { running = false; }
+    } finally {
+      running = false;
+    }
   }
   return {
     update(state: T) {

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatPickedElementReference, type BrowserComputedStyles, type BrowserElementPick } from "./browserSession";
+import {
+  formatPickedElementReference,
+  type BrowserComputedStyles,
+  type BrowserElementPick,
+} from "./browserSession";
 import {
   annotateSnapshotWithPicksBase64,
   computeBoxModelOverlays,
@@ -112,9 +116,13 @@ describe("rectToOverlayPercent", () => {
   });
 
   it("returns null for NaN, invalid viewport, zero-size, or completely offscreen rects", () => {
-    expect(rectToOverlayPercent({ x: Number.NaN, y: 0, width: 10, height: 10 }, 800, 600)).toBeNull();
+    expect(
+      rectToOverlayPercent({ x: Number.NaN, y: 0, width: 10, height: 10 }, 800, 600),
+    ).toBeNull();
     expect(rectToOverlayPercent({ x: 0, y: 0, width: 10, height: 10 }, 0, 600)).toBeNull();
-    expect(rectToOverlayPercent({ x: 0, y: 0, width: 10, height: 10 }, 800, Number.POSITIVE_INFINITY)).toBeNull();
+    expect(
+      rectToOverlayPercent({ x: 0, y: 0, width: 10, height: 10 }, 800, Number.POSITIVE_INFINITY),
+    ).toBeNull();
     expect(rectToOverlayPercent({ x: 0, y: 0, width: 0, height: 20 }, 800, 600)).toBeNull();
     expect(rectToOverlayPercent({ x: -100, y: 10, width: 50, height: 20 }, 800, 600)).toBeNull();
     expect(rectToOverlayPercent({ x: 820, y: 10, width: 50, height: 20 }, 800, 600)).toBeNull();
@@ -160,7 +168,12 @@ describe("computeBoxModelOverlays", () => {
   });
 
   it("falls back cleanly when boxModel is undefined", () => {
-    const overlay = computeBoxModelOverlays({ x: 50, y: 50, width: 100, height: 50 }, undefined, 500, 500);
+    const overlay = computeBoxModelOverlays(
+      { x: 50, y: 50, width: 100, height: 50 },
+      undefined,
+      500,
+      500,
+    );
     expect(overlay).toEqual({
       margin: { left: 10, top: 10, width: 20, height: 10 },
       border: { left: 10, top: 10, width: 20, height: 10 },
@@ -176,7 +189,14 @@ describe("computeDistanceGuides", () => {
     const b = { x: 260, y: 180, width: 80, height: 40 };
     const guides = computeDistanceGuides(a, b, 1000, 1000);
     expect(guides).toEqual([
-      { orientation: "horizontal", xPct: 20, yPct: 20, lengthPct: 6, distancePx: 60, label: "60px" },
+      {
+        orientation: "horizontal",
+        xPct: 20,
+        yPct: 20,
+        lengthPct: 6,
+        distancePx: 60,
+        label: "60px",
+      },
       { orientation: "vertical", xPct: 30, yPct: 14, lengthPct: 4, distancePx: 40, label: "40px" },
     ]);
   });
@@ -186,17 +206,40 @@ describe("computeDistanceGuides", () => {
     const child = { x: 130, y: 140, width: 100, height: 60 };
     const guides = computeDistanceGuides(parent, child, 1000, 1000);
     expect(guides).toEqual([
-      { orientation: "horizontal", xPct: 10, yPct: 17, lengthPct: 3, distancePx: 30, label: "30px" },
-      { orientation: "horizontal", xPct: 23, yPct: 17, lengthPct: 17, distancePx: 170, label: "170px" },
+      {
+        orientation: "horizontal",
+        xPct: 10,
+        yPct: 17,
+        lengthPct: 3,
+        distancePx: 30,
+        label: "30px",
+      },
+      {
+        orientation: "horizontal",
+        xPct: 23,
+        yPct: 17,
+        lengthPct: 17,
+        distancePx: 170,
+        label: "170px",
+      },
       { orientation: "vertical", xPct: 18, yPct: 10, lengthPct: 4, distancePx: 40, label: "40px" },
-      { orientation: "vertical", xPct: 18, yPct: 20, lengthPct: 10, distancePx: 100, label: "100px" },
+      {
+        orientation: "vertical",
+        xPct: 18,
+        yPct: 20,
+        lengthPct: 10,
+        distancePx: 100,
+        label: "100px",
+      },
     ]);
   });
 
   it("returns empty guides for identical or invalid boxes", () => {
     const box = { x: 10, y: 20, width: 100, height: 40 };
     expect(computeDistanceGuides(box, { ...box }, 800, 600)).toEqual([]);
-    expect(computeDistanceGuides(box, { x: 10, y: 20, width: 0, height: 40 }, 800, 600)).toEqual([]);
+    expect(computeDistanceGuides(box, { x: 10, y: 20, width: 0, height: 40 }, 800, 600)).toEqual(
+      [],
+    );
   });
 });
 
@@ -213,12 +256,20 @@ describe("computeFloatingPlacement", () => {
     expect(topRight.alignX).toBe("right");
     expect(topRight.leftPct).toBeLessThanOrEqual(99);
 
-    const bottomCenter = computeFloatingPlacement({ x: 350, y: 560, width: 100, height: 32 }, 800, 600);
+    const bottomCenter = computeFloatingPlacement(
+      { x: 350, y: 560, width: 100, height: 32 },
+      800,
+      600,
+    );
     expect(bottomCenter.placeY).toBe("above");
     expect(bottomCenter.alignX).toBe("center");
     expect(bottomCenter.topPct).toBeLessThan(95);
 
-    const fullHeight = computeFloatingPlacement({ x: 100, y: 0, width: 600, height: 600 }, 800, 600);
+    const fullHeight = computeFloatingPlacement(
+      { x: 100, y: 0, width: 600, height: 600 },
+      800,
+      600,
+    );
     expect(fullHeight.placeY).toBe("inside");
     expect(fullHeight.alignX).toBe("center");
     expect(fullHeight.topPct).toBeGreaterThanOrEqual(1);
@@ -249,8 +300,12 @@ describe("computeHudDockSide", () => {
   it("falls back to bottom on invalid or non-positive viewport", () => {
     expect(computeHudDockSide({ x: 10, y: 500, width: 100, height: 40 }, 0)).toBe("bottom");
     expect(computeHudDockSide({ x: 10, y: 500, width: 100, height: 40 }, -200)).toBe("bottom");
-    expect(computeHudDockSide({ x: 10, y: 500, width: 100, height: 40 }, Number.NaN)).toBe("bottom");
-    expect(computeHudDockSide({ x: 10, y: Number.NaN, width: 100, height: 40 }, 600)).toBe("bottom");
+    expect(computeHudDockSide({ x: 10, y: 500, width: 100, height: 40 }, Number.NaN)).toBe(
+      "bottom",
+    );
+    expect(computeHudDockSide({ x: 10, y: Number.NaN, width: 100, height: 40 }, 600)).toBe(
+      "bottom",
+    );
   });
 });
 
@@ -294,7 +349,9 @@ describe("computeContentBoxSize", () => {
 describe("formatRichElementPrompt", () => {
   it("matches formatPickedElementReference for a single pick with image and no extras", () => {
     const pick = makePick();
-    expect(formatRichElementPrompt("/tmp/crop.png", [pick])).toBe(formatPickedElementReference("/tmp/crop.png", pick));
+    expect(formatRichElementPrompt("/tmp/crop.png", [pick])).toBe(
+      formatPickedElementReference("/tmp/crop.png", pick),
+    );
   });
 
   it("enforces single-line output without CR/LF/control chars across notes, multi-pick, styles, ancestors, and null path", () => {
@@ -438,7 +495,9 @@ describe("canvas crop and annotation helpers", () => {
 
   it("returns null gracefully when DOM canvas APIs are unavailable", async () => {
     expect(await cropSnapshotToElementBlob("data:image/png;base64,AA==", makePick())).toBeNull();
-    expect(await annotateSnapshotWithPicksBase64("data:image/png;base64,AA==", [makePick()])).toBeNull();
+    expect(
+      await annotateSnapshotWithPicksBase64("data:image/png;base64,AA==", [makePick()]),
+    ).toBeNull();
   });
 
   it("crops element blob and annotates full snapshot via 2D canvas", async () => {
@@ -451,7 +510,10 @@ describe("canvas crop and annotation helpers", () => {
     const pngBytes = new Uint8Array([137, 80, 78, 71]);
     const fakeBlob = new Blob([pngBytes], { type: "image/png" });
 
-    vi.stubGlobal("fetch", vi.fn(async () => ({ blob: async () => fakeBlob })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ blob: async () => fakeBlob })),
+    );
     vi.stubGlobal(
       "createImageBitmap",
       vi.fn(async () => ({ width: 1600, height: 1200, close: vi.fn() })),
@@ -482,10 +544,16 @@ describe("canvas crop and annotation helpers", () => {
     expect(croppedBlob).toBeInstanceOf(Blob);
     expect(drawImage).toHaveBeenCalledTimes(1);
 
-    const annotated = await annotateSnapshotWithPicksBase64("data:image/png;base64,AA==", [makePick()]);
+    const annotated = await annotateSnapshotWithPicksBase64("data:image/png;base64,AA==", [
+      makePick(),
+    ]);
     expect(typeof annotated).toBe("string");
     expect(strokeRect).toHaveBeenCalledTimes(1);
     expect(fillText).toHaveBeenCalledWith("1", expect.any(Number), expect.any(Number));
-    expect(fillText).toHaveBeenCalledWith("#1 button#deploy", expect.any(Number), expect.any(Number));
+    expect(fillText).toHaveBeenCalledWith(
+      "#1 button#deploy",
+      expect.any(Number),
+      expect.any(Number),
+    );
   });
 });

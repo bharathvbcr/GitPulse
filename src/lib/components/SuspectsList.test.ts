@@ -146,7 +146,9 @@ describe("the list is one of Graph's lists", () => {
   it("puts its verdict and its way in on the details pane", () => {
     // The verdict travels with the commit whichever list selected it, and any
     // commit's details can start a question from itself.
-    expect(details).toContain("suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id)");
+    expect(details).toContain(
+      "suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id)",
+    );
     expect(details).toContain('aria-label="Suspect verdict"');
     expect(details).toContain('repoStore.setHistoryList("suspects")');
     expect(details).toContain("suspectsQuery.seedSince($currentRepoPath, commitId)");
@@ -155,7 +157,10 @@ describe("the list is one of Graph's lists", () => {
 
 describe("SuspectsList missing-code-map notice", () => {
   it("mounts the shared notice in the refused state, keeping the honest text for other causes", () => {
-    const refused = list.slice(list.indexOf("{#if !answer.available}"), list.indexOf("{:else if suspects.length === 0}"));
+    const refused = list.slice(
+      list.indexOf("{#if !answer.available}"),
+      list.indexOf("{:else if suspects.length === 0}"),
+    );
     expect(refused).toContain("<MissingToolNotice");
     expect(refused).toContain('feature="ranked suspects"');
     expect(refused).toContain("not the same as no suspects");

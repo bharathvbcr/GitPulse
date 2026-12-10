@@ -46,7 +46,11 @@ function makeHost() {
     },
     /** Fire every live interval once, as the browser would. */
     fire() {
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
     },
     get liveTimers() {
       return timers.size;

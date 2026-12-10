@@ -41,8 +41,7 @@ const RETIRED_LOGO_SHA256S = new Set([
   "1cf0341b1cc7b556701b5bfb17c3ed02b2eba2e87863928b4de8e1cc7225fd3b",
 ]);
 const CANONICAL_PATH_FRAGMENT = "M23.8 9.0A10.5";
-const CANONICAL_PATH_FULL =
-  "M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8";
+const CANONICAL_PATH_FULL = "M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8";
 const CANONICAL_STOPS = ["#7dd3fc", "#38bdf8", "#3b82f6"];
 
 function extractGradientStops(svgText: string): string[] {
@@ -50,9 +49,7 @@ function extractGradientStops(svgText: string): string[] {
     svgText,
   );
   if (!match) return [];
-  return [...match[1].matchAll(/stop-color="(#[0-9a-fA-F]{6})"/g)].map((m) =>
-    m[1].toLowerCase(),
-  );
+  return [...match[1].matchAll(/stop-color="(#[0-9a-fA-F]{6})"/g)].map((m) => m[1].toLowerCase());
 }
 
 function findButtonsInsideAriaHidden(html: string): string[] {
@@ -71,9 +68,7 @@ function findButtonsInsideAriaHidden(html: string): string[] {
   ]);
   const stack: { tag: string; hidden: boolean }[] = [];
   const trapped: string[] = [];
-  for (const m of html.matchAll(
-    /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g,
-  )) {
+  for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g)) {
     if (m[0].startsWith("<!--")) continue;
     const [, closing, tag, attrs, selfClose] = m;
     if (closing) {
@@ -396,16 +391,12 @@ describe("[Tier 1] [R1] F1 — Notification & Plugin Logo Assets", () => {
 // F2 — macOS System Notification Logo & Bundle Delivery (5 tests)
 // ---------------------------------------------------------------------------
 describe("[Tier 1] [R1] F2 — macOS System Notification Logo & Bundle Delivery", () => {
-  it(
-    "passes Rust workbench::notifications tests",
-    async () => {
-      const res = await execCargoSuite(["--lib", "workbench::notifications"], {
-        timeoutMs: 280_000,
-      });
-      assertCargoPassed(res, "cargo test --lib workbench::notifications");
-    },
-    300_000,
-  );
+  it("passes Rust workbench::notifications tests", async () => {
+    const res = await execCargoSuite(["--lib", "workbench::notifications"], {
+      timeoutMs: 280_000,
+    });
+    assertCargoPassed(res, "cargo test --lib workbench::notifications");
+  }, 300_000);
 
   it("configures bundled macOS notification delivery with icon.icns and unbundled safety", () => {
     const macosRs = readRepoFile("src-tauri/src/workbench/notifications/macos.rs");
@@ -423,16 +414,12 @@ describe("[Tier 1] [R1] F2 — macOS System Notification Logo & Bundle Delivery"
     expect(notifRs).toContain("platform::post");
   });
 
-  it(
-    "keeps default.json and status-popover.json capability contracts valid",
-    async () => {
-      const res = await execCargoSuite(["--test", "acl_contract"], {
-        timeoutMs: 280_000,
-      });
-      assertCargoPassed(res, "cargo test --test acl_contract");
-    },
-    300_000,
-  );
+  it("keeps default.json and status-popover.json capability contracts valid", async () => {
+    const res = await execCargoSuite(["--test", "acl_contract"], {
+      timeoutMs: 280_000,
+    });
+    assertCargoPassed(res, "cargo test --test acl_contract");
+  }, 300_000);
 
   it("renders distinct mark and badge Logo variants with accessible role=img and aria-label", () => {
     const markHtml = render(Logo, { props: { variant: "mark", size: 24 } }).body;
@@ -577,16 +564,12 @@ describe("[Tier 1] [R1] F3 — In-App Notification Surfaces Logo", () => {
 // F4 — Menu Bar Tray Glyph & StatusPopover Logo (5 tests)
 // ---------------------------------------------------------------------------
 describe("[Tier 1] [R1] [R2] F4 — Menu Bar Tray Glyph & StatusPopover Logo", () => {
-  it(
-    "passes Rust desktop::tray unit tests",
-    async () => {
-      const res = await execCargoSuite(["--lib", "desktop::tray"], {
-        timeoutMs: 280_000,
-      });
-      assertCargoPassed(res, "cargo test --lib desktop::tray");
-    },
-    300_000,
-  );
+  it("passes Rust desktop::tray unit tests", async () => {
+    const res = await execCargoSuite(["--lib", "desktop::tray"], {
+      timeoutMs: 280_000,
+    });
+    assertCargoPassed(res, "cargo test --lib desktop::tray");
+  }, 300_000);
 
   it("updates tray.rs pulse_icon to draw the G-ring + heartbeat glyph instead of the legacy 6-point pulse polyline", () => {
     const trayRs = readRepoFile("src-tauri/src/desktop/tray.rs");

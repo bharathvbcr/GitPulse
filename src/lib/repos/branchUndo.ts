@@ -26,7 +26,11 @@ const described = (tip: DeletedBranchTip) => `${tip.name} at ${tip.tip}`;
  * listed) is the one offered; the other is reported by name and sha as not
  * restorable, and the offer never waits on it.
  */
-export function offerBranchUndo(message: string, tips: readonly DeletedBranchTip[], target: MutationTarget | null): void {
+export function offerBranchUndo(
+  message: string,
+  tips: readonly DeletedBranchTip[],
+  target: MutationTarget | null,
+): void {
   if (tips.length === 0) {
     toastStore.success(message);
     return;
@@ -56,7 +60,9 @@ export function offerBranchUndo(message: string, tips: readonly DeletedBranchTip
         : "";
       if (failures.length === 0) {
         if (!skipped) {
-          toastStore.success(total === 1 ? `Restored branch "${tips[0].name}"` : `Restored ${total} branches`);
+          toastStore.success(
+            total === 1 ? `Restored branch "${tips[0].name}"` : `Restored ${total} branches`,
+          );
         } else {
           toastStore.warning(`Restored ${restored} of ${total} ${branches(total)}. ${skipped}`);
         }
@@ -68,7 +74,9 @@ export function offerBranchUndo(message: string, tips: readonly DeletedBranchTip
           : total === 1
             ? "Couldn't restore the branch."
             : `Couldn't restore any of the ${total} branches.`;
-      toastStore.error(`${headline} Failed: ${failures.join("; ")}${skipped ? `. ${skipped}` : ""}`);
+      toastStore.error(
+        `${headline} Failed: ${failures.join("; ")}${skipped ? `. ${skipped}` : ""}`,
+      );
       // The offer is still the way back: it gets a full clock from this failure.
       toastStore.restart(id);
       return false;

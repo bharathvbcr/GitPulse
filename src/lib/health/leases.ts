@@ -5,7 +5,13 @@
  * shown as zero.
  */
 import { describeReading, formatAge } from "./hostLoad";
-import type { IdleReport, IdleSession, LeaseHolder, LeaseStatus, LeaseWaiter } from "../stores/hostLoadStore";
+import type {
+  IdleReport,
+  IdleSession,
+  LeaseHolder,
+  LeaseStatus,
+  LeaseWaiter,
+} from "../stores/hostLoadStore";
 
 /** "3 of 4 slots free" style line: how many may run now, and why that many. */
 export function capacityLine(status: LeaseStatus): string {
@@ -100,7 +106,10 @@ export function footprintOf(session: IdleSession, format: (n: number) => string)
 }
 
 /** Where a terminal tab stands in the build queue: "Waiting for a build slot (2nd)", or null. */
-export function waitingLabel(queue: readonly LeaseWaiter[], terminalSession: string): string | null {
+export function waitingLabel(
+  queue: readonly LeaseWaiter[],
+  terminalSession: string,
+): string | null {
   const place = queue.findIndex((w) => w.record.terminal_session === terminalSession);
   if (place < 0) return null;
   const n = place + 1;
@@ -113,7 +122,10 @@ export function waitingLabel(queue: readonly LeaseWaiter[], terminalSession: str
  * `park_after_s`, and the backend says it can be resumed. The backend checks
  * all of it again before and after its own dialog.
  */
-export function parkOffered(session: IdleSession, report: Pick<IdleReport, "park_after_s">): boolean {
+export function parkOffered(
+  session: IdleSession,
+  report: Pick<IdleReport, "park_after_s">,
+): boolean {
   const a = session.activity;
   return (
     a.state === "idle" &&

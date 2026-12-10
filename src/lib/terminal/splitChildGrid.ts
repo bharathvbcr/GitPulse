@@ -97,8 +97,18 @@ export interface SplitChildGridInput {
  * width to a classic scrollbar (0 for an overlay one). `parentTree` is the
  * split tree the parent is in, `null` when it is alone.
  */
-export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CHILDREN_AHEAD): Grid[] {
-  const { parentTree, parentPaneId, areaHeight, metrics, scrollbarWidth = 0, zoomed = false } = input;
+export function nextSplitChildGrids(
+  input: SplitChildGridInput,
+  count = SPLIT_CHILDREN_AHEAD,
+): Grid[] {
+  const {
+    parentTree,
+    parentPaneId,
+    areaHeight,
+    metrics,
+    scrollbarWidth = 0,
+    zoomed = false,
+  } = input;
   if (zoomed || !metrics || !(input.canvas.width > 0) || !(input.canvas.height > 0)) return [];
   const parentBox = computeSplitLayout(parentTree, parentPaneId, null).panes[parentPaneId];
   if (!parentBox) return [];
@@ -106,7 +116,9 @@ export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CH
   const parentHasHeader = parentTree !== null && leafPaneIds(parentTree).length > 1;
   const frameWidth = parentBox.width * input.canvas.width - metrics.hostWidth;
   const frameHeight =
-    parentBox.height * input.canvas.height - metrics.hostHeight + (parentHasHeader ? 0 : SPLIT_PANE_HEADER_PX);
+    parentBox.height * input.canvas.height -
+    metrics.hostHeight +
+    (parentHasHeader ? 0 : SPLIT_PANE_HEADER_PX);
   const grids: Grid[] = [];
   let tree = parentTree;
   let canvas = input.canvas;
@@ -120,8 +132,16 @@ export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CH
     // The canvas the child is laid out on is the one after the split: never shorter than its panes need.
     const nextHeight = Math.max(areaHeight, minimumSplitHeight(next, parentPaneId, null));
     const nextWidth =
-      canvas.width + (canvas.height > areaHeight ? scrollbarWidth : 0) - (nextHeight > areaHeight ? scrollbarWidth : 0);
-    grids.push(cells(childBox.width * nextWidth - frameWidth, childBox.height * nextHeight - frameHeight, metrics));
+      canvas.width +
+      (canvas.height > areaHeight ? scrollbarWidth : 0) -
+      (nextHeight > areaHeight ? scrollbarWidth : 0);
+    grids.push(
+      cells(
+        childBox.width * nextWidth - frameWidth,
+        childBox.height * nextHeight - frameHeight,
+        metrics,
+      ),
+    );
     tree = next;
     canvas = { width: nextWidth, height: nextHeight };
   }
@@ -186,7 +206,9 @@ export function readFitMetrics(term: FitSource): FitMetrics | null {
   const px = (value: string) => parseInt(value, 10) || 0;
   const scrollbar = term.options.scrollbar?.showScrollbar ?? true;
   const scrollbarWidth =
-    term.options.scrollback === 0 || !scrollbar ? 0 : (term.options.scrollbar?.width ?? DEFAULT_SCROLLBAR_WIDTH);
+    term.options.scrollback === 0 || !scrollbar
+      ? 0
+      : (term.options.scrollbar?.width ?? DEFAULT_SCROLLBAR_WIDTH);
   return {
     rows: term.rows,
     cols: term.cols,
@@ -232,7 +254,10 @@ export function noteSplitSeq(seen: Map<string, SplitSeqSeen>, parent: string, se
 }
 
 /** The two fields a report carries: the contiguous floor and the seqs laid out above it. */
-export function splitSeqReport(seen: SplitSeqSeen | undefined): { seenSeq: number; seenSeqs: number[] } {
+export function splitSeqReport(seen: SplitSeqSeen | undefined): {
+  seenSeq: number;
+  seenSeqs: number[];
+} {
   if (!seen) return { seenSeq: 0, seenSeqs: [] };
   return { seenSeq: seen.floor, seenSeqs: [...seen.above].sort((a, b) => a - b) };
 }
@@ -249,7 +274,11 @@ export const MAX_SPLIT_SEQ_PARENTS = 64;
  * previous call saw live; it is updated here. Parents that never become live
  * are bounded by `MAX_SPLIT_SEQ_PARENTS`, oldest first.
  */
-export function pruneSplitSeq(seen: Map<string, SplitSeqSeen>, live: ReadonlySet<string>, everLive: Set<string>): void {
+export function pruneSplitSeq(
+  seen: Map<string, SplitSeqSeen>,
+  live: ReadonlySet<string>,
+  everLive: Set<string>,
+): void {
   for (const id of live) everLive.add(id);
   for (const id of [...seen.keys()]) {
     if (!live.has(id) && everLive.has(id)) seen.delete(id);

@@ -115,8 +115,7 @@ export async function copyText(
 }
 
 export type ClipboardRead =
-  | { ok: true; text: string }
-  | { ok: false; reason: "unavailable" | "failed" };
+  { ok: true; text: string } | { ok: false; reason: "unavailable" | "failed" };
 
 /**
  * Reads text from the OS clipboard through the webview. There is no fallback
@@ -127,7 +126,11 @@ export async function readClipboardText(
   deps: { clipboard?: { readText?(): Promise<string> } | null } = {},
 ): Promise<ClipboardRead> {
   const clipboard =
-    deps.clipboard !== undefined ? deps.clipboard : typeof navigator !== "undefined" ? navigator.clipboard : null;
+    deps.clipboard !== undefined
+      ? deps.clipboard
+      : typeof navigator !== "undefined"
+        ? navigator.clipboard
+        : null;
   if (!clipboard?.readText) return { ok: false, reason: "unavailable" };
   try {
     return { ok: true, text: await clipboard.readText() };

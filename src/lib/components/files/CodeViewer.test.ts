@@ -11,14 +11,18 @@ const source = readFileSync(join(here, "CodeViewer.svelte"), "utf8");
 
 describe("CodeViewer", () => {
   it("renders immutable previews without an Edit or Save control", () => {
-    const { body } = render(CodeViewer, { props: { filePath: "stash.diff", content: "+new content\n", readOnly: true } });
+    const { body } = render(CodeViewer, {
+      props: { filePath: "stash.diff", content: "+new content\n", readOnly: true },
+    });
     expect(body).not.toContain("<span>Edit</span>");
     expect(body).not.toContain("Save (⌘S)");
     expect(body).toContain('aria-readonly="true"');
   });
   it("holds the whole-document tree-sitter tokens in raw state: replaced wholesale, never written in place", () => {
     expect(source).toContain("let treeSitterLines = $state.raw<SyntaxToken[][] | null>(null);");
-    expect(source).not.toMatch(/treeSitterLines\??\.(?:push|pop|shift|unshift|splice|sort|reverse|fill)\(/);
+    expect(source).not.toMatch(
+      /treeSitterLines\??\.(?:push|pop|shift|unshift|splice|sort|reverse|fill)\(/,
+    );
     expect(source).not.toMatch(/treeSitterLines\??\[[^\]]+\](?:\.\w+|\[[^\]]+\])*\s*=[^=]/);
   });
   it("integrates syntax tokenizer and language detection", () => {
@@ -82,10 +86,14 @@ describe("CodeViewer", () => {
   });
 
   it("shows the file's line endings", () => {
-    const crlf = render(CodeViewer, { props: { filePath: "win.txt", content: "a\r\nb\r\n", eol: "crlf" } }).body;
+    const crlf = render(CodeViewer, {
+      props: { filePath: "win.txt", content: "a\r\nb\r\n", eol: "crlf" },
+    }).body;
     expect(crlf).toMatch(/data-testid="code-eol"[^>]*>CRLF</);
     expect(crlf).toContain("<span>Edit</span>");
-    const lf = render(CodeViewer, { props: { filePath: "unix.txt", content: "a\n", eol: "lf" } }).body;
+    const lf = render(CodeViewer, {
+      props: { filePath: "unix.txt", content: "a\n", eol: "lf" },
+    }).body;
     expect(lf).toMatch(/data-testid="code-eol"[^>]*>LF</);
   });
 
@@ -94,11 +102,15 @@ describe("CodeViewer", () => {
       props: { filePath: "latin1.txt", content: "caf\u{FFFD}\n", eol: "lf", invalidUtf8Bytes: 2 },
     });
     expect(body).toContain("Not UTF-8 · 2 bytes shown as \u{FFFD}");
-    expect(body).toMatch(/<button[^>]*disabled[^>]*title="2 bytes in this file are not valid UTF-8[^"]*saving would replace them permanently/);
+    expect(body).toMatch(
+      /<button[^>]*disabled[^>]*title="2 bytes in this file are not valid UTF-8[^"]*saving would replace them permanently/,
+    );
   });
 
   it("refuses to edit a file with mixed line endings", () => {
-    const { body } = render(CodeViewer, { props: { filePath: "mixed.txt", content: "a\r\nb\n", eol: "mixed" } });
+    const { body } = render(CodeViewer, {
+      props: { filePath: "mixed.txt", content: "a\r\nb\n", eol: "mixed" },
+    });
     expect(body).toMatch(/data-testid="code-eol"[^>]*>Mixed EOL</);
     expect(body).toMatch(/<button[^>]*disabled[^>]*title="This file mixes line endings/);
   });
@@ -106,7 +118,9 @@ describe("CodeViewer", () => {
   it("never saves while the file cannot be edited faithfully", () => {
     const save = source.slice(source.indexOf("async function saveChanges"));
     expect(save.indexOf("if (editBlockedReason)")).toBeGreaterThan(-1);
-    expect(save.indexOf("if (editBlockedReason)")).toBeLessThan(save.indexOf("cmd_write_file_content"));
+    expect(save.indexOf("if (editBlockedReason)")).toBeLessThan(
+      save.indexOf("cmd_write_file_content"),
+    );
     expect(source).toContain("if (readOnly || editBlockedReason) return;");
   });
 
@@ -168,7 +182,7 @@ describe("CodeViewer", () => {
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");
-    expect(source).toContain("style:height=\"{rowPx}px\"");
+    expect(source).toContain('style:height="{rowPx}px"');
     expect(source).toContain("rowHeight={rowPx}");
     expect(source).not.toContain("leading-5");
     expect(source).not.toContain("min-w-0 pr-4");

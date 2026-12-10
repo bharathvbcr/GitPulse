@@ -84,7 +84,6 @@
   const visibleRefs = $derived(refs.slice(0, 4));
   const hiddenRefCount = $derived(Math.max(0, refs.length - visibleRefs.length));
 
-
   function formatTimestamp(timestamp: number): string {
     const date = new Date(timestamp * 1000);
     if (!Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return "Unknown time";
@@ -103,7 +102,9 @@
     class="absolute h-3 w-3 rotate-45 rounded-[var(--gp-r-xs)] bg-surface {placement === 'above'
       ? '-bottom-1.5'
       : '-top-1.5'}"
-    style="left: {safeCaretX - 6}px; box-shadow: {placement === 'above' ? '1px 1px' : '-1px -1px'} 0 0 var(--gp-edge);"
+    style="left: {safeCaretX - 6}px; box-shadow: {placement === 'above'
+      ? '1px 1px'
+      : '-1px -1px'} 0 0 var(--gp-edge);"
     aria-hidden="true"
   ></div>
 
@@ -119,26 +120,34 @@
       <!-- A subject with no break opportunity (a URL, a path) must wrap
            inside the card rather than run out of it, and a very long one
            stops at four lines. -->
-      <div class="line-clamp-4 text-xs font-semibold leading-4 [overflow-wrap:anywhere]">{row.summary || "No commit message"}</div>
+      <div class="line-clamp-4 text-xs font-semibold leading-4 [overflow-wrap:anywhere]">
+        {row.summary || "No commit message"}
+      </div>
       <!-- Chips wrap under the id instead of sharing its line: as shrink-0
            siblings of a break-all span they could squeeze the 40-char id to
            a few pixels and wrap it one character per line. -->
-      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-micro text-textMuted">
+      <div
+        class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-micro text-textMuted"
+      >
         <span class="select-all break-all">{row.id}</span>
         <span class="gp-chip shrink-0" data-tone="neutral">
           {row.is_merge ? "Merge commit" : row.is_root ? "Root commit" : "Commit"}
         </span>
         {#if hitKind === "lane"}
-          <span class="gp-chip shrink-0" data-tone="neutral">
-            Branch line
-          </span>
+          <span class="gp-chip shrink-0" data-tone="neutral"> Branch line </span>
         {/if}
         {#if mainlineLabel}
           <!-- The straight column-0 rail, labelled by the branch it belongs
                to: a leftmost line with no name is just a colour. -->
           <span
             class="gp-chip h-auto min-w-0 whitespace-normal py-0.5 font-semibold"
-            style="border-color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')}; color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')};"
+            style="border-color: {getBranchColor(
+              row.color_index,
+              $themeStore === 'light' ? 'light' : 'dark',
+            )}; color: {getBranchColor(
+              row.color_index,
+              $themeStore === 'light' ? 'light' : 'dark',
+            )};"
             data-testid="mainline-chip"
           >
             <!-- The card takes no pointer (its host is pointer-events-none), so
@@ -173,11 +182,15 @@
 
   {#if missingParents.length > 0}
     <!-- The stub's meaning, in words: which parent is missing and why. -->
-    <div class="flex items-center gap-2 bg-background px-3 py-2 text-meta" data-testid="dangling-strip">
+    <div
+      class="flex items-center gap-2 bg-background px-3 py-2 text-meta"
+      data-testid="dangling-strip"
+    >
       <GitCommit size={11} class="shrink-0 text-textMuted" />
       <span class="min-w-0 text-textPrimary [overflow-wrap:anywhere]">
         Parent <span class="font-mono text-textMuted">{missingParents[0].slice(0, 7)}</span>
-        {missingParents.length > 1 ? `and ${missingParents.length - 1} more are` : "is"} outside the loaded history{hasMore ? " · load older history to follow it" : ""}
+        {missingParents.length > 1 ? `and ${missingParents.length - 1} more are` : "is"} outside the loaded
+        history{hasMore ? " · load older history to follow it" : ""}
       </span>
     </div>
   {/if}
@@ -192,8 +205,8 @@
       />
       <span class="min-w-0 text-textPrimary [overflow-wrap:anywhere]">
         {authorCommitCount}
-        {authorCommitCount === 1 ? "commit" : "commits"} by {row.author_name || "Unknown"} in the
-        loaded history
+        {authorCommitCount === 1 ? "commit" : "commits"} by {row.author_name || "Unknown"} in the loaded
+        history
       </span>
     </div>
   {/if}
@@ -208,7 +221,12 @@
               <!-- A tag lane looks exactly like an unmerged branch lane; this
                    is where the graph says which one it is. Silent when the tag
                    was never measured, so absence never reads as "merged". -->
-              <span class="shrink-0 text-warn" title="{ref.aheadOfBase} commits not in {ref.comparedTo}">+{ref.aheadOfBase}</span>
+              <span
+                class="shrink-0 text-warn"
+                title="{ref.aheadOfBase} commits not in {ref.comparedTo}"
+              >
+                +{ref.aheadOfBase}
+              </span>
             {/if}
           {:else if ref.kind === "remote-branch"}
             <Cloud size={9} class="shrink-0 text-info" />
@@ -247,18 +265,25 @@
       <!-- The separator's spaces live in the expression: leading template
            whitespace inside the span is collapsed away, which printed
            "Lovelace· ada@…". -->
-      {row.author_name || "Unknown"}{#if row.author_email}<span class="text-textMuted">{` · ${row.author_email}`}</span>{/if}
+      {row.author_name || "Unknown"}{#if row.author_email}<span class="text-textMuted">
+          {` · ${row.author_email}`}
+        </span>{/if}
     </dd>
 
     <dt class="flex items-center gap-1 text-textMuted"><CalendarClock size={11} /> Created</dt>
     <dd class="text-right">
       <!-- At-a-glance age first; the exact stamp stays one hover away via title. -->
-      <span title={formatTimestamp(row.timestamp)}>{formatRelativeTime(row.timestamp) || formatTimestamp(row.timestamp)}</span>
+      <span title={formatTimestamp(row.timestamp)}>
+        {formatRelativeTime(row.timestamp) || formatTimestamp(row.timestamp)}
+      </span>
       <span class="text-textMuted"> · {formatTimestamp(row.timestamp)}</span>
     </dd>
 
     <dt class="flex items-center gap-1 text-textMuted"><GitCommit size={11} /> Parents</dt>
-    <dd class="text-right">{row.parent_ids.length} {row.parent_ids.length === 1 ? "parent" : "parents"}</dd>
+    <dd class="text-right">
+      {row.parent_ids.length}
+      {row.parent_ids.length === 1 ? "parent" : "parents"}
+    </dd>
   </dl>
   {@render children?.()}
 </div>

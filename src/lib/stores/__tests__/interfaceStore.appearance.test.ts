@@ -24,7 +24,11 @@ const storage = {
 describe("appearance preferences", () => {
   beforeEach(() => {
     backing.clear();
-    vi.stubGlobal("window", { localStorage: storage, addEventListener() {}, removeEventListener() {} });
+    vi.stubGlobal("window", {
+      localStorage: storage,
+      addEventListener() {},
+      removeEventListener() {},
+    });
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -88,7 +92,13 @@ describe("appearance preferences", () => {
   it("reads corrupt stored values back as defaults, never as themselves", async () => {
     storage.setItem(
       KEY,
-      JSON.stringify({ density: "huge", floatBlur: 9000, radiusScale: -4, fontUi: "a;b", customAccent: "red" }),
+      JSON.stringify({
+        density: "huge",
+        floatBlur: 9000,
+        radiusScale: -4,
+        fontUi: "a;b",
+        customAccent: "red",
+      }),
     );
     const prefs = get((await fresh()).interfaceStore);
     expect(prefs.density).toBe("comfortable");

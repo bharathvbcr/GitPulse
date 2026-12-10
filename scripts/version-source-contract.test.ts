@@ -98,8 +98,10 @@ export function stripComments(source: string, style: "c" | "hash"): string[] {
       const ch = line[index];
       const next = line[index + 1];
       if (inBlock) {
-        if (ch === "*" && next === "/") { inBlock = false; index += 2; }
-        else index += 1;
+        if (ch === "*" && next === "/") {
+          inBlock = false;
+          index += 2;
+        } else index += 1;
         continue;
       }
       if (quote) {
@@ -146,7 +148,10 @@ function rootConfigFiles(): string[] {
     .filter((path) => !statSync(path).isDirectory() && SOURCE.test(path));
 }
 
-const FILES = [...ROOTS.flatMap((root) => sourceFiles(join(REPO_ROOT, root))), ...rootConfigFiles()];
+const FILES = [
+  ...ROOTS.flatMap((root) => sourceFiles(join(REPO_ROOT, root))),
+  ...rootConfigFiles(),
+];
 const rel = (file: string) => relative(REPO_ROOT, file).split(sep).join("/");
 
 describe("the app version is never retyped in source", () => {
@@ -175,12 +180,17 @@ describe("the app version is never retyped in source", () => {
   });
 
   it("blanks comment prose without blanking the code beside it", () => {
-    const code = (source: string, style: "c" | "hash" = "c") => stripComments(source, style).join("\n");
+    const code = (source: string, style: "c" | "hash" = "c") =>
+      stripComments(source, style).join("\n");
 
     // Prose naming a version reaches no behaviour, so it is not an offender.
-    expect(code('// bumped to v1.2.0')).not.toMatch(versionLiteralMatcher("1.2.0"));
-    expect(code('/**\n * short refs — `v1.2.0` — pass through\n */')).not.toMatch(versionLiteralMatcher("1.2.0"));
-    expect(code("build: current # bumped to 1.2.0", "hash")).not.toMatch(versionLiteralMatcher("1.2.0"));
+    expect(code("// bumped to v1.2.0")).not.toMatch(versionLiteralMatcher("1.2.0"));
+    expect(code("/**\n * short refs — `v1.2.0` — pass through\n */")).not.toMatch(
+      versionLiteralMatcher("1.2.0"),
+    );
+    expect(code("build: current # bumped to 1.2.0", "hash")).not.toMatch(
+      versionLiteralMatcher("1.2.0"),
+    );
 
     // A literal in code is still caught — including one that shares its line
     // with a comment, and one inside a URL whose `//` must not end the scan.
@@ -213,7 +223,11 @@ describe("the app version is never retyped in source", () => {
         if (/placeholder:\s*["']v?1\.0\.0["']/i.test(line)) return;
         // Test files and test fixtures testing semver logic, third-party crates, or mock git tags,
         // unless asserting/declaring the GitPulse manifest or app version directly.
-        if (relPath.includes(".test.") || relPath.includes(".stress.test.") || relPath.endsWith(".rs")) {
+        if (
+          relPath.includes(".test.") ||
+          relPath.includes(".stress.test.") ||
+          relPath.endsWith(".rs")
+        ) {
           const isVersionAssertion = /expect\([^)]*version[^)]*\)\.(?:toBe|toEqual)\(/i.test(line);
           const isAppVersionDecl = /(?:app_version|APP_VERSION|gitpulse_version)\s*=/i.test(line);
           if (!isVersionAssertion && !isAppVersionDecl) return;

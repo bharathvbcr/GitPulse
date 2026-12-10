@@ -25,7 +25,9 @@
       {@const active = $interfaceStore.activeProfileId === preset.id}
       <button
         type="button"
-        class="gp-btn text-micro px-2 py-0.5 flex items-center gap-1 {active ? 'border-accent text-accent' : ''}"
+        class="gp-btn text-micro px-2 py-0.5 flex items-center gap-1 {active
+          ? 'border-accent text-accent'
+          : ''}"
         title={preset.summary}
         onclick={() => void choose(preset)}
       >

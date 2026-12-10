@@ -123,7 +123,8 @@
    * back here (`ViewSectionTabs`' `onExitUp`).
    */
   function onKeydown(event: KeyboardEvent) {
-    if (!(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-view-button")) return;
+    if (!(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-view-button"))
+      return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       sectionTabs?.focusActive();
@@ -207,9 +208,12 @@
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(".gp-view-flyout-item")];
+    const items = [
+      ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(".gp-view-flyout-item"),
+    ];
     const at = items.indexOf(document.activeElement as HTMLElement);
-    const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    const next =
+      event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
     event.preventDefault();
     items[next]?.focus();
   }
@@ -259,18 +263,20 @@
   <!-- Justified: one delegated keydown for the view buttons' roving arrows;
        it acts only when a view button is the target. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    bind:this={scroller}
-    class="flex items-center gap-1.5 shrink-0"
-    onkeydown={onKeydown}
-  >
+  <div bind:this={scroller} class="flex items-center gap-1.5 shrink-0" onkeydown={onKeydown}>
     {#each navItems as item, index (item.id)}
       {@const active = activeTab === item.id}
       {@const guideKey = tipGuideKey(item.id)}
       {@const guide = destinationGuide(guideKey)}
       {@const Icon = VIEW_ICONS[item.id]}
       {@const hasSections = enabledSections(item.id).length > 1}
-      {@const flag = active ? null : viewAttention(item.id, enabledSections(item.id).map((s) => s.id), attention)}
+      {@const flag = active
+        ? null
+        : viewAttention(
+            item.id,
+            enabledSections(item.id).map((s) => s.id),
+            attention,
+          )}
       <!-- Justified: pointer enter/leave only drive the hover preview; the
            view button inside is the control, and the keyboard needs no flyout. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -288,7 +294,9 @@
           aria-current={active ? "page" : undefined}
           aria-controls={active ? VIEW_PANE_ID : undefined}
           aria-describedby={guide ? tipGuideDescId(guideKey) : undefined}
-          aria-label={flag ? `${formatViewTabLabel(item, conflictedCount)} — ${flag.reason}` : undefined}
+          aria-label={flag
+            ? `${formatViewTabLabel(item, conflictedCount)} — ${flag.reason}`
+            : undefined}
           aria-haspopup={!active && hasSections ? "true" : undefined}
           aria-expanded={!active && hasSections ? flyoutView === item.id : undefined}
           tabindex={active || (index === 0 && !navItems.some((n) => n.id === activeTab)) ? 0 : -1}
@@ -296,7 +304,10 @@
           data-active={active ? "true" : "false"}
           data-tip-guide={active ? guideKey : undefined}
           onclick={() => selectTab(item.id)}
-          class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1.5 {tabClass(item, active)}"
+          class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1.5 {tabClass(
+            item,
+            active,
+          )}"
         >
           {#if macos && active}
             <span
@@ -310,9 +321,13 @@
           <span>{formatViewTabLabel(item, conflictedCount)}</span>
           {#if flag}
             <b
-              class="gp-attention-badge {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"
-              aria-hidden="true">{flag.count ?? ""}</b
+              class="gp-attention-badge {flag.tone === 'rose'
+                ? 'bg-danger'
+                : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"
+              aria-hidden="true"
             >
+              {flag.count ?? ""}
+            </b>
           {/if}
         </button>
         {#if active}
@@ -339,7 +354,8 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     use:portal={"body"}
-    use:popover={flyoutPlacement} out:popoverExit
+    use:popover={flyoutPlacement}
+    out:popoverExit
     data-view-flyout={view}
     data-tip-place="beside"
     role="group"
@@ -354,7 +370,9 @@
       <Icon size={14} class="shrink-0 text-accent" aria-hidden="true" />
       <span class="min-w-0">
         <span class="block font-semibold">{item?.label ?? view}</span>
-        {#if guide}<span class="block text-meta leading-snug text-textMuted whitespace-normal">{guide.summary}</span>{/if}
+        {#if guide}<span class="block text-meta leading-snug text-textMuted whitespace-normal">
+            {guide.summary}
+          </span>{/if}
       </span>
     </button>
     <div class="gp-separator my-1" aria-hidden="true"></div>
@@ -379,9 +397,15 @@
         <SectionIcon size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
         <span class="flex-1 min-w-0 truncate">{section.label}</span>
         {#if flag}
-          <span class="shrink-0 rounded-full px-1.5 text-micro font-semibold text-white {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'}" title={flag.reason}
-            >{flag.count ?? "!"}</span
+          <span
+            class="shrink-0 rounded-full px-1.5 text-micro font-semibold text-white {flag.tone ===
+            'rose'
+              ? 'bg-danger'
+              : 'bg-warn'}"
+            title={flag.reason}
           >
+            {flag.count ?? "!"}
+          </span>
         {/if}
       </button>
     {/each}

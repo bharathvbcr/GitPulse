@@ -32,7 +32,6 @@
 
 <div class="flex-1 flex flex-col min-h-0">
   <ViewSectionPanel {view} {section}>
-
     <!-- Sections swap by {#if}, never by {#key}: keying would rebuild the pane
          and replay the entrance fade, and FileViewer would lose its open tabs
          and unsaved drafts on every switch. -->

@@ -17,11 +17,17 @@ describe("fetchAgentPeers", () => {
 
   it("asks for the default listing unless told to include hidden peers", async () => {
     await fetchAgentPeers("/repo");
-    expect(invokeMock).toHaveBeenCalledWith("cmd_agent_peers", { repoPath: "/repo", includeHidden: false });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_agent_peers", {
+      repoPath: "/repo",
+      includeHidden: false,
+    });
   });
 
   it("asks for every peer when the person chose to see hidden ones", async () => {
     await fetchAgentPeers("/repo", { includeHidden: true });
-    expect(invokeMock).toHaveBeenCalledWith("cmd_agent_peers", { repoPath: "/repo", includeHidden: true });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_agent_peers", {
+      repoPath: "/repo",
+      includeHidden: true,
+    });
   });
 });

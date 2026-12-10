@@ -161,8 +161,7 @@ export function flattenFileTree(
     depth: number,
   ): void => {
     type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
+      { order: 0; name: string; dir: FileTreeDir } | { order: 1; name: string; file: string };
     const merged: Child[] = [
       ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
       ...files.map((file): Child => ({

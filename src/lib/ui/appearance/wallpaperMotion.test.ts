@@ -56,7 +56,8 @@ function inputs(over: Partial<MotionInputs> = {}): MotionInputs {
 /** Feeds `count` fresh pulses of `pulse` through the gate, as the controller would. */
 function feed(state: MotionState, count: number, over: Partial<MotionInputs> = {}): MotionState {
   let next = state;
-  for (let i = 0; i < count; i += 1) next = decideMotion(next, inputs({ pulseSeq: next.seq + 1, ...over }));
+  for (let i = 0; i < count; i += 1)
+    next = decideMotion(next, inputs({ pulseSeq: next.seq + 1, ...over }));
   return next;
 }
 
@@ -84,7 +85,9 @@ describe("decideMotion: starting", () => {
 
   it("a pulse between quiet and busy resets the count rather than starting", () => {
     let state = feed(MOTION_IDLE, QUIET_PULSES - 1);
-    state = feed(state, 1, { pulse: { ...quietPulse, load_per_core: (QUIET_LOAD + BUSY_LOAD) / 2 } });
+    state = feed(state, 1, {
+      pulse: { ...quietPulse, load_per_core: (QUIET_LOAD + BUSY_LOAD) / 2 },
+    });
     expect(state.play).toBe(false);
     expect(state.quiet).toBe(0);
     expect(state.reason).toBe("busy");
@@ -141,7 +144,10 @@ describe("decideMotion: fails closed on the host", () => {
 
   it("expires a pulse that stopped arriving: the last quiet reading does not keep it moving", () => {
     const fresh = playing();
-    const stale = decideMotion(fresh, inputs({ pulseSeq: fresh.seq, pulseAgeMs: PULSE_EXPIRY_MS + 1 }));
+    const stale = decideMotion(
+      fresh,
+      inputs({ pulseSeq: fresh.seq, pulseAgeMs: PULSE_EXPIRY_MS + 1 }),
+    );
     expect(stale.play).toBe(false);
     expect(stale.reason).toBe("unknown");
   });
@@ -185,24 +191,47 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of [
+      "playing",
+      "settling",
+      "still",
+      "reduce-transparency",
+      "reduce-motion",
+      "hidden",
+      "refused",
+      "unknown",
+      "sensing-off",
+      "battery",
+      "thermal",
+      "pressure",
+      "busy",
+    ] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
   });
 });
 
 describe("motionPlan", () => {
-  it.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("plans every layer of %s, the base being the still", (id) => {
-    const plan = motionPlan(id, { status: "none" });
-    expect(plan?.kind).toBe("builtin");
-    if (plan?.kind !== "builtin") return;
-    expect(plan.layers).toHaveLength(BACKDROP_MOTION[id].length);
-    const base = BACKDROP_MOTION[id].findIndex((layer) => layer.texture === "base");
-    if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
-  });
+  it.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))(
+    "plans every layer of %s, the base being the still",
+    (id) => {
+      const plan = motionPlan(id, { status: "none" });
+      expect(plan?.kind).toBe("builtin");
+      if (plan?.kind !== "builtin") return;
+      expect(plan.layers).toHaveLength(BACKDROP_MOTION[id].length);
+      const base = BACKDROP_MOTION[id].findIndex((layer) => layer.texture === "base");
+      if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
+    },
+  );
 
   it("plays a custom video over its still, and has nothing for a custom image or none", () => {
-    const ready = { status: "ready" as const, url: "blob:still", name: "loop.mp4", width: 10, height: 10 };
+    const ready = {
+      status: "ready" as const,
+      url: "blob:still",
+      name: "loop.mp4",
+      width: 10,
+      height: 10,
+    };
     expect(motionPlan("custom", { ...ready, videoUrl: "blob:video" })).toEqual({
       kind: "video",
       key: "blob:video",

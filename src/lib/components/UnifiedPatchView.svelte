@@ -1,7 +1,18 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import {
+    ChevronDown,
+    ChevronRight,
+    FileDiff,
+    Filter,
+    MessageSquarePlus,
+    Trash2,
+  } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
-  import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type {
+    AddReviewCommentInput,
+    ReviewComment,
+    ReviewCommentSide,
+  } from "../diff/reviewComments";
 
   interface Props {
     patch: string;
@@ -50,9 +61,17 @@
     draftNote = "";
   }
 
-  function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
+  function commentsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): ReviewComment[] {
     return comments.filter(
-      (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
+      (c) =>
+        c.filePath === filePath &&
+        c.side === side &&
+        lineNumber >= c.startLine &&
+        lineNumber <= c.endLine,
     );
   }
 
@@ -144,7 +163,9 @@
 
 <div class="space-y-2 text-meta">
   {#if redacted || truncated}
-    <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
+    <div
+      class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text"
+    >
       {#if redacted}
         <span>Potential secrets/env values were redacted before rendering this diff.</span>
       {/if}
@@ -166,9 +187,12 @@
       <span>{emptyMessage}</span>
     </div>
   {:else}
-    <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted"
+    >
       <span>
-        {files.length} {files.length === 1 ? "file" : "files"} ·
+        {files.length}
+        {files.length === 1 ? "file" : "files"} ·
         <span class="text-ok">+{totals.additions}</span>
         <span class="mx-0.5">/</span>
         <span class="text-danger">−{totals.deletions}</span>
@@ -186,7 +210,9 @@
     </div>
 
     {#if files.length > 4}
-      <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
+      <div
+        class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1"
+      >
         <Filter size={11} class="shrink-0 text-textMuted" />
         <input
           bind:value={fileFilter}
@@ -240,9 +266,7 @@
 
           {#if open}
             {#if file.binary}
-              <div class="px-3 py-2 text-micro font-mono text-textMuted">
-                Binary file differs.
-              </div>
+              <div class="px-3 py-2 text-micro font-mono text-textMuted">Binary file differs.</div>
             {:else if file.hunks.length === 0}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 No line hunks (mode/rename change only).
@@ -254,19 +278,28 @@
               {@const shownLines = Math.min(limit, totalLines)}
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
-              {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
+              {@const nextStep = Math.min(
+                LINE_CHUNK_SIZE,
+                Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines),
+                remaining,
+              )}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
-                  {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
+                  {@const priorLines = file.hunks
+                    .slice(0, hunkIdx)
+                    .reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
                     <div class="bg-accent/5 text-textMuted px-2.5 py-0.5 select-none">
                       {hunk.header}
                     </div>
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
-                      {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
-                      {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
+                      {@const side =
+                        line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
+                      {@const lineNum =
+                        side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
-                      {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineComments =
+                        lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -297,15 +330,34 @@
                             <MessageSquarePlus size={11} />
                           </button>
                         {/if}
-                        <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
-                        <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
-                        <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
+                        <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">
+                          {line.oldLine ?? ""}
+                        </span>
+                        <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">
+                          {line.newLine ?? ""}
+                        </span>
+                        <span class="w-5 shrink-0 text-center select-none">
+                          {line.kind === "add"
+                            ? "+"
+                            : line.kind === "del"
+                              ? "-"
+                              : line.kind === "meta"
+                                ? "\\"
+                                : " "}
+                        </span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div
+                          class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary"
+                          data-testid="unified-inline-comment"
+                        >
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <span class="font-mono text-accent">
+                              {c.filePath}:{c.startLine}{c.endLine > c.startLine
+                                ? `-${c.endLine}`
+                                : ""}
+                            </span>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}
@@ -322,7 +374,10 @@
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
-                        <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
+                        <div
+                          class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5"
+                          data-testid="unified-comment-composer"
+                        >
                           <div class="text-micro font-mono text-textMuted">
                             Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
                           </div>
@@ -339,11 +394,27 @@
                                 e.preventDefault();
                                 draftAnchor = null;
                               }
-                            }}
-                          ></textarea>
+                            }}></textarea>
                           <div class="flex items-center justify-end gap-1.5">
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-variant="ghost"
+                              onclick={() => (draftAnchor = null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-variant="primary"
+                              disabled={!draftNote.trim()}
+                              onclick={submitDraftComment}
+                            >
+                              Add comment
+                            </button>
                           </div>
                         </div>
                       {/if}
@@ -351,19 +422,31 @@
                   {/if}
                 {/each}
                 {#if remaining > 0}
-                  <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro text-textMuted">
+                  <div
+                    class="px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro text-textMuted"
+                  >
                     {#if canExpandMore}
                       <span>Showing first {shownLines} of {totalLines} lines in {file.path}</span>
                       <button
                         type="button"
                         class="gp-btn shrink-0"
                         data-size="sm"
-                        onclick={() => (lineLimits = { ...lineLimits, [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, shownLines + LINE_CHUNK_SIZE) })}
+                        onclick={() =>
+                          (lineLimits = {
+                            ...lineLimits,
+                            [key]: Math.min(
+                              MAX_RENDERED_LINES_PER_FILE,
+                              shownLines + LINE_CHUNK_SIZE,
+                            ),
+                          })}
                       >
                         Show {nextStep} more
                       </button>
                     {:else}
-                      <span>Showing first {shownLines} of {totalLines} lines in {file.path} (capped at {MAX_RENDERED_LINES_PER_FILE} lines)</span>
+                      <span>
+                        Showing first {shownLines} of {totalLines} lines in {file.path} (capped at {MAX_RENDERED_LINES_PER_FILE}
+                        lines)
+                      </span>
                     {/if}
                   </div>
                 {/if}

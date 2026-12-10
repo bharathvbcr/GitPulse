@@ -65,7 +65,8 @@
 
   {#if working}
     <div class="gp-notice text-meta mx-0" data-tone="warn" role="status">
-      A turn is running. Ending the agent stops it and closes its process; the conversation is kept and can be resumed. To stop only this turn, use Stop beside the message box.
+      A turn is running. Ending the agent stops it and closes its process; the conversation is kept
+      and can be resumed. To stop only this turn, use Stop beside the message box.
     </div>
   {:else}
     <p class="text-xs text-textMuted leading-relaxed">
@@ -111,7 +112,11 @@
         {#if engine === "claude"}
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="gp-label">Model</span>
-            <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Summary model">
+            <div
+              class="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Summary model"
+            >
               {#each CLAUDE_SUMMARY_MODELS as m (m)}
                 <button
                   type="button"

@@ -47,7 +47,9 @@ const messageOf = (error) => (error instanceof Error ? error.message : String(er
  */
 export function loadResults(dir) {
   if (!existsSync(dir)) throw new Error(`results directory ${dir} does not exist`);
-  const files = readdirSync(dir).filter((name) => name.endsWith(".json")).sort();
+  const files = readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .sort();
   if (files.length === 0) throw new Error(`no bench reports (*.json) in ${dir}`);
   /** @type {Record<string, any>} */
   const results = {};
@@ -60,7 +62,8 @@ export function loadResults(dir) {
       throw new Error(`${file}: not valid JSON (${messageOf(error)})`);
     }
     validateReport(report, file);
-    if (results[report.bench]) throw new Error(`${file}: a second report for bench ${report.bench}`);
+    if (results[report.bench])
+      throw new Error(`${file}: a second report for bench ${report.bench}`);
     results[report.bench] = report;
   }
   return results;
@@ -72,7 +75,8 @@ export function loadResults(dir) {
  */
 export function validateReport(report, where) {
   if (!report || typeof report !== "object") throw new Error(`${where}: not an object`);
-  if (report.schema !== SCHEMA) throw new Error(`${where}: schema ${report.schema}, expected ${SCHEMA}`);
+  if (report.schema !== SCHEMA)
+    throw new Error(`${where}: schema ${report.schema}, expected ${SCHEMA}`);
   for (const field of ["bench", "runner_class", "os", "arch"]) {
     if (typeof report[field] !== "string" || report[field] === "") {
       throw new Error(`${where}: missing string field ${field}`);
@@ -183,11 +187,17 @@ export function compare(baseline, results, options = {}) {
         continue;
       }
       const b = /** @type {any} */ (baseRow);
-      const counters = new Set([...Object.keys(b.counters ?? {}), ...Object.keys(row.counters ?? {})]);
+      const counters = new Set([
+        ...Object.keys(b.counters ?? {}),
+        ...Object.keys(row.counters ?? {}),
+      ]);
       for (const key of [...counters].sort()) {
         const was = b.counters?.[key];
         const now = row.counters?.[key];
-        if (was !== now) failures.push(`${where}: work counter ${key} changed ${was ?? "(absent)"} -> ${now ?? "(absent)"}`);
+        if (was !== now)
+          failures.push(
+            `${where}: work counter ${key} changed ${was ?? "(absent)"} -> ${now ?? "(absent)"}`,
+          );
       }
       if (b.time_gated !== false && row.time_gated !== false) {
         const grew = row.min_ns - b.min_ns;
@@ -249,7 +259,8 @@ export function parseArgs(argv) {
     throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
   }
   for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
-    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
+    if (out[key] !== undefined && !(out[key] > 0))
+      throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
   }
   return out;
 }
@@ -275,8 +286,13 @@ export function main(argv) {
       const baseline = buildBaseline(results);
       mkdirSync(path.dirname(args.writeBaseline), { recursive: true });
       writeFileSync(args.writeBaseline, `${JSON.stringify(baseline, null, 2)}\n`);
-      const rows = Object.values(baseline.benches).reduce((n, b) => n + Object.keys(b.rows).length, 0);
-      console.log(`bench-compare: wrote ${args.writeBaseline} (${Object.keys(baseline.benches).length} benches, ${rows} rows, class ${baseline.runner_class})`);
+      const rows = Object.values(baseline.benches).reduce(
+        (n, b) => n + Object.keys(b.rows).length,
+        0,
+      );
+      console.log(
+        `bench-compare: wrote ${args.writeBaseline} (${Object.keys(baseline.benches).length} benches, ${rows} rows, class ${baseline.runner_class})`,
+      );
       return 0;
     } catch (error) {
       console.error(`bench-compare: ${messageOf(error)}`);
@@ -299,12 +315,18 @@ export function main(argv) {
     console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
     return 2;
   }
-  const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
+  const verdict = compare(baseline, results, {
+    ratio: args.ratio,
+    floorUs: args.floorUs,
+    strictNew: args.strictNew,
+  });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
   if (verdict.code === 0) {
     const rows = Object.values(results).reduce((n, r) => n + Object.keys(r.rows).length, 0);
-    console.log(`OK: ${Object.keys(results).length} benches, ${rows} rows within ${args.ratio ?? DEFAULT_RATIO}x of baseline ${baseline.runner_class}`);
+    console.log(
+      `OK: ${Object.keys(results).length} benches, ${rows} rows within ${args.ratio ?? DEFAULT_RATIO}x of baseline ${baseline.runner_class}`,
+    );
   }
   return verdict.code;
 }

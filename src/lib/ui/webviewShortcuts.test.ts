@@ -28,23 +28,21 @@ describe("classifyShortcut", () => {
   });
 
   it("recognizes Ctrl+Tab cycling with and without Shift", () => {
-    expect(classifyShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }))).toBe(
+    expect(classifyShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }))).toBe("cycleTabs");
+    expect(classifyShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }))).toBe(
       "cycleTabs",
     );
-    expect(
-      classifyShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true })),
-    ).toBe("cycleTabs");
   });
 
   it("recognizes the host's command key plus a digit as a repository-tab jump", () => {
     // Command on macOS, Control elsewhere; no alias, because Control+digit on
     // macOS belongs to the terminal.
-    expect(
-      classifyShortcut(key({ key: "3", code: "Digit3", metaKey: true }), true),
-    ).toBe("jumpToTab");
-    expect(
-      classifyShortcut(key({ key: "3", code: "Digit3", ctrlKey: true }), false),
-    ).toBe("jumpToTab");
+    expect(classifyShortcut(key({ key: "3", code: "Digit3", metaKey: true }), true)).toBe(
+      "jumpToTab",
+    );
+    expect(classifyShortcut(key({ key: "3", code: "Digit3", ctrlKey: true }), false)).toBe(
+      "jumpToTab",
+    );
     expect(classifyShortcut(key({ key: "3", code: "Digit3", ctrlKey: true }), true)).toBeNull();
     expect(classifyShortcut(key({ key: "3", code: "Digit3", metaKey: true }), false)).toBeNull();
   });
@@ -93,21 +91,27 @@ describe("shouldSkipWebviewShortcut", () => {
         expect(shouldSkipWebviewShortcut(event, true, "metaKey" in modifier)).toBe(true);
         expect(shouldSkipWebviewShortcut(event, true, !("metaKey" in modifier))).toBe(false);
         expect(shouldSkipWebviewShortcut(event, false)).toBe(false);
-        expect(shouldSkipWebviewShortcut({ ...event, altKey: true }, true, "metaKey" in modifier)).toBe(false);
-        expect(shouldSkipWebviewShortcut({ ...event, shiftKey: true }, true, "metaKey" in modifier)).toBe(false);
+        expect(
+          shouldSkipWebviewShortcut({ ...event, altKey: true }, true, "metaKey" in modifier),
+        ).toBe(false);
+        expect(
+          shouldSkipWebviewShortcut({ ...event, shiftKey: true }, true, "metaKey" in modifier),
+        ).toBe(false);
       }
     }
     // Shift+= is an existing webview alias; the menu binds the unshifted key.
-    expect(shouldSkipWebviewShortcut(key({ key: "+", metaKey: true, shiftKey: true }), true)).toBe(false);
+    expect(shouldSkipWebviewShortcut(key({ key: "+", metaKey: true, shiftKey: true }), true)).toBe(
+      false,
+    );
     expect(shouldSkipWebviewShortcut(key({ key: "?", shiftKey: true }), true)).toBe(false);
   });
   it("stands down for native-owned chords under Tauri (double-fire guard)", () => {
     expect(
       shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, true),
     ).toBe(true);
-    expect(
-      shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), true),
-    ).toBe(true);
+    expect(shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), true)).toBe(
+      true,
+    );
     expect(
       shouldSkipWebviewShortcut(
         key({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }),
@@ -126,31 +130,41 @@ describe("shouldSkipWebviewShortcut", () => {
     // The view chords are native-only too and never classify as a jump, so the
     // webview does not act on them either.
     expect(
-      shouldSkipWebviewShortcut(key({ key: "3", code: "Digit3", metaKey: true, altKey: true }), true, true),
+      shouldSkipWebviewShortcut(
+        key({ key: "3", code: "Digit3", metaKey: true, altKey: true }),
+        true,
+        true,
+      ),
     ).toBe(false);
   });
 
   it("keeps webview-only families alive under Tauri", () => {
-    expect(shouldSkipWebviewShortcut(key({ key: "t", metaKey: true }), true)).toBe(
-      false,
-    );
+    expect(shouldSkipWebviewShortcut(key({ key: "t", metaKey: true }), true)).toBe(false);
   });
 
   it("does not swallow a webview alias the native menu cannot receive", () => {
-    expect(shouldSkipWebviewShortcut(key({ key: "w", ctrlKey: true, shiftKey: true }), true, true)).toBe(false);
-    expect(shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, false)).toBe(false);
-    expect(shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true, altKey: true }), true, true)).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(key({ key: "w", ctrlKey: true, shiftKey: true }), true, true),
+    ).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, false),
+    ).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(
+        key({ key: "w", metaKey: true, shiftKey: true, altKey: true }),
+        true,
+        true,
+      ),
+    ).toBe(false);
   });
 
   it("never skips in plain browser builds", () => {
-    expect(
-      shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), false),
-    ).toBe(false);
-    expect(
-      shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), false),
-    ).toBe(false);
-    expect(shouldSkipWebviewShortcut(key({ key: "x", ctrlKey: true }), false)).toBe(
+    expect(shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), false)).toBe(
       false,
     );
+    expect(shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), false)).toBe(
+      false,
+    );
+    expect(shouldSkipWebviewShortcut(key({ key: "x", ctrlKey: true }), false)).toBe(false);
   });
 });

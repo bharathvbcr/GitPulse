@@ -41,24 +41,108 @@ function dispatchWindowEvent(name: string) {
 }
 
 export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActionSpec>> = {
-  "view.work": { id: "view.work", label: "Open Work", feature: "view:work", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("work"); } },
-  "view.code": { id: "view.code", label: "Open Code", feature: "view:code", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("code"); } },
-  "view.history": { id: "view.history", label: "Open History", feature: "view:history", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("history"); } },
-  "view.insights": { id: "view.insights", label: "Open Insights", feature: "view:insights", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("insights"); } },
-  "view.mavi": { id: "view.mavi", label: "Open Mavi", feature: "view:mavi", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("mavi"); } },
-  "surface.repository": { id: "surface.repository", label: "Show Repository Surface", run: () => interfaceStore.setGlobalSurface("repository") },
-  "surface.fleet": { id: "surface.fleet", label: "Open Fleet", feature: "surface:fleet", run: () => interfaceStore.setGlobalSurface("fleet") },
-  "surface.agents": { id: "surface.agents", label: "Open Agents", feature: "surface:agents", run: () => interfaceStore.setGlobalSurface("agents") },
-  "surface.tasks": { id: "surface.tasks", label: "Open Tasks", feature: "surface:tasks", run: () => interfaceStore.setGlobalSurface("tasks") },
-  "dock.toggle": { id: "dock.toggle", label: "Toggle Terminal Dock", feature: "hide:terminal", run: () => repoStore.toggleTerminal() },
-  "zen.toggle": { id: "zen.toggle", label: "Toggle Zen Mode", run: () => interfaceStore.toggleZenMode() },
-  "theme.toggle": { id: "theme.toggle", label: "Toggle Dark / Light Appearance", run: () => themeStore.toggle() },
-  "settings.open": { id: "settings.open", label: "Open Settings", run: () => dispatchWindowEvent("gitpulse:settings") },
-  "shortcuts.open": { id: "shortcuts.open", label: "Open Keyboard Shortcuts", run: () => dispatchWindowEvent("gitpulse:shortcuts") },
+  "view.work": {
+    id: "view.work",
+    label: "Open Work",
+    feature: "view:work",
+    run: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("work");
+    },
+  },
+  "view.code": {
+    id: "view.code",
+    label: "Open Code",
+    feature: "view:code",
+    run: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("code");
+    },
+  },
+  "view.history": {
+    id: "view.history",
+    label: "Open History",
+    feature: "view:history",
+    run: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("history");
+    },
+  },
+  "view.insights": {
+    id: "view.insights",
+    label: "Open Insights",
+    feature: "view:insights",
+    run: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("insights");
+    },
+  },
+  "view.mavi": {
+    id: "view.mavi",
+    label: "Open Mavi",
+    feature: "view:mavi",
+    run: () => {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("mavi");
+    },
+  },
+  "surface.repository": {
+    id: "surface.repository",
+    label: "Show Repository Surface",
+    run: () => interfaceStore.setGlobalSurface("repository"),
+  },
+  "surface.fleet": {
+    id: "surface.fleet",
+    label: "Open Fleet",
+    feature: "surface:fleet",
+    run: () => interfaceStore.setGlobalSurface("fleet"),
+  },
+  "surface.agents": {
+    id: "surface.agents",
+    label: "Open Agents",
+    feature: "surface:agents",
+    run: () => interfaceStore.setGlobalSurface("agents"),
+  },
+  "surface.tasks": {
+    id: "surface.tasks",
+    label: "Open Tasks",
+    feature: "surface:tasks",
+    run: () => interfaceStore.setGlobalSurface("tasks"),
+  },
+  "dock.toggle": {
+    id: "dock.toggle",
+    label: "Toggle Terminal Dock",
+    feature: "hide:terminal",
+    run: () => repoStore.toggleTerminal(),
+  },
+  "zen.toggle": {
+    id: "zen.toggle",
+    label: "Toggle Zen Mode",
+    run: () => interfaceStore.toggleZenMode(),
+  },
+  "theme.toggle": {
+    id: "theme.toggle",
+    label: "Toggle Dark / Light Appearance",
+    run: () => themeStore.toggle(),
+  },
+  "settings.open": {
+    id: "settings.open",
+    label: "Open Settings",
+    run: () => dispatchWindowEvent("gitpulse:settings"),
+  },
+  "shortcuts.open": {
+    id: "shortcuts.open",
+    label: "Open Keyboard Shortcuts",
+    run: () => dispatchWindowEvent("gitpulse:shortcuts"),
+  },
   "zoom.in": { id: "zoom.in", label: "Zoom In", run: () => interfaceStore.zoomIn() },
   "zoom.out": { id: "zoom.out", label: "Zoom Out", run: () => interfaceStore.zoomOut() },
   "zoom.reset": { id: "zoom.reset", label: "Reset Zoom", run: () => interfaceStore.resetZoom() },
-  "repo.refresh": { id: "repo.refresh", label: "Refresh Repository", run: () => void repoStore.refresh() },
+  "repo.refresh": {
+    id: "repo.refresh",
+    label: "Refresh Repository",
+    run: () => void repoStore.refresh(),
+  },
 };
 
 export function isRegisteredActionId(value: unknown): value is RegisteredActionId {

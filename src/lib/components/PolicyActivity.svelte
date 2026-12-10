@@ -21,7 +21,18 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import {
+    ChevronRight,
+    Clipboard,
+    History,
+    Play,
+    Plus,
+    Shield,
+    ShieldAlert,
+    ShieldCheck,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -80,7 +91,11 @@
       await invoke<string[]>("cmd_adopt_ledger", { repoPath: repo });
       await harnessStore.catchUp(repo);
     } catch (error: unknown) {
-      adoptError = failure("adopt", "the activity history", redactDiagnosticText(formatError(error)));
+      adoptError = failure(
+        "adopt",
+        "the activity history",
+        redactDiagnosticText(formatError(error)),
+      );
     } finally {
       adopting = false;
     }
@@ -136,7 +151,11 @@
       grantClock = Date.now();
     } catch (error: unknown) {
       if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));
+      grantsLoadError = failure(
+        "refresh",
+        "grant history",
+        redactDiagnosticText(formatError(error)),
+      );
       if (showLoading) grants = null;
     } finally {
       if (grantRequests.isCurrent(generation) && $currentRepoPath === repo) grantsLoading = false;
@@ -370,7 +389,11 @@
           </button>
         </div>
 
-        <form class="flex flex-wrap items-center gap-2" onsubmit={runDryRunSimulation} data-testid="policy-dry-run-form">
+        <form
+          class="flex flex-wrap items-center gap-2"
+          onsubmit={runDryRunSimulation}
+          data-testid="policy-dry-run-form"
+        >
           <input
             type="text"
             class="gp-field flex-1 min-w-48 font-mono text-xs"
@@ -399,19 +422,33 @@
         </form>
 
         {#if simError}
-          <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">{simError}</div>
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">
+            {simError}
+          </div>
         {/if}
 
         {#if simResult}
-          <div class="rounded-xl bg-background p-3 space-y-1.5 text-meta" data-testid="policy-dry-run-result">
+          <div
+            class="rounded-xl bg-background p-3 space-y-1.5 text-meta"
+            data-testid="policy-dry-run-result"
+          >
             <div class="flex items-center gap-2 flex-wrap">
-              <span class="gp-chip font-mono" data-kind="label" data-tone={verdictTone(simResult.status)}>
+              <span
+                class="gp-chip font-mono"
+                data-kind="label"
+                data-tone={verdictTone(simResult.status)}
+              >
                 {simResult.status}
               </span>
               {#if simResult.matched_rule}
-                <span class="font-mono text-micro text-textMuted">rule: {simResult.matched_rule}</span>
+                <span class="font-mono text-micro text-textMuted">
+                  rule: {simResult.matched_rule}
+                </span>
               {/if}
-              <span class="gp-chip ml-auto font-mono" data-tone={simResult.sandbox_eligible ? "ok" : "neutral"}>
+              <span
+                class="gp-chip ml-auto font-mono"
+                data-tone={simResult.sandbox_eligible ? "ok" : "neutral"}
+              >
                 sandbox: {simResult.sandbox_backend}
               </span>
             </div>
@@ -420,7 +457,8 @@
             {/if}
             {#if simResult.active_grant}
               <p class="text-micro text-accent font-mono">
-                Matched grant {simResult.active_grant.grant_id} (expires {simResult.active_grant.expires_at})
+                Matched grant {simResult.active_grant.grant_id} (expires {simResult.active_grant
+                  .expires_at})
               </p>
             {/if}
             {#if simResult.sandbox_detail}
@@ -445,12 +483,17 @@
 
         {#if capabilityGrants.length > 0}
           <div class="space-y-1" data-testid="policy-capability-grants-list">
-            <div class="text-micro text-textMuted font-medium">Active scoped capability grants ({capabilityGrants.length})</div>
+            <div class="text-micro text-textMuted font-medium">
+              Active scoped capability grants ({capabilityGrants.length})
+            </div>
             {#each capabilityGrants as cap (cap.id)}
-              <div class="rounded-lg bg-background px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro">
+              <div
+                class="rounded-lg bg-background px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro"
+              >
                 <div class="min-w-0">
                   <div class="font-mono text-textPrimary truncate">
-                    {cap.argv_prefixes.join(", ") || "any argv"} · {cap.path_globs.join(", ") || "any path"}
+                    {cap.argv_prefixes.join(", ") || "any argv"} · {cap.path_globs.join(", ") ||
+                      "any path"}
                   </div>
                   <div class="text-textMuted truncate">
                     {cap.reason} · expires {cap.expires_at}
@@ -484,11 +527,14 @@
             </span>
           </h3>
           {#if grantsLoading}
-            <div role="status" aria-label="Checking grant history"><Skeleton variant="text" count={2} /></div>
+            <div role="status" aria-label="Checking grant history">
+              <Skeleton variant="text" count={2} />
+            </div>
           {:else}
             {#if grantsLoadError}
               <div class="gp-notice" data-tone="unknown" role="alert">
-                {grantsLoadError} {grants
+                {grantsLoadError}
+                {grants
                   ? "The last verified snapshot remains below."
                   : "No authority state is inferred."}
               </div>
@@ -499,8 +545,9 @@
                 remain visible. The warning and list must therefore be independent.
               -->
               <div class="gp-notice" data-tone="warn" role="status">
-                Some grant records were refused, so this list is not the whole
-                truth: {redactDiagnosticText(grants.error)}
+                Some grant records were refused, so this list is not the whole truth: {redactDiagnosticText(
+                  grants.error,
+                )}
               </div>
             {/if}
             {#if grants?.grants.length === 0}
@@ -509,15 +556,26 @@
                   No valid grant record could be displayed.
                 </div>
               {:else}
-                <EmptyState compact icon={ShieldCheck} title="No rules waived" hint="A grant appears here when someone waives a policy rule in this repository." />
+                <EmptyState
+                  compact
+                  icon={ShieldCheck}
+                  title="No rules waived"
+                  hint="A grant appears here when someone waives a policy rule in this repository."
+                />
               {/if}
             {:else if grants && grants.grants.length > 0}
-              <div class="rounded-xl bg-background p-1 flex flex-col gap-0.5 max-h-40 overflow-y-auto">
+              <div
+                class="rounded-xl bg-background p-1 flex flex-col gap-0.5 max-h-40 overflow-y-auto"
+              >
                 {#each orderedGrants as grant, i (`${grant.id}#${i}`)}
-                  <div class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover">
+                  <div
+                    class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover"
+                  >
                     <div class="flex items-center gap-1.5 min-w-0">
                       <span class="font-mono text-micro text-accent truncate">
-                        {grant.scope.rules.length > 0 ? grant.scope.rules.join(", ") : "invalid scope: no policy rule"}
+                        {grant.scope.rules.length > 0
+                          ? grant.scope.rules.join(", ")
+                          : "invalid scope: no policy rule"}
                       </span>
                       {#if grant.scope.once}
                         <span class="shrink-0 text-micro text-textMuted">one use</span>
@@ -527,11 +585,14 @@
                       </span>
                     </div>
                     <div class="text-textPrimary truncate">
-                      {grant.scope.paths.length > 0 ? grant.scope.paths.join(", ") : "any repository path"}
+                      {grant.scope.paths.length > 0
+                        ? grant.scope.paths.join(", ")
+                        : "any repository path"}
                       {#if grant.scope.task_id}· task {grant.scope.task_id}{/if}
                     </div>
                     <div class="text-textMuted truncate">
-                      {grant.grantor.authority || "invalid authority"}{#if grant.grantor.id}:{grant.grantor.id}{/if}
+                      {grant.grantor.authority || "invalid authority"}{#if grant.grantor.id}:{grant
+                          .grantor.id}{/if}
                       {#if grant.reason}· {grant.reason}{/if}
                       {#if grant.expires_at}· expires {grant.expires_at}{/if}
                       {#if !grant.expires_at}
@@ -542,8 +603,12 @@
                 {/each}
               </div>
               <p class="text-micro text-textMuted">
-                Current Manvi CLI has no grant-revocation command. A grant stops applying after it is consumed or expires.
-                Waylode only reads the ledger at <code class="font-mono break-all">{grants.path}</code>.
+                Current Manvi CLI has no grant-revocation command. A grant stops applying after it
+                is consumed or expires. Waylode only reads the ledger at <code
+                  class="font-mono break-all"
+                >
+                  {grants.path}
+                </code>.
               </p>
             {/if}
           {/if}
@@ -599,8 +664,8 @@
             <p class="text-meta text-textMuted leading-relaxed">
               If this checkout is a repository whose activity history was recorded elsewhere (moved
               across devices, restored from a backup, or copied with the original gone), adopt that
-              history to keep recording into it. You will be asked to confirm in a system dialog, and
-              Waylode says why if the history cannot be adopted.
+              history to keep recording into it. You will be asked to confirm in a system dialog,
+              and Waylode says why if the history cannot be adopted.
             </p>
             <div>
               <button
@@ -625,24 +690,40 @@
         {:else}
           <div class="rounded-xl bg-background p-1 flex flex-col gap-0.5 max-h-56 overflow-y-auto">
             {#each recentActions as action, i (`${action.identity}#${i}`)}
-              <div class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover" title={action.verdict?.detail ?? action.label}>
+              <div
+                class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover"
+                title={action.verdict?.detail ?? action.label}
+              >
                 <div class="flex items-center gap-2">
-                  <span class="font-mono text-micro text-textMuted shrink-0">{actionTime(action.ts)}</span>
-                  <span class="gp-chip shrink-0 font-mono" data-kind="label" data-tone={verdictTone(
-                    !action.ok ? 'blocked' : (action.verdict?.status ?? 'unchecked')
-                  )}>
+                  <span class="font-mono text-micro text-textMuted shrink-0">
+                    {actionTime(action.ts)}
+                  </span>
+                  <span
+                    class="gp-chip shrink-0 font-mono"
+                    data-kind="label"
+                    data-tone={verdictTone(
+                      !action.ok ? "blocked" : (action.verdict?.status ?? "unchecked"),
+                    )}
+                  >
                     {action.verdict?.status ?? action.kind}
                   </span>
-                  <span class="truncate {action.ok ? 'text-textPrimary' : 'text-danger'}">{action.label || "—"}</span>
+                  <span class="truncate {action.ok ? 'text-textPrimary' : 'text-danger'}">
+                    {action.label || "—"}
+                  </span>
                   {#if action.verdict?.task_id}
-                    <span class="gp-chip ml-auto shrink-0 font-mono" data-tone="neutral" data-kind="label">
+                    <span
+                      class="gp-chip ml-auto shrink-0 font-mono"
+                      data-tone="neutral"
+                      data-kind="label"
+                    >
                       {action.verdict.task_id}
                     </span>
                   {/if}
                 </div>
                 {#if action.verdict?.grant_id}
                   <div class="text-micro text-accent font-mono pl-14">
-                    Grant {action.verdict.grant_id} by {action.verdict.granted_by || "human"} · {action.verdict.reason || "waived"}
+                    Grant {action.verdict.grant_id} by {action.verdict.granted_by || "human"} · {action
+                      .verdict.reason || "waived"}
                   </div>
                 {:else if action.verdict?.demoted}
                   <div class="text-micro text-info/80 font-mono pl-14">
@@ -740,7 +821,12 @@
       {/if}
 
       <div class="flex items-center justify-end gap-2 pt-1">
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={() => (grantModalOpen = false)}
+        >
           Cancel
         </button>
         <button

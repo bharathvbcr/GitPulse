@@ -87,9 +87,18 @@
   let agentEdits = $derived($currentRepoPath ? maviStore.touchedIn($currentRepoPath) : []);
   let agentThreads = $derived.by(() => {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
-    const byKey = new Map<string, { key: string; title: string; working: boolean; files: number; waiting: boolean }>();
+    const byKey = new Map<
+      string,
+      { key: string; title: string; working: boolean; files: number; waiting: boolean }
+    >();
     for (const edit of agentEdits) {
-      const entry = byKey.get(edit.key) ?? { key: edit.key, title: edit.title, working: edit.working, files: 0, waiting: false };
+      const entry = byKey.get(edit.key) ?? {
+        key: edit.key,
+        title: edit.title,
+        working: edit.working,
+        files: 0,
+        waiting: false,
+      };
       entry.files += 1;
       byKey.set(edit.key, entry);
     }
@@ -110,7 +119,10 @@
   // Files an agent is editing right now lead the list.
   let statuses = $derived(
     agentEdits.some((e) => e.working)
-      ? [...rawStatuses].sort((a, b) => Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working))
+      ? [...rawStatuses].sort(
+          (a, b) =>
+            Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working),
+        )
       : rawStatuses,
   );
   let dash = $derived(summarizeStatuses(statuses));
@@ -187,10 +199,7 @@
     try {
       // 1. Language detection
       try {
-        const langInfo = await invoke<LanguageInfo>(
-          "cmd_detect_language",
-          { filePath: path }
-        );
+        const langInfo = await invoke<LanguageInfo>("cmd_detect_language", { filePath: path });
         if (guard.isLive()) detectedLang = langInfo;
       } catch {
         if (guard.isLive()) detectedLang = null;
@@ -249,7 +258,9 @@
     <div class="flex items-center gap-2">
       {#if isDirty}
         <span class="relative flex h-2.5 w-2.5">
-          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-warn opacity-75"></span>
+          <span
+            class="animate-ping absolute inline-flex h-full w-full rounded-full bg-warn opacity-75"
+          ></span>
           <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-warn"></span>
         </span>
       {:else}
@@ -313,11 +324,19 @@
         </div>
         <div class="p-2.5 rounded-xl border border-edgeSoft bg-surface/60 shadow-xs flex flex-col">
           <span class="text-micro text-textMuted">Untracked</span>
-          <span class="text-base font-semibold text-info tabular-nums">{untrackedFiles.length}</span>
+          <span class="text-base font-semibold text-info tabular-nums">
+            {untrackedFiles.length}
+          </span>
         </div>
         <div class="p-2.5 rounded-xl border border-edgeSoft bg-surface/60 shadow-xs flex flex-col">
           <span class="text-micro text-textMuted">Conflicted</span>
-          <span class="text-base font-semibold {conflictedFiles.length > 0 ? 'text-danger' : 'text-textMuted'} tabular-nums">{conflictedFiles.length}</span>
+          <span
+            class="text-base font-semibold {conflictedFiles.length > 0
+              ? 'text-danger'
+              : 'text-textMuted'} tabular-nums"
+          >
+            {conflictedFiles.length}
+          </span>
         </div>
       </div>
 
@@ -327,7 +346,8 @@
             <button
               type="button"
               onclick={stageAll}
-              class="gp-btn flex-1 justify-center text-ok" data-size="sm"
+              class="gp-btn flex-1 justify-center text-ok"
+              data-size="sm"
             >
               <Check size={11} />
               <span>Stage all</span>
@@ -337,7 +357,8 @@
             <button
               type="button"
               onclick={unstageAll}
-              class="gp-btn flex-1 justify-center text-warn" data-size="sm"
+              class="gp-btn flex-1 justify-center text-warn"
+              data-size="sm"
             >
               <Undo2 size={11} />
               <span>Unstage all</span>
@@ -345,7 +366,9 @@
             <button
               type="button"
               onclick={() => void promptQuickCommit()}
-              class="gp-btn flex-1 justify-center" data-variant="primary" data-size="sm"
+              class="gp-btn flex-1 justify-center"
+              data-variant="primary"
+              data-size="sm"
             >
               <GitCommit size={11} />
               <span>Commit</span>
@@ -365,11 +388,23 @@
             onclick={() => openThread(thread.key)}
             title="Open this conversation in Mavi"
           >
-            <MessagesSquare size={13} class="shrink-0 {thread.waiting ? 'text-warn' : thread.working ? 'text-accent' : 'text-textMuted'}" />
+            <MessagesSquare
+              size={13}
+              class="shrink-0 {thread.waiting
+                ? 'text-warn'
+                : thread.working
+                  ? 'text-accent'
+                  : 'text-textMuted'}"
+            />
             <span class="min-w-0 flex-1">
               <span class="block text-xs text-textPrimary truncate">{thread.title}</span>
               <span class="block text-micro {thread.waiting ? 'text-warn' : 'text-textMuted'}">
-                {thread.waiting ? "Waiting for your answer" : thread.working ? "Editing now" : "Idle"} · {thread.files} {thread.files === 1 ? "file" : "files"} edited
+                {thread.waiting
+                  ? "Waiting for your answer"
+                  : thread.working
+                    ? "Editing now"
+                    : "Idle"} · {thread.files}
+                {thread.files === 1 ? "file" : "files"} edited
               </span>
             </span>
           </button>
@@ -386,7 +421,9 @@
       </div>
 
       {#if statuses.length === 0}
-        <div class="p-4 rounded-xl border border-edgeSoft bg-surface/30 text-center text-textMuted text-xs flex flex-col items-center gap-1.5">
+        <div
+          class="p-4 rounded-xl border border-edgeSoft bg-surface/30 text-center text-textMuted text-xs flex flex-col items-center gap-1.5"
+        >
           <CheckCircle2 size={16} class="text-ok" />
           <span class="font-medium text-textPrimary">Working tree clean</span>
           <span class="text-micro text-textMuted">No pending or uncommitted modifications</span>
@@ -408,8 +445,14 @@
               >
                 <div class="flex items-center gap-1.5 min-w-0">
                   <LanguageLogo filePath={s.path} size={12} class="shrink-0" />
-                  <span class="px-1 py-0.2 text-micro font-semibold rounded {statusBadgeClass(kind)}">{statusBadgeLabel(kind)}</span>
-                  <span class="min-w-0 text-xs font-medium text-textPrimary truncate">{formatPathParts(s.path).name}</span>
+                  <span
+                    class="px-1 py-0.2 text-micro font-semibold rounded {statusBadgeClass(kind)}"
+                  >
+                    {statusBadgeLabel(kind)}
+                  </span>
+                  <span class="min-w-0 text-xs font-medium text-textPrimary truncate">
+                    {formatPathParts(s.path).name}
+                  </span>
                   {#if agentByPath.get(s.path)}
                     {@const agent = agentByPath.get(s.path)!}
                     <span
@@ -418,7 +461,9 @@
                       data-tone={agent.working ? "accent" : "neutral"}
                       title="Edited by the Mavi thread “{agent.title}”"
                     >
-                      <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
+                      <MessagesSquare size={9} aria-hidden="true" />{agent.working
+                        ? "Agent editing"
+                        : "Agent"}
                     </span>
                   {/if}
                 </div>
@@ -494,17 +539,30 @@
 
         <div class="p-3 rounded-xl border border-edgeSoft bg-surface/50 space-y-2.5">
           <div class="flex items-center justify-between">
-            <span class="text-micro text-textMuted font-mono truncate max-w-[200px]" title={selectedFile}>{selectedFile}</span>
+            <span
+              class="text-micro text-textMuted font-mono truncate max-w-[200px]"
+              title={selectedFile}
+            >
+              {selectedFile}
+            </span>
             {#if activeFileStatus}
               {@const kind = classifyFileChange(activeFileStatus)}
-              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {kind === 'conflict'
-                ? 'bg-danger/15 text-danger'
-                : kind === 'staged'
-                  ? 'bg-ok/15 text-ok'
-                  : kind === 'untracked'
-                    ? 'bg-info/15 text-info'
-                    : 'bg-warn/15 text-warn'}">
-                {kind === "conflict" ? "Conflict" : kind === "staged" ? "Staged" : kind === "untracked" ? "Untracked" : "Modified"}
+              <span
+                class="px-1.5 py-0.5 text-micro font-semibold rounded {kind === 'conflict'
+                  ? 'bg-danger/15 text-danger'
+                  : kind === 'staged'
+                    ? 'bg-ok/15 text-ok'
+                    : kind === 'untracked'
+                      ? 'bg-info/15 text-info'
+                      : 'bg-warn/15 text-warn'}"
+              >
+                {kind === "conflict"
+                  ? "Conflict"
+                  : kind === "staged"
+                    ? "Staged"
+                    : kind === "untracked"
+                      ? "Untracked"
+                      : "Modified"}
               </span>
             {:else}
               <span class="px-1.5 py-0.5 text-micro font-semibold rounded bg-ok/15 text-ok">
@@ -516,16 +574,24 @@
           <div class="flex items-center gap-2 pt-2">
             <button
               type="button"
-              onclick={() => { repoStore.selectFilePath(selectedFile); repoStore.setActiveTab('history', 'diff'); }}
-              class="gp-btn flex-1 justify-center" data-size="sm"
+              onclick={() => {
+                repoStore.selectFilePath(selectedFile);
+                repoStore.setActiveTab("history", "diff");
+              }}
+              class="gp-btn flex-1 justify-center"
+              data-size="sm"
             >
               <Layers size={11} class="text-info" />
               <span>Diff</span>
             </button>
             <button
               type="button"
-              onclick={() => { repoStore.selectFilePath(selectedFile); repoStore.setActiveTab('code', 'blame'); }}
-              class="gp-btn flex-1 justify-center" data-size="sm"
+              onclick={() => {
+                repoStore.selectFilePath(selectedFile);
+                repoStore.setActiveTab("code", "blame");
+              }}
+              class="gp-btn flex-1 justify-center"
+              data-size="sm"
             >
               <GitCommit size={11} class="text-accent" />
               <span>Blame</span>
@@ -546,11 +612,16 @@
               <span class="sr-only">Loading file history…</span>
             </div>
           {:else if historyNote}
-            <div class="p-3 rounded-xl border border-edgeSoft bg-surface/30 text-center text-warn text-meta" data-file-history-note>
+            <div
+              class="p-3 rounded-xl border border-edgeSoft bg-surface/30 text-center text-warn text-meta"
+              data-file-history-note
+            >
               {historyNote}
             </div>
           {:else if recentCommits.length === 0}
-            <div class="p-3 rounded-xl border border-edgeSoft bg-surface/30 text-center text-textMuted text-meta">
+            <div
+              class="p-3 rounded-xl border border-edgeSoft bg-surface/30 text-center text-textMuted text-meta"
+            >
               No prior commits recorded for this path
             </div>
           {:else}
@@ -566,7 +637,10 @@
                     <span class="font-mono text-accent font-semibold">{c.id.slice(0, 7)}</span>
                     <span class="text-textMuted font-mono">{formatAge(c.date, nowMs)}</span>
                   </div>
-                  <div class="text-xs text-textPrimary font-medium truncate mt-0.5" title={c.message}>
+                  <div
+                    class="text-xs text-textPrimary font-medium truncate mt-0.5"
+                    title={c.message}
+                  >
                     {c.message}
                   </div>
                   <div class="text-micro text-textMuted truncate mt-0.5">

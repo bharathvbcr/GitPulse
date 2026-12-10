@@ -38,8 +38,8 @@
   <div>
     <h3 class="text-sm font-semibold text-textPrimary">Hygiene defaults</h3>
     <p class="mt-1 text-textMuted">
-      What every repository inherits for the previewed cleanup in Insights → Storage. A
-      repository can override its retention there; this is the value it starts from.
+      What every repository inherits for the previewed cleanup in Insights → Storage. A repository
+      can override its retention there; this is the value it starts from.
     </p>
   </div>
 
@@ -74,17 +74,17 @@
     <p class="font-medium text-textSecondary">Which setting reaches which repository</p>
     <ul class="mt-1.5 list-disc space-y-1 pl-4">
       <li>
-        <strong class="text-textSecondary">Default retention</strong> — every repository you
-        preview cleanup in, unless that repository overrides it.
+        <strong class="text-textSecondary">Default retention</strong> — every repository you preview cleanup
+        in, unless that repository overrides it.
       </li>
       <li>
-        <strong class="text-textSecondary">A repository's override</strong> — that repository
-        alone. Set it in Insights → Storage; it never changes the default or the schedule.
+        <strong class="text-textSecondary">A repository's override</strong> — that repository alone. Set
+        it in Insights → Storage; it never changes the default or the schedule.
       </li>
       <li>
-        <strong class="text-textSecondary">The scheduled cleaner below</strong> — every
-        repository under its own roots, including ones not open in Waylode. It keeps its own
-        retention because the schedule runs without this window.
+        <strong class="text-textSecondary">The scheduled cleaner below</strong> — every repository under
+        its own roots, including ones not open in Waylode. It keeps its own retention because the schedule
+        runs without this window.
       </li>
     </ul>
   </div>

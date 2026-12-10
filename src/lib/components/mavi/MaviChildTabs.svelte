@@ -26,7 +26,9 @@
   function label(card: ChildCard): string {
     if (card.state === "needs_input") return "Needs your approval";
     if (card.state === "done") return "Finished";
-    return card.exitCode !== null && card.exitCode !== 0 ? `Ended (exit ${card.exitCode})` : "Ended";
+    return card.exitCode !== null && card.exitCode !== 0
+      ? `Ended (exit ${card.exitCode})`
+      : "Ended";
   }
 
   async function open(card: ChildCard) {
@@ -41,7 +43,9 @@
 
   async function ask(card: ChildCard) {
     try {
-      await onAsk(`Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`);
+      await onAsk(
+        `Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`,
+      );
       notes[card.sessionId] = "";
     } catch (e) {
       notes[card.sessionId] = e instanceof Error ? e.message : String(e);
@@ -50,7 +54,11 @@
 </script>
 
 {#if cards.length}
-  <div class="mavi-children flex flex-col gap-2" role="region" aria-label="Terminal tabs this agent started">
+  <div
+    class="mavi-children flex flex-col gap-2"
+    role="region"
+    aria-label="Terminal tabs this agent started"
+  >
     {#each cards as card (card.sessionId)}
       <section class="mavi-child gp-card" data-state={card.state} data-session={card.sessionId}>
         <header class="flex items-center gap-2 text-xs">
@@ -64,7 +72,12 @@
           <span class="font-medium text-textPrimary truncate">{card.title}</span>
           <span class="text-meta text-textMuted">{label(card)}</span>
           {#if card.state !== "needs_input"}
-            <button class="gp-btn ml-auto" data-variant="ghost" aria-label="Dismiss" onclick={() => childTabs.dismiss(threadKey, card.sessionId)}>
+            <button
+              class="gp-btn ml-auto"
+              data-variant="ghost"
+              aria-label="Dismiss"
+              onclick={() => childTabs.dismiss(threadKey, card.sessionId)}
+            >
               <X size={12} aria-hidden="true" />
             </button>
           {/if}
@@ -73,11 +86,17 @@
           <pre class="mavi-child-detail font-mono text-meta select-text">{card.detail}</pre>
         {/if}
         <footer class="flex items-center gap-2 mt-2">
-          <button class="gp-btn" data-variant={card.state === "needs_input" ? "primary" : undefined} onclick={() => open(card)}>
+          <button
+            class="gp-btn"
+            data-variant={card.state === "needs_input" ? "primary" : undefined}
+            onclick={() => open(card)}
+          >
             <SquareTerminal size={12} aria-hidden="true" /> Open tab
           </button>
           <button class="gp-btn" onclick={() => ask(card)}>Ask Mavi to read it</button>
-          {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">{notes[card.sessionId]}</span>{/if}
+          {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">
+              {notes[card.sessionId]}
+            </span>{/if}
         </footer>
       </section>
     {/each}

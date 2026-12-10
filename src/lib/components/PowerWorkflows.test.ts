@@ -135,7 +135,9 @@ describe("OperationBanner bisect controls", () => {
 describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, ConflictEditor, RebaseModal, MaviBridge, StatusBar", () => {
   it("wires DiffViewer keyboard staging, unviewed jump, editor launch, 4k notice, font-scaled ROW_HEIGHT, and review comments", () => {
     const source = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
-    expect(source).toContain('scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100))');
+    expect(source).toContain(
+      'scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100))',
+    );
     expect(source).toContain('lower === "s"');
     expect(source).toContain('lower === "u"');
     expect(source).toContain("stepUnviewed(delta)");
@@ -187,7 +189,11 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
       },
     });
     try {
-      invokeMock.mockResolvedValueOnce({ repo_path: "/real/repo", proposal_ref: "refs/gitpulse/proposals/p1", files: [] });
+      invokeMock.mockResolvedValueOnce({
+        repo_path: "/real/repo",
+        proposal_ref: "refs/gitpulse/proposals/p1",
+        files: [],
+      });
       await loadConflictProposal("/real/repo", "refs/gitpulse/proposals/p1");
       expect(invokeMock).toHaveBeenCalledWith(
         "cmd_load_conflict_proposal",

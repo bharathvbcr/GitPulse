@@ -21,7 +21,15 @@ import {
 import { emptyFacet } from "../workbench/taskOrganize";
 
 const snapshot = (overrides: Partial<TaskViewSnapshot> = {}): TaskViewSnapshot => ({
-  layout: "board", density: "comfortable", swimlane: "none", order: "priority", hiddenColumns: [], cardFields: ["repo", "type", "owner", "due", "labels"], facet: emptyFacet(), search: "", ...overrides,
+  layout: "board",
+  density: "comfortable",
+  swimlane: "none",
+  order: "priority",
+  hiddenColumns: [],
+  cardFields: ["repo", "type", "owner", "due", "labels"],
+  facet: emptyFacet(),
+  search: "",
+  ...overrides,
 });
 let ids = 0;
 const nextId = () => `view-${++ids}`;
@@ -29,7 +37,8 @@ const nextId = () => `view-${++ids}`;
 describe("work-in-progress limits", () => {
   it("accepts whole limits from 1 to 999 and nothing else", () => {
     expect([1, 999, "12"].map(sanitizeWipLimit)).toEqual([1, 999, 12]);
-    for (const bad of [0, -1, 1000, 2.5, "", " ", "x", NaN, Infinity, null, undefined, {}]) expect(sanitizeWipLimit(bad)).toBeNull();
+    for (const bad of [0, -1, 1000, 2.5, "", " ", "x", NaN, Infinity, null, undefined, {}])
+      expect(sanitizeWipLimit(bad)).toBeNull();
   });
   it("judges the column total, not the page: at the limit is not over it", () => {
     expect(wipState(30, 35)).toBe("under");
@@ -39,7 +48,10 @@ describe("work-in-progress limits", () => {
     expect(wipState(undefined, 3)).toBe("under");
   });
   it("drops unknown statuses and bad limits read from storage", () => {
-    expect(sanitizeWipLimits({ ready: 3, bogus: 4, review: 0, in_progress: "2" })).toEqual({ ready: 3, in_progress: 2 });
+    expect(sanitizeWipLimits({ ready: 3, bogus: 4, review: 0, in_progress: "2" })).toEqual({
+      ready: 3,
+      in_progress: 2,
+    });
     expect(sanitizeWipLimits([3])).toEqual({});
   });
   it("sets and clears one board's limit without touching another board", () => {
@@ -63,8 +75,19 @@ describe("saved views", () => {
     expect(first.ok).toBe(true);
     if (!first.ok) return;
     expect(first.view.name).toBe("Triage");
-    const again = saveView(first.boards, "workspace:a", "triage", snapshot({ swimlane: "owner" }), nextId);
-    expect(again.ok && again.replaced && again.view.id === first.view.id && again.view.swimlane === "owner").toBe(true);
+    const again = saveView(
+      first.boards,
+      "workspace:a",
+      "triage",
+      snapshot({ swimlane: "owner" }),
+      nextId,
+    );
+    expect(
+      again.ok &&
+        again.replaced &&
+        again.view.id === first.view.id &&
+        again.view.swimlane === "owner",
+    ).toBe(true);
     if (!again.ok) return;
     expect(boardPrefs(again.boards, "workspace:a").views).toHaveLength(1);
     expect(boardPrefs(again.boards, "workspace:b").views).toHaveLength(0);
@@ -95,48 +118,89 @@ describe("saved views", () => {
     expect(sanitizeWipLimits({ inbox: 4, backlog: 9 })).toEqual({ backlog: 9 });
     expect(sanitizeWipLimits({ backlog: 9, inbox: 4 })).toEqual({ backlog: 9 });
     const boards = sanitizeBoards({
-      global: { wip: { inbox: 2, ready: 3 }, views: [{ id: "a", name: "Old", hiddenColumns: ["inbox", "done"] }] },
+      global: {
+        wip: { inbox: 2, ready: 3 },
+        views: [{ id: "a", name: "Old", hiddenColumns: ["inbox", "done"] }],
+      },
     });
     expect(boards.global?.wip).toEqual({ backlog: 2, ready: 3 });
     expect(boards.global?.views[0]?.hiddenColumns).toEqual(["done"]);
   });
   it("reads hostile storage into views the board can draw", () => {
     const boards = sanitizeBoards({
-      global: { views: [
-        { id: "a", name: "Kept", layout: "list", swimlane: "label", hiddenColumns: ["backlog", "nope"], facet: { priority: "1", due: "never" }, search: 7 },
-        { id: "a", name: "Same id" },
-        { id: "b", name: "kept" },
-        { id: "bad id!", name: "Bad" },
-        { id: "c", name: "" },
-      ], wip: { ready: 2 } },
-      "nonsense": { views: [{ id: "z", name: "Z" }] },
+      global: {
+        views: [
+          {
+            id: "a",
+            name: "Kept",
+            layout: "list",
+            swimlane: "label",
+            hiddenColumns: ["backlog", "nope"],
+            facet: { priority: "1", due: "never" },
+            search: 7,
+          },
+          { id: "a", name: "Same id" },
+          { id: "b", name: "kept" },
+          { id: "bad id!", name: "Bad" },
+          { id: "c", name: "" },
+        ],
+        wip: { ready: 2 },
+      },
+      nonsense: { views: [{ id: "z", name: "Z" }] },
       "workspace:empty": { views: [], wip: {} },
     });
     expect(Object.keys(boards)).toEqual(["global"]);
     const [view] = boards.global.views;
     expect(boards.global.views).toHaveLength(1);
-    expect(view).toMatchObject({ id: "a", name: "Kept", layout: "list", swimlane: "label", hiddenColumns: ["backlog"], search: "" });
+    expect(view).toMatchObject({
+      id: "a",
+      name: "Kept",
+      layout: "list",
+      swimlane: "label",
+      hiddenColumns: ["backlog"],
+      search: "",
+    });
     expect(view.facet).toEqual({ ...emptyFacet(), priority: 1 });
     expect(boards.global.wip).toEqual({ ready: 2 });
   });
   it("reads a repository filter back, and a view saved before it existed as every repository", () => {
-    expect(sanitizeSnapshot({ facet: { kind: "bug" } }).facet).toEqual({ ...emptyFacet(), kind: "bug" });
-    expect(sanitizeSnapshot({ facet: { repository: "repo_1-a" } }).facet.repository).toBe("repo_1-a");
+    expect(sanitizeSnapshot({ facet: { kind: "bug" } }).facet).toEqual({
+      ...emptyFacet(),
+      kind: "bug",
+    });
+    expect(sanitizeSnapshot({ facet: { repository: "repo_1-a" } }).facet.repository).toBe(
+      "repo_1-a",
+    );
     for (const hostile of ["../etc", "", "a b", 7, null, "x".repeat(129)]) {
       expect(sanitizeSnapshot({ facet: { repository: hostile } }).facet.repository).toBe("all");
     }
   });
   it("keeps search filters in a saved view as the reader typed them", () => {
-    const saved = saveView({}, "global", "Bugs", snapshot({ search: "is:bug -label:ci repo:gitpulse" }), nextId);
+    const saved = saveView(
+      {},
+      "global",
+      "Bugs",
+      snapshot({ search: "is:bug -label:ci repo:gitpulse" }),
+      nextId,
+    );
     if (!saved.ok) throw new Error("not saved");
-    expect(sanitizeBoards(JSON.parse(JSON.stringify(saved.boards))).global.views[0].search).toBe("is:bug -label:ci repo:gitpulse");
+    expect(sanitizeBoards(JSON.parse(JSON.stringify(saved.boards))).global.views[0].search).toBe(
+      "is:bug -label:ci repo:gitpulse",
+    );
   });
   it("bounds the number of boards kept", () => {
-    const many = Object.fromEntries(Array.from({ length: MAX_BOARDS + 20 }, (_, i) => [`workspace:w${i}`, { wip: { ready: 1 } }]));
+    const many = Object.fromEntries(
+      Array.from({ length: MAX_BOARDS + 20 }, (_, i) => [`workspace:w${i}`, { wip: { ready: 1 } }]),
+    );
     expect(Object.keys(sanitizeBoards(many))).toHaveLength(MAX_BOARDS);
   });
   it("compares what a board shows, not how it was stored", () => {
-    expect(sameSnapshot(snapshot({ hiddenColumns: ["done", "backlog"] }), snapshot({ hiddenColumns: ["backlog", "done"] }))).toBe(true);
+    expect(
+      sameSnapshot(
+        snapshot({ hiddenColumns: ["done", "backlog"] }),
+        snapshot({ hiddenColumns: ["backlog", "done"] }),
+      ),
+    ).toBe(true);
     expect(sameSnapshot(snapshot({ search: "a" }), snapshot({ search: "b" }))).toBe(false);
     expect(sanitizeSnapshot(null)).toEqual(snapshot());
   });

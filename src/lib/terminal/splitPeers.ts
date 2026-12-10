@@ -95,7 +95,9 @@ export function reachableAgentsByGroup(
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const group of groups) {
-    counts[group.groupId] = group.members.filter((member) => (peerIdsByTerminal[member]?.length ?? 0) > 0).length;
+    counts[group.groupId] = group.members.filter(
+      (member) => (peerIdsByTerminal[member]?.length ?? 0) > 0,
+    ).length;
   }
   return counts;
 }

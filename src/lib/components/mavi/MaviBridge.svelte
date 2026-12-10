@@ -85,7 +85,12 @@
   onMount(() =>
     maviStore.onFileChanged((record, path) => {
       if (record.target.kind !== "local") return;
-      agentEvents.dispatchTouchedFile({ id: `mavi:${record.key}`, repo_path: record.target.root, path, artifact: false });
+      agentEvents.dispatchTouchedFile({
+        id: `mavi:${record.key}`,
+        repo_path: record.target.root,
+        path,
+        artifact: false,
+      });
     }),
   );
 
@@ -102,11 +107,26 @@
       if (!allowNotification(record, severity)) return;
       const open = { label: "Open", onClick: () => void showMaviThread(threadKey) };
       if (severity === "complete") {
-        toastStore.add({ kind: "info", severity, message: childTabNotice(card, record.title), action: open });
+        toastStore.add({
+          kind: "info",
+          severity,
+          message: childTabNotice(card, record.title),
+          action: open,
+        });
       } else if (severity === "error") {
-        toastStore.add({ kind: "error", severity, message: childTabNotice(card, record.title), action: open });
+        toastStore.add({
+          kind: "error",
+          severity,
+          message: childTabNotice(card, record.title),
+          action: open,
+        });
       } else {
-        toastStore.add({ kind: "warning", severity, message: childTabNotice(card, record.title), action: open });
+        toastStore.add({
+          kind: "warning",
+          severity,
+          message: childTabNotice(card, record.title),
+          action: open,
+        });
       }
     });
   });

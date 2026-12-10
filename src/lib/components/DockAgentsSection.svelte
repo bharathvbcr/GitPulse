@@ -110,7 +110,8 @@
   const searchedElsewhere = $derived(filterDockAgents(elsewhere, searchQuery));
   const searchedCount = $derived(searchedHere.length + searchedElsewhere.length);
   const searchedRunningCount = $derived(
-    searchedHere.filter(isDockAgentRunning).length + searchedElsewhere.filter(isDockAgentRunning).length,
+    searchedHere.filter(isDockAgentRunning).length +
+      searchedElsewhere.filter(isDockAgentRunning).length,
   );
   const searchedAttentionCount = $derived(
     searchedHere.filter((row) => Boolean(row.attention)).length +
@@ -142,7 +143,9 @@
     attentionTrayItems.filter((item) => Boolean(item.row.attention)).length,
   );
   const trayDangerCount = $derived(
-    attentionTrayItems.filter((item) => item.row.attention && /fail|error/i.test(item.row.attention)).length,
+    attentionTrayItems.filter(
+      (item) => item.row.attention && /fail|error/i.test(item.row.attention),
+    ).length,
   );
   const trayDoneCount = $derived(
     attentionTrayItems.filter((item) => Boolean(item.row.done) && !item.row.attention).length,
@@ -259,7 +262,9 @@
     ) {
       return;
     }
-    const root = (event.currentTarget as HTMLElement).closest<HTMLElement>('[data-testid="dock-agents"]');
+    const root = (event.currentTarget as HTMLElement).closest<HTMLElement>(
+      '[data-testid="dock-agents"]',
+    );
     if (!root) return;
     const rows = Array.from(root.querySelectorAll<HTMLButtonElement>(ROW_SELECTOR));
     if (rows.length === 0) return;
@@ -282,13 +287,21 @@
   }
 </script>
 
-{#snippet agentRow(row: DockAgentRow, onPick: (id: string) => void, isHere: boolean, showRepoLogo: boolean, preferCheckout: boolean)}
+{#snippet agentRow(
+  row: DockAgentRow,
+  onPick: (id: string) => void,
+  isHere: boolean,
+  showRepoLogo: boolean,
+  preferCheckout: boolean,
+)}
   {@const running = isDockAgentRunning(row)}
   {@const secondary = dockRowSecondary(row, preferCheckout)}
   <li>
     <button
       type="button"
-      class="gp-menu-item group min-w-0 focus-visible:outline-2 focus-visible:outline-accent {row.active ? 'bg-accent/10' : ''} {row.disabled ? 'opacity-50' : ''}"
+      class="gp-menu-item group min-w-0 focus-visible:outline-2 focus-visible:outline-accent {row.active
+        ? 'bg-accent/10'
+        : ''} {row.disabled ? 'opacity-50' : ''}"
       data-testid="dock-agent-row"
       data-agent-id={row.id}
       aria-current={row.active ? "true" : undefined}
@@ -303,29 +316,64 @@
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-2">
           {#if row.parentSessionId}
-            <span class="text-accent shrink-0" title="Child session spawned by parent agent" data-testid="dock-agent-child-badge">↳</span>
+            <span
+              class="text-accent shrink-0"
+              title="Child session spawned by parent agent"
+              data-testid="dock-agent-child-badge"
+            >
+              ↳
+            </span>
           {/if}
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
           {#if row.childAlias}
-            <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+            <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">
+              {row.childAlias}
+            </span>
           {/if}
           {#if gatePostureBadge(row.launcher)}
             {@const gate = gatePostureBadge(row.launcher)}
             {#if gate}
-              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title} data-testid="dock-agent-no-gate">{gate.label}</span>
+              <span
+                class="gp-chip shrink-0"
+                data-tone="warn"
+                data-kind="label"
+                title={gate.title}
+                data-testid="dock-agent-no-gate"
+              >
+                {gate.label}
+              </span>
             {/if}
           {/if}
           {#if isolationReducedBadge(row.isolation)}
             {@const reduced = isolationReducedBadge(row.isolation)}
             {#if reduced}
-              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={reduced.title} data-testid="dock-agent-isolation-reduced">{reduced.label}</span>
+              <span
+                class="gp-chip shrink-0"
+                data-tone="warn"
+                data-kind="label"
+                title={reduced.title}
+                data-testid="dock-agent-isolation-reduced"
+              >
+                {reduced.label}
+              </span>
             {/if}
           {/if}
           {#if row.active}
-            <span class="gp-chip shrink-0" data-tone="accent" data-kind="label" data-testid="dock-agent-active">Active</span>
+            <span
+              class="gp-chip shrink-0"
+              data-tone="accent"
+              data-kind="label"
+              data-testid="dock-agent-active"
+            >
+              Active
+            </span>
           {/if}
           {#if running}
-            <span class="gp-live-dot h-1.5 w-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" data-testid="dock-agent-live-dot"></span>
+            <span
+              class="gp-live-dot h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+              aria-hidden="true"
+              data-testid="dock-agent-live-dot"
+            ></span>
           {:else if row.unread}
             <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true"></span>
             <span class="sr-only">Unread output</span>
@@ -334,33 +382,73 @@
             <span class="sr-only">Unread output</span>
           {/if}
           {#if row.attention}
-            <span class="gp-chip shrink-0" data-tone={attentionTone(row.attention)} data-kind="label">{row.attention}</span>
+            <span
+              class="gp-chip shrink-0"
+              data-tone={attentionTone(row.attention)}
+              data-kind="label"
+            >
+              {row.attention}
+            </span>
           {/if}
         </span>
         {#if secondary}
           <span class="truncate font-mono text-micro text-textMuted">{secondary}</span>
         {/if}
         {#if row.attentionDetail}
-          <span class="truncate text-micro text-textMuted" data-testid="dock-agent-attention-detail">{row.attentionDetail}</span>
+          <span
+            class="truncate text-micro text-textMuted"
+            data-testid="dock-agent-attention-detail"
+          >
+            {row.attentionDetail}
+          </span>
         {/if}
       </span>
       <span class="ml-auto flex shrink-0 items-center gap-1.5">
         {#if running}
-          <Loader2 size={12} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agent-running" />
+          <Loader2
+            size={12}
+            class="gp-agent-spinner animate-spin text-accent shrink-0"
+            aria-hidden="true"
+            data-testid="dock-agent-running"
+          />
         {:else if row.done && !row.attention}
-          <CheckCircle2 size={12} class="text-ok shrink-0" aria-hidden="true" data-testid="dock-agent-done" />
+          <CheckCircle2
+            size={12}
+            class="text-ok shrink-0"
+            aria-hidden="true"
+            data-testid="dock-agent-done"
+          />
         {/if}
-        <span class="shrink-0 text-micro {row.status ? row.status.cls : 'text-textMuted'}" data-testid="dock-agent-status">{row.status ? row.status.label : "Idle"}</span>
+        <span
+          class="shrink-0 text-micro {row.status ? row.status.cls : 'text-textMuted'}"
+          data-testid="dock-agent-status"
+        >
+          {row.status ? row.status.label : "Idle"}
+        </span>
         {#if typeof row.lastActivityAt === "number" && row.lastActivityAt > 0}
-          <span class="shrink-0 tabular-nums text-micro text-textMuted" data-testid="dock-agent-age">{formatAge(row.lastActivityAt, now)}</span>
+          <span
+            class="shrink-0 tabular-nums text-micro text-textMuted"
+            data-testid="dock-agent-age"
+          >
+            {formatAge(row.lastActivityAt, now)}
+          </span>
         {/if}
       </span>
-      <ArrowRight size={12} class="shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
+      <ArrowRight
+        size={12}
+        class="shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100"
+        aria-hidden="true"
+      />
     </button>
   </li>
 {/snippet}
 
-{#snippet rowList(rows: DockAgentRow[], onPick: (id: string) => void, isHere: boolean, showRepoLogo = false)}
+{#snippet rowList(
+  rows: DockAgentRow[],
+  onPick: (id: string) => void,
+  isHere: boolean,
+  showRepoLogo = false,
+)}
   <!-- Justified: the list only hosts ArrowUp/ArrowDown roving between the
        native row buttons inside it; the buttons are the controls and the
        list itself never takes focus. -->
@@ -412,7 +500,9 @@
           data-testid="dock-agents-follow"
           aria-pressed={followAgent}
           disabled={!canFollow}
-          title={canFollow ? "Show the files agents modify in one split pane" : "Open a repository to follow agent edits"}
+          title={canFollow
+            ? "Show the files agents modify in one split pane"
+            : "Open a repository to follow agent edits"}
           onclick={onToggleFollow}
         >
           <Eye size={12} aria-hidden="true" />
@@ -436,13 +526,19 @@
     {#if launchers.length > 0 && launchers.every((launcher) => launcher.disabled)}
       <!-- A disabled button cannot take focus, so its tooltip is hover-only:
            say in view why nothing can start. -->
-      <p class="mt-1.5 text-micro text-warn" role="status" data-testid="dock-agents-blocked">{launchers[0].title}</p>
+      <p class="mt-1.5 text-micro text-warn" role="status" data-testid="dock-agents-blocked">
+        {launchers[0].title}
+      </p>
     {/if}
 
     {#if !empty}
       <div class="flex flex-wrap items-center gap-2 pt-0.5" data-testid="dock-agents-toolbar">
         <div class="relative min-w-44 flex-1">
-          <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
+          <Search
+            size={12}
+            class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+            aria-hidden="true"
+          />
           <input
             bind:this={searchInputEl}
             type="text"
@@ -473,11 +569,18 @@
               class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded bg-surfaceHover px-1 py-0.5 font-mono text-micro text-textMuted"
               aria-hidden="true"
               data-testid="dock-agents-search-hint"
-            >/</kbd>
+            >
+              /
+            </kbd>
           {/if}
         </div>
 
-        <div class="gp-segmented shrink-0" data-size="sm" role="group" aria-label="Filter dock agents">
+        <div
+          class="gp-segmented shrink-0"
+          data-size="sm"
+          role="group"
+          aria-label="Filter dock agents"
+        >
           {#each filterOptions as option (option.id)}
             <button
               type="button"
@@ -514,12 +617,20 @@
 
   <div class="flex-1 min-h-0 overflow-y-auto px-3 pb-3" data-testid="dock-agents-list">
     {#if empty}
-      <div class="flex flex-col items-center gap-1 py-10 text-center" data-testid="dock-agents-empty">
+      <div
+        class="flex flex-col items-center gap-1 py-10 text-center"
+        data-testid="dock-agents-empty"
+      >
         <p class="text-meta font-medium text-textPrimary">No agents running</p>
-        <p class="text-micro text-textMuted">Start one above — it opens as a tab in Shell, beside your terminals.</p>
+        <p class="text-micro text-textMuted">
+          Start one above — it opens as a tab in Shell, beside your terminals.
+        </p>
       </div>
     {:else if noMatches}
-      <div class="flex flex-col items-center gap-2 py-8 text-center" data-testid="dock-agents-no-matches">
+      <div
+        class="flex flex-col items-center gap-2 py-8 text-center"
+        data-testid="dock-agents-no-matches"
+      >
         {#if trimmedQuery}
           <p class="text-meta font-medium text-textPrimary">No agents match “{trimmedQuery}”</p>
         {:else}
@@ -542,7 +653,9 @@
                 searchQuery = "";
                 searchInputEl?.focus();
               }}
-            >Clear search</button>
+            >
+              Clear search
+            </button>
           {/if}
           {#if statusFilter !== "all"}
             <button
@@ -551,7 +664,9 @@
               data-size="sm"
               data-testid="dock-agents-show-all"
               onclick={() => (statusFilter = "all")}
-            >Show all</button>
+            >
+              Show all
+            </button>
           {/if}
         </div>
       </div>
@@ -573,7 +688,9 @@
                 data-tone={trayDangerCount > 0 ? "danger" : "warn"}
                 data-kind="label"
                 data-testid="dock-agents-tray-attention-count"
-              >{trayAttentionCount} attention</span>
+              >
+                {trayAttentionCount} attention
+              </span>
             {/if}
             {#if trayDoneCount > 0}
               <span
@@ -590,7 +707,9 @@
               type="button"
               class="gp-icon-btn ml-auto h-5 w-5 shrink-0"
               aria-expanded={!attentionTrayCollapsed}
-              aria-label={attentionTrayCollapsed ? "Expand attention tray" : "Collapse attention tray"}
+              aria-label={attentionTrayCollapsed
+                ? "Expand attention tray"
+                : "Collapse attention tray"}
               data-testid="dock-agents-attention-tray-toggle"
               onclick={() => (attentionTrayCollapsed = !attentionTrayCollapsed)}
             >
@@ -607,13 +726,17 @@
             <ul role="list" class="mt-1.5 flex flex-col gap-0.5" onkeydown={onListKeydown}>
               {#each attentionTrayItems as item (item.row.id)}
                 {@const row = item.row}
-                {@const trayRepoPath = row.repoPath?.trim() || (item.isHere ? currentRepoPath : "") || ""}
-                {@const trayRepoName = row.repoName?.trim() || (item.isHere ? currentRepoName : "") || undefined}
+                {@const trayRepoPath =
+                  row.repoPath?.trim() || (item.isHere ? currentRepoPath : "") || ""}
+                {@const trayRepoName =
+                  row.repoName?.trim() || (item.isHere ? currentRepoName : "") || undefined}
                 {@const trayContext = trayRowContext(row, item.isHere)}
                 <li>
                   <button
                     type="button"
-                    class="gp-menu-item group min-w-0 focus-visible:outline-2 focus-visible:outline-accent {row.active ? 'bg-accent/10' : ''} {row.disabled ? 'opacity-50' : ''}"
+                    class="gp-menu-item group min-w-0 focus-visible:outline-2 focus-visible:outline-accent {row.active
+                      ? 'bg-accent/10'
+                      : ''} {row.disabled ? 'opacity-50' : ''}"
                     data-testid="dock-agents-attention-item"
                     data-agent-id={row.id}
                     aria-current={row.active ? "true" : undefined}
@@ -623,46 +746,93 @@
                   >
                     <LauncherIcon kind={row.launcher} size={14} class="shrink-0" />
                     {#if trayRepoPath}
-                      <RepoLogo path={trayRepoPath} name={trayRepoName} size={15} class="shrink-0" />
+                      <RepoLogo
+                        path={trayRepoPath}
+                        name={trayRepoName}
+                        size={15}
+                        class="shrink-0"
+                      />
                     {/if}
                     <span class="flex min-w-0 flex-1 flex-col">
                       <span class="flex min-w-0 items-center gap-2">
                         {#if row.parentSessionId}
-                          <span class="text-accent shrink-0" title="Child session spawned by parent agent">↳</span>
+                          <span
+                            class="text-accent shrink-0"
+                            title="Child session spawned by parent agent"
+                          >
+                            ↳
+                          </span>
                         {/if}
                         <span class="truncate font-medium text-textPrimary">{row.title}</span>
                         {#if row.childAlias}
-                          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+                          <span
+                            class="gp-chip shrink-0 font-mono"
+                            data-tone="neutral"
+                            data-kind="label"
+                          >
+                            {row.childAlias}
+                          </span>
                         {/if}
                         {#if gatePostureBadge(row.launcher)}
                           {@const gate = gatePostureBadge(row.launcher)}
                           {#if gate}
-                            <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title}>{gate.label}</span>
+                            <span
+                              class="gp-chip shrink-0"
+                              data-tone="warn"
+                              data-kind="label"
+                              title={gate.title}
+                            >
+                              {gate.label}
+                            </span>
                           {/if}
                         {/if}
                         {#if row.active}
-                          <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">Active</span>
+                          <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">
+                            Active
+                          </span>
                         {/if}
                         {#if row.attention}
-                          <span class="gp-chip shrink-0" data-tone={attentionTone(row.attention)} data-kind="label">{row.attention}</span>
+                          <span
+                            class="gp-chip shrink-0"
+                            data-tone={attentionTone(row.attention)}
+                            data-kind="label"
+                          >
+                            {row.attention}
+                          </span>
                         {:else if row.done}
-                          <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="info" data-kind="label">
+                          <span
+                            class="gp-chip inline-flex shrink-0 items-center gap-1"
+                            data-tone="info"
+                            data-kind="label"
+                          >
                             <CheckCircle2 size={10} class="text-ok shrink-0" aria-hidden="true" />
                             Done
                           </span>
                         {/if}
                       </span>
                       {#if trayContext}
-                        <span class="truncate font-mono text-micro text-textMuted">{trayContext}</span>
+                        <span class="truncate font-mono text-micro text-textMuted">
+                          {trayContext}
+                        </span>
                       {/if}
                       {#if row.attentionDetail}
-                        <span class="truncate text-micro text-textMuted">{row.attentionDetail}</span>
+                        <span class="truncate text-micro text-textMuted">
+                          {row.attentionDetail}
+                        </span>
                       {/if}
                     </span>
                     {#if typeof row.lastActivityAt === "number" && row.lastActivityAt > 0}
-                      <span class="ml-auto shrink-0 tabular-nums text-micro text-textMuted">{formatAge(row.lastActivityAt, now)}</span>
+                      <span class="ml-auto shrink-0 tabular-nums text-micro text-textMuted">
+                        {formatAge(row.lastActivityAt, now)}
+                      </span>
                     {/if}
-                    <ArrowRight size={12} class="{typeof row.lastActivityAt === 'number' && row.lastActivityAt > 0 ? '' : 'ml-auto'} shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
+                    <ArrowRight
+                      size={12}
+                      class="{typeof row.lastActivityAt === 'number' && row.lastActivityAt > 0
+                        ? ''
+                        : 'ml-auto'} shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100"
+                      aria-hidden="true"
+                    />
                   </button>
                 </li>
               {/each}
@@ -691,24 +861,44 @@
               {/if}
               <span class="truncate font-semibold text-textPrimary">{group.repoName}</span>
               {#if group.isCurrent}
-                <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">This repository</span>
+                <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">
+                  This repository
+                </span>
               {/if}
               <span class="gp-chip shrink-0" data-kind="count">{group.items.length}</span>
               <span class="ml-auto flex shrink-0 items-center gap-1">
                 {#if group.attentionCount > 0}
-                  <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-agents-group-attention">
+                  <span
+                    class="gp-chip shrink-0"
+                    data-tone="warn"
+                    data-kind="label"
+                    data-testid="dock-agents-group-attention"
+                  >
                     {group.attentionCount} attention
                   </span>
                 {/if}
                 {#if group.doneCount > 0}
-                  <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="info" data-kind="label" data-testid="dock-agents-group-done">
+                  <span
+                    class="gp-chip inline-flex shrink-0 items-center gap-1"
+                    data-tone="info"
+                    data-kind="label"
+                    data-testid="dock-agents-group-done"
+                  >
                     <CheckCircle2 size={10} class="text-ok shrink-0" aria-hidden="true" />
                     {group.doneCount} done
                   </span>
                 {/if}
                 {#if group.runningCount > 0}
-                  <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="accent" data-kind="label">
-                    <Loader2 size={10} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                  <span
+                    class="gp-chip inline-flex shrink-0 items-center gap-1"
+                    data-tone="accent"
+                    data-kind="label"
+                  >
+                    <Loader2
+                      size={10}
+                      class="gp-agent-spinner animate-spin shrink-0"
+                      aria-hidden="true"
+                    />
                     {group.runningCount} running
                   </span>
                 {/if}
@@ -719,7 +909,13 @@
               <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
               <ul role="list" class="mt-1 flex flex-col gap-0.5 pl-2" onkeydown={onListKeydown}>
                 {#each group.items as item (item.row.id)}
-                  {@render agentRow(item.row, item.isHere ? onSelect : onGoTo, item.isHere, false, true)}
+                  {@render agentRow(
+                    item.row,
+                    item.isHere ? onSelect : onGoTo,
+                    item.isHere,
+                    false,
+                    true,
+                  )}
                 {/each}
               </ul>
             {/if}
@@ -730,7 +926,12 @@
       <div class="mt-1">
         <h3 class="gp-label mb-1.5 flex items-center gap-1.5">
           {#if currentRepoPath}
-            <RepoLogo path={currentRepoPath} name={currentRepoName ?? undefined} size={14} class="shrink-0" />
+            <RepoLogo
+              path={currentRepoPath}
+              name={currentRepoName ?? undefined}
+              size={14}
+              class="shrink-0"
+            />
           {/if}
           <span>In this repository</span>
           <span class="gp-chip" data-kind="count">{triageHere.length}</span>

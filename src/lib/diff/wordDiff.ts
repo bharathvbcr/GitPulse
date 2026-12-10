@@ -1,4 +1,3 @@
-
 export type DiffChunkKind = "Equal" | "Added" | "Removed";
 
 export interface DiffSegment {
@@ -44,7 +43,10 @@ function computeLcsTable(a: string[], b: string[]): number[][] {
   const table: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
-      table[i][j] = a[i - 1] === b[j - 1] ? table[i - 1][j - 1] + 1 : Math.max(table[i - 1][j], table[i][j - 1]);
+      table[i][j] =
+        a[i - 1] === b[j - 1]
+          ? table[i - 1][j - 1] + 1
+          : Math.max(table[i - 1][j], table[i][j - 1]);
     }
   }
   return table;
@@ -313,7 +315,7 @@ export function createParseCache(): ParseCache {
  */
 export function replacementBlockBounds(
   lines: AnnotatedDiffLine[],
-  index: number
+  index: number,
 ): [number, number] | null {
   const block = replacementBlock(lines, index);
   return block ? [block.start, block.end] : null;
@@ -329,7 +331,7 @@ export interface ReplacementBlock {
 /** [`replacementBlockBounds`] plus where the del run ends and the add run begins. */
 export function replacementBlock(
   lines: AnnotatedDiffLine[],
-  index: number
+  index: number,
 ): ReplacementBlock | null {
   const line = lines[index];
   if (!line || (line.type !== "del" && line.type !== "add")) return null;
@@ -381,7 +383,7 @@ export function annotateAround(
   lines: AnnotatedDiffLine[],
   index: number,
   block: ReplacementBlock | null = replacementBlock(lines, index),
-  halo: number = WORD_DIFF_PAIR_HALO
+  halo: number = WORD_DIFF_PAIR_HALO,
 ): void {
   if (!block) return;
   const pairCount = Math.min(block.addStart - block.start, block.end - block.addStart);
@@ -417,7 +419,7 @@ export function annotateAround(
 export function annotateRange(
   lines: AnnotatedDiffLine[],
   start: number,
-  end: number
+  end: number,
 ): AnnotatedDiffLine[] {
   const lo = Math.max(0, start);
   const hi = Math.min(lines.length, end);
@@ -476,8 +478,7 @@ export function emptyDiffCopy(isMerge: boolean): { title: string; hint: string }
   if (isMerge) {
     return {
       title: "Merge commit — no textual diff",
-      hint:
-        "Git omits the combined diff for merges that resolved cleanly. Open one of its parents or pick a changed file from the commit details.",
+      hint: "Git omits the combined diff for merges that resolved cleanly. Open one of its parents or pick a changed file from the commit details.",
     };
   }
   return {

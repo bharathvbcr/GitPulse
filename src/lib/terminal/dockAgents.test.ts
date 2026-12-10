@@ -48,11 +48,33 @@ describe("isDockAgentRunning", () => {
   it("respects explicit running flag and falls back to status label when not attention or done", () => {
     expect(isDockAgentRunning(baseHere)).toBe(true);
     expect(isDockAgentRunning(baseElse)).toBe(false);
-    expect(isDockAgentRunning({ id: "t", launcher: "claude", title: "Work", status: { label: "Working", cls: "text-accent" } })).toBe(true);
-    expect(isDockAgentRunning({ id: "t", launcher: "claude", title: "Start", status: { label: "Starting", cls: "text-accent" } })).toBe(true);
+    expect(
+      isDockAgentRunning({
+        id: "t",
+        launcher: "claude",
+        title: "Work",
+        status: { label: "Working", cls: "text-accent" },
+      }),
+    ).toBe(true);
+    expect(
+      isDockAgentRunning({
+        id: "t",
+        launcher: "claude",
+        title: "Start",
+        status: { label: "Starting", cls: "text-accent" },
+      }),
+    ).toBe(true);
     expect(isDockAgentRunning({ ...baseHere, attention: "Waiting" })).toBe(false);
     expect(isDockAgentRunning({ ...baseHere, done: true })).toBe(false);
-    expect(isDockAgentRunning({ id: "t", launcher: "claude", title: "Idle", running: false, status: { label: "Working", cls: "text-accent" } })).toBe(false);
+    expect(
+      isDockAgentRunning({
+        id: "t",
+        launcher: "claude",
+        title: "Idle",
+        running: false,
+        status: { label: "Working", cls: "text-accent" },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -111,26 +133,59 @@ describe("dockRowSecondary", () => {
   it("prefers checkout and strips redundant repoName prefixes when grouped", () => {
     expect(dockRowSecondary(baseHere, true)).toBe("feat/login");
     expect(
-      dockRowSecondary({ ...baseElse, checkout: null, detail: "Alpha · feat/wt", repoName: "Alpha" }, true),
+      dockRowSecondary(
+        { ...baseElse, checkout: null, detail: "Alpha · feat/wt", repoName: "Alpha" },
+        true,
+      ),
     ).toBe("feat/wt");
     expect(
-      dockRowSecondary({ ...baseElse, checkout: null, detail: "Alpha/wt-2", repoName: "Alpha" }, true),
+      dockRowSecondary(
+        { ...baseElse, checkout: null, detail: "Alpha/wt-2", repoName: "Alpha" },
+        true,
+      ),
     ).toBe("wt-2");
     expect(
       dockRowSecondary({ ...baseElse, checkout: null, detail: "Alpha", repoName: "Alpha" }, true),
     ).toBeNull();
     expect(
-      dockRowSecondary({ ...baseElse, checkout: null, detail: "Alpha · main", repoName: "Alpha" }, false),
+      dockRowSecondary(
+        { ...baseElse, checkout: null, detail: "Alpha · main", repoName: "Alpha" },
+        false,
+      ),
     ).toBe("Alpha · main");
   });
 });
 
 describe("collectDockAttentionAndDone", () => {
   it("collects attention and done items preserving isHere and sorting urgency-first then recency", () => {
-    const olderDone: DockAgentRow = { id: "d-old", launcher: "claude", title: "Old done", done: true, lastActivityAt: 100 };
-    const newerDone: DockAgentRow = { id: "d-new", launcher: "codex", title: "New done", done: true, lastActivityAt: 300 };
-    const warnRow: DockAgentRow = { id: "w-1", launcher: "claude", title: "Waiting", attention: "Waiting", lastActivityAt: 200 };
-    const failRow: DockAgentRow = { id: "f-1", launcher: "codex", title: "Failed", attention: "Failed", lastActivityAt: 50 };
+    const olderDone: DockAgentRow = {
+      id: "d-old",
+      launcher: "claude",
+      title: "Old done",
+      done: true,
+      lastActivityAt: 100,
+    };
+    const newerDone: DockAgentRow = {
+      id: "d-new",
+      launcher: "codex",
+      title: "New done",
+      done: true,
+      lastActivityAt: 300,
+    };
+    const warnRow: DockAgentRow = {
+      id: "w-1",
+      launcher: "claude",
+      title: "Waiting",
+      attention: "Waiting",
+      lastActivityAt: 200,
+    };
+    const failRow: DockAgentRow = {
+      id: "f-1",
+      launcher: "codex",
+      title: "Failed",
+      attention: "Failed",
+      lastActivityAt: 50,
+    };
     const cleanRow: DockAgentRow = { ...baseHere, id: "c-1" };
 
     const items = collectDockAttentionAndDone([olderDone, cleanRow, warnRow], [failRow, newerDone]);
@@ -148,8 +203,18 @@ describe("sortDockTriageRows", () => {
     const idle: DockAgentRow = { id: "idle", launcher: "claude", title: "Idle" };
     const running: DockAgentRow = { id: "run", launcher: "claude", title: "Run", running: true };
     const done: DockAgentRow = { id: "done", launcher: "claude", title: "Done", done: true };
-    const warn: DockAgentRow = { id: "warn", launcher: "claude", title: "Warn", attention: "Waiting" };
-    const fail: DockAgentRow = { id: "fail", launcher: "claude", title: "Fail", attention: "Failed" };
+    const warn: DockAgentRow = {
+      id: "warn",
+      launcher: "claude",
+      title: "Warn",
+      attention: "Waiting",
+    };
+    const fail: DockAgentRow = {
+      id: "fail",
+      launcher: "claude",
+      title: "Fail",
+      attention: "Failed",
+    };
     expect(sortDockTriageRows([idle, running, done, warn, fail]).map((r) => r.id)).toEqual([
       "fail",
       "warn",
@@ -222,7 +287,10 @@ describe("groupDockAgentsByRepo", () => {
   it("handles case-insensitive path matching and legacy rows without repoPath", () => {
     const groups = groupDockAgentsByRepo(
       [{ id: "h-1", launcher: "claude", title: "Local" }],
-      [{ id: "e-1", launcher: "codex", title: "Remote", repoPath: "/Work/Beta" }, { id: "e-2", launcher: "codex", title: "Remote 2", repoPath: "/work/beta/" }],
+      [
+        { id: "e-1", launcher: "codex", title: "Remote", repoPath: "/Work/Beta" },
+        { id: "e-2", launcher: "codex", title: "Remote 2", repoPath: "/work/beta/" },
+      ],
       "/work/main",
       { pathOptions: { caseInsensitive: true } },
     );
@@ -248,7 +316,10 @@ describe("groupDockAgentsByRepo", () => {
 describe("OSC 7501 badge and attention (spec 004 T-41)", () => {
   it("keeps today's words for a status a local agent sent, or one not yet decided", () => {
     for (const local of [true, undefined]) {
-      expect(oscStatusBadge({ state: "blocked", detail: null, local })).toEqual({ label: "Input", cls: "text-warn" });
+      expect(oscStatusBadge({ state: "blocked", detail: null, local })).toEqual({
+        label: "Input",
+        cls: "text-warn",
+      });
       expect(oscAttentionLabel({ state: "blocked", detail: null, local })).toBe("Needs input");
       expect(oscAttentionLabel({ state: "error", detail: null, local })).toBe("Failed");
     }
@@ -259,9 +330,15 @@ describe("OSC 7501 badge and attention (spec 004 T-41)", () => {
       label: `Input (${NOT_LOCAL_AGENT_SUFFIX})`,
       cls: "text-warn",
     });
-    expect(oscStatusBadge({ state: "working", detail: null, local: false })?.label).toBe(`Working (${NOT_LOCAL_AGENT_SUFFIX})`);
-    expect(oscAttentionLabel({ state: "blocked", detail: null, local: false })).toBe(`Needs input (${NOT_LOCAL_AGENT_SUFFIX})`);
-    expect(oscAttentionLabel({ state: "error", detail: null, local: false })).toBe(`Failed (${NOT_LOCAL_AGENT_SUFFIX})`);
+    expect(oscStatusBadge({ state: "working", detail: null, local: false })?.label).toBe(
+      `Working (${NOT_LOCAL_AGENT_SUFFIX})`,
+    );
+    expect(oscAttentionLabel({ state: "blocked", detail: null, local: false })).toBe(
+      `Needs input (${NOT_LOCAL_AGENT_SUFFIX})`,
+    );
+    expect(oscAttentionLabel({ state: "error", detail: null, local: false })).toBe(
+      `Failed (${NOT_LOCAL_AGENT_SUFFIX})`,
+    );
   });
 
   it("asks for no attention and shows no badge where there is none", () => {
@@ -309,7 +386,8 @@ describe("isolation reduced badge (O1)", () => {
 
   it("badges a session the spawn path reported degraded, with the backend's reason", () => {
     // A reason `IsolationSpawnSpec::effective` emits, verbatim.
-    const reason = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
+    const reason =
+      "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
     const badge = isolationReducedBadge({ ...asked, egress_mode: "open", degraded_reason: reason });
     expect(badge?.label).toBe(ISOLATION_REDUCED_LABEL);
     expect(badge?.title).toContain(reason);

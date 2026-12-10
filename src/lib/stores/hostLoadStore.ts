@@ -29,7 +29,8 @@ export type Role = "writer" | "reader" | "not_sampling" | "unsupported";
 export type Platform = "governed" | "advise" | "unavailable";
 export type Thermal = "nominal" | "fair" | "serious" | "critical";
 export type Power = "ac" | "battery";
-export type AgentKind = "claude" | "codex" | "antigravity" | "cursor" | "dev_council" | "manvi" | "grok";
+export type AgentKind =
+  "claude" | "codex" | "antigravity" | "cursor" | "dev_council" | "manvi" | "grok";
 
 export interface SensorReport {
   state: SensorState;
@@ -541,7 +542,9 @@ export interface HostLoadPulse {
 }
 
 /** Mirrors `sysload::room_of`: each reading only when it was read. */
-export function hostRoomOf(host: HostSample | undefined): Pick<HostLoadPulse, "power" | "thermal" | "load_per_core"> {
+export function hostRoomOf(
+  host: HostSample | undefined,
+): Pick<HostLoadPulse, "power" | "thermal" | "load_per_core"> {
   if (!host) return { power: null, thermal: null, load_per_core: null };
   const load = host.load.status === "value" ? host.load.value[0] : null;
   const logical = host.cores.status === "value" ? host.cores.value.logical : 0;
@@ -549,7 +552,9 @@ export function hostRoomOf(host: HostSample | undefined): Pick<HostLoadPulse, "p
     power: host.power.status === "value" ? host.power.value : null,
     thermal: host.thermal.status === "value" ? host.thermal.value : null,
     load_per_core:
-      load !== null && Number.isFinite(load) && load >= 0 && logical > 0 ? Math.round((load / logical) * 100) / 100 : null,
+      load !== null && Number.isFinite(load) && load >= 0 && logical > 0
+        ? Math.round((load / logical) * 100) / 100
+        : null,
   };
 }
 
@@ -587,11 +592,15 @@ export function hostMetricsOf(snapshot: Snapshot | null | undefined): HostPulseM
   }
   const h = snapshot.host;
   const cpuPct =
-    h.cpu_usage?.status === "value" && Number.isFinite(h.cpu_usage.value.total_pct) && h.cpu_usage.value.total_pct >= 0
+    h.cpu_usage?.status === "value" &&
+    Number.isFinite(h.cpu_usage.value.total_pct) &&
+    h.cpu_usage.value.total_pct >= 0
       ? h.cpu_usage.value.total_pct
       : null;
   const gpuPct =
-    h.gpu?.status === "value" && Number.isFinite(h.gpu.value.utilization_pct) && h.gpu.value.utilization_pct >= 0
+    h.gpu?.status === "value" &&
+    Number.isFinite(h.gpu.value.utilization_pct) &&
+    h.gpu.value.utilization_pct >= 0
       ? h.gpu.value.utilization_pct
       : null;
   const tempC =
@@ -607,8 +616,10 @@ export function hostMetricsOf(snapshot: Snapshot | null | undefined): HostPulseM
     thermal_temp_c: tempC,
     disk_free_bytes: h.free_disk.status === "value" ? h.free_disk.value : null,
     disk_total_bytes: h.total_disk?.status === "value" ? h.total_disk.value : null,
-    disk_write_rate: snapshot.launched_write_rate.status === "value" ? snapshot.launched_write_rate.value : null,
-    disk_fill_rate: snapshot.disk_fill_rate?.status === "value" ? snapshot.disk_fill_rate.value : null,
+    disk_write_rate:
+      snapshot.launched_write_rate.status === "value" ? snapshot.launched_write_rate.value : null,
+    disk_fill_rate:
+      snapshot.disk_fill_rate?.status === "value" ? snapshot.disk_fill_rate.value : null,
   };
 }
 
@@ -827,9 +838,7 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
   const pulse = sanitizePulse(rawPulse);
   const live = isLiveHostLoadPulse(pulse);
   const seq =
-    pulse.role === "reader" && typeof pulse.snapshot_seq === "number"
-      ? pulse.snapshot_seq
-      : null;
+    pulse.role === "reader" && typeof pulse.snapshot_seq === "number" ? pulse.snapshot_seq : null;
 
   historyStore.update((items) => {
     // Polls only seed empty history when live, so live sampler events aren't duplicated;
@@ -843,7 +852,9 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
       }
       if (seq !== null) lastReaderSeq = seq;
       const next = [...items, pulse];
-      return next.length > MAX_HOST_LOAD_HISTORY ? next.slice(next.length - MAX_HOST_LOAD_HISTORY) : next;
+      return next.length > MAX_HOST_LOAD_HISTORY
+        ? next.slice(next.length - MAX_HOST_LOAD_HISTORY)
+        : next;
     }
 
     // Clear the tracked reader sequence on non-live gaps so a restarted writer
@@ -854,7 +865,9 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
       return items;
     }
     const next = [...items, pulse];
-    return next.length > MAX_HOST_LOAD_HISTORY ? next.slice(next.length - MAX_HOST_LOAD_HISTORY) : next;
+    return next.length > MAX_HOST_LOAD_HISTORY
+      ? next.slice(next.length - MAX_HOST_LOAD_HISTORY)
+      : next;
   });
 }
 
@@ -899,15 +912,21 @@ function announceRefusal(pulse: HostLoadPulse): void {
  */
 export function startHostLoad(): void {
   if (listening || !isTauri()) return;
-  const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(HOST_LOAD_PULSE_EVENT, (event) => {
-    const pulse = sanitizePulse(event.payload);
-    pulseStore.set(pulse);
-    appendHistory(pulse);
-    announceRefusal(pulse);
-    rereadProfileIfUnsettled();
-  }).catch((error) => {
+  const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(
+    HOST_LOAD_PULSE_EVENT,
+    (event) => {
+      const pulse = sanitizePulse(event.payload);
+      pulseStore.set(pulse);
+      appendHistory(pulse);
+      announceRefusal(pulse);
+      rereadProfileIfUnsettled();
+    },
+  ).catch((error) => {
     if (listening === attempt) listening = null;
-    diagnostics.warn("hostLoad", `couldn't listen for the host-load pulse; will retry: ${String(error)}`);
+    diagnostics.warn(
+      "hostLoad",
+      `couldn't listen for the host-load pulse; will retry: ${String(error)}`,
+    );
     return null;
   });
   listening = attempt;
@@ -936,7 +955,8 @@ function rereadProfileIfUnsettled(): void {
   if (held !== null && held.profile.basis !== "memory_unreadable") return;
   const now = Date.now();
   if (now < profileRetryNotBefore) return;
-  profileRetryNotBefore = now + Math.min(PROFILE_RETRY_CAP_MS, PROFILE_RETRY_BASE_MS * 2 ** profileRetries);
+  profileRetryNotBefore =
+    now + Math.min(PROFILE_RETRY_CAP_MS, PROFILE_RETRY_BASE_MS * 2 ** profileRetries);
   profileRetries += 1;
   void refreshHostLoad().catch(() => undefined);
 }
@@ -1137,7 +1157,9 @@ export const DEFAULT_HOST_LOAD_SETTINGS: HostLoadSettings = {
  * stale thresholds over a row's edit. Null until a read has succeeded.
  */
 const settingsStore = writable<HostLoadSettings | null>(null);
-export const hostLoadSettings: Readable<HostLoadSettings | null> = { subscribe: settingsStore.subscribe };
+export const hostLoadSettings: Readable<HostLoadSettings | null> = {
+  subscribe: settingsStore.subscribe,
+};
 
 export async function loadHostLoadSettings(): Promise<HostLoadSettings> {
   if (!isTauri()) return DEFAULT_HOST_LOAD_SETTINGS;
@@ -1179,7 +1201,9 @@ export function ensureHostLoadSettings(): Promise<HostLoadSettings> {
 }
 
 /** Saves `change` on top of the latest settings read or saved anywhere. */
-export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
+export function updateHostLoadSettings(
+  change: Partial<HostLoadSettings>,
+): Promise<HostLoadSettings> {
   let latest: HostLoadSettings = DEFAULT_HOST_LOAD_SETTINGS;
   settingsStore.subscribe((value) => {
     if (value) latest = value;

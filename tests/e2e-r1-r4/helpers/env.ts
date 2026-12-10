@@ -18,12 +18,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(HERE, "../../..");
-export const DEFAULT_CARGO_TARGET_DIR = path.join(
-  REPO_ROOT,
-  ".gitpulse",
-  "scratch",
-  "target-e2e",
-);
+export const DEFAULT_CARGO_TARGET_DIR = path.join(REPO_ROOT, ".gitpulse", "scratch", "target-e2e");
 
 export function cargoTargetDir(): string {
   return process.env.CARGO_TARGET_DIR || DEFAULT_CARGO_TARGET_DIR;
@@ -151,14 +146,7 @@ export async function ensureGitPulseHookBinary(): Promise<string> {
       const targetDir = cargoTargetDir();
       const res = await runProcess(
         "cargo",
-        [
-          "build",
-          "--manifest-path",
-          "src-tauri/Cargo.toml",
-          "--locked",
-          "--bin",
-          "gitpulse-hook",
-        ],
+        ["build", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--bin", "gitpulse-hook"],
         {
           env: buildCargoEnv({ CARGO_TARGET_DIR: targetDir }),
           timeoutMs: 300_000,
@@ -496,8 +484,7 @@ export function collectPulseIconScope(prodCode: string): string {
   const isInsideFn = (idx: number) =>
     topLevelRanges.some(([start, end]) => idx >= start && idx < end);
 
-  const constDeclRe =
-    /\b(?:const|static(?:\s+mut)?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g;
+  const constDeclRe = /\b(?:const|static(?:\s+mut)?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g;
   for (const match of prodCode.matchAll(constDeclRe)) {
     const name = match[1];
     const start = match.index;
@@ -576,6 +563,8 @@ export function assertTrayPulseIconUpdated(trayRs: string): void {
   const wayArcIdentifierRe =
     /(?:^|[^a-zA-Z0-9])(?:way[-_ ]?arc|way_crest|lodestar|ring_arc)(?:[^a-zA-Z0-9]|$)/i;
   if (!wayArcCodeRe.test(pulseScope) && !wayArcIdentifierRe.test(pulseScope)) {
-    throw new Error("tray.rs pulse_icon lacks Concept 2 Way-Arc + lodestar code after comment stripping");
+    throw new Error(
+      "tray.rs pulse_icon lacks Concept 2 Way-Arc + lodestar code after comment stripping",
+    );
   }
 }

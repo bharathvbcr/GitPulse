@@ -49,8 +49,12 @@ describe("terminal erase guard", () => {
       expect(decision.detail).not.toContain("whole");
       expect(decision.detail).not.toContain("unlabeled");
     }
-    expect(guard.decide(key({ type: "input", inputType: "deleteContentBackward" })).suppress).toBe(false);
-    expect(guard.decide(key({ type: "beforeinput", inputType: "deleteContentForward" })).suppress).toBe(false);
+    expect(guard.decide(key({ type: "input", inputType: "deleteContentBackward" })).suppress).toBe(
+      false,
+    );
+    expect(
+      guard.decide(key({ type: "beforeinput", inputType: "deleteContentForward" })).suppress,
+    ).toBe(false);
   });
 
   it("matches xterm's Backspace and Delete sequences, including every modifier mask", () => {
@@ -79,7 +83,9 @@ describe("terminal erase guard", () => {
     expect(ctrlH.suppress).toBe(false);
     // xterm already wrote Ctrl-H from keydown. The keypress of that same chord must not write it again.
     expect(guard.decide(key({ type: "keypress", key: "h", data: "h" })).suppress).toBe(true);
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "h" })).suppress).toBe(true);
+    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "h" })).suppress).toBe(
+      true,
+    );
     const next = guard.decide(key({ type: "keydown", key: "a", keyCode: 65 }));
     expect(next.suppress).toBe(false);
     expect(next.send).toBeNull();
@@ -90,12 +96,18 @@ describe("terminal erase guard", () => {
     const held = composing.decide(backspace({ isComposing: true, keyCode: 229 }));
     expect(held.send).toBeNull();
     expect(held.suppress).toBe(false);
-    expect(composing.decide(key({ type: "input", inputType: "insertCompositionText", data: "あ" })).suppress).toBe(false);
+    expect(
+      composing.decide(key({ type: "input", inputType: "insertCompositionText", data: "あ" }))
+        .suppress,
+    ).toBe(false);
 
     const started = createEraseGuard();
     started.decide(backspace());
     expect(started.decide(key({ type: "compositionstart" })).suppress).toBe(false);
-    expect(started.decide(key({ type: "input", inputType: "insertCompositionText", data: "한" })).suppress).toBe(false);
+    expect(
+      started.decide(key({ type: "input", inputType: "insertCompositionText", data: "한" }))
+        .suppress,
+    ).toBe(false);
   });
 
   it("still owns a non-composing Backspace that WebKit reports as keyCode 229", () => {
@@ -103,7 +115,9 @@ describe("terminal erase guard", () => {
     const erase = guard.decide(backspace({ keyCode: 229 }));
     expect(erase.send).toBe("\x7f");
     expect(erase.suppress).toBe(true);
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress).toBe(true);
+    expect(
+      guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress,
+    ).toBe(true);
   });
 
   it("disarms on the next real key before that key's keypress, and a modifier does not", () => {
@@ -111,13 +125,18 @@ describe("terminal erase guard", () => {
     guard.decide(backspace());
     const shift = guard.decide(key({ type: "keydown", key: "Shift", keyCode: 16 }));
     expect(shift.suppress).toBe(false);
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress).toBe(true);
+    expect(
+      guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress,
+    ).toBe(true);
     const letter = guard.decide(key({ type: "keydown", key: "a", keyCode: 65 }));
     expect(letter.suppress).toBe(false);
     expect(letter.send).toBeNull();
     // Lowercase is committed on keydown, so the following keypress is the duplicate.
     expect(guard.decide(key({ type: "keypress", key: "a", data: "a" })).suppress).toBe(true);
-    expect(guard.decide(key({ type: "beforeinput", inputType: "insertFromPaste", data: "pasted" })).suppress).toBe(false);
+    expect(
+      guard.decide(key({ type: "beforeinput", inputType: "insertFromPaste", data: "pasted" }))
+        .suppress,
+    ).toBe(false);
   });
 
   it("keeps suppressing until the keyup generation expires, and an older expiry cannot clear a newer erase", () => {
@@ -126,11 +145,17 @@ describe("terminal erase guard", () => {
     const up = guard.decide(key({ type: "keyup", key: "Backspace", keyCode: 8 }));
     expect(up.releaseAfterTail).toBe(true);
     expect(up.suppress).toBe(false);
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress).toBe(true);
+    expect(
+      guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress,
+    ).toBe(true);
     guard.expire(up.generation);
     // A textarea dump stays suppressed after disarm. A single character proves the arm is gone.
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress).toBe(true);
-    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "z" })).suppress).toBe(false);
+    expect(
+      guard.decide(key({ type: "input", inputType: "insertText", data: "line" })).suppress,
+    ).toBe(true);
+    expect(guard.decide(key({ type: "input", inputType: "insertText", data: "z" })).suppress).toBe(
+      false,
+    );
 
     const older = guard.decide(backspace());
     const newer = guard.decide(backspace({ repeat: true }));
@@ -150,13 +175,17 @@ describe("terminal erase guard", () => {
     expect(a.send).toBe("\x7f");
     expect(b.send).toBe("\x7f");
     expect(b.generation).toBe(a.generation + 1);
-    expect(second.decide(key({ type: "input", inputType: "insertText", data: "k" })).suppress).toBe(false);
+    expect(second.decide(key({ type: "input", inputType: "insertText", data: "k" })).suppress).toBe(
+      false,
+    );
     expect(second.decide(backspace()).generation).toBe(1);
   });
 
   it("accepts unidentified key codes, empty events, and a huge insert without leaking text", () => {
     const guard = createEraseGuard();
-    expect(guard.decide(key({ type: "keydown", key: "Unidentified", keyCode: 8 })).send).toBe("\x7f");
+    expect(guard.decide(key({ type: "keydown", key: "Unidentified", keyCode: 8 })).send).toBe(
+      "\x7f",
+    );
     expect(guard.decide(key({ type: "" })).suppress).toBe(false);
     expect(guard.decide(key({ type: "pointerdown" })).suppress).toBe(false);
     const secret = "p@ssword-\ud800";
@@ -167,7 +196,9 @@ describe("terminal erase guard", () => {
     expect(decision.detail).not.toContain("p@ssword");
     expect(decision.detail).not.toContain("aaa");
     expect(decision.detail).not.toContain("\ud800");
-    expect(() => guard.decide(key({ type: "input", inputType: "insertText", data: "\ud800" }))).not.toThrow();
+    expect(() =>
+      guard.decide(key({ type: "input", inputType: "insertText", data: "\ud800" })),
+    ).not.toThrow();
   });
 
   it("forwards no reinsertion across ten thousand mixed keystrokes", () => {
@@ -188,26 +219,38 @@ describe("terminal erase guard", () => {
       expect(press.detail).not.toContain("q");
 
       const line = `secret-line-${i}`;
-      const again = guard.decide(key({ type: "input", inputType: "insertReplacementText", data: line }));
+      const again = guard.decide(
+        key({ type: "input", inputType: "insertReplacementText", data: line }),
+      );
       expect(again.suppress).toBe(true);
       expect(again.send).toBeNull();
       expect(again.detail).not.toContain("secret");
 
       const up = guard.decide(key({ type: "keyup", key: "Backspace", keyCode: 8 }));
       expect(up.releaseAfterTail).toBe(true);
-      expect(guard.decide(key({ type: "input", inputType: "insertText", data: line })).suppress).toBe(true);
+      expect(
+        guard.decide(key({ type: "input", inputType: "insertText", data: line })).suppress,
+      ).toBe(true);
       guard.expire(up.generation);
-      expect(guard.decide(key({ type: "input", inputType: "insertText", data: line })).suppress).toBe(true);
-      expect(guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress).toBe(false);
+      expect(
+        guard.decide(key({ type: "input", inputType: "insertText", data: line })).suppress,
+      ).toBe(true);
+      expect(
+        guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress,
+      ).toBe(false);
 
       if (i % 50 === 0) {
         const stale = erase.generation;
         guard.decide(backspace());
         erases += 1;
         guard.expire(stale);
-        expect(guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress).toBe(true);
+        expect(
+          guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress,
+        ).toBe(true);
         guard.expire(stale + 1);
-        expect(guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress).toBe(false);
+        expect(
+          guard.decide(key({ type: "input", inputType: "insertText", data: "q" })).suppress,
+        ).toBe(false);
       }
     }
     expect(erases).toBe(2500 + Math.ceil(2500 / 50));
@@ -215,18 +258,35 @@ describe("terminal erase guard", () => {
 });
 
 describe("terminal typing does not repeat", () => {
-  const sentence = "When I start typing in the gitpulse terminal, the text repeats itself, it's weird.";
+  const sentence =
+    "When I start typing in the gitpulse terminal, the text repeats itself, it's weird.";
 
-  function accept(pty: string, event: TerminalInputEvent, decision: { send: string | null; suppress: boolean }): string {
+  function accept(
+    pty: string,
+    event: TerminalInputEvent,
+    decision: { send: string | null; suppress: boolean },
+  ): string {
     if (decision.send) return pty + decision.send;
     if (decision.suppress) return pty;
     if (event.type === "keypress" || (event.type === "input" && event.inputType === "insertText")) {
       return pty + (event.data ?? "");
     }
-    if (event.type === "keydown" && event.key && event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (
+      event.type === "keydown" &&
+      event.key &&
+      event.key.length === 1 &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey
+    ) {
       const code = event.key.codePointAt(0) ?? 0;
       const deferred = code >= 65 && code <= 90;
-      if (!deferred && event.key !== " " && (event.keyCode ?? 0) >= 48 && (event.keyCode ?? 0) !== 229) {
+      if (
+        !deferred &&
+        event.key !== " " &&
+        (event.keyCode ?? 0) >= 48 &&
+        (event.keyCode ?? 0) !== 229
+      ) {
         return pty + event.key;
       }
     }
@@ -306,7 +366,8 @@ describe("terminal typing does not repeat", () => {
         for (const event of events) {
           const decision = guard.decide(event);
           pty = accept(pty, event, decision);
-          if ((event.data?.length ?? 0) > 1) expect(decision.detail).not.toContain(event.data ?? "");
+          if ((event.data?.length ?? 0) > 1)
+            expect(decision.detail).not.toContain(event.data ?? "");
           if (decision.releaseAfterTail) guard.expire(decision.generation);
         }
       }
@@ -333,19 +394,25 @@ describe("terminal typing does not repeat", () => {
 
   it("sends one application-cursor arrow for keyCode 229 and swallows the keypress", () => {
     const guard = createEraseGuard();
-    const arrow = guard.decide(key({ type: "keydown", key: "ArrowLeft", keyCode: 229, applicationCursor: true }));
+    const arrow = guard.decide(
+      key({ type: "keydown", key: "ArrowLeft", keyCode: 229, applicationCursor: true }),
+    );
     expect(arrow.send).toBe("\x1bOD");
     expect(arrow.suppress).toBe(true);
     expect(arrow.clearTextarea).toBe(true);
     expect(guard.decide(key({ type: "keypress", key: "ArrowLeft" })).suppress).toBe(true);
-    const normal = createEraseGuard().decide(key({ type: "keydown", key: "ArrowLeft", keyCode: 229 }));
+    const normal = createEraseGuard().decide(
+      key({ type: "keydown", key: "ArrowLeft", keyCode: 229 }),
+    );
     expect(normal.send).toBe("\x1b[D");
   });
 
   it("turns writing tools off on the helper textarea", () => {
     const attrs: Record<string, string> = {};
     const textarea = {
-      setAttribute(name: string, value: string) { attrs[name] = value; },
+      setAttribute(name: string, value: string) {
+        attrs[name] = value;
+      },
       spellcheck: true,
       autocomplete: "on",
     };
@@ -374,41 +441,49 @@ describe("terminal typing does not repeat", () => {
   it("lets xterm write a capital from keypress, and a fast lowercase does not drop it or double it", () => {
     const upper = key({ type: "keydown", key: "A", keyCode: 65 });
     const lower = key({ type: "keydown", key: "b", keyCode: 66 });
-    expect(drive([
-      upper,
-      key({ type: "keypress", key: "A", data: "A" }),
-      key({ type: "input", inputType: "insertText", data: "A" }),
-      key({ type: "keyup", key: "A" }),
-      lower,
-      key({ type: "keypress", key: "b", data: "b" }),
-      key({ type: "input", inputType: "insertText", data: "Ab" }),
-      key({ type: "keyup", key: "b" }),
-    ])).toBe("Ab");
+    expect(
+      drive([
+        upper,
+        key({ type: "keypress", key: "A", data: "A" }),
+        key({ type: "input", inputType: "insertText", data: "A" }),
+        key({ type: "keyup", key: "A" }),
+        lower,
+        key({ type: "keypress", key: "b", data: "b" }),
+        key({ type: "input", inputType: "insertText", data: "Ab" }),
+        key({ type: "keyup", key: "b" }),
+      ]),
+    ).toBe("Ab");
     // Keydowns overlap. "b" is committed at its keydown, so it lands before A's keypress.
-    expect(drive([
-      upper,
-      lower,
-      key({ type: "keypress", key: "A", data: "A" }),
-      key({ type: "keypress", key: "b", data: "b" }),
-      key({ type: "input", inputType: "insertText", data: "bA" }),
-      key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
-      key({ type: "keyup", key: "A" }),
-      key({ type: "keyup", key: "b" }),
-    ])).toBe("bA");
+    expect(
+      drive([
+        upper,
+        lower,
+        key({ type: "keypress", key: "A", data: "A" }),
+        key({ type: "keypress", key: "b", data: "b" }),
+        key({ type: "input", inputType: "insertText", data: "bA" }),
+        key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
+        key({ type: "keyup", key: "A" }),
+        key({ type: "keyup", key: "b" }),
+      ]),
+    ).toBe("bA");
   });
 
   it("writes a space once, and an autocorrect rewrite never replaces the letter", () => {
-    expect(drive([
-      key({ type: "keydown", key: " ", keyCode: 32 }),
-      key({ type: "keypress", key: " ", data: " " }),
-      key({ type: "input", inputType: "insertText", data: " " }),
-      key({ type: "keyup", key: " " }),
-    ])).toBe(" ");
+    expect(
+      drive([
+        key({ type: "keydown", key: " ", keyCode: 32 }),
+        key({ type: "keypress", key: " ", data: " " }),
+        key({ type: "input", inputType: "insertText", data: " " }),
+        key({ type: "keyup", key: " " }),
+      ]),
+    ).toBe(" ");
     const guard = createEraseGuard();
     guard.decide(key({ type: "keydown", key: "a", keyCode: 65 }));
     guard.decide(key({ type: "keyup", key: "a" }));
     guard.expire(1);
-    const replaced = guard.decide(key({ type: "input", inputType: "insertReplacementText", data: "wired" }));
+    const replaced = guard.decide(
+      key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
+    );
     expect(replaced.suppress).toBe(true);
     expect(replaced.send).toBeNull();
     expect(replaced.detail).not.toContain("wired");
@@ -422,13 +497,15 @@ describe("terminal typing does not repeat", () => {
     expect(isSingleGrapheme("ab")).toBe(false);
     expect(isSingleGrapheme("a".repeat(65))).toBe(false);
     expect(() => isSingleGrapheme("\ud800")).not.toThrow();
-    expect(drive([
-      key({ type: "keydown", key: family, keyCode: 229 }),
-      key({ type: "input", inputType: "insertText", data: family + family }),
-      key({ type: "keypress", key: family, data: family }),
-      key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
-      key({ type: "keyup", key: family }),
-    ])).toBe(family);
+    expect(
+      drive([
+        key({ type: "keydown", key: family, keyCode: 229 }),
+        key({ type: "input", inputType: "insertText", data: family + family }),
+        key({ type: "keypress", key: family, data: family }),
+        key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
+        key({ type: "keyup", key: family }),
+      ]),
+    ).toBe(family);
   });
 
   it("keeps a keyCode 229 chord for the tab strip and the find view", () => {
@@ -443,8 +520,12 @@ describe("terminal typing does not repeat", () => {
       which: 229,
       defaultPrevented: false,
       stopped: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() { this.stopped = true; },
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.stopped = true;
+      },
     };
     expect(terminalTabChord(raw)).toBeNull();
     const chord = webkit229ChordEvent(raw);
@@ -465,9 +546,16 @@ describe("terminal typing does not repeat", () => {
     });
     expect(terminalViewChord(find!)).toBe("find");
     const host: {
-      type: string; key: string; keyCode: number; metaKey: boolean; ctrlKey: boolean;
-      altKey: boolean; shiftKey: boolean; prevented: boolean;
-      readonly defaultPrevented?: boolean; preventDefault?: () => void;
+      type: string;
+      key: string;
+      keyCode: number;
+      metaKey: boolean;
+      ctrlKey: boolean;
+      altKey: boolean;
+      shiftKey: boolean;
+      prevented: boolean;
+      readonly defaultPrevented?: boolean;
+      preventDefault?: () => void;
     } = {
       type: "keydown",
       key: "f",
@@ -493,7 +581,9 @@ describe("terminal typing does not repeat", () => {
     expect(terminalViewChord(hosted!)).toBe("find");
     hosted!.preventDefault!();
     expect(host.prevented).toBe(true);
-    expect(webkit229ChordEvent({ type: "keydown", key: "a", keyCode: 229, isComposing: true })).toBeNull();
+    expect(
+      webkit229ChordEvent({ type: "keydown", key: "a", keyCode: 229, isComposing: true }),
+    ).toBeNull();
     expect(webkit229ChordEvent({ type: "keydown", key: "a", keyCode: 65 })).toBeNull();
     expect(webkit229ChordEvent({ type: "keydown", key: "Process", keyCode: 229 })).toBeNull();
   });
@@ -501,12 +591,14 @@ describe("terminal typing does not repeat", () => {
   it("does not let a Ctrl chord spend the next letter's keypress", () => {
     expect(xtermCommitsKeydown(key({ type: "keydown", key: "a", keyCode: 65 }))).toBe(true);
     expect(xtermCommitsKeydown(key({ type: "keydown", key: "A", keyCode: 65 }))).toBe(false);
-    expect(drive([
-      key({ type: "keydown", key: "W", keyCode: 87, ctrlKey: true, shiftKey: true }),
-      key({ type: "keydown", key: "a", keyCode: 65 }),
-      key({ type: "keypress", key: "a", data: "a" }),
-      key({ type: "input", inputType: "insertText", data: "Wa" }),
-    ])).toBe("a");
+    expect(
+      drive([
+        key({ type: "keydown", key: "W", keyCode: 87, ctrlKey: true, shiftKey: true }),
+        key({ type: "keydown", key: "a", keyCode: 65 }),
+        key({ type: "keypress", key: "a", data: "a" }),
+        key({ type: "input", inputType: "insertText", data: "Wa" }),
+      ]),
+    ).toBe("a");
   });
 
   it("writes ten thousand hostile keystrokes once each", () => {
@@ -563,7 +655,10 @@ describe("terminal typing does not repeat", () => {
       expect(pty.length).toBe(i + 1);
       expect(pty[pty.length - 1]).toBe(ch);
     }
-    expect(pty).toBe(alphabet.repeat(Math.floor(10_000 / alphabet.length)) + alphabet.slice(0, 10_000 % alphabet.length));
+    expect(pty).toBe(
+      alphabet.repeat(Math.floor(10_000 / alphabet.length)) +
+        alphabet.slice(0, 10_000 % alphabet.length),
+    );
   });
 });
 

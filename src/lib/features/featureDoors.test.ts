@@ -58,7 +58,17 @@ const prefs = { globalSurface: "repository" } as unknown as InterfacePrefs;
 
 function menuEnabled(disabled: string[], tab: ViewTab = "work"): string[] {
   return buildMenuState(
-    repoState(tab), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, disabled,
+    repoState(tab),
+    prefs,
+    "system",
+    {},
+    false,
+    undefined,
+    undefined,
+    0,
+    0,
+    undefined,
+    disabled,
   ).enabled;
 }
 
@@ -119,7 +129,9 @@ describe("every catalog id closes every door (SC-001)", () => {
     const rows = viewShortcutRows("macos", disabled).map((row) => row.description);
     expect(rows.includes(`Open ${label}`)).toBe(section !== null);
     const sectionLabel = sectionsFor(view).find((s) => s.id === section)?.label;
-    const sectionRows = sectionShortcutRows(disabled).map((row) => row.description).join("\n");
+    const sectionRows = sectionShortcutRows(disabled)
+      .map((row) => row.description)
+      .join("\n");
     if (sectionLabel) expect(sectionRows).not.toContain(sectionLabel);
     if (section === null) expect(sectionRows).not.toContain(`${label} sections`);
   });
@@ -131,7 +143,10 @@ describe("pinned ids are never disableable", () => {
     expect(reconcileDisabled([id])).toEqual([]);
     const { view, section } = viewAndSection(id);
     expect(viewDisabled(view, [id])).toBe(false);
-    expect(clampView(view, section, [id])).toEqual({ tab: view, section: section ?? clampView(view, null, []).section });
+    expect(clampView(view, section, [id])).toEqual({
+      tab: view,
+      section: section ?? clampView(view, null, []).section,
+    });
     expect(menuEnabled([id])).toContain(section === null ? `tab-${view}` : id);
     expect(withFeatureState([], id, false)).toEqual([]);
   });
@@ -143,7 +158,10 @@ describe("clamp keeps the persisted value", () => {
     const out = clampSession("code", sections, ["section:code:map"]);
     expect(out.viewSections).toEqual({ code: "explorer", insights: "coverage" });
     expect(sections).toEqual({ code: "map", insights: "coverage" });
-    expect(clampSession("code", sections, [])).toEqual({ activeTab: "code", viewSections: sections });
+    expect(clampSession("code", sections, [])).toEqual({
+      activeTab: "code",
+      viewSections: sections,
+    });
     expect(clampSession("code", sections, ["bg:ci-watch"]).viewSections).toBe(sections);
   });
 
@@ -153,7 +171,11 @@ describe("clamp keeps the persisted value", () => {
   });
 
   it("projects a restored session without mounting a disabled pane", () => {
-    const state = { ...emptyProjected(), activeTab: "code" as const, viewSections: { code: "map" } };
+    const state = {
+      ...emptyProjected(),
+      activeTab: "code" as const,
+      viewSections: { code: "map" },
+    };
     const clamped = applyFeatureClamp(state, ["view:code"]);
     expect(clamped.activeTab).toBe("work");
     expect(state.activeTab).toBe("code");
@@ -173,7 +195,17 @@ describe("clamp keeps the persisted value", () => {
 describe("tray and Go fallbacks", () => {
   it("falls back to Work → Overview when History is off", () => {
     const state = buildMenuState(
-      repoState("work"), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, ["view:history"],
+      repoState("work"),
+      prefs,
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      0,
+      undefined,
+      ["view:history"],
     );
     expect(state.enabled).not.toContain("section:history:graph");
     const clean = buildMenuState(repoState("work"), prefs, "system", {}, false);
@@ -209,7 +241,9 @@ describe("hand-added palette doors follow their view", () => {
     live.disabled = ["view:work"];
     const items = buildCommands(repoState("work"), () => {});
     live.disabled = [];
-    expect(items.find((entry) => entry.id === "work:conflicts")?.disabledReason).not.toBe(DISABLED_REASON);
+    expect(items.find((entry) => entry.id === "work:conflicts")?.disabledReason).not.toBe(
+      DISABLED_REASON,
+    );
   });
 });
 

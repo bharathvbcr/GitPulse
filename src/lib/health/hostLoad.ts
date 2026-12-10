@@ -143,7 +143,10 @@ function pressureChip(pulse: HostLoadPulse | null): StatusChip | null {
           : `The host-load sampler last wrote ${formatAge(pulse.age_ms)} ago. Memory pressure is unknown.`,
     };
   }
-  const stale = pulse.state === "stale_recent" && pulse.age_ms !== null ? ` · stale ${formatAge(pulse.age_ms)}` : "";
+  const stale =
+    pulse.state === "stale_recent" && pulse.age_ms !== null
+      ? ` · stale ${formatAge(pulse.age_ms)}`
+      : "";
   const thrash = pulse.compressor_thrash ? " · thrashing" : "";
   const governing = governorSuffix(pulse.governor);
   if (pulse.level === "critical" || pulse.level === "warn") {
@@ -238,7 +241,10 @@ function advice(advisory: Advisory, refused: boolean): string[] {
     case "low_disk": {
       const names = advisory.skipped.join(", ");
       if (advisory.cause === "byte_cap") {
-        const cap = advisory.cap_bytes === null ? "the byte cap" : `the ${bytes(advisory.cap_bytes)} byte cap`;
+        const cap =
+          advisory.cap_bytes === null
+            ? "the byte cap"
+            : `the ${bytes(advisory.cap_bytes)} byte cap`;
         return [`Low disk advice: ${names} was not copied into the last worktree (over ${cap}).`];
       }
       const free = advisory.free_bytes === null ? "unknown" : bytes(advisory.free_bytes);
@@ -248,7 +254,9 @@ function advice(advisory: Advisory, refused: boolean): string[] {
         ];
       }
       const unaffected = refused ? "." : "; launches are not affected.";
-      return [`Low disk advice: ${free} free, so ${names} was not copied into the last worktree${unaffected}`];
+      return [
+        `Low disk advice: ${free} free, so ${names} was not copied into the last worktree${unaffected}`,
+      ];
     }
   }
 }
@@ -263,7 +271,8 @@ function admissionVerdictLine(report: GovernorReport): string {
       report.refusing_for_s === null ? "" : ` for ${formatAge(report.refusing_for_s * 1000)}`;
     return `Agent launches are refused${since}: ${verdict.message}.`;
   }
-  if (verdict.reason === "launch_gate_off") return "Agent launches are admitted: refusal is switched off in Settings.";
+  if (verdict.reason === "launch_gate_off")
+    return "Agent launches are admitted: refusal is switched off in Settings.";
   return verdict.warnings.length > 0
     ? `Agent launches are admitted (${verdict.warnings.join("; ")}).`
     : "Agent launches are admitted.";
@@ -321,7 +330,11 @@ export function fastestWriter(sessions: AgentSession[], truncated: boolean): Fas
   for (const session of sessions) {
     const rate = valueOf(session.write_rate);
     if (rate === null || rate < FASTEST_WRITER_MIN_RATE) continue;
-    if (best === null || rate > best.rate || (rate === best.rate && session.pid < best.session.pid)) {
+    if (
+      best === null ||
+      rate > best.rate ||
+      (rate === best.rate && session.pid < best.session.pid)
+    ) {
       best = { session, rate };
     }
   }
@@ -363,7 +376,10 @@ export function diskFillLine(fill: DiskFill): string {
  * said: warming up, the writing app is an older build, or the disk can't be
  * read. Null only when there is no snapshot at all.
  */
-export function fillRateLine(snapshot: Snapshot | null, fill: DiskFill | null | undefined): string | null {
+export function fillRateLine(
+  snapshot: Snapshot | null,
+  fill: DiskFill | null | undefined,
+): string | null {
   if (fill) return diskFillLine(fill);
   if (!snapshot) return null;
   const reading = snapshot.disk_fill_rate;
@@ -375,7 +391,8 @@ export function fillRateLine(snapshot: Snapshot | null, fill: DiskFill | null | 
     // higher of the two the line shows it, so the number on screen is the one
     // deciding. Unavailable sustained readings leave the quick one as it was.
     const sustained = snapshot.disk_fill_sustained;
-    const rate = sustained?.status === "value" ? Math.max(reading.value, sustained.value) : reading.value;
+    const rate =
+      sustained?.status === "value" ? Math.max(reading.value, sustained.value) : reading.value;
     return rate > 0 ? `Fill rate: ${fillRateLabel(rate)}` : "Fill rate: not falling";
   }
   // Each reason is decided in Rust (`diskrate`, `sampler`, `snapshot`); this
@@ -394,7 +411,8 @@ export function fillRateLine(snapshot: Snapshot | null, fill: DiskFill | null | 
   }
 }
 
-const FILL_OLDER_BUILD = "Fill rate: not available (the app writing the snapshot is an older build)";
+const FILL_OLDER_BUILD =
+  "Fill rate: not available (the app writing the snapshot is an older build)";
 
 /** The binding resource as a phrase after "under", for the refusal notice. */
 function bindingCause(binding: Binding | null): string {
@@ -461,7 +479,9 @@ export function execLatencyLine(report: GovernorReport): string {
     return "Process start-up time: unknown (no probe reading).";
   }
   const took =
-    latency.median_ms < 1000 ? `${latency.median_ms} ms` : `${(latency.median_ms / 1000).toFixed(1)} s`;
+    latency.median_ms < 1000
+      ? `${latency.median_ms} ms`
+      : `${(latency.median_ms / 1000).toFixed(1)} s`;
   return `Process start-up time: median ${took} over ${latency.n} probe${latency.n === 1 ? "" : "s"}${latency.slow ? " (slow: background work is shed)" : ""}.`;
 }
 

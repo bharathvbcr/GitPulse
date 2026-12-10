@@ -160,11 +160,7 @@ function arcExtent(
     let travelled = sweep ? angle - startAngle : startAngle - angle;
     travelled = ((travelled % TWO_PI) + TWO_PI) % TWO_PI;
     if (travelled > Math.abs(delta)) continue;
-    extent = extend(
-      extent,
-      centreX + rx * Math.cos(angle),
-      centreY + ry * Math.sin(angle),
-    );
+    extent = extend(extent, centreX + rx * Math.cos(angle), centreY + ry * Math.sin(angle));
   }
   return extent;
 }
@@ -258,12 +254,11 @@ function drawnExtent(markup: string): Drawing {
   const groupStroke = markup.match(/<g\b[^>]*stroke-width="([\d.]+)"/)?.[1];
 
   for (const tag of tags) {
-    const strokeWidth =
-      tag.includes("stroke-width=")
-        ? Number(tag.match(/stroke-width="([\d.]+)"/)?.[1] ?? 0)
-        : tag.includes("stroke=") || groupStroke
-          ? Number(groupStroke ?? 0)
-          : 0;
+    const strokeWidth = tag.includes("stroke-width=")
+      ? Number(tag.match(/stroke-width="([\d.]+)"/)?.[1] ?? 0)
+      : tag.includes("stroke=") || groupStroke
+        ? Number(groupStroke ?? 0)
+        : 0;
     const pad = strokeWidth / 2;
 
     let shape = EMPTY;

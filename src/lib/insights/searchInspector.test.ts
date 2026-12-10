@@ -37,7 +37,12 @@ describe("insights/searchInspector — FTS5 search & MCP inspector IPCs", () => 
       limit: 20,
     });
 
-    invokeMock.mockResolvedValueOnce({ total_recorded: 0, error_count: 0, truncated_count: 0, entries: [] });
+    invokeMock.mockResolvedValueOnce({
+      total_recorded: 0,
+      error_count: 0,
+      truncated_count: 0,
+      entries: [],
+    });
     await getMcpInspectorRecent(" devmap_impact ", 50);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_mcp_inspector_recent", {
       toolFilter: "devmap_impact",

@@ -283,9 +283,7 @@
 
   const nextStripSuggestions = $derived.by(() => {
     if (executions.length === 0 || catalogOpen) return [];
-    return allSuggestions
-      .filter((item) => item.recommended || item.priority >= 55)
-      .slice(0, 5);
+    return allSuggestions.filter((item) => item.recommended || item.priority >= 55).slice(0, 5);
   });
 
   const autocompleteMatches = $derived.by(() => {
@@ -314,21 +312,15 @@
     });
   });
 
-  const effectiveConflicts = $derived(
-    Math.max(context?.git.conflicted ?? 0, conflictedCount),
-  );
+  const effectiveConflicts = $derived(Math.max(context?.git.conflicted ?? 0, conflictedCount));
   const collisionCount = $derived(
     (collision?.overlapping_files ?? 0) + (collision?.shared_worktree_files ?? 0),
   );
   const dirtyCount = $derived(
-    context?.git.ok
-      ? context.git.staged + context.git.unstaged + context.git.untracked
-      : 0,
+    context?.git.ok ? context.git.staged + context.git.unstaged + context.git.untracked : 0,
   );
   const codeMapNeedsRebuild = $derived(
-    Boolean(
-      context?.code_map.available && (!context.code_map.ready || !context.code_map.fresh),
-    ),
+    Boolean(context?.code_map.available && (!context.code_map.ready || !context.code_map.fresh)),
   );
 
   function chipTone(tone: ConsoleSuggestionTone): string {
@@ -491,39 +483,74 @@
   </span>
 
   {#if effectiveConflicts > 0}
-    <span class="gp-chip shrink-0" data-tone="danger" data-kind="label" data-testid="dock-console-ctx-conflicts">
+    <span
+      class="gp-chip shrink-0"
+      data-tone="danger"
+      data-kind="label"
+      data-testid="dock-console-ctx-conflicts"
+    >
       {effectiveConflicts} conflicted{context?.git.operation ? ` · ${context.git.operation}` : ""}
     </span>
   {:else if context?.git.operation}
-    <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-console-ctx-operation">
+    <span
+      class="gp-chip shrink-0"
+      data-tone="warn"
+      data-kind="label"
+      data-testid="dock-console-ctx-operation"
+    >
       In {context.git.operation}
     </span>
   {/if}
 
   {#if collisionCount > 0}
-    <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-console-ctx-collision">
+    <span
+      class="gp-chip shrink-0"
+      data-tone="warn"
+      data-kind="label"
+      data-testid="dock-console-ctx-collision"
+    >
       {collisionCount} overlapping
     </span>
   {/if}
 
   {#if context?.git.ok}
     {#if context.git.branch}
-      <span class="gp-chip shrink-0 inline-flex items-center gap-1" data-tone="neutral" data-kind="label" data-testid="dock-console-ctx-branch">
+      <span
+        class="gp-chip shrink-0 inline-flex items-center gap-1"
+        data-tone="neutral"
+        data-kind="label"
+        data-testid="dock-console-ctx-branch"
+      >
         <GitBranch size={10} aria-hidden="true" />
         <span class="truncate max-w-36">{context.git.branch}</span>
       </span>
     {/if}
     {#if dirtyCount > 0}
-      <span class="gp-chip shrink-0 tabular-nums" data-tone="accent" data-kind="label" data-testid="dock-console-ctx-dirty">
+      <span
+        class="gp-chip shrink-0 tabular-nums"
+        data-tone="accent"
+        data-kind="label"
+        data-testid="dock-console-ctx-dirty"
+      >
         {dirtyCount} dirty
       </span>
     {:else}
-      <span class="gp-chip shrink-0" data-tone="ok" data-kind="label" data-testid="dock-console-ctx-clean">
+      <span
+        class="gp-chip shrink-0"
+        data-tone="ok"
+        data-kind="label"
+        data-testid="dock-console-ctx-clean"
+      >
         Clean tree
       </span>
     {/if}
     {#if (context.git.ahead ?? 0) > 0 || (context.git.behind ?? 0) > 0}
-      <span class="gp-chip shrink-0 inline-flex items-center gap-1 tabular-nums" data-tone={(context.git.behind ?? 0) > 0 ? "warn" : "accent"} data-kind="label" data-testid="dock-console-ctx-divergence">
+      <span
+        class="gp-chip shrink-0 inline-flex items-center gap-1 tabular-nums"
+        data-tone={(context.git.behind ?? 0) > 0 ? "warn" : "accent"}
+        data-kind="label"
+        data-testid="dock-console-ctx-divergence"
+      >
         {#if (context.git.ahead ?? 0) > 0}<span>↑{context.git.ahead}</span>{/if}
         {#if (context.git.behind ?? 0) > 0}<span>↓{context.git.behind}</span>{/if}
       </span>
@@ -531,14 +558,24 @@
   {/if}
 
   {#if codeMapNeedsRebuild}
-    <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-console-ctx-codemap">
+    <span
+      class="gp-chip shrink-0"
+      data-tone="warn"
+      data-kind="label"
+      data-testid="dock-console-ctx-codemap"
+    >
       Code map stale
     </span>
   {/if}
 
   {#if context}
     {#each context.stacks as stack (stack)}
-      <span class="gp-chip shrink-0" data-tone="neutral" data-kind="label" data-testid="dock-console-ctx-stack">
+      <span
+        class="gp-chip shrink-0"
+        data-tone="neutral"
+        data-kind="label"
+        data-testid="dock-console-ctx-stack"
+      >
         {stack}
       </span>
     {/each}
@@ -607,7 +644,12 @@
       {/if}
 
       <div class="flex flex-wrap items-center gap-2">
-        <div class="gp-segmented shrink-0 flex-wrap" data-size="sm" role="group" aria-label="Filter suggestions">
+        <div
+          class="gp-segmented shrink-0 flex-wrap"
+          data-size="sm"
+          role="group"
+          aria-label="Filter suggestions"
+        >
           {#each CATEGORY_OPTIONS as cat (cat.id)}
             <button
               type="button"
@@ -677,7 +719,9 @@
               data-testid="dock-console-suggestion-card"
             >
               <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-xs font-medium text-textPrimary truncate">{suggestion.label}</span>
+                <span class="text-xs font-medium text-textPrimary truncate">
+                  {suggestion.label}
+                </span>
                 <span
                   class="gp-chip shrink-0"
                   data-tone={chipTone(suggestion.tone)}
@@ -757,7 +801,11 @@
                     data-variant="ghost"
                     data-testid="dock-console-suggestion-run"
                     disabled={running}
-                    onclick={() => void submitCommand(suggestion.command, suggestion.timeoutSecs ?? selectedTimeoutSecs)}
+                    onclick={() =>
+                      void submitCommand(
+                        suggestion.command,
+                        suggestion.timeoutSecs ?? selectedTimeoutSecs,
+                      )}
                   >
                     <Play size={10} aria-hidden="true" />
                     <span>Run</span>
@@ -827,7 +875,11 @@
               {@const p = entry.result.policy}
               <span
                 class="gp-chip"
-                data-tone={p.status === "allowed" ? "ok" : p.status === "blocked" ? "danger" : "warn"}
+                data-tone={p.status === "allowed"
+                  ? "ok"
+                  : p.status === "blocked"
+                    ? "danger"
+                    : "warn"}
                 title={p.reason || p.detail}
               >
                 Manvi: {p.status}
@@ -842,22 +894,16 @@
               </span>
             {/if}
             {#if entry.result.timed_out}
-              <span class="gp-chip" data-tone="warn">
-                timed out
-              </span>
+              <span class="gp-chip" data-tone="warn"> timed out </span>
             {:else if entry.result.exit_code === 0}
-              <span class="gp-chip" data-tone="ok">
-                exit 0
-              </span>
+              <span class="gp-chip" data-tone="ok"> exit 0 </span>
             {:else}
               <span class="gp-chip" data-tone="danger">
                 exit {entry.result.exit_code ?? "?"}
               </span>
             {/if}
           {:else if entry.error}
-            <span class="gp-chip" data-tone="danger">
-              failed
-            </span>
+            <span class="gp-chip" data-tone="danger"> failed </span>
           {/if}
 
           <button
@@ -943,7 +989,9 @@
       </div>
 
       <!-- Output stream contents -->
-      <div class="p-3 bg-background/50 space-y-2 overflow-x-auto select-text whitespace-pre-wrap leading-relaxed text-meta">
+      <div
+        class="p-3 bg-background/50 space-y-2 overflow-x-auto select-text whitespace-pre-wrap leading-relaxed text-meta"
+      >
         {#if entry.running}
           <div class="text-textMuted italic">Executing command…</div>
         {:else if entry.result}
@@ -958,8 +1006,7 @@
           {/if}
           {#if entry.result.truncated}
             <div class="text-warn text-micro pt-1">
-              [Output is incomplete: {entry.result.truncation_reason ??
-                "reason unavailable"}]
+              [Output is incomplete: {entry.result.truncation_reason ?? "reason unavailable"}]
             </div>
           {/if}
         {:else if entry.error}
@@ -1039,7 +1086,10 @@
                   } else if (followUp.mutates) {
                     loadIntoInput(followUp.command);
                   } else {
-                    void submitCommand(followUp.command, followUp.timeoutSecs ?? selectedTimeoutSecs);
+                    void submitCommand(
+                      followUp.command,
+                      followUp.timeoutSecs ?? selectedTimeoutSecs,
+                    );
                   }
                 }}
               >
@@ -1125,19 +1175,25 @@
           role="option"
           aria-selected={i === autocompleteIndex}
           data-testid="dock-console-autocomplete-item"
-          class="gp-menu-item justify-between gap-2 text-xs {i === autocompleteIndex ? 'bg-surfaceHover' : ''}"
+          class="gp-menu-item justify-between gap-2 text-xs {i === autocompleteIndex
+            ? 'bg-surfaceHover'
+            : ''}"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyAutocomplete(item.command)}
         >
           <span class="font-mono text-textPrimary truncate">{item.command}</span>
-          <span class="text-micro text-textMuted shrink-0 truncate max-w-44">{item.reason || item.label}</span>
+          <span class="text-micro text-textMuted shrink-0 truncate max-w-44">
+            {item.reason || item.label}
+          </span>
         </button>
       {/each}
     </div>
   {/if}
 
   <div class="flex items-center gap-2">
-    <div class="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-background border border-border focus-within:border-(--field-focus-edge) transition-colors font-mono min-w-0">
+    <div
+      class="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-background border border-border focus-within:border-(--field-focus-edge) transition-colors font-mono min-w-0"
+    >
       <span class="text-accent font-semibold select-none">$</span>
       <input
         bind:this={inputEl}

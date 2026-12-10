@@ -35,8 +35,8 @@
     stats.length === 0
       ? `${label}: not recorded`
       : `${label}: ` +
-        stats.map((stat, i) => `${stat.language} ${widths[i].toFixed(1)}%`).join(", ") +
-        (accounted < 99.5 ? ` — ${(100 - accounted).toFixed(1)}% unaccounted for` : ""),
+          stats.map((stat, i) => `${stat.language} ${widths[i].toFixed(1)}%`).join(", ") +
+          (accounted < 99.5 ? ` — ${(100 - accounted).toFixed(1)}% unaccounted for` : ""),
   );
 </script>
 

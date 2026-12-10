@@ -112,7 +112,9 @@
      * once it is accepted or refused — so a host can show the attempt from
      * the moment Launch is pressed, keyed as the run it becomes.
      */
-    onPreparing?: (draft: { id: string; provider: AgentProvider; kind: RunKind; worktree: boolean } | null) => void;
+    onPreparing?: (
+      draft: { id: string; provider: AgentProvider; kind: RunKind; worktree: boolean } | null,
+    ) => void;
   } = $props();
 
   /** How long the checkout field must stay unchanged before its Git identity is read. */
@@ -145,7 +147,9 @@
   let disposed = false;
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const selected = $derived(repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId);
+  const selected = $derived(
+    repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId,
+  );
   const candidates = $derived(checkoutCandidates(selected, repositories, openTabs, pathOpts));
   /**
    * Every control is locked while a preparation outcome is unknown.
@@ -156,9 +160,22 @@
    * changing the request would risk a second run for the same attempt.
    */
   const locked = $derived(busy || disabled || pending !== null);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
-  const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
-  const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
+  const gate = $derived(
+    handoffGate({
+      checkout,
+      settings,
+      acknowledgedBypass: acknowledged,
+      dirty,
+      busy: busy || disabled,
+      model: modelOverride,
+    }),
+  );
+  const overrideFields = $derived(
+    settings.kind === "managed" ? [] : modelOverrideFields(settings.provider),
+  );
+  const repositoryName = $derived(
+    repositories.find((repo) => repo.id === selected)?.name ?? selected,
+  );
   /**
    * Attempts already holding a checkout in this repository, from any task.
    * Null while unread or after a failed read: then nothing is forced, and a
@@ -184,13 +201,19 @@
     // Settled typing only: each read runs Git in the checkout.
     const timer = setTimeout(() => {
       bounded(checkoutIdentity(path)).then(
-        (identity) => { if (!disposed && ticket === identityTicket) targetGitDir = identity.git_dir; },
-        () => { if (!disposed && ticket === identityTicket) targetGitDir = null; },
+        (identity) => {
+          if (!disposed && ticket === identityTicket) targetGitDir = identity.git_dir;
+        },
+        () => {
+          if (!disposed && ticket === identityTicket) targetGitDir = null;
+        },
       );
     }, CHECKOUT_IDENTITY_SETTLE_MS);
     return () => clearTimeout(timer);
   });
-  const holder = $derived(checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts));
+  const holder = $derived(
+    checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts),
+  );
   const occupant = $derived(holder.kind === "held" ? holder.run : null);
   /**
    * A checkout that already has an agent can only take this one in a
@@ -207,14 +230,26 @@
       const runs = await listHoldingRuns(repository);
       if (!disposed && ticket === holdingTicket) holding = runs;
     } catch (error) {
-      if (!disposed && ticket === holdingTicket) { holding = null; holdingError = explainError(error); }
+      if (!disposed && ticket === holdingTicket) {
+        holding = null;
+        holdingError = explainError(error);
+      }
     }
   }
-  $effect(() => { const repository = selected; untrack(() => { void loadHolding(repository); }); });
+  $effect(() => {
+    const repository = selected;
+    untrack(() => {
+      void loadHolding(repository);
+    });
+  });
 
-  export function launchState(): HandoffGate { return gate; }
+  export function launchState(): HandoffGate {
+    return gate;
+  }
 
-  onDestroy(() => { disposed = true; });
+  onDestroy(() => {
+    disposed = true;
+  });
 
   // A model typed for one agent names nothing for another, and a managed
   // attempt takes none, so a change of either clears it — however `settings`
@@ -222,12 +257,23 @@
   let overrideFor = untrack(() => `${settings.provider}:${settings.kind}`);
   $effect(() => {
     const key = `${settings.provider}:${settings.kind}`;
-    if (key !== overrideFor) { overrideFor = key; untrack(() => { modelOverride = { ...NO_MODEL_OVERRIDE }; }); }
+    if (key !== overrideFor) {
+      overrideFor = key;
+      untrack(() => {
+        modelOverride = { ...NO_MODEL_OVERRIDE };
+      });
+    }
   });
 
-  $effect(() => { onGate?.(gate); });
-  $effect(() => { onBusy?.(busy); });
-  $effect(() => { onPending?.(pending !== null); });
+  $effect(() => {
+    onGate?.(gate);
+  });
+  $effect(() => {
+    onBusy?.(busy);
+  });
+  $effect(() => {
+    onPending?.(pending !== null);
+  });
 
   // The checkout follows the repository. A reader who typed one keeps it; an
   // untouched field takes the best candidate for whatever is now selected.
@@ -241,8 +287,14 @@
     touchedCheckout = true;
     provisionWorktree = pending.worktree === true;
     acknowledged = pending.acknowledge_bypass;
-    settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });
-    note = "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
+    settings = reconcileHandoff({
+      provider: pending.provider,
+      kind: pending.kind ?? "external_terminal",
+      permission: pending.permission_mode,
+      keepWarm: settings.keepWarm,
+    });
+    note =
+      "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
   });
   $effect(() => {
     const best = preferredCheckout(candidates);
@@ -274,15 +326,21 @@
     releasePendingPreparation(pending.task_id, pending.id);
     pending = null;
     error = "";
-    note = "Discarded. If the store did create that run it is listed under this task's Agents, holds its checkout until it expires, and can be canceled there.";
+    note =
+      "Discarded. If the store did create that run it is listed under this task's Agents, holds its checkout until it expires, and can be canceled there.";
     void loadHolding(selected);
   }
 
   async function browse() {
     try {
       const path = await invoke<string | null>("cmd_pick_folder");
-      if (path && !disposed) { checkout = path; touchedCheckout = true; }
-    } catch (cause) { error = explainError(cause); }
+      if (path && !disposed) {
+        checkout = path;
+        touchedCheckout = true;
+      }
+    } catch (cause) {
+      error = explainError(cause);
+    }
   }
 
   /**
@@ -327,7 +385,10 @@
     const preparing = onPreparing;
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
-    busy = true; error = ""; note = ""; refusedByPressure = false;
+    busy = true;
+    error = "";
+    note = "";
+    refusedByPressure = false;
     try {
       if (!pending) {
         const path = normalizeCheckout(checkout);
@@ -335,7 +396,9 @@
         const latest = await bounded(getTask(taskId));
         if (disposed) return;
         if (latest.revision !== revision) {
-          throw new Error("This task changed since it was loaded. Refresh the saved task and run its latest revision.");
+          throw new Error(
+            "This task changed since it was loaded. Refresh the saved task and run its latest revision.",
+          );
         }
         const repo = await bounded(getRepository(repository));
         if (disposed) return;
@@ -343,7 +406,9 @@
         if (!model.ok) throw new Error(model.reason);
         // The host makes the worktree, inside the same step that prepares the
         // attempt, and removes it again if the attempt is refused.
-        if (useWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+        if (useWorktree)
+          note =
+            "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
         const prepared: RunPreparation = {
           kind: settings.kind,
           id: newID(),
@@ -365,11 +430,19 @@
         pending = prepared;
       }
       const preparation = pending;
-      preparing?.({ id: preparation.id, provider: preparation.provider, kind: preparation.kind ?? "external_terminal", worktree: preparation.worktree === true });
+      preparing?.({
+        id: preparation.id,
+        provider: preparation.provider,
+        kind: preparation.kind ?? "external_terminal",
+        worktree: preparation.worktree === true,
+      });
       // A worktree attempt runs the repository's setup inside this call: give
       // it the setup's own bound, not the 30 s a store read gets.
       sent = preparation;
-      const run = await bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined);
+      const run = await bounded(
+        prepareTaskRun(preparation),
+        preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined,
+      );
       releasePendingPreparation(preparation.task_id, preparation.id);
       pending = null;
       // Accepted: from here on the attempt exists, and its start belongs to
@@ -378,7 +451,8 @@
       const starting = startPreparedAttempt(run, { remember: chosen });
       if (!disposed) {
         // Mirrors what the owner remembers: `bypass` is never carried over.
-        if (settings.permission === "bypass") settings = { ...settings, permission: defaultHandoff().permission };
+        if (settings.permission === "bypass")
+          settings = { ...settings, permission: defaultHandoff().permission };
         acknowledged = false;
         // A model for one launch is for that launch: the next one, from a
         // form that stays mounted (the Agent pane), starts from the default.
@@ -394,7 +468,9 @@
     } catch (cause) {
       // Settled before the disposal check: a refusal that lands after the
       // sheet closed must not be replayed by the next one as if unanswered.
-      const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
+      const settled =
+        cause instanceof WorkbenchError &&
+        !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
       if (disposed) return;
       error = explainError(cause);
@@ -426,26 +502,56 @@
   <div class="pair">
     <div class="gp-segmented" role="group" aria-label="Coding agent">
       {#each PROVIDER_CHOICES as provider (provider)}
-        <button type="button" class="gp-seg-btn" data-active={settings.provider === provider} aria-pressed={settings.provider === provider} disabled={locked} onclick={() => choose({ provider })}>{PROVIDER_LABELS[provider]}</button>
+        <button
+          type="button"
+          class="gp-seg-btn"
+          data-active={settings.provider === provider}
+          aria-pressed={settings.provider === provider}
+          disabled={locked}
+          onclick={() => choose({ provider })}
+        >
+          {PROVIDER_LABELS[provider]}
+        </button>
       {/each}
     </div>
     <div class="gp-segmented" role="group" aria-label="Connection">
-      <button type="button" class="gp-seg-btn" data-active={settings.kind === "external_terminal"} aria-pressed={settings.kind === "external_terminal"} disabled={locked} onclick={() => choose({ kind: "external_terminal" })}>Terminal</button>
+      <button
+        type="button"
+        class="gp-seg-btn"
+        data-active={settings.kind === "external_terminal"}
+        aria-pressed={settings.kind === "external_terminal"}
+        disabled={locked}
+        onclick={() => choose({ kind: "external_terminal" })}
+      >
+        Terminal
+      </button>
       <button
         type="button"
         class="gp-seg-btn"
         data-active={settings.kind === "managed"}
         aria-pressed={settings.kind === "managed"}
         disabled={locked || !supportsManaged(settings.provider)}
-        title={supportsManaged(settings.provider) ? "Waylode supervises the run and shows its requests here." : `${PROVIDER_LABELS[settings.provider]} supports terminal handoffs only.`}
+        title={supportsManaged(settings.provider)
+          ? "Waylode supervises the run and shows its requests here."
+          : `${PROVIDER_LABELS[settings.provider]} supports terminal handoffs only.`}
         onclick={() => choose({ kind: "managed" })}
-      >Managed</button>
+      >
+        Managed
+      </button>
     </div>
   </div>
 
   {#if repositoryIds.length > 1}
-    <label>Repository
-      <select class="gp-select" bind:value={repositoryId} disabled={locked} onchange={() => { touchedCheckout = false; }}>
+    <label>
+      Repository
+      <select
+        class="gp-select"
+        bind:value={repositoryId}
+        disabled={locked}
+        onchange={() => {
+          touchedCheckout = false;
+        }}
+      >
         {#each repositoryIds as id (id)}
           <option value={id}>{repositories.find((repo) => repo.id === id)?.name ?? id}</option>
         {/each}
@@ -453,7 +559,8 @@
     </label>
   {/if}
 
-  <label>Working checkout
+  <label>
+    Working checkout
     <span class="checkout">
       {#if candidates.length}
         <select
@@ -463,11 +570,16 @@
           aria-label="Known checkouts"
           onchange={(e) => {
             const next = e.currentTarget.value;
-            if (next !== "__custom__") { checkout = next; touchedCheckout = true; }
+            if (next !== "__custom__") {
+              checkout = next;
+              touchedCheckout = true;
+            }
           }}
         >
           {#each candidates as candidate (candidate.path)}
-            <option value={candidate.path}>{candidate.label}{candidate.source === "derived" ? " — repository folder" : ""}</option>
+            <option value={candidate.path}>
+              {candidate.label}{candidate.source === "derived" ? " — repository folder" : ""}
+            </option>
           {/each}
           <option value="__custom__">Another folder…</option>
         </select>
@@ -479,15 +591,25 @@
         placeholder={`Path to the ${repositoryName} checkout`}
         aria-label="Checkout path"
         maxlength={MAX_CHECKOUT_LENGTH}
-        oninput={(e) => { checkout = e.currentTarget.value; touchedCheckout = true; }}
+        oninput={(e) => {
+          checkout = e.currentTarget.value;
+          touchedCheckout = true;
+        }}
       />
-      <button type="button" class="gp-btn" disabled={locked} onclick={browse}><FolderOpen size={12} /> Browse</button>
+      <button type="button" class="gp-btn" disabled={locked} onclick={browse}>
+        <FolderOpen size={12} /> Browse
+      </button>
     </span>
   </label>
   {#if !candidates.length}
-    <p class="meta">Waylode has no open checkout for {repositoryName}. Choose the folder this agent should work in.</p>
+    <p class="meta">
+      Waylode has no open checkout for {repositoryName}. Choose the folder this agent should work
+      in.
+    </p>
   {:else if candidates[0].source === "derived"}
-    <p class="meta">Suggested from this repository's git directory. Open the repository in Waylode to confirm it.</p>
+    <p class="meta">
+      Suggested from this repository's git directory. Open the repository in Waylode to confirm it.
+    </p>
   {/if}
 
   <label class="ack">
@@ -495,24 +617,48 @@
       ariaLabel="Run in a new worktree"
       checked={useWorktree}
       disabled={locked || holder.kind !== "free"}
-      onchange={(next) => { provisionWorktree = next; }}
+      onchange={(next) => {
+        provisionWorktree = next;
+      }}
     />
     Run in a new worktree, so other tasks can run at the same time
   </label>
   {#if occupant}
-    <p class="meta" data-testid="checkout-occupied">An agent is already working in this checkout ({occupant.task_title || "another task"}, {occupant.state}). This run gets its own worktree and branch beside it.</p>
+    <p class="meta" data-testid="checkout-occupied">
+      An agent is already working in this checkout ({occupant.task_title || "another task"}, {occupant.state}).
+      This run gets its own worktree and branch beside it.
+    </p>
   {:else if holder.kind === "unknown"}
-    <p class="meta" role="status" data-testid="checkout-holder-unknown">Couldn't tell whether an agent already works in this checkout ({holder.reason}), so this run uses its own worktree. Running in the checkout itself is disabled until that is known.</p>
+    <p class="meta" role="status" data-testid="checkout-holder-unknown">
+      Couldn't tell whether an agent already works in this checkout ({holder.reason}), so this run
+      uses its own worktree. Running in the checkout itself is disabled until that is known.
+    </p>
   {:else if useWorktree}
-    <p class="meta">Waylode creates <code>.gitpulse/worktrees/…</code> on a new <code>gitpulse/…</code> branch from this checkout, keeps it out of <code>git status</code>, and removes it again if the run is refused.</p>
+    <p class="meta">
+      Waylode creates <code>.gitpulse/worktrees/…</code> on a new <code>gitpulse/…</code> branch
+      from this checkout, keeps it out of <code>git status</code>, and removes it again if the run
+      is refused.
+    </p>
   {/if}
 
-  <label>Permission mode
-    <select class="gp-select" bind:value={settings.permission} disabled={locked} onchange={() => { acknowledged = false; }}>
-      {#each PERMISSION_MODES as mode (mode)}<option value={mode}>{PERMISSION_LABELS[mode].label}</option>{/each}
+  <label>
+    Permission mode
+    <select
+      class="gp-select"
+      bind:value={settings.permission}
+      disabled={locked}
+      onchange={() => {
+        acknowledged = false;
+      }}
+    >
+      {#each PERMISSION_MODES as mode (mode)}<option value={mode}>
+          {PERMISSION_LABELS[mode].label}
+        </option>{/each}
     </select>
   </label>
-  <p class="meta" data-testid="permission-detail">{PERMISSION_LABELS[settings.permission]?.detail ?? ""}</p>
+  <p class="meta" data-testid="permission-detail">
+    {PERMISSION_LABELS[settings.permission]?.detail ?? ""}
+  </p>
   {#if overrideFields.length}
     <fieldset class="model" data-testid="handoff-model-override">
       <legend>Model for this run</legend>
@@ -520,16 +666,42 @@
         {#if overrideFields.includes("model")}
           {@const choices = modelOverrideChoices(settings.provider, "model")}
           {#if choices}
-            <select class="gp-select" aria-label="Model" value={modelOverride.model} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }}>
+            <select
+              class="gp-select"
+              aria-label="Model"
+              value={modelOverride.model}
+              disabled={locked}
+              onchange={(e) => {
+                modelOverride = { ...modelOverride, model: e.currentTarget.value };
+              }}
+            >
               <option value="">Saved model</option>
               {#each choices as id (id)}<option value={id}>{id}</option>{/each}
             </select>
           {:else}
-            <input class="gp-field" aria-label="Model" placeholder="Saved default" maxlength={MAX_MODEL_ID_LEN} value={modelOverride.model} disabled={locked} oninput={(e) => { modelOverride = { ...modelOverride, model: e.currentTarget.value }; }} />
+            <input
+              class="gp-field"
+              aria-label="Model"
+              placeholder="Saved default"
+              maxlength={MAX_MODEL_ID_LEN}
+              value={modelOverride.model}
+              disabled={locked}
+              oninput={(e) => {
+                modelOverride = { ...modelOverride, model: e.currentTarget.value };
+              }}
+            />
           {/if}
         {/if}
         {#if overrideFields.includes("effort")}
-          <select class="gp-select" aria-label="Effort" value={modelOverride.effort} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, effort: e.currentTarget.value }; }}>
+          <select
+            class="gp-select"
+            aria-label="Effort"
+            value={modelOverride.effort}
+            disabled={locked}
+            onchange={(e) => {
+              modelOverride = { ...modelOverride, effort: e.currentTarget.value };
+            }}
+          >
             <option value="">Saved effort</option>
             {#each EFFORT_LEVELS as level (level)}<option value={level}>{level}</option>{/each}
           </select>
@@ -537,19 +709,43 @@
         {#if overrideFields.includes("advisor")}
           {@const choices = modelOverrideChoices(settings.provider, "advisor")}
           {#if choices}
-            <select class="gp-select" aria-label="Advisor model" value={modelOverride.advisor} disabled={locked} onchange={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }}>
+            <select
+              class="gp-select"
+              aria-label="Advisor model"
+              value={modelOverride.advisor}
+              disabled={locked}
+              onchange={(e) => {
+                modelOverride = { ...modelOverride, advisor: e.currentTarget.value };
+              }}
+            >
               <option value="">Saved advisor</option>
               {#each choices as id (id)}<option value={id}>{id}</option>{/each}
             </select>
           {:else}
-            <input class="gp-field" aria-label="Advisor model" placeholder="Saved advisor" maxlength={MAX_MODEL_ID_LEN} value={modelOverride.advisor} disabled={locked} oninput={(e) => { modelOverride = { ...modelOverride, advisor: e.currentTarget.value }; }} />
+            <input
+              class="gp-field"
+              aria-label="Advisor model"
+              placeholder="Saved advisor"
+              maxlength={MAX_MODEL_ID_LEN}
+              value={modelOverride.advisor}
+              disabled={locked}
+              oninput={(e) => {
+                modelOverride = { ...modelOverride, advisor: e.currentTarget.value };
+              }}
+            />
           {/if}
         {/if}
       </div>
-      <p class="meta">Blank fields keep the default from Settings. What this run uses is recorded on it.</p>
+      <p class="meta">
+        Blank fields keep the default from Settings. What this run uses is recorded on it.
+      </p>
     </fieldset>
   {/if}
-  <p class="meta">These are requested settings. {settings.kind === "managed" ? `Manvi verifies the effective ${PROVIDER_LABELS[settings.provider]} settings before sending the task.` : "The provider handles requests in its own terminal."}</p>
+  <p class="meta">
+    These are requested settings. {settings.kind === "managed"
+      ? `Manvi verifies the effective ${PROVIDER_LABELS[settings.provider]} settings before sending the task.`
+      : "The provider handles requests in its own terminal."}
+  </p>
   {#if settings.kind === "managed"}
     <label class="ack" data-testid="handoff-keep-warm">
       <Checkbox
@@ -563,7 +759,14 @@
   {/if}
   {#if settings.permission === "bypass"}
     <label class="ack">
-      <Checkbox ariaLabel="I authorize bypass for this run" checked={acknowledged} disabled={locked} onchange={(next) => { acknowledged = next; }} />
+      <Checkbox
+        ariaLabel="I authorize bypass for this run"
+        checked={acknowledged}
+        disabled={locked}
+        onchange={(next) => {
+          acknowledged = next;
+        }}
+      />
       I authorize bypass for this run. Worktrees do not isolate host access.
     </label>
   {/if}
@@ -571,7 +774,9 @@
   {#if pending}
     <p role="status" class="warn">
       The preparation result is uncertain. Try this exact run again before creating another.
-      <button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>
+      <button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>
+        Discard it
+      </button>
     </p>
   {/if}
   {#if note}<p role="status" class="meta">{note}</p>{/if}
@@ -580,25 +785,91 @@
     <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
          asks again; Admit anyway asks in a system dialog, then asks again. -->
     <p class="meta" data-testid="handoff-pressure-actions">
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>Try again</button>
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>Admit anyway</button>
+      <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>
+        Try again
+      </button>
+      <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>
+        Admit anyway
+      </button>
     </p>
   {/if}
 </div>
 
 <style>
-  .handoff-form{display:flex;flex-direction:column;gap:12px;font-size:var(--text-xs);min-width:0}
-  .pair{display:flex;gap:8px;flex-wrap:wrap}
-  .model{border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
-  .model .pair > *{flex:1 1 8rem;width:auto}
-  .meta{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.5}
-  label{display:flex;flex-direction:column;gap:6px;margin:0}
-  .checkout{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-  .checkout select{flex:1 1 12rem;min-width:0}
-  .checkout input{flex:2 1 14rem;min-width:0}
-  select.gp-select,input.gp-field{width:100%;min-width:0}
-  .ack{flex-direction:row;align-items:flex-start;gap:7px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
-  .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
-  .discard{margin-left:6px}
+  .handoff-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: var(--text-xs);
+    min-width: 0;
+  }
+  .pair {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .model {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .model .pair > * {
+    flex: 1 1 8rem;
+    width: auto;
+  }
+  .meta {
+    margin: 0;
+    font-size: var(--text-meta);
+    color: rgb(var(--c-text-muted));
+    line-height: 1.5;
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+  }
+  .checkout {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .checkout select {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+  .checkout input {
+    flex: 2 1 14rem;
+    min-width: 0;
+  }
+  select.gp-select,
+  input.gp-field {
+    width: 100%;
+    min-width: 0;
+  }
+  .ack {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: var(--text-meta);
+    color: rgb(var(--c-text-muted));
+  }
+  .error {
+    margin: 0;
+    font-size: var(--text-meta);
+    color: rgb(var(--c-danger));
+  }
+  .warn {
+    margin: 0;
+    font-size: var(--text-meta);
+    color: rgb(var(--c-warn));
+  }
+  .discard {
+    margin-left: 6px;
+  }
 </style>

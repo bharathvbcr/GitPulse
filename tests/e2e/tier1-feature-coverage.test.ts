@@ -37,10 +37,7 @@ import {
   type TaskStatus,
 } from "../../src/lib/workbench/client";
 import { TaskBatch } from "../../src/lib/workbench/taskActions";
-import {
-  decodeVerification,
-  VERDICT_HINTS,
-} from "../../src/lib/workbench/verification";
+import { decodeVerification, VERDICT_HINTS } from "../../src/lib/workbench/verification";
 import { inferTaskPriority } from "../../src/lib/workbench/issueTask";
 import { pagesLoaded, reloadSize, sameRecords } from "../../src/lib/workbench/boardPaging";
 import { scrollTopForNewFilter } from "../../src/lib/graph/currentCommit";
@@ -158,7 +155,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "fts_hostile_queries_are_syntax_safe",
           "count_search_symbols_is_driven_by_the_fts_match_not_the_generation_map",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+2 passed;\s+0 failed/);
@@ -176,7 +173,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "unresolved_calls_are_persisted_and_pruned_with_their_generation",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -265,7 +262,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -281,7 +278,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -297,7 +294,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -320,10 +317,14 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
   // ---------------------------------------------------------------------------
   describe("Feature 5: Language Accuracy & Resolution (Milestone 1)", () => {
     it("5.1: devmap-resolve factory_return_types integration tests pass with 38+ passing tests", () => {
-      const res = runCommand("cargo", ["test", "-p", "devmap-resolve", "--test", "it", "--", "factory_return_types"], {
-        cwd: path.join(DEVCOUNCIL_ROOT, "rust"),
-        timeout: 30_000,
-      });
+      const res = runCommand(
+        "cargo",
+        ["test", "-p", "devmap-resolve", "--test", "it", "--", "factory_return_types"],
+        {
+          cwd: path.join(DEVCOUNCIL_ROOT, "rust"),
+          timeout: 30_000,
+        },
+      );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+38 passed;\s+0 failed/);
     });
@@ -340,7 +341,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::a_rust_builder_method_chain_propagates_receiver_type",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -358,7 +359,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::a_typescript_method_chain_propagates_receiver_type",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -376,7 +377,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::adversarial_builder_chain_depth_20",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -394,7 +395,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::adversarial_cyclic_receiver_chain",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -495,10 +496,12 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
             if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_stash_list error");
             return { entries: stashEntries, truncated: false } as never;
           case "cmd_repo_operation":
-            if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_repo_operation error");
+            if (options.failMetadata)
+              throw new Error("MetadataFacet failed: cmd_repo_operation error");
             return null as never;
           case "cmd_last_fetch_at":
-            if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_last_fetch_at error");
+            if (options.failMetadata)
+              throw new Error("MetadataFacet failed: cmd_last_fetch_at error");
             return 1700000000000 as never;
           case "cmd_watch_repo":
             return repoPath as never;
@@ -707,9 +710,23 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
     it("6.5: Routine file edit triggers exactly 1 git child process invocation", async () => {
       // 1. Facet routing: verify correct mapping from file change kinds to hydration facets
-      expect(facetForChange({ kinds: ["worktree", "index"], paths: ["src/lib.rs"], paths_truncated: false })).toBe("status");
-      expect(facetForChange({ kinds: ["refs"], paths: [".git/refs/heads/main"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("metadata");
+      expect(
+        facetForChange({
+          kinds: ["worktree", "index"],
+          paths: ["src/lib.rs"],
+          paths_truncated: false,
+        }),
+      ).toBe("status");
+      expect(
+        facetForChange({
+          kinds: ["refs"],
+          paths: [".git/refs/heads/main"],
+          paths_truncated: false,
+        }),
+      ).toBe("branches");
+      expect(
+        facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false }),
+      ).toBe("metadata");
 
       // 2. Hydration execution: routine edit triggers exactly 1 status query (Lane 2 decoupled architecture)
       const { store, calls } = createHydrationHarness({
@@ -757,7 +774,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -773,7 +790,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -789,7 +806,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -805,7 +822,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -817,7 +834,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       const content = readFileSync(liveRs, "utf8");
       expect(content).toContain("fn live_build_slots() -> &'static Mutex<HashSet<PathBuf>>");
       expect(content).toMatch(/fn canonical_repo_path\(repo_path:\s*&Path\)\s*->\s*PathBuf/);
-      expect(content).toMatch(/pub\(crate\)\s+fn claim\(repo_path:\s*&str\)\s*->\s*Result<Self,\s*String>/);
+      expect(content).toMatch(
+        /pub\(crate\)\s+fn claim\(repo_path:\s*&str\)\s*->\s*Result<Self,\s*String>/,
+      );
       expect(content).not.toContain("LIVE_BUILD_SLOT: Mutex<Option<PathBuf>>");
 
       const res = runCommand(
@@ -829,7 +848,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -850,7 +869,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -866,7 +885,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -882,7 +901,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -898,7 +917,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -914,7 +933,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -959,7 +978,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       expect(win.endIndex).toBe(1025); // 1000 + 20 + 5 buffer
       expect(win.topPadding).toBe(995 * 40);
       expect(win.bottomPadding).toBe((2000 - 1025) * 40);
-      expect(win.topPadding + win.renderedCount * rowHeight + win.bottomPadding).toBe(totalTasks * rowHeight);
+      expect(win.topPadding + win.renderedCount * rowHeight + win.bottomPadding).toBe(
+        totalTasks * rowHeight,
+      );
     });
 
     it("10.3: FleetView with 1,000 repositories maintains bounded row DOM count", () => {
@@ -1020,7 +1041,13 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           case "cmd_stash_list":
             return { entries: [], truncated: false } as never;
           case "cmd_branch_stats":
-            return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
+            return {
+              compared_to: null,
+              updates: [],
+              computed: 0,
+              cached: 0,
+              capped: false,
+            } as never;
           case "cmd_watch_repo":
             return repoPath as never;
           default:
@@ -1349,8 +1376,12 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       const content = readFileSync(diffViewer, "utf8");
 
       // Verify that Ignore whitespace blocks hunk staging
-      expect(content).toContain("let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);");
-      expect(content).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
+      expect(content).toContain(
+        "let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);",
+      );
+      expect(content).toContain(
+        "let stagingBlocked = $derived(truncatedSource || whitespaceView);",
+      );
       expect(content).toContain("Turn off Ignore whitespace to stage");
     });
   });
@@ -1451,11 +1482,20 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       expect(sizeToReload).toBe(pageSize);
 
       // Comparing unchanged records returns true, preserving DOM without blanking
-      const recordsA = [{ id: "t1", revision: 1 }, { id: "t2", revision: 1 }];
-      const recordsB = [{ id: "t1", revision: 1 }, { id: "t2", revision: 1 }];
+      const recordsA = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 1 },
+      ];
+      const recordsB = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 1 },
+      ];
       expect(sameRecords(recordsA, recordsB)).toBe(true);
 
-      const modifiedB = [{ id: "t1", revision: 1 }, { id: "t2", revision: 2 }];
+      const modifiedB = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 2 },
+      ];
       expect(sameRecords(recordsA, modifiedB)).toBe(false);
     });
 
@@ -1500,7 +1540,10 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         },
         write: async (input: Record<string, unknown>) => {
           if (input.expected_revision !== currentTask.revision) {
-            throw new WorkbenchError("revision_conflict", `Revision mismatch: expected ${input.expected_revision}, current is ${currentTask.revision}`);
+            throw new WorkbenchError(
+              "revision_conflict",
+              `Revision mismatch: expected ${input.expected_revision}, current is ${currentTask.revision}`,
+            );
           }
           currentTask = task({
             ...currentTask,
@@ -1569,7 +1612,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           request_id: "req-f1",
           head: "deadbeef1234",
           worktree: "/tmp/worktree",
-          criteria: [{ index: 1, text: "exports csv", status: "unmet", findings: ["no csv writer found"] }],
+          criteria: [
+            { index: 1, text: "exports csv", status: "unmet", findings: ["no csv writer found"] },
+          ],
           degraded: [],
           critic_summary: "",
         },
@@ -1577,7 +1622,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       const failingDecoded = decodeVerification(failingResponse);
       expect(failingDecoded.state).toBe("failed");
       expect(failingDecoded.record?.criteria[0].status).toBe("unmet");
-      expect(VERDICT_HINTS[failingDecoded.state]).toBe("A check found a defect or an unmet criterion.");
+      expect(VERDICT_HINTS[failingDecoded.state]).toBe(
+        "A check found a defect or an unmet criterion.",
+      );
 
       const passedResponse = {
         ok: true,
@@ -1595,7 +1642,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       const passedDecoded = decodeVerification(passedResponse);
       expect(passedDecoded.state).toBe("passed");
       expect(passedDecoded.record?.criteria[0].status).toBe("met");
-      expect(VERDICT_HINTS[passedDecoded.state]).toBe("Every check ran and every criterion was met.");
+      expect(VERDICT_HINTS[passedDecoded.state]).toBe(
+        "Every check ran and every criterion was met.",
+      );
 
       // Verify that unknown or facade states are rejected by production decodeVerification
       expect(() => decodeVerification({ ok: true, state: "approved" })).toThrow(WorkbenchError);
@@ -1606,12 +1655,24 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         timeout: 30_000,
       });
       expect(res.status).toBe(0);
-      expect(res.stdout).toContain("workbench::intake::gate_tests::an_agent_claiming_done_with_no_verification_record_lands_in_review ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_failed_record_does_not_let_an_agent_finish_and_names_the_unmet_criterion ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_degraded_record_does_not_let_an_agent_finish ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_verification_still_running_is_not_a_verdict ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_passed_record_for_an_older_head_is_stale ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_passed_record_for_the_current_head_lets_the_agent_finish_and_is_attached ... ok");
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::an_agent_claiming_done_with_no_verification_record_lands_in_review ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_failed_record_does_not_let_an_agent_finish_and_names_the_unmet_criterion ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_degraded_record_does_not_let_an_agent_finish ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_verification_still_running_is_not_a_verdict ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_passed_record_for_an_older_head_is_stale ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_passed_record_for_the_current_head_lets_the_agent_finish_and_is_attached ... ok",
+      );
     });
   });
 
@@ -1701,7 +1762,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       expect(existsSync(path.join(repoDir, "README.md"))).toBe(true);
       expect(readFileSync(path.join(repoDir, "README.md"), "utf8")).toBe(initialFiles["README.md"]);
       expect(existsSync(path.join(repoDir, "src/main.ts"))).toBe(true);
-      expect(readFileSync(path.join(repoDir, "src/main.ts"), "utf8")).toBe(initialFiles["src/main.ts"]);
+      expect(readFileSync(path.join(repoDir, "src/main.ts"), "utf8")).toBe(
+        initialFiles["src/main.ts"],
+      );
 
       // 4. Verify clean working tree (no untracked, modified, or unstaged files)
       const statusRes = runCommand("git", ["status", "--porcelain"], { cwd: repoDir });
@@ -1723,7 +1786,10 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
     it("14.4: Command executor handles non-zero exit codes with error diagnostics", () => {
       // 1. Valid command execution: exits 0, returns stdout, empty stderr
-      const validRes = runCommand("node", ["-e", "process.stdout.write('success output'); process.exit(0);"]);
+      const validRes = runCommand("node", [
+        "-e",
+        "process.stdout.write('success output'); process.exit(0);",
+      ]);
       expect(validRes.status).toBe(0);
       expect(validRes.stdout).toBe("success output");
       expect(validRes.stderr).toBe("");
@@ -1782,7 +1848,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       db.exec("PRAGMA synchronous = NORMAL;");
       db.exec("PRAGMA page_size = 16384;");
       db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');",
       );
 
       // DevMap FTS_50_SQL chunking: 50 tuples per batch (200 parameters)
@@ -1805,7 +1871,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       expect(durationMs).toBeLessThan(50);
 
       // Verify records were committed to store
-      const countRow = db.prepare("SELECT COUNT(*) as cnt FROM nodes_fts;").get() as { cnt: number };
+      const countRow = db.prepare("SELECT COUNT(*) as cnt FROM nodes_fts;").get() as {
+        cnt: number;
+      };
       expect(countRow.cnt).toBe(50);
 
       db.close();
@@ -1820,7 +1888,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         db.exec("PRAGMA synchronous = NORMAL;");
         db.exec("PRAGMA page_size = 16384;");
         db.exec(
-          "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');"
+          "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');",
         );
 
         const placeholders = Array.from({ length: 50 }, () => "(?, ?, ?, ?)").join(", ");
@@ -1869,7 +1937,10 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
       const pragmaRes = runCommand("sqlite3", [prodDb, "PRAGMA journal_mode; PRAGMA page_size;"]);
       expect(pragmaRes.status).toBe(0);
-      const [journalMode, pageSize] = pragmaRes.stdout.trim().split("\n").map((s) => s.trim());
+      const [journalMode, pageSize] = pragmaRes.stdout
+        .trim()
+        .split("\n")
+        .map((s) => s.trim());
       expect(journalMode.toLowerCase()).toBe("wal");
       expect(Number(pageSize)).toBe(16384);
 
@@ -2002,11 +2073,15 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
         // Verify database integrity post-stress
         const verifyDb = new DatabaseSync(dbPath);
-        const integrity = verifyDb.prepare("PRAGMA integrity_check;").get() as { integrity_check: string };
+        const integrity = verifyDb.prepare("PRAGMA integrity_check;").get() as {
+          integrity_check: string;
+        };
         expect(integrity.integrity_check).toBe("ok");
 
         // Verify invariant: total balance across accounts remains conserved (2000)
-        const sumRow = verifyDb.prepare("SELECT SUM(balance) as total FROM accounts;").get() as { total: number };
+        const sumRow = verifyDb.prepare("SELECT SUM(balance) as total FROM accounts;").get() as {
+          total: number;
+        };
         expect(sumRow.total).toBe(2000);
 
         verifyDb.close();

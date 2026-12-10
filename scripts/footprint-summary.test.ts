@@ -36,26 +36,34 @@ describe("footprint summary", () => {
     expect(summary.physFootprintBytes).toBe(1094 * MB);
     expect(summary.physFootprintPeakBytes).toBe(1905 * MB);
     expect(summary.categories["Untagged"]?.dirtyBytes).toBe(257 * MB);
-    expect(summary.categories["Owned physical footprint (unmapped) (graphics)"]?.reclaimableBytes).toBe(174 * MB);
+    expect(
+      summary.categories["Owned physical footprint (unmapped) (graphics)"]?.reclaimableBytes,
+    ).toBe(174 * MB);
     expect(summary.categories["Malloc Small"]?.reclaimableBytes).toBe(304 * 1024);
     expect(summary.categories["page table"]?.dirtyBytes).toBe(3557 * 1024);
     expect(summary.categories["TOTAL"]?.dirtyBytes).toBe(1094 * MB);
   });
 
   it("reports a missing category as absent, not zero", () => {
-    const summary = parseFootprint("    phys_footprint: 4 KB\n  1 GB        0 B          0 B          1    Untagged\n");
+    const summary = parseFootprint(
+      "    phys_footprint: 4 KB\n  1 GB        0 B          0 B          1    Untagged\n",
+    );
     expect(summary.webkitMalloc).toBeNull();
     expect(summary.physFootprintBytes).toBe(4 * 1024);
     expect(summary.physFootprintPeakBytes).toBeNull();
     expect(summary.categories["Untagged"]?.dirtyBytes).toBe(1024 * MB);
     expect(summary.categories["WebKit Malloc"]).toBeUndefined();
     expect(formatFootprintSummary(summary)).toBe(
-      ["phys_footprint: 0.00 MB", "phys_footprint_peak: absent", "WebKit Malloc: absent"].join("\n"),
+      ["phys_footprint: 0.00 MB", "phys_footprint_peak: absent", "WebKit Malloc: absent"].join(
+        "\n",
+      ),
     );
   });
 
   it("accepts fractional units and an empty report", () => {
-    const summary = parseFootprint("  1.5 KB        2 GB          0 B          3    WebKit Malloc\n");
+    const summary = parseFootprint(
+      "  1.5 KB        2 GB          0 B          3    WebKit Malloc\n",
+    );
     expect(summary.webkitMalloc).toEqual({
       dirtyBytes: Math.round(1.5 * 1024),
       cleanBytes: 2 * 1024 * MB,
@@ -63,7 +71,9 @@ describe("footprint summary", () => {
       regions: 3,
     });
     expect(formatFootprintSummary(parseFootprint(""))).toContain("WebKit Malloc: absent");
-    expect(formatFootprintSummary(parseFootprint(SAMPLE))).toContain("WebKit Malloc dirty: 632.00 MB");
+    expect(formatFootprintSummary(parseFootprint(SAMPLE))).toContain(
+      "WebKit Malloc dirty: 632.00 MB",
+    );
     expect(formatFootprintSummary(parseFootprint(SAMPLE))).toContain("WebKit Malloc regions: 201");
   });
 });

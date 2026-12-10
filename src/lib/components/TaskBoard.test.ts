@@ -28,7 +28,9 @@ describe("TaskBoard source contracts", () => {
     for (const selector of ["workbench", "search", "column-title", "card", "ghost"]) {
       const rule = source.match(new RegExp(`\\.${selector}\\{([^}]*)\\}`))?.[1];
       expect(rule, `missing .${selector} rule`).toBeDefined();
-      expect(rule, `.${selector} covers the shared material`).not.toMatch(/(?:^|;)background(?:-color)?:/);
+      expect(rule, `.${selector} covers the shared material`).not.toMatch(
+        /(?:^|;)background(?:-color)?:/,
+      );
     }
   });
 
@@ -56,7 +58,9 @@ describe("TaskBoard source contracts", () => {
   it("draws every loaded card (a column past 200 cards is not capped) and surfaces DAG blocked badges", () => {
     // The harness (harness/tasks.html) proves the 200+ column draws all of its cards;
     // these pin the source shape that would cap it: any render limit, slice of the drawn cards, or Show more.
-    expect(source).not.toMatch(/RENDER_CAP|RenderLimit|renderCap|showMoreRendered|showMoreListRendered/);
+    expect(source).not.toMatch(
+      /RENDER_CAP|RenderLimit|renderCap|showMoreRendered|showMoreListRendered/,
+    );
     expect(source).not.toContain("task-column-show-more");
     expect(source).not.toMatch(/(?:drawn|drawnList|allVisible|allDrawn|listCards)\w*\.slice\(0,/);
     expect(source).toContain("{@const drawn = visibleIn(status)}");
@@ -67,7 +71,17 @@ describe("TaskBoard source contracts", () => {
 
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
     expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
-    for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {
+    for (const dialect of [
+      "archive-toggle",
+      "hint-action",
+      "chip-remove",
+      'class="tab-close"',
+      "agents-chip",
+      "gp-pill",
+      "gp-btn-primary",
+      "gp-btn-danger",
+      'class="link"',
+    ]) {
       expect(source, `${dialect} is a retired dialect`).not.toContain(dialect);
     }
     expect(source).toContain('data-testid="card-agents"');

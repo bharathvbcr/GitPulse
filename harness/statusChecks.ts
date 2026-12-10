@@ -26,17 +26,25 @@ export async function checkStatusPopover() {
    * only ever exhaust the wait, so an endless animation is not something to
    * wait for; anything with a finite end is.
    */
-  const animating = () => document.getAnimations()
-    .filter(animation => Number.isFinite(Number(animation.effect?.getComputedTiming().endTime)));
+  const animating = () =>
+    document
+      .getAnimations()
+      .filter((animation) =>
+        Number.isFinite(Number(animation.effect?.getComputedTiming().endTime)),
+      );
   const describeAnimating = () => {
     // One theme change starts a colour transition on every button, so the full
     // list is unreadable in a CI log and says nothing the first few do not.
     // The count still travels, because "3 shown" and "3 running" are different
     // facts and only one of them is a reason to stop looking.
-    const all = animating().map(animation => {
+    const all = animating().map((animation) => {
       const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
-      const name = animation instanceof CSSAnimation ? animation.animationName
-        : animation instanceof CSSTransition ? animation.transitionProperty : "transition";
+      const name =
+        animation instanceof CSSAnimation
+          ? animation.animationName
+          : animation instanceof CSSTransition
+            ? animation.transitionProperty
+            : "transition";
       return `${name}@${target ? `${target.tagName.toLowerCase()}.${[...target.classList].join(".")}` : "?"}:${animation.playState}`;
     });
     if (!all.length) return "nothing";
@@ -82,22 +90,29 @@ export async function checkStatusPopover() {
     // Svelte creates a transition's animation in a microtask after the effect
     // flush, so give the task back before looking; a synchronous look lands in
     // the gap before the transition it is meant to wait for exists.
-    await new Promise(resolve => setTimeout(resolve));
+    await new Promise((resolve) => setTimeout(resolve));
     const began = performance.now();
     while (animating().length) {
       const waited = performance.now() - began;
-      if (waited > budget) throw new Error(`The popover never settled after ${budget}ms: ${describeAnimating()}`);
-      if (!contrived && waited > slowest.ms) { slowest.ms = waited; slowest.waitingFor = describeAnimating(); }
+      if (waited > budget)
+        throw new Error(`The popover never settled after ${budget}ms: ${describeAnimating()}`);
+      if (!contrived && waited > slowest.ms) {
+        slowest.ms = waited;
+        slowest.waitingFor = describeAnimating();
+      }
       // A host that has stopped producing frames still has to reach that
       // deadline. Waiting on `requestAnimationFrame` alone is how a stalled
       // runner turns a named failure into the runner's own "did not finish
       // within 60 seconds", which names nothing at all.
-      await new Promise(resolve => { requestAnimationFrame(() => resolve(null)); setTimeout(resolve, 50); });
+      await new Promise((resolve) => {
+        requestAnimationFrame(() => resolve(null));
+        setTimeout(resolve, 50);
+      });
     }
     contrived = false;
     await tick();
   };
-  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
   /**
    * Stretch the transition now under way until it outlasts any fixed budget a
    * wait could carry.
@@ -118,7 +133,8 @@ export async function checkStatusPopover() {
    */
   const outlastAnyBudget = (rate = 0.06) => {
     const [transition, ...rest] = animating();
-    if (!transition || rest.length) throw new Error(`Expected exactly one transition to slow down, saw ${describeAnimating()}`);
+    if (!transition || rest.length)
+      throw new Error(`Expected exactly one transition to slow down, saw ${describeAnimating()}`);
     transition.playbackRate = rate;
     contrived = true;
   };
@@ -132,12 +148,20 @@ export async function checkStatusPopover() {
     if (!(value instanceof HTMLButtonElement)) throw new Error(`Expected button: ${selector}`);
     return value;
   };
-  const click = async (selector: string) => { button(selector).click(); await settle(); };
-  const key = async (key: string) => { window.dispatchEvent(new KeyboardEvent("keydown", { key, cancelable: true })); await settle(); };
+  const click = async (selector: string) => {
+    button(selector).click();
+    await settle();
+  };
+  const key = async (key: string) => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key, cancelable: true }));
+    await settle();
+  };
   const select = async (index: number, value: string) => {
     const input = document.querySelectorAll("select")[index];
     if (!input) throw new Error("Fixture selector missing");
-    input.value = value; input.dispatchEvent(new Event("change", { bubbles: true })); await settle();
+    input.value = value;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
   };
   const action = (id: string) => element(".action").textContent === `Last action: ${id}`;
   const metrics = () => [...document.querySelectorAll<HTMLButtonElement>(".metric")];
@@ -161,7 +185,11 @@ export async function checkStatusPopover() {
    * list is split.
    */
   const paintsOuterShadow = (value: string) =>
-    value !== "none" && value.replace(/\([^)]*\)/g, "").split(",").some(part => !part.includes("inset"));
+    value !== "none" &&
+    value
+      .replace(/\([^)]*\)/g, "")
+      .split(",")
+      .some((part) => !part.includes("inset"));
   /**
    * The glass ladder as the cascade actually resolves it, for whichever
    * material the shell is currently carrying.
@@ -176,37 +204,58 @@ export async function checkStatusPopover() {
    */
   const glassTokens = () => {
     const style = getComputedStyle(element(".status-shell"));
-    const tokens = ["--hue-a", "--hue-gain", "--glass-edge", "--glass-sheen-top", "--glass-shade-bottom", "--glass-tint", "--bg", "--surface", "--soft"]
-      .map(token => `${token}:${style.getPropertyValue(token).trim()}`);
-    const missing = tokens.filter(entry => entry.endsWith(":"));
+    const tokens = [
+      "--hue-a",
+      "--hue-gain",
+      "--glass-edge",
+      "--glass-sheen-top",
+      "--glass-shade-bottom",
+      "--glass-tint",
+      "--bg",
+      "--surface",
+      "--soft",
+    ].map((token) => `${token}:${style.getPropertyValue(token).trim()}`);
+    const missing = tokens.filter((entry) => entry.endsWith(":"));
     if (missing.length) throw new Error(`Glass ladder unreadable: ${missing.join(" ")}`);
     return tokens.join(" ");
   };
   const contrastOnGlass = () => {
-    const canvas = document.createElement("canvas"); canvas.width = canvas.height = 1;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Color sampling unavailable");
     // The inks are bare RGB triplets ("240 242 245") so they take an alpha;
     // the glass passes are full colours. The canvas needs a colour either way.
     const color = (value: string) => {
       const text = value.trim();
-      context.clearRect(0, 0, 1, 1); context.fillStyle = /^\d+\s+\d+\s+\d+$/.test(text) ? `rgb(${text})` : text; context.fillRect(0, 0, 1, 1);
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = /^\d+\s+\d+\s+\d+$/.test(text) ? `rgb(${text})` : text;
+      context.fillRect(0, 0, 1, 1);
       return [...context.getImageData(0, 0, 1, 1).data];
     };
-    const blend = (front: number[], back: number[]) => front.slice(0, 3).map((c, i) => c * front[3] / 255 + back[i] * (1 - front[3] / 255));
-    const luminance = (rgb: number[]) => rgb.slice(0, 3).map(c => c / 255).map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4).reduce((value, c, i) => value + c * [.2126, .7152, .0722][i], 0);
+    const blend = (front: number[], back: number[]) =>
+      front.slice(0, 3).map((c, i) => (c * front[3]) / 255 + back[i] * (1 - front[3] / 255));
+    const luminance = (rgb: number[]) =>
+      rgb
+        .slice(0, 3)
+        .map((c) => c / 255)
+        .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+        .reduce((value, c, i) => value + c * [0.2126, 0.7152, 0.0722][i], 0);
     const style = getComputedStyle(element(".status-shell"));
     const base = color(getComputedStyle(element(".panel")).backgroundColor);
     const sheen = color(style.getPropertyValue("--glass-sheen-top"));
-    const backgrounds = [0, 255].flatMap(c => {
+    const backgrounds = [0, 255].flatMap((c) => {
       const tinted = blend(base, [c, c, c]);
       return [tinted, blend(sheen, tinted)];
     });
-    return ["--text", "--muted", "--blue", "--green", "--amber", "--red"].every(token => {
+    return ["--text", "--muted", "--blue", "--green", "--amber", "--red"].every((token) => {
       const foreground = luminance(color(style.getPropertyValue(token)));
-      return backgrounds.every(rgb => {
+      return backgrounds.every((rgb) => {
         const background = luminance(rgb);
-        return (Math.max(foreground, background) + .05) / (Math.min(foreground, background) + .05) >= 4.5;
+        return (
+          (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05) >=
+          4.5
+        );
       });
     });
   };
@@ -215,7 +264,12 @@ export async function checkStatusPopover() {
     // exercises the real CSS cascade without changing the user's OS settings.
     for (const sheet of document.styleSheets) {
       for (const rule of sheet.cssRules) {
-        if (rule instanceof CSSMediaRule && rule.conditionText.includes("prefers-reduced-transparency") && rule.cssText.includes("status-shell")) return rule;
+        if (
+          rule instanceof CSSMediaRule &&
+          rule.conditionText.includes("prefers-reduced-transparency") &&
+          rule.cssText.includes("status-shell")
+        )
+          return rule;
       }
     }
     throw new Error("Status material accessibility rule missing");
@@ -223,21 +277,72 @@ export async function checkStatusPopover() {
 
   try {
     await settle();
-    check("header uses the current Waylode logo mark instead of legacy Activity", !!document.querySelector('.mark svg[aria-label="Waylode"]') && !document.querySelector(".lucide-activity"));
-    check("first glance has three equal metric cards", metrics().length === 3 && new Set(metrics().map(m => m.offsetWidth)).size === 1);
-    check("numbers use the display step for metric numerals (24px)", getComputedStyle(element(".metric strong")).fontSize === "24px");
-    check("the preview renders an actual backdrop blur", getComputedStyle(element(".panel")).getPropertyValue("backdrop-filter").includes("blur(34px)"));
-    check("the panel leaves room for the blurred backdrop", getComputedStyle(element(".panel")).backgroundColor === "rgba(250, 251, 252, 0.8)");
-    check("light glass text and accents retain contrast over black and white backdrops", contrastOnGlass());
-    check("collapsed panel fits the native window", fits() && Math.abs(element(".panel").getBoundingClientRect().width - 360) <= 1 && element(".panel").offsetHeight < 360);
-    check("reference counts render from the snapshot", metrics().map(m => m.querySelector("strong")?.textContent).join(",") === "12,4,0");
-    check("last-fetch comparison remains explicit", /fetched \d+ min ago|never fetched/.test(element(".sync").textContent ?? "") && !!document.querySelector('[aria-label="3 ahead"]'));
-    check("stashes and shortcuts are initially disclosed", !details() && !document.querySelector('[aria-label="2 stashes"], [aria-label="Go"], [aria-label="Tools"], [aria-label="Command palette"]'));
-    check("only one primary action is visible", document.querySelectorAll(PRIMARY).length === 1 && element(PRIMARY).textContent?.includes("Review changes") === true);
+    check(
+      "header uses the current Waylode logo mark instead of legacy Activity",
+      !!document.querySelector('.mark svg[aria-label="Waylode"]') &&
+        !document.querySelector(".lucide-activity"),
+    );
+    check(
+      "first glance has three equal metric cards",
+      metrics().length === 3 && new Set(metrics().map((m) => m.offsetWidth)).size === 1,
+    );
+    check(
+      "numbers use the display step for metric numerals (24px)",
+      getComputedStyle(element(".metric strong")).fontSize === "24px",
+    );
+    check(
+      "the preview renders an actual backdrop blur",
+      getComputedStyle(element(".panel"))
+        .getPropertyValue("backdrop-filter")
+        .includes("blur(34px)"),
+    );
+    check(
+      "the panel leaves room for the blurred backdrop",
+      getComputedStyle(element(".panel")).backgroundColor === "rgba(250, 251, 252, 0.8)",
+    );
+    check(
+      "light glass text and accents retain contrast over black and white backdrops",
+      contrastOnGlass(),
+    );
+    check(
+      "collapsed panel fits the native window",
+      fits() &&
+        Math.abs(element(".panel").getBoundingClientRect().width - 360) <= 1 &&
+        element(".panel").offsetHeight < 360,
+    );
+    check(
+      "reference counts render from the snapshot",
+      metrics()
+        .map((m) => m.querySelector("strong")?.textContent)
+        .join(",") === "12,4,0",
+    );
+    check(
+      "last-fetch comparison remains explicit",
+      /fetched \d+ min ago|never fetched/.test(element(".sync").textContent ?? "") &&
+        !!document.querySelector('[aria-label="3 ahead"]'),
+    );
+    check(
+      "stashes and shortcuts are initially disclosed",
+      !details() &&
+        !document.querySelector(
+          '[aria-label="2 stashes"], [aria-label="Go"], [aria-label="Tools"], [aria-label="Command palette"]',
+        ),
+    );
+    check(
+      "only one primary action is visible",
+      document.querySelectorAll(PRIMARY).length === 1 &&
+        element(PRIMARY).textContent?.includes("Review changes") === true,
+    );
     check("zero conflicts cannot navigate", button('[aria-label="0 conflicts"]').disabled);
-    await click(PRIMARY); check("review opens the existing work view", action("section:work:overview"));
+    await click(PRIMARY);
+    check("review opens the existing work view", action("section:work:overview"));
     await click(DETAILS_TOGGLE);
-    check("Details reveals the available stashes and utilities", !!details() && !button('[aria-label="2 stashes"]').disabled && !!document.querySelector('[aria-label="Tools"]'));
+    check(
+      "Details reveals the available stashes and utilities",
+      !!details() &&
+        !button('[aria-label="2 stashes"]').disabled &&
+        !!document.querySelector('[aria-label="Tools"]'),
+    );
     // Split from one `&&`. A panel that outgrew its window, a pane that lost
     // its height cap, and a pane that stopped scrolling are three different
     // defects, and as a single assertion all three reported the same sentence —
@@ -246,7 +351,10 @@ export async function checkStatusPopover() {
     const detailsPane = element(".details");
     check("Details keeps the panel inside the native window", fits());
     check("Details stays within its 190px cap", detailsPane.offsetHeight <= 190);
-    check("Details scrolls instead of growing the panel", getComputedStyle(detailsPane).overflowY === "auto");
+    check(
+      "Details scrolls instead of growing the panel",
+      getComputedStyle(detailsPane).overflowY === "auto",
+    );
     check("Details is keyboard scrollable", element(".details").tabIndex === 0);
     // Two guards on the wait itself rather than on the popover, because a wait
     // that ends early is indistinguishable from a component that broke, and
@@ -257,24 +365,46 @@ export async function checkStatusPopover() {
     // Both are what a `playState === "running"` test, or a stopwatch, calls
     // settled — and both are exactly what failed on the runner and passed here.
     button(DETAILS_TOGGLE).click();
-    await tick(); await frame(); outlastAnyBudget();
+    await tick();
+    await frame();
+    outlastAnyBudget();
     await settle();
     check("a collapse slower than the wait is waited out, not read through", !details());
     button(DETAILS_TOGGLE).click();
-    await tick(); await frame(); outlastAnyBudget();
+    await tick();
+    await frame();
+    outlastAnyBudget();
     await settle();
-    check("a disclosure slower than the wait is waited out, not read through",
-      !!details() && getComputedStyle(element(".details")).overflowY === "auto");
-    await click('[aria-label="2 stashes"]'); check("stashes reuse the work view", action("section:work:overview"));
-    await click('[aria-label="Command palette"]'); check("the palette remains available inside Details", action("palette"));
-    await click('button[title="History"]'); check("History shortcut retains its destination", action("section:history:graph"));
-    await click('button[title="Copy branch"]'); check("copy keeps its action and local feedback", action("copy-branch") && button('button[title="Copy branch"]').textContent?.includes("Copied") === true);
-    await key("Escape"); check("Escape collapses Details first", !details() && action("copy-branch"));
-    await key("Escape"); check("Escape then dismisses the popover", action("dismiss"));
-    await key("r"); check("R still refreshes", action("refresh"));
-    await key("2"); check("metric shortcuts still open work", action("section:work:overview"));
+    check(
+      "a disclosure slower than the wait is waited out, not read through",
+      !!details() && getComputedStyle(element(".details")).overflowY === "auto",
+    );
+    await click('[aria-label="2 stashes"]');
+    check("stashes reuse the work view", action("section:work:overview"));
+    await click('[aria-label="Command palette"]');
+    check("the palette remains available inside Details", action("palette"));
+    await click('button[title="History"]');
+    check("History shortcut retains its destination", action("section:history:graph"));
+    await click('button[title="Copy branch"]');
+    check(
+      "copy keeps its action and local feedback",
+      action("copy-branch") &&
+        button('button[title="Copy branch"]').textContent?.includes("Copied") === true,
+    );
+    await key("Escape");
+    check("Escape collapses Details first", !details() && action("copy-branch"));
+    await key("Escape");
+    check("Escape then dismisses the popover", action("dismiss"));
+    await key("r");
+    check("R still refreshes", action("refresh"));
+    await key("2");
+    check("metric shortcuts still open work", action("section:work:overview"));
     await click('[aria-label="Choose repository"]');
-    check("chooser exposes both repository paths", document.querySelectorAll(".repositories button").length === 2 && element(".repositories").textContent?.includes("/Projects/ScholarLM") === true);
+    check(
+      "chooser exposes both repository paths",
+      document.querySelectorAll(".repositories button").length === 2 &&
+        element(".repositories").textContent?.includes("/Projects/ScholarLM") === true,
+    );
     await click('.repositories button[title="/Projects/ScholarLM"]');
     // Three facts in one assertion, and on a runner it reported only that one
     // of them was false. `button()` throws when a selector misses, so a *failed*
@@ -290,98 +420,237 @@ export async function checkStatusPopover() {
     const observed = (state: { action: boolean; header: boolean; closed: boolean }) =>
       state.action && state.header && state.closed
         ? ""
-        : ` (last action ${JSON.stringify(document.querySelector(".action")?.textContent ?? null)},`
-          + ` header ${JSON.stringify(document.querySelector(".repository")?.textContent ?? null)},`
-          + ` chooser ${state.closed ? "closed" : "still open"})`;
+        : ` (last action ${JSON.stringify(document.querySelector(".action")?.textContent ?? null)},` +
+          ` header ${JSON.stringify(document.querySelector(".repository")?.textContent ?? null)},` +
+          ` chooser ${state.closed ? "closed" : "still open"})`;
     const afterSwitch = switched();
-    check(`switching updates the header and closes the chooser${observed(afterSwitch)}`,
-      afterSwitch.action && afterSwitch.header && afterSwitch.closed);
-    await click('[aria-label="Choose repository"]'); await key("Escape");
+    check(
+      `switching updates the header and closes the chooser${observed(afterSwitch)}`,
+      afterSwitch.action && afterSwitch.header && afterSwitch.closed,
+    );
+    await click('[aria-label="Choose repository"]');
+    await key("Escape");
     const afterEscape = switched();
-    check(`Escape collapses the chooser before dismissing${afterEscape.closed && afterEscape.action ? "" : observed(afterEscape)}`,
-      afterEscape.closed && afterEscape.action);
+    check(
+      `Escape collapses the chooser before dismissing${afterEscape.closed && afterEscape.action ? "" : observed(afterEscape)}`,
+      afterEscape.closed && afterEscape.action,
+    );
     await select(1, "conflicts");
-    check("conflicts receive a specific headline and card", element("h1").textContent === "Conflicts need your attention" && button('[aria-label="2 conflicts"]').classList.contains("attention"));
-    await click(PRIMARY); check("the conflict action opens Overview, which leads with the conflicts", action("section:work:overview"));
+    check(
+      "conflicts receive a specific headline and card",
+      element("h1").textContent === "Conflicts need your attention" &&
+        button('[aria-label="2 conflicts"]').classList.contains("attention"),
+    );
+    await click(PRIMARY);
+    check(
+      "the conflict action opens Overview, which leads with the conflicts",
+      action("section:work:overview"),
+    );
     await select(1, "clean");
-    check("clean state shows real zeros and disables all cards", metrics().every(m => m.disabled && m.querySelector("strong")?.textContent === "0"));
-    await click(PRIMARY); check("clean state offers history", action("section:history:graph"));
+    check(
+      "clean state shows real zeros and disables all cards",
+      metrics().every((m) => m.disabled && m.querySelector("strong")?.textContent === "0"),
+    );
+    await click(PRIMARY);
+    check("clean state offers history", action("section:history:graph"));
     await select(1, "loading");
-    check("loading shows unknown values and blocks retry", metrics().every(m => m.disabled && m.querySelector("strong")?.textContent === "—") && button(PRIMARY).disabled);
+    check(
+      "loading shows unknown values and blocks retry",
+      metrics().every((m) => m.disabled && m.querySelector("strong")?.textContent === "—") &&
+        button(PRIMARY).disabled,
+    );
     await select(1, "unavailable");
-    check("failure offers recovery and reports the watcher", !button(PRIMARY).disabled && element(".live").textContent === "Not live" && metrics().every(m => m.querySelector("strong")?.textContent === "—"));
-    await click(PRIMARY); check("retry uses the existing refresh route", action("refresh"));
+    check(
+      "failure offers recovery and reports the watcher",
+      !button(PRIMARY).disabled &&
+        element(".live").textContent === "Not live" &&
+        metrics().every((m) => m.querySelector("strong")?.textContent === "—"),
+    );
+    await click(PRIMARY);
+    check("retry uses the existing refresh route", action("refresh"));
     await select(1, "empty");
-    check("empty state offers opening and cloning without metrics", metrics().length === 0 && element(PRIMARY).textContent?.includes("Open repository") === true);
-    await click(SECONDARY); check("clone remains accessible", action("clone"));
+    check(
+      "empty state offers opening and cloning without metrics",
+      metrics().length === 0 && element(PRIMARY).textContent?.includes("Open repository") === true,
+    );
+    await click(SECONDARY);
+    check("clone remains accessible", action("clone"));
     await select(1, "long names");
-    check("long names truncate without widening the panel", fits() && getComputedStyle(element(".branch span")).textOverflow === "ellipsis" && element(".branch").title.includes("many-segments"));
+    check(
+      "long names truncate without widening the panel",
+      fits() &&
+        getComputedStyle(element(".branch span")).textOverflow === "ellipsis" &&
+        element(".branch").title.includes("many-segments"),
+    );
     await select(0, "dark");
-    check("dark mode uses a distinct readable glass surface", getComputedStyle(element(".panel")).backgroundColor === "rgba(32, 35, 41, 0.8)" && getComputedStyle(element(".status-shell")).color === "rgb(240, 242, 245)");
-    check("dark glass text and accents retain contrast over black and white backdrops", contrastOnGlass());
+    check(
+      "dark mode uses a distinct readable glass surface",
+      getComputedStyle(element(".panel")).backgroundColor === "rgba(32, 35, 41, 0.8)" &&
+        getComputedStyle(element(".status-shell")).color === "rgb(240, 242, 245)",
+    );
+    check(
+      "dark glass text and accents retain contrast over black and white backdrops",
+      contrastOnGlass(),
+    );
     const fallback = materialFallback();
     const media = fallback.media.mediaText;
-    check("all three accessibility preferences share the opaque fallback", ["prefers-reduced-transparency", "prefers-contrast", "forced-colors"].every(query => media.includes(query)));
-    fallback.media.mediaText = "all"; await settle();
-    check("dark accessibility fallback is opaque and unfiltered", getComputedStyle(element(".panel")).backgroundColor === "rgb(32, 35, 41)" && backdrop() === "none" && getComputedStyle(element(".panel")).backgroundImage === "none");
+    check(
+      "all three accessibility preferences share the opaque fallback",
+      ["prefers-reduced-transparency", "prefers-contrast", "forced-colors"].every((query) =>
+        media.includes(query),
+      ),
+    );
+    fallback.media.mediaText = "all";
+    await settle();
+    check(
+      "dark accessibility fallback is opaque and unfiltered",
+      getComputedStyle(element(".panel")).backgroundColor === "rgb(32, 35, 41)" &&
+        backdrop() === "none" &&
+        getComputedStyle(element(".panel")).backgroundImage === "none",
+    );
     await select(0, "light");
-    check("light accessibility fallback is opaque and unfiltered", getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)" && backdrop() === "none");
-    fallback.media.mediaText = media; await settle();
-    check("restoring the preference restores glass without remounting", backdrop().includes("blur(34px)") && getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"));
+    check(
+      "light accessibility fallback is opaque and unfiltered",
+      getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)" &&
+        backdrop() === "none",
+    );
+    fallback.media.mediaText = media;
+    await settle();
+    check(
+      "restoring the preference restores glass without remounting",
+      backdrop().includes("blur(34px)") &&
+        getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"),
+    );
     // WKWebView does not implement prefers-reduced-transparency, so the native
     // bridge stamps this attribute instead. It has to give the same fallback.
     const root = document.documentElement;
-    root.dataset.transparency = "reduced"; await settle();
-    check("data-transparency=reduced gives the opaque unfiltered fallback without the media feature", getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)" && backdrop() === "none" && getComputedStyle(element(".panel")).backgroundImage === "none");
-    root.dataset.transparency = "unknown"; await settle();
-    check("an unknown Reduce Transparency read does not claim reduced", backdrop().includes("blur(34px)") && getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"));
-    delete root.dataset.transparency; await settle();
-    check("clearing data-transparency restores glass", backdrop().includes("blur(34px)") && getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"));
+    root.dataset.transparency = "reduced";
+    await settle();
+    check(
+      "data-transparency=reduced gives the opaque unfiltered fallback without the media feature",
+      getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)" &&
+        backdrop() === "none" &&
+        getComputedStyle(element(".panel")).backgroundImage === "none",
+    );
+    root.dataset.transparency = "unknown";
+    await settle();
+    check(
+      "an unknown Reduce Transparency read does not claim reduced",
+      backdrop().includes("blur(34px)") &&
+        getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"),
+    );
+    delete root.dataset.transparency;
+    await settle();
+    check(
+      "clearing data-transparency restores glass",
+      backdrop().includes("blur(34px)") &&
+        getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"),
+    );
     await select(2, "opaque");
-    check("the non-native fallback stays opaque", backdrop() === "none" && getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)");
+    check(
+      "the non-native fallback stays opaque",
+      backdrop() === "none" &&
+        getComputedStyle(element(".panel")).backgroundColor === "rgb(250, 251, 252)",
+    );
     await select(2, "preview");
     const shell = element(".status-shell");
     const previewLightGlass = glassTokens();
-    shell.setAttribute("data-material", "native"); await settle();
-    check("native material does not pay for a second CSS blur", backdrop() === "none" && getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"));
-    check("native material has no outer painted gutter", getComputedStyle(shell).padding === "0px" && !paintsOuterShadow(getComputedStyle(element(".panel")).boxShadow));
-    check("the light fixture is tuned like the native material it stands in for", glassTokens() === previewLightGlass);
+    shell.setAttribute("data-material", "native");
+    await settle();
+    check(
+      "native material does not pay for a second CSS blur",
+      backdrop() === "none" && getComputedStyle(element(".panel")).backgroundColor.endsWith("0.8)"),
+    );
+    check(
+      "native material has no outer painted gutter",
+      getComputedStyle(shell).padding === "0px" &&
+        !paintsOuterShadow(getComputedStyle(element(".panel")).boxShadow),
+    );
+    check(
+      "the light fixture is tuned like the native material it stands in for",
+      glassTokens() === previewLightGlass,
+    );
     await select(0, "dark");
     const nativeDarkGlass = glassTokens();
-    shell.setAttribute("data-material", "preview"); await settle();
-    check("the dark fixture is tuned like the native material it stands in for", glassTokens() === nativeDarkGlass);
-    await select(0, "light"); await settle();
+    shell.setAttribute("data-material", "preview");
+    await settle();
+    check(
+      "the dark fixture is tuned like the native material it stands in for",
+      glassTokens() === nativeDarkGlass,
+    );
+    await select(0, "light");
+    await settle();
     await select(0, "dark");
     await select(1, "busy");
     check("active work remains visible in the headline", element("h1").textContent === "Fetching…");
     await click(DETAILS_TOGGLE);
-    check("Details retains background-work insights", element('[aria-label="Workspace insights"]').textContent?.includes("1 running elsewhere") === true);
+    check(
+      "Details retains background-work insights",
+      element('[aria-label="Workspace insights"]').textContent?.includes("1 running elsewhere") ===
+        true,
+    );
     await select(1, "operation");
-    check("parked operations remain visible in both layers", element("h1").textContent?.includes("Merge in progress") === true && element('[aria-label="Workspace insights"]').textContent?.includes("Merge in progress") === true);
-    await key("Escape"); await select(0, "light"); await select(1, "changes");
-    await click('[aria-label="Choose repository"]'); await click('.repositories button[title="/Projects/GitPulse"]');
-    await click('[aria-label="Settings"]'); check("footer settings keeps its route", action("settings"));
-    await click(".open-app"); check("footer restores GitPulse", action("show"));
-    await click('[aria-label="Quit Waylode"]'); check("footer retains guarded quit dispatch", action("quit"));
+    check(
+      "parked operations remain visible in both layers",
+      element("h1").textContent?.includes("Merge in progress") === true &&
+        element('[aria-label="Workspace insights"]').textContent?.includes("Merge in progress") ===
+          true,
+    );
+    await key("Escape");
+    await select(0, "light");
+    await select(1, "changes");
+    await click('[aria-label="Choose repository"]');
+    await click('.repositories button[title="/Projects/GitPulse"]');
+    await click('[aria-label="Settings"]');
+    check("footer settings keeps its route", action("settings"));
+    await click(".open-app");
+    check("footer restores GitPulse", action("show"));
+    await click('[aria-label="Quit Waylode"]');
+    check("footer retains guarded quit dispatch", action("quit"));
 
     await select(1, "agents waiting");
     const reqSection = document.querySelector('[data-testid="status-agent-requests"]');
     const firstMetric = metrics()[0];
-    check("waiting agent requests appear above working tree metrics", reqSection instanceof HTMLElement && !!firstMetric && reqSection.getBoundingClientRect().top < firstMetric.getBoundingClientRect().top);
-    const reqRows = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="status-agent-request"]')];
-    check("waiting requests show blocking and error urgency cards with timestamps and detail", reqRows.length === 3 && reqRows.some(r => r.dataset.urgency === "blocking") && reqRows.some(r => r.dataset.urgency === "error") && !!reqSection?.querySelector("time") && !!reqSection?.querySelector(".request-detail"));
-    const enabledReqRows = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="status-agent-request"]:not(:disabled)')];
+    check(
+      "waiting agent requests appear above working tree metrics",
+      reqSection instanceof HTMLElement &&
+        !!firstMetric &&
+        reqSection.getBoundingClientRect().top < firstMetric.getBoundingClientRect().top,
+    );
+    const reqRows = [
+      ...document.querySelectorAll<HTMLButtonElement>('[data-testid="status-agent-request"]'),
+    ];
+    check(
+      "waiting requests show blocking and error urgency cards with timestamps and detail",
+      reqRows.length === 3 &&
+        reqRows.some((r) => r.dataset.urgency === "blocking") &&
+        reqRows.some((r) => r.dataset.urgency === "error") &&
+        !!reqSection?.querySelector("time") &&
+        !!reqSection?.querySelector(".request-detail"),
+    );
+    const enabledReqRows = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="status-agent-request"]:not(:disabled)',
+      ),
+    ];
     if (enabledReqRows.length >= 2) {
       enabledReqRows[0].focus();
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+      );
       const movedDown = document.activeElement === enabledReqRows[1];
       enabledReqRows[0].focus();
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }),
+      );
       const wrappedUp = document.activeElement === enabledReqRows[enabledReqRows.length - 1];
       check("arrow keys cycle and wrap across waiting agent request rows", movedDown && wrappedUp);
     }
     const reqList = element(".requests-list");
-    check("requests list stays bounded within 152px and panel fits inside 624px", reqList.getBoundingClientRect().height <= 152.5 && fits());
+    check(
+      "requests list stays bounded within 152px and panel fits inside 624px",
+      reqList.getBoundingClientRect().height <= 152.5 && fits(),
+    );
     await click(DETAILS_TOGGLE);
     check("expanding Details while agent requests are visible stays inside 624px", fits());
     await click(DETAILS_TOGGLE);
@@ -390,7 +659,10 @@ export async function checkStatusPopover() {
     check("waiting agents dark glass keeps contrast over black and white", contrastOnGlass());
     await select(0, "light");
     await click('[data-request-id="term:claude-1"]');
-    check("clicking an agent request dispatches focus-agent:<id>", action("focus-agent:term:claude-1"));
+    check(
+      "clicking an agent request dispatches focus-agent:<id>",
+      action("focus-agent:term:claude-1"),
+    );
     await click('[data-testid="status-agent-requests-more"]');
     check("overflow request link routes to Agents", action("agents"));
     await click(PRIMARY);
@@ -398,17 +670,30 @@ export async function checkStatusPopover() {
     check("pressing A routes to Agents", action("agents"));
 
     await select(1, "agents quiet");
-    check("quiet strip appears when agents are running/notified with none waiting", !!document.querySelector('[data-testid="status-agent-quiet"]') && !document.querySelector('[data-testid="status-agent-requests"]'));
+    check(
+      "quiet strip appears when agents are running/notified with none waiting",
+      !!document.querySelector('[data-testid="status-agent-quiet"]') &&
+        !document.querySelector('[data-testid="status-agent-requests"]'),
+    );
     await click('[data-testid="status-agent-quiet"]');
     check("clicking quiet agent strip opens Agents", action("agents"));
 
     await select(1, "agents empty");
-    check("empty repository state still surfaces waiting agent requests above Open repository", metrics().length === 0 && !!document.querySelector('[data-testid="status-agent-requests"]') && element(PRIMARY).textContent?.includes("Open repository") === true && fits());
+    check(
+      "empty repository state still surfaces waiting agent requests above Open repository",
+      metrics().length === 0 &&
+        !!document.querySelector('[data-testid="status-agent-requests"]') &&
+        element(PRIMARY).textContent?.includes("Open repository") === true &&
+        fits(),
+    );
   } catch (error) {
     check(error instanceof Error ? error.message : String(error), false);
   }
   const diagnostics = `slowest settle ${Math.round(slowest.ms)}ms, waiting for ${slowest.waitingFor}`;
-  document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify({ results, diagnostics })));
+  document.documentElement.setAttribute(
+    "data-gp-result",
+    encodeURIComponent(JSON.stringify({ results, diagnostics })),
+  );
   const report = new URLSearchParams(location.search).get("report");
   if (report) await fetch(report, { method: "POST", body: document.documentElement.outerHTML });
 }

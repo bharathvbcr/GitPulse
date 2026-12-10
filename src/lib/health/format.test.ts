@@ -24,9 +24,7 @@ describe("health format", () => {
     expect(updateKind("1.2.3", "1.2.3")).toBe("same");
     expect(updateKind("v5.6.0", "5.9.2")).toBe("minor");
     expect(updateKind("not-a-version", "1.0.0")).toBe("unknown");
-    expect(
-      updateKind("7.0.0-dev.20260514.1", "7.0.0-dev.20260707.2"),
-    ).toBe("prerelease");
+    expect(updateKind("7.0.0-dev.20260514.1", "7.0.0-dev.20260707.2")).toBe("prerelease");
     expect(updateKind("1.0.0-rc.1", "1.0.0")).toBe("prerelease");
   });
 
@@ -34,14 +32,11 @@ describe("health format", () => {
     // UPDATED: a bare zero used to read as "No known vulnerabilities", which
     // claimed a clean scan even when no scanner had run. Absence of the ran
     // signal now fails closed to "Audit did not run".
+    expect(formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 })).toBe(
+      "Audit did not run",
+    );
     expect(
-      formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }),
-    ).toBe("Audit did not run");
-    expect(
-      formatAuditCounts(
-        { critical: 0, high: 0, moderate: 0, low: 0, total: 0 },
-        { ran: false },
-      ),
+      formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }, { ran: false }),
     ).toBe("Audit did not run");
     expect(
       formatAuditCounts(
@@ -55,9 +50,9 @@ describe("health format", () => {
         { complete: false, ran: true },
       ),
     ).toBe("Audit incomplete");
-    expect(
-      formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 }),
-    ).toBe("1 critical · 2 high · 4 low");
+    expect(formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 })).toBe(
+      "1 critical · 2 high · 4 low",
+    );
   });
 
   it("reports unranked findings separately instead of calling them informational", () => {
@@ -181,9 +176,9 @@ describe("health format — audit coverage honesty (regression)", () => {
 
   it("keeps the bare count when the caller states no coverage opinion", () => {
     // Callers that pass no options get the unchanged legacy rendering.
-    expect(
-      formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 }),
-    ).toBe("1 critical · 2 high · 4 low");
+    expect(formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 })).toBe(
+      "1 critical · 2 high · 4 low",
+    );
   });
 });
 
@@ -217,9 +212,9 @@ describe("dependabotBadgeClass — severity casing (regression)", () => {
   });
 
   it("takes the worst severity in the list, not the first", () => {
-    expect(
-      dependabotBadgeClass([{ severity: "low" }, { severity: "CRITICAL" }]),
-    ).toBe("text-danger");
+    expect(dependabotBadgeClass([{ severity: "low" }, { severity: "CRITICAL" }])).toBe(
+      "text-danger",
+    );
   });
 });
 
@@ -256,7 +251,10 @@ describe("formatAuditCoverage", () => {
   });
 
   it("bounds the list and strips control characters from target paths", () => {
-    const unaudited = Array.from({ length: 8 }, (_, i) => `npm:pkg${i}\nINJECTED/package-lock.json`);
+    const unaudited = Array.from(
+      { length: 8 },
+      (_, i) => `npm:pkg${i}\nINJECTED/package-lock.json`,
+    );
     const line = formatAuditCoverage({ found: 9, audited: 1, unaudited }) ?? "";
     expect(line).not.toContain("\n");
     expect(line).toContain("1 of 9 audited");

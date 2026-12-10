@@ -17,41 +17,89 @@ import { mulberry32 } from "../__tests__/prng";
  */
 
 const RUNS = ["a", "b", "c", ""];
-const STATUSES = ["starting", "running", "exited", "", "Close failed; use Sessions to try again.", "x".repeat(400), "Still running — not shown in any tab"];
+const STATUSES = [
+  "starting",
+  "running",
+  "exited",
+  "",
+  "Close failed; use Sessions to try again.",
+  "x".repeat(400),
+  "Still running — not shown in any tab",
+];
 const close = async () => {};
 
 describe("attemptTerminalView under arbitrary mixtures", () => {
   it("holds its invariants for every generated registry and queue", { timeout: 20_000 }, () => {
-    const seen = { sessions: 0, adopted: 0, resumed: 0, waitingAttempt: 0, waitingResumed: 0, capacity: 0, problem: 0 };
+    const seen = {
+      sessions: 0,
+      adopted: 0,
+      resumed: 0,
+      waitingAttempt: 0,
+      waitingResumed: 0,
+      capacity: 0,
+      problem: 0,
+    };
     for (let seed = 1; seed <= 400; seed += 1) {
       const random = mulberry32(seed);
-      const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)];
-      const records: TerminalSessionRecord[] = Array.from({ length: Math.floor(random() * 12) }, (_, i) => {
-        const link = random();
-        return {
-          key: random() < 0.15 ? `detached:term-${i}` : `tab-${seed}-${i}`,
-          repoPath: "/work/x", label: "Claude Code", status: pick(STATUSES), close,
-          ...(link < 0.45 ? { taskRunId: pick(RUNS) } : link < 0.75 ? { continuesRunId: pick(RUNS) } : {}),
-        };
-      });
-      const requests: TaskTerminalRequest[] = Array.from({ length: Math.floor(random() * 6) }, () => {
-        const kind = random();
-        return {
-          runId: pick(RUNS), repoPath: "/work/x", provider: "claude", title: "T",
-          ...(kind < 0.3 ? { resume: { sessionId: "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11", mode: "ask" as const } } : kind < 0.45 ? { attach: { sessionId: "term-9" } } : {}),
-        };
-      });
+      const pick = <T>(items: readonly T[]) => items[Math.floor(random() * items.length)];
+      const records: TerminalSessionRecord[] = Array.from(
+        { length: Math.floor(random() * 12) },
+        (_, i) => {
+          const link = random();
+          return {
+            key: random() < 0.15 ? `detached:term-${i}` : `tab-${seed}-${i}`,
+            repoPath: "/work/x",
+            label: "Claude Code",
+            status: pick(STATUSES),
+            close,
+            ...(link < 0.45
+              ? { taskRunId: pick(RUNS) }
+              : link < 0.75
+                ? { continuesRunId: pick(RUNS) }
+                : {}),
+          };
+        },
+      );
+      const requests: TaskTerminalRequest[] = Array.from(
+        { length: Math.floor(random() * 6) },
+        () => {
+          const kind = random();
+          return {
+            runId: pick(RUNS),
+            repoPath: "/work/x",
+            provider: "claude",
+            title: "T",
+            ...(kind < 0.3
+              ? {
+                  resume: {
+                    sessionId: "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11",
+                    mode: "ask" as const,
+                  },
+                }
+              : kind < 0.45
+                ? { attach: { sessionId: "term-9" } }
+                : {}),
+          };
+        },
+      );
       const full = random() < 0.5;
       for (const runId of RUNS) {
         const view = attemptTerminalView(runId, records, requests, full);
         const where = `seed ${seed} run "${runId}"`;
-        if (!runId) { expect(view, where).toEqual({ sessions: [], waiting: null }); continue; }
+        if (!runId) {
+          expect(view, where).toEqual({ sessions: [], waiting: null });
+          continue;
+        }
         // 1. Only this attempt's sessions, each exactly once.
         const expected = records.filter((r) => r.taskRunId === runId || r.continuesRunId === runId);
         expect(view.sessions.length, where).toBe(expected.length);
-        expect(new Set(view.sessions.map((s) => s.record.key)).size, where).toBe(view.sessions.length);
+        expect(new Set(view.sessions.map((s) => s.record.key)).size, where).toBe(
+          view.sessions.length,
+        );
         for (const s of view.sessions) {
-          expect(s.role === "attempt" ? s.record.taskRunId : s.record.continuesRunId, where).toBe(runId);
+          expect(s.role === "attempt" ? s.record.taskRunId : s.record.continuesRunId, where).toBe(
+            runId,
+          );
           // 2. Every label is short enough for a row and never empty.
           expect(s.label.length, where).toBeGreaterThan(0);
           expect(s.label.length, where).toBeLessThanOrEqual(160);
@@ -67,9 +115,12 @@ describe("attemptTerminalView under arbitrary mixtures", () => {
         if (view.waiting?.reason === "capacity") seen.capacity += 1;
         // 4. The attempt's own sessions come before resumed ones.
         const roles = view.sessions.map((s) => s.role);
-        expect(roles, where).toEqual([...roles].sort((x, y) => (x === y ? 0 : x === "attempt" ? -1 : 1)));
+        expect(roles, where).toEqual(
+          [...roles].sort((x, y) => (x === y ? 0 : x === "attempt" ? -1 : 1)),
+        );
         // 5. Waiting exactly when a request of this run has no session of its role.
-        const unserved = requests.filter((q) => q.runId === runId && !q.attach)
+        const unserved = requests
+          .filter((q) => q.runId === runId && !q.attach)
           .filter((q) => !view.sessions.some((s) => s.role === (q.resume ? "resumed" : "attempt")));
         expect(view.waiting !== null, where).toBe(unserved.length > 0);
         if (view.waiting) {
@@ -84,7 +135,12 @@ describe("attemptTerminalView under arbitrary mixtures", () => {
 
   it("answers a large registry in linear time", () => {
     const records: TerminalSessionRecord[] = Array.from({ length: 50_000 }, (_, i) => ({
-      key: `k${i}`, repoPath: "/w", label: "L", status: "running", close, taskRunId: i % 2 ? "a" : "b",
+      key: `k${i}`,
+      repoPath: "/w",
+      label: "L",
+      status: "running",
+      close,
+      taskRunId: i % 2 ? "a" : "b",
     }));
     const started = performance.now();
     const view = attemptTerminalView("a", records, [], false);

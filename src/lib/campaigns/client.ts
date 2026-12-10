@@ -12,13 +12,7 @@ export type NodeStatus = "pending" | "running" | "passed" | "failed" | "blocked"
 
 /** Mirrors Rust engine::best_of_n::CandidateStatus (as_str matches serde snake_case). */
 export type CandidateStatus =
-  | "provisioned"
-  | "running"
-  | "verifying"
-  | "completed"
-  | "failed"
-  | "promoted"
-  | "retired";
+  "provisioned" | "running" | "verifying" | "completed" | "failed" | "promoted" | "retired";
 
 /** Mirrors Rust engine::best_of_n::RaceStatus (as_str matches serde snake_case). */
 export type RaceStatus = "running" | "ready_for_selection" | "promoted" | "cancelled";
@@ -204,9 +198,7 @@ export function computeCampaignDagLayers(nodes: readonly CampaignNodeView[]): {
     if (bucket) bucket.push(n);
     else layerBuckets.set(d, [n]);
   }
-  const layers = [...layerBuckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, items]) => items);
+  const layers = [...layerBuckets.entries()].sort((a, b) => a[0] - b[0]).map(([, items]) => items);
 
   return { layers, hasCycle, missingDeps };
 }

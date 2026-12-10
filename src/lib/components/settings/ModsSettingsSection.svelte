@@ -83,7 +83,9 @@
           {/if}
         </div>
         <p class="text-micro text-textMuted mt-0.5">
-          {$modStore.error ?? $modStore.safeModeReason ?? "A mod stays off until you enable it. Enabling it approves exactly the files shown here; if they change, it switches itself off again."}
+          {$modStore.error ??
+            $modStore.safeModeReason ??
+            "A mod stays off until you enable it. Enabling it approves exactly the files shown here; if they change, it switches itself off again."}
         </p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
@@ -150,7 +152,8 @@
 
   {#if $modStore.mods.length === 0}
     <div class="gp-card p-4 text-meta text-textMuted">
-      No mods installed yet. Install a declarative <code class="font-mono">waylode-mod/1</code> bundle or directory above.
+      No mods installed yet. Install a declarative <code class="font-mono">waylode-mod/1</code> bundle
+      or directory above.
     </div>
   {:else}
     <div class="flex flex-col gap-2.5">
@@ -167,7 +170,9 @@
                 {:else if mod.needsConsent}
                   <span class="gp-chip text-micro" data-tone="warn">Needs SHA-256 Consent</span>
                 {:else if mod.blockedByFeatures.length > 0}
-                  <span class="gp-chip text-micro" data-tone="warn">Blocked ({mod.blockedByFeatures.join(", ")})</span>
+                  <span class="gp-chip text-micro" data-tone="warn">
+                    Blocked ({mod.blockedByFeatures.join(", ")})
+                  </span>
                 {:else if !mod.enabled}
                   <span class="gp-chip text-micro">Disabled</span>
                 {/if}
@@ -204,7 +209,11 @@
           </div>
 
           <!-- What turning the mod on approves: exactly these files, by hash. -->
-          <details class="text-micro" open={!mod.enabled} data-testid="mod-consent-{mod.manifest.id}">
+          <details
+            class="text-micro"
+            open={!mod.enabled}
+            data-testid="mod-consent-{mod.manifest.id}"
+          >
             <summary class="cursor-pointer text-textMuted">What enabling approves</summary>
             <div class="mt-1 flex flex-col gap-1.5">
               <div>
@@ -212,7 +221,10 @@
                 {#if mod.cssBytes === null || mod.cssBytes === undefined}
                   <span class="text-textMuted">none</span>
                 {:else}
-                  <span class="text-textMuted">{mod.cssBytes} bytes (it can only change colours, borders, shadows, fonts and padding inside the app's panes)</span>
+                  <span class="text-textMuted">
+                    {mod.cssBytes} bytes (it can only change colours, borders, shadows, fonts and padding
+                    inside the app's panes)
+                  </span>
                   {#if mod.sanitizedCss}
                     <pre
                       class="mt-0.5 max-h-48 overflow-auto rounded-lg border border-edge bg-background/60 p-2 font-mono text-textMuted whitespace-pre"
@@ -243,7 +255,9 @@
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
                     {#each mod.manifest.slots as slot (slot.id)}
-                      <li><span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}</li>
+                      <li>
+                        <span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}
+                      </li>
                     {/each}
                   </ul>
                 {/if}
@@ -255,9 +269,13 @@
           </details>
 
           {#if mod.needsConsent}
-            <div class="rounded-lg border border-warn bg-warn/10 p-2.5 flex items-center justify-between gap-3">
+            <div
+              class="rounded-lg border border-warn bg-warn/10 p-2.5 flex items-center justify-between gap-3"
+            >
               <div class="min-w-0 text-micro">
-                <div class="font-medium text-warn">{mod.consentReason ?? "Requires explicit approval"}</div>
+                <div class="font-medium text-warn">
+                  {mod.consentReason ?? "Requires explicit approval"}
+                </div>
                 <div class="font-mono text-textMuted truncate" title={mod.contentSha256}>
                   SHA-256: {mod.contentSha256}
                 </div>

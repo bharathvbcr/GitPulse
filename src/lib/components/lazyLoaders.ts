@@ -10,13 +10,15 @@ import type { MountLoader } from "./LazyMount.svelte";
  */
 export const loadProductTour: MountLoader = () => import("./onboarding/ProductTour.svelte");
 export const loadMergeBranchDialog: MountLoader = () => import("./MergeBranchDialog.svelte");
-export const loadNativeNotificationBridge: MountLoader = () => import("./NativeNotificationBridgeView.svelte");
+export const loadNativeNotificationBridge: MountLoader = () =>
+  import("./NativeNotificationBridgeView.svelte");
 /**
  * Draws only after a crash or reboot left agent sessions interrupted, and reads
  * the session ledger itself once mounted, so it needs nothing from App to start:
  * the ledger code (and the notice) load after first paint instead of before it.
  */
-export const loadInterruptedAgentsNotice: MountLoader = () => import("./InterruptedAgentsNotice.svelte");
+export const loadInterruptedAgentsNotice: MountLoader = () =>
+  import("./InterruptedAgentsNotice.svelte");
 /** Draws only after a crash, and asks the backend itself once mounted. */
 export const loadCrashReportDialog: MountLoader = () => import("./CrashReportDialog.svelte");
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
@@ -47,7 +49,8 @@ type Schedule = (task: () => void) => void;
 
 /** Idle time where the webview has it; WKWebView does not, so a short timer there. */
 const afterFirstPaint: Schedule = (task) => {
-  if (typeof requestIdleCallback === "function") requestIdleCallback(() => task(), { timeout: 4000 });
+  if (typeof requestIdleCallback === "function")
+    requestIdleCallback(() => task(), { timeout: 4000 });
   else setTimeout(task, 1500);
 };
 

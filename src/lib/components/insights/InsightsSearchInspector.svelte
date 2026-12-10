@@ -68,7 +68,11 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="insights-search-inspector" aria-label="Cross-Session Search and MCP Call Inspector">
+<section
+  class="gp-card p-4 flex flex-col gap-3"
+  data-testid="insights-search-inspector"
+  aria-label="Cross-Session Search and MCP Call Inspector"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="gp-segmented" role="group" aria-label="Insights diagnostics tool">
       <button
@@ -123,7 +127,9 @@
     {#if ftsError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{ftsError}</div>
     {:else if hasSearched && hits.length === 0}
-      <p class="text-meta text-textMuted" data-testid="fts-empty">No matching transcripts, ledger events, or turn checkpoints.</p>
+      <p class="text-meta text-textMuted" data-testid="fts-empty">
+        No matching transcripts, ledger events, or turn checkpoints.
+      </p>
     {:else if hits.length > 0}
       <ul class="flex flex-col gap-2 max-h-80 overflow-y-auto" data-testid="fts-results">
         {#each hits as hit (`${hit.doc_id}:${hit.session_id}`)}
@@ -139,7 +145,9 @@
                   </span>
                 {/if}
               </div>
-              <span class="font-mono text-textMuted shrink-0">BM25 {hit.score.toFixed(2)} · {hit.timestamp}</span>
+              <span class="font-mono text-textMuted shrink-0">
+                BM25 {hit.score.toFixed(2)} · {hit.timestamp}
+              </span>
             </div>
             <p class="text-xs text-textPrimary leading-relaxed">
               {#each parseHighlightedSnippet(hit.snippet) as part, idx (`${idx}`)}
@@ -180,8 +188,12 @@
       {#if snapshot}
         <div class="flex items-center gap-2 text-micro" data-testid="mcp-inspector-summary">
           <span class="gp-chip" data-tone="neutral">{snapshot.total_recorded} recorded</span>
-          <span class="gp-chip" data-tone={snapshot.error_count > 0 ? "danger" : "ok"}>{snapshot.error_count} errors</span>
-          <span class="gp-chip" data-tone={snapshot.truncated_count > 0 ? "warn" : "neutral"}>{snapshot.truncated_count} truncated</span>
+          <span class="gp-chip" data-tone={snapshot.error_count > 0 ? "danger" : "ok"}>
+            {snapshot.error_count} errors
+          </span>
+          <span class="gp-chip" data-tone={snapshot.truncated_count > 0 ? "warn" : "neutral"}>
+            {snapshot.truncated_count} truncated
+          </span>
         </div>
       {/if}
     </div>
@@ -209,22 +221,34 @@
                 <td class="py-1.5 pr-3 font-mono text-micro text-textMuted">#{entry.seq}</td>
                 <td class="py-1.5 pr-3 font-mono text-xs text-textPrimary">{entry.tool_name}</td>
                 <td class="py-1.5 pr-3 font-mono text-micro">{entry.latency_ms}ms</td>
-                <td class="py-1.5 pr-3 font-mono text-micro">{formatPayloadBytes(entry.payload_bytes)}</td>
+                <td class="py-1.5 pr-3 font-mono text-micro">
+                  {formatPayloadBytes(entry.payload_bytes)}
+                </td>
                 <td class="py-1.5 pr-3">
                   <div class="flex flex-wrap gap-1">
-                    <span class="gp-chip" data-tone={entry.ok ? "ok" : "danger"}>{entry.ok ? "ok" : "error"}</span>
+                    <span class="gp-chip" data-tone={entry.ok ? "ok" : "danger"}>
+                      {entry.ok ? "ok" : "error"}
+                    </span>
                     {#if entry.deadline_expired}
-                      <span class="gp-chip" data-tone="warn" data-testid="badge-deadline-expired">Deadline expired</span>
+                      <span class="gp-chip" data-tone="warn" data-testid="badge-deadline-expired">
+                        Deadline expired
+                      </span>
                     {/if}
                     {#if entry.walk_incomplete}
-                      <span class="gp-chip" data-tone="warn" data-testid="badge-walk-incomplete">Walk incomplete</span>
+                      <span class="gp-chip" data-tone="warn" data-testid="badge-walk-incomplete">
+                        Walk incomplete
+                      </span>
                     {/if}
                     {#if entry.truncated}
-                      <span class="gp-chip" data-tone="warn" data-testid="badge-truncated">truncated</span>
+                      <span class="gp-chip" data-tone="warn" data-testid="badge-truncated">
+                        truncated
+                      </span>
                     {/if}
                   </div>
                 </td>
-                <td class="py-1.5 font-mono text-micro text-textMuted truncate max-w-44">{entry.repo_path ?? "—"}</td>
+                <td class="py-1.5 font-mono text-micro text-textMuted truncate max-w-44">
+                  {entry.repo_path ?? "—"}
+                </td>
               </tr>
             {/each}
           </tbody>

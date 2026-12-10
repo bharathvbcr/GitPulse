@@ -27,11 +27,30 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import {
-  armsFor, COLS, FILL_ROWS, gesture, line, rng, roundOrder, ROWS, SCROLLBACK, SETTLE_MS, STREAM_CHUNK, STREAM_INTERVAL_MS, STREAM_LINES,
-  type Arm, type Input, type Renderer,
+  armsFor,
+  COLS,
+  FILL_ROWS,
+  gesture,
+  line,
+  rng,
+  roundOrder,
+  ROWS,
+  SCROLLBACK,
+  SETTLE_MS,
+  STREAM_CHUNK,
+  STREAM_INTERVAL_MS,
+  STREAM_LINES,
+  type Arm,
+  type Input,
+  type Renderer,
 } from "./scrollScript";
 import { attachScrollGuard } from "../src/lib/terminal/scrollFeel";
-import { createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, gpuPolicy } from "../src/lib/terminal/gpuRenderer";
+import {
+  createGpuRenderer,
+  createGpuSlots,
+  GPU_HIDE_GRACE_MS,
+  gpuPolicy,
+} from "../src/lib/terminal/gpuRenderer";
 
 export type { Arm, Input, Renderer };
 export { armsFor };
@@ -78,8 +97,17 @@ const frame = () => new Promise<number>((resolve) => requestAnimationFrame(resol
  * used for the trackpad inputs. Both are inferred, not read from a device.
  */
 export function wheelEvent(deltaY: number, unitsPerPixel: number): WheelEvent {
-  const event = new WheelEvent("wheel", { deltaY, deltaMode: WheelEvent.DOM_DELTA_PIXEL, bubbles: true, cancelable: true, clientX: 400, clientY: 300 });
-  Object.defineProperty(event, "wheelDeltaY", { value: -Math.round(deltaY * unitsPerPixel * 100) / 100 });
+  const event = new WheelEvent("wheel", {
+    deltaY,
+    deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+    bubbles: true,
+    cancelable: true,
+    clientX: 400,
+    clientY: 300,
+  });
+  Object.defineProperty(event, "wheelDeltaY", {
+    value: -Math.round(deltaY * unitsPerPixel * 100) / 100,
+  });
   Object.defineProperty(event, "wheelDeltaX", { value: 0 });
   return event;
 }
@@ -100,7 +128,8 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
   const term = new Terminal({
     cols: COLS,
     rows: ROWS,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+    fontFamily:
+      "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
     fontSize: 13,
     lineHeight: 1.15,
     allowProposedApi: true,
@@ -132,7 +161,15 @@ function openTerminal(host: HTMLElement, options: { smooth: number; sens: number
     policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
     refresh: () => term.refresh(0, term.rows - 1),
   });
-  return { term, gpu, close: () => { gpu.dispose(); term.dispose(); host.replaceChildren(); } };
+  return {
+    term,
+    gpu,
+    close: () => {
+      gpu.dispose();
+      term.dispose();
+      host.replaceChildren();
+    },
+  };
 }
 
 /** Fills the terminal with `FILL_ROWS` rows and lets it draw. */
@@ -143,7 +180,8 @@ async function fill(term: Terminal): Promise<void> {
     for (let i = from; i < from + 500; i += 1) chunk += line(next, i);
     await new Promise<void>((resolve) => term.write(chunk, () => resolve()));
   }
-  await frame(); await frame();
+  await frame();
+  await frame();
   await sleep(100);
 }
 
@@ -159,13 +197,27 @@ export interface OptionCost {
 }
 
 /** What two `smoothScrollDuration` writes cost on a full terminal: each fires `onOptionChange`, which refreshes every row. */
-export async function measureOptionCost(host: HTMLElement, renderer: Renderer, pairs: number): Promise<OptionCost> {
+export async function measureOptionCost(
+  host: HTMLElement,
+  renderer: Renderer,
+  pairs: number,
+): Promise<OptionCost> {
   const { term, gpu, close } = openTerminal(host, { smooth: SMOOTH_PROBE_MS, sens: 1 });
   try {
-    if (renderer === "webgl" && gpu.sync(true) !== "webgl") throw new Error(`no WebGL context (${gpu.state()})`);
+    if (renderer === "webgl" && gpu.sync(true) !== "webgl")
+      throw new Error(`no WebGL context (${gpu.state()})`);
     await fill(term);
-    const row: OptionCost = { kind: "optcost", renderer, syncMs: [], toggledFrameMs: [], controlFrameMs: [] };
-    const nextFrameMs = async () => { const first = await frame(); return (await frame()) - first; };
+    const row: OptionCost = {
+      kind: "optcost",
+      renderer,
+      syncMs: [],
+      toggledFrameMs: [],
+      controlFrameMs: [],
+    };
+    const nextFrameMs = async () => {
+      const first = await frame();
+      return (await frame()) - first;
+    };
     for (let i = 0; i < pairs; i += 1) {
       await sleep(30);
       await frame();
@@ -189,7 +241,8 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
   const detachGuard = arm.guard ? attachScrollGuard(term) : () => {};
   let streamTimer: ReturnType<typeof setInterval> | undefined;
   try {
-    if (arm.renderer === "webgl" && gpu.sync(true) !== "webgl") throw new Error(`no WebGL context (${gpu.state()})`);
+    if (arm.renderer === "webgl" && gpu.sync(true) !== "webgl")
+      throw new Error(`no WebGL context (${gpu.state()})`);
     // The bench is the same terminal the app builds, with the same handler on the scroll event.
     let scrollEvents = 0;
     let handlerMs = 0;
@@ -202,7 +255,8 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
 
     await fill(term);
     const startY = term.buffer.active.viewportY;
-    scrollEvents = 0; handlerMs = 0;
+    scrollEvents = 0;
+    handlerMs = 0;
 
     let linesStreamed = 0;
     if (arm.stream) {
@@ -237,20 +291,35 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
         const elapsed = ts - begin;
         let due = 0;
         let any = false;
-        while (cursor < script.length && script[cursor][0] <= elapsed) { due += script[cursor][1]; cursor += 1; any = true; }
+        while (cursor < script.length && script[cursor][0] <= elapsed) {
+          due += script[cursor][1];
+          cursor += 1;
+          any = true;
+        }
         if (any) {
           const began = performance.now();
           target.dispatchEvent(wheelEvent(due, arm.input.startsWith("wheel") ? 1.2 : 3));
           dispatchMs.push(performance.now() - began);
         }
-        if (elapsed > lastAt + SETTLE_MS) resolve(); else requestAnimationFrame(tick);
+        if (elapsed > lastAt + SETTLE_MS) resolve();
+        else requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
     });
     return {
-      kind: "trial", ...arm, round, frameMs, dispatchMs, steps, startY,
-      finalY: term.buffer.active.viewportY, endBaseY: term.buffer.active.baseY,
-      scrollEvents, handlerMs, linesStreamed, state: gpu.state(),
+      kind: "trial",
+      ...arm,
+      round,
+      frameMs,
+      dispatchMs,
+      steps,
+      startY,
+      finalY: term.buffer.active.viewportY,
+      endBaseY: term.buffer.active.baseY,
+      scrollEvents,
+      handlerMs,
+      linesStreamed,
+      state: gpu.state(),
       wheelSample: sampleWheel(),
     };
   } finally {
@@ -260,7 +329,11 @@ export async function runTrial(host: HTMLElement, arm: Arm, round: number): Prom
   }
 }
 
-export async function run(host: HTMLElement, arms: Arm[], rounds: number): Promise<Array<Trial | OptionCost>> {
+export async function run(
+  host: HTMLElement,
+  arms: Arm[],
+  rounds: number,
+): Promise<Array<Trial | OptionCost>> {
   const rows: Array<Trial | OptionCost> = [];
   for (let round = 0; round < rounds; round += 1) {
     for (const arm of roundOrder(arms, round)) {
@@ -268,6 +341,7 @@ export async function run(host: HTMLElement, arms: Arm[], rounds: number): Promi
       await sleep(50);
     }
   }
-  for (const renderer of [...new Set(arms.map((arm) => arm.renderer))]) rows.push(await measureOptionCost(host, renderer, OPTION_COST_PAIRS));
+  for (const renderer of [...new Set(arms.map((arm) => arm.renderer))])
+    rows.push(await measureOptionCost(host, renderer, OPTION_COST_PAIRS));
   return rows;
 }

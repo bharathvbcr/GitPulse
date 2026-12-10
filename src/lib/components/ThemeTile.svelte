@@ -17,7 +17,13 @@
   aria-hidden="true"
 >
   {#if backdrop}
-    <img src={backdrop} alt="" class="absolute inset-0 size-full object-cover opacity-90" loading="lazy" decoding="async" />
+    <img
+      src={backdrop}
+      alt=""
+      class="absolute inset-0 size-full object-cover opacity-90"
+      loading="lazy"
+      decoding="async"
+    />
   {/if}
   <span
     class="absolute inset-x-[12%] top-[16%] bottom-[14%] flex flex-col overflow-hidden rounded-sm border"

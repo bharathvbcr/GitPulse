@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SetupWizard.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "SetupWizard.svelte"),
+  "utf8",
+);
 
 describe("SetupWizard DevCouncil and Manvi install", () => {
   it("offers DevMap-only, analysis, and full presets plus Manvi CLI command generation", () => {

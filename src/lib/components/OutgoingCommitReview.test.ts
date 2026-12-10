@@ -36,7 +36,11 @@ const settled = { loading: false, error: null };
 
 describe("outgoingState: when the card shows", () => {
   it("is 'ahead' with the count and upstream when the branch has unpushed commits", () => {
-    expect(outgoingState(branch({ ahead_count: 3 }), settled)).toEqual({ kind: "ahead", count: 3, upstream: "origin/feature" });
+    expect(outgoingState(branch({ ahead_count: 3 }), settled)).toEqual({
+      kind: "ahead",
+      count: 3,
+      upstream: "origin/feature",
+    });
   });
 
   it("is 'none' only when an upstream exists and nothing is ahead of it", () => {
@@ -53,13 +57,24 @@ describe("outgoingState: when the card shows", () => {
   });
 
   it("is unknown without a branch row, and says whether the list is loading, failed or just empty", () => {
-    expect(outgoingState(null, { loading: true, error: null })).toMatchObject({ kind: "unknown", reason: expect.stringContaining("Still reading") });
-    expect(outgoingState(null, { loading: false, error: "boom" })).toMatchObject({ kind: "unknown", reason: expect.stringContaining("couldn't be read") });
-    expect(outgoingState(null, settled)).toMatchObject({ kind: "unknown", reason: expect.stringContaining("No branch is checked out") });
+    expect(outgoingState(null, { loading: true, error: null })).toMatchObject({
+      kind: "unknown",
+      reason: expect.stringContaining("Still reading"),
+    });
+    expect(outgoingState(null, { loading: false, error: "boom" })).toMatchObject({
+      kind: "unknown",
+      reason: expect.stringContaining("couldn't be read"),
+    });
+    expect(outgoingState(null, settled)).toMatchObject({
+      kind: "unknown",
+      reason: expect.stringContaining("No branch is checked out"),
+    });
   });
 
   it("trusts a branch row already read over a listing that is reloading", () => {
-    expect(outgoingState(branch({ ahead_count: 2 }), { loading: true, error: "late" }).kind).toBe("ahead");
+    expect(outgoingState(branch({ ahead_count: 2 }), { loading: true, error: "late" }).kind).toBe(
+      "ahead",
+    );
   });
 });
 
@@ -67,7 +82,9 @@ describe("OutgoingCommitReview", () => {
   it("renders titled and described, with the Review messages action, when the count is unknown", () => {
     const { body } = render(OutgoingCommitReview);
     expect(body).toContain("Outgoing commits");
-    expect(body).toContain("Conventional format, duplicate subjects, issue links and length, checked before you push.");
+    expect(body).toContain(
+      "Conventional format, duplicate subjects, issue links and length, checked before you push.",
+    );
     expect(body).toContain("Review messages");
     expect(body).toContain("check for unpushed commits");
   });
@@ -80,7 +97,9 @@ describe("OutgoingCommitReview", () => {
   });
 
   it("reviews through cmd_review_outgoing_commits and discards a review on a repository switch", () => {
-    expect(source).toContain('invoke<CommitReviewReport>("cmd_review_outgoing_commits", { repoPath: repo })');
+    expect(source).toContain(
+      'invoke<CommitReviewReport>("cmd_review_outgoing_commits", { repoPath: repo })',
+    );
     expect(source).toContain("if ($repoStore.currentPath === repo) review = next;");
     expect(source).toContain("if (repo !== reviewedRepo) {");
     expect(source).toContain("summarizeCommitReview(review)");

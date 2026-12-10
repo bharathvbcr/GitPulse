@@ -16,7 +16,13 @@ import { Terminal } from "@xterm/xterm";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
-import { createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, gpuPolicy, type GpuPolicy } from "../src/lib/terminal/gpuRenderer";
+import {
+  createGpuRenderer,
+  createGpuSlots,
+  GPU_HIDE_GRACE_MS,
+  gpuPolicy,
+  type GpuPolicy,
+} from "../src/lib/terminal/gpuRenderer";
 
 export type Arm = "held" | "fresh";
 
@@ -64,16 +70,20 @@ const COLS = 120;
 const ROWS = 40;
 
 const frame = () => new Promise<number>((resolve) => requestAnimationFrame(resolve));
-const frames = async (count: number) => { for (let i = 0; i < count; i += 1) await frame(); };
+const frames = async (count: number) => {
+  for (let i = 0; i < count; i += 1) await frame();
+};
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Deterministic: two runs are byte-identical. */
 function rng(seed: number): () => number {
   let state = (seed * 2654435761) >>> 0 || 1;
   return () => {
-    state ^= state << 13; state >>>= 0;
+    state ^= state << 13;
+    state >>>= 0;
     state ^= state >>> 17;
-    state ^= state << 5; state >>>= 0;
+    state ^= state << 5;
+    state >>>= 0;
     return state / 0x100000000;
   };
 }
@@ -85,7 +95,10 @@ function rng(seed: number): () => number {
  */
 export function workload(seed = 7): string {
   const next = rng(seed);
-  const words = "the terminal keeps its context through a hide so switching back reuses the glyph atlas and draws at once while a fresh one compiles shaders and rasterizes every glyph again".split(" ");
+  const words =
+    "the terminal keeps its context through a hide so switching back reuses the glyph atlas and draws at once while a fresh one compiles shaders and rasterizes every glyph again".split(
+      " ",
+    );
   const line = (width: number) => {
     let text = "";
     while (text.length < width - 10) text += `${words[Math.floor(next() * words.length)]} `;
@@ -93,15 +106,20 @@ export function workload(seed = 7): string {
   };
   const out: string[] = ["\x1b[2J\x1b[H"];
   out.push(`\x1b[38;2;215;119;87m╭${"─".repeat(COLS - 2)}╮\x1b[0m\r\n`);
-  out.push(`\x1b[38;2;215;119;87m│\x1b[0m \x1b[1m✻ Welcome\x1b[22m ${" ".repeat(COLS - 14)}\x1b[38;2;215;119;87m│\x1b[0m\r\n`);
+  out.push(
+    `\x1b[38;2;215;119;87m│\x1b[0m \x1b[1m✻ Welcome\x1b[22m ${" ".repeat(COLS - 14)}\x1b[38;2;215;119;87m│\x1b[0m\r\n`,
+  );
   out.push(`\x1b[38;2;215;119;87m╰${"─".repeat(COLS - 2)}╯\x1b[0m\r\n`);
   for (let row = 0; row < ROWS - 12; row += 1) {
     const style = row % 6;
     if (style === 0) out.push(`\x1b[1m● ${line(COLS)}\x1b[0m\r\n`);
-    else if (style === 1) out.push(`\x1b[48;2;34;92;43m\x1b[38;2;220;255;220m+ ${line(COLS)}\x1b[0m\r\n`);
-    else if (style === 2) out.push(`\x1b[48;2;110;32;40m\x1b[38;2;255;220;220m- ${line(COLS)}\x1b[0m\r\n`);
+    else if (style === 1)
+      out.push(`\x1b[48;2;34;92;43m\x1b[38;2;220;255;220m+ ${line(COLS)}\x1b[0m\r\n`);
+    else if (style === 2)
+      out.push(`\x1b[48;2;110;32;40m\x1b[38;2;255;220;220m- ${line(COLS)}\x1b[0m\r\n`);
     else if (style === 3) out.push(`\x1b[2m  ⎿ ${line(COLS)}\x1b[0m\r\n`);
-    else if (style === 4) out.push(`\x1b[38;5;${16 + Math.floor(next() * 216)}m${line(COLS)}\x1b[0m\r\n`);
+    else if (style === 4)
+      out.push(`\x1b[38;5;${16 + Math.floor(next() * 216)}m${line(COLS)}\x1b[0m\r\n`);
     else out.push(`\x1b[3m${line(COLS)}\x1b[23m 🚀\r\n`);
   }
   out.push("\x1b[38;2;215;119;87m✶ Thinking…\x1b[0m \x1b[2m(esc to interrupt)\x1b[0m\r\n");
@@ -118,7 +136,9 @@ function atlasPages(addon: WebglAddon | null): HTMLCanvasElement[] {
   // through a cast that trusts the shape, so a build that moves them reports 0.
   const pages = field(field(field(addon, "_renderer"), "_charAtlas"), "pages");
   if (!Array.isArray(pages)) return [];
-  return pages.map((page) => field(page, "canvas")).filter((canvas) => canvas instanceof HTMLCanvasElement);
+  return pages
+    .map((page) => field(page, "canvas"))
+    .filter((canvas) => canvas instanceof HTMLCanvasElement);
 }
 
 export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[]> {
@@ -126,7 +146,8 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
   const term = new Terminal({
     cols: COLS,
     rows: ROWS,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+    fontFamily:
+      "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
     fontSize: 13,
     lineHeight: 1.15,
     allowProposedApi: true,
@@ -173,7 +194,8 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
         const { drawingBufferWidth: w, drawingBufferHeight: h } = this;
         const pixels = new Uint8Array(w * h * 4);
         this.readPixels(0, 0, w, h, this.RGBA, this.UNSIGNED_BYTE, pixels);
-        for (let at = 3; at < pixels.length && !probe.painted; at += 4) if (pixels[at] !== 0) probe.painted = true;
+        for (let at = 3; at < pixels.length && !probe.painted; at += 4)
+          if (pixels[at] !== 0) probe.painted = true;
       }
     }
     return result;
@@ -195,7 +217,10 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
     };
     const show = async (readback: boolean) => {
       const before = canvas;
-      probe.armed = true; probe.at = 0; probe.readback = readback; probe.painted = false;
+      probe.armed = true;
+      probe.at = 0;
+      probe.readback = readback;
+      probe.painted = false;
       const start = performance.now();
       host.style.display = "";
       gpu.sync(true);
@@ -206,7 +231,13 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
       await frame();
       const frameMs = performance.now() - start;
       probe.armed = false;
-      return { syncMs, firstDrawMs, frameMs, painted: probe.painted, sameCanvas: canvas === before };
+      return {
+        syncMs,
+        firstDrawMs,
+        frameMs,
+        painted: probe.painted,
+        sameCanvas: canvas === before,
+      };
     };
 
     // One untimed round per arm with a pixel read: the first frame is not blank.
@@ -218,11 +249,21 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
     }
 
     const order: Arm[] = [];
-    for (let pair = 0; pair < trialsPerArm; pair += 1) order.push(...(pair % 2 === 0 ? ["held", "fresh"] as const : ["fresh", "held"] as const));
+    for (let pair = 0; pair < trialsPerArm; pair += 1)
+      order.push(...(pair % 2 === 0 ? (["held", "fresh"] as const) : (["fresh", "held"] as const)));
     for (const [index, arm] of order.entries()) {
       const hiddenState = await hide(arm);
       const { syncMs, firstDrawMs, frameMs, sameCanvas } = await show(false);
-      rows.push({ kind: "trial", arm, index, syncMs, firstDrawMs, frameMs, hiddenState, sameCanvas });
+      rows.push({
+        kind: "trial",
+        arm,
+        index,
+        syncMs,
+        firstDrawMs,
+        frameMs,
+        hiddenState,
+        sameCanvas,
+      });
       await sleep(50);
       await frames(5);
     }

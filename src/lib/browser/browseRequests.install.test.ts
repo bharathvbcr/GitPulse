@@ -41,7 +41,8 @@ vi.mock("../terminal/launchRequests", () => ({
     get busy() {
       return h.busy;
     },
-    requestBrowser: async (repo: string, url: string) => void h.calls.push(`browser ${repo} ${url}`),
+    requestBrowser: async (repo: string, url: string) =>
+      void h.calls.push(`browser ${repo} ${url}`),
   },
 }));
 

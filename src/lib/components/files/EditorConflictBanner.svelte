@@ -32,11 +32,7 @@
   const rows = $derived(comparing ? conflictComparisonRows(diskText, draft) : null);
 </script>
 
-<div
-  class="shrink-0 bg-warn/15 px-3 py-2 text-xs"
-  role="alert"
-  data-testid="editor-conflict"
->
+<div class="shrink-0 bg-warn/15 px-3 py-2 text-xs" role="alert" data-testid="editor-conflict">
   <div class="flex flex-wrap items-center gap-2">
     <span class="font-semibold text-warn">{unbased ? "Version unknown" : "Changed on disk"}</span>
     <span class="min-w-0 flex-1 text-textMuted wrap-break-word">
@@ -53,8 +49,10 @@
       data-size="sm"
       title="Read the file from disk again and discard your draft"
       disabled={busy}
-      onclick={onReload}>Refresh</button
+      onclick={onReload}
     >
+      Refresh
+    </button>
     <button
       type="button"
       class="gp-btn"
@@ -65,7 +63,14 @@
     >
       Compare
     </button>
-    <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy} onclick={onOverwrite}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-variant="danger"
+      data-size="sm"
+      disabled={busy}
+      onclick={onOverwrite}
+    >
       Overwrite
     </button>
   </div>
@@ -73,7 +78,10 @@
     <p class="mt-1 text-textMuted" data-testid="editor-conflict-overwrite-note">{overwriteNote}</p>
   {/if}
   {#if comparing}
-    <div class="mt-2 grid grid-cols-2 gap-2 max-sm:grid-cols-1" data-testid="editor-conflict-compare">
+    <div
+      class="mt-2 grid grid-cols-2 gap-2 max-sm:grid-cols-1"
+      data-testid="editor-conflict-compare"
+    >
       {#each [true, false] as onDisk (onDisk)}
         <div class="min-w-0">
           <div class="gp-label mb-1">
@@ -89,7 +97,13 @@
           >
             {#if rows}
               {#each rows as row, index (index)}
-                <div>{#each onDisk ? row.ours : row.theirs as part, partIndex (partIndex)}<span class={part.kind !== "Equal" ? "bg-warn/25 rounded-sm" : ""}>{part.text}</span>{/each}</div>
+                <div>
+                  {#each onDisk ? row.ours : row.theirs as part, partIndex (partIndex)}<span
+                      class={part.kind !== "Equal" ? "bg-warn/25 rounded-sm" : ""}
+                    >
+                      {part.text}
+                    </span>{/each}
+                </div>
               {/each}
             {:else}
               {onDisk ? diskText : draft}
@@ -99,7 +113,9 @@
       {/each}
     </div>
     {#if !rows}
-      <p class="mt-1 text-micro text-textMuted">Complete plain text. Word highlighting is limited to smaller files.</p>
+      <p class="mt-1 text-micro text-textMuted">
+        Complete plain text. Word highlighting is limited to smaller files.
+      </p>
     {/if}
   {/if}
 </div>

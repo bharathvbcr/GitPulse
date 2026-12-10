@@ -91,14 +91,22 @@ const refusedBackends = (): FirebaseBackendsReport => ({
   failure: {
     kind: "missing_permission",
     title: "Missing permission firebaseapphosting.backends.list on acme-prod",
-    next_step: "Ask a project owner to grant your account a role that includes firebaseapphosting.backends.list.",
+    next_step:
+      "Ask a project owner to grant your account a role that includes firebaseapphosting.backends.list.",
     permission: "firebaseapphosting.backends.list",
     role: null,
     api: null,
   },
   attempts: [
     attempt({
-      argv: ["firebase", "apphosting:backends:list", "--project", "acme-prod", "--non-interactive", "--json"],
+      argv: [
+        "firebase",
+        "apphosting:backends:list",
+        "--project",
+        "acme-prod",
+        "--non-interactive",
+        "--json",
+      ],
       cwd: "/Users/me/Code/acme",
       started_at_ms: Date.UTC(2026, 10, 14, 9, 1, 0),
       stderr_tail: "",
@@ -136,7 +144,16 @@ describe("formatFirebaseDiagnostics", () => {
   it("names the permission, the account and every command of a refused listing", () => {
     const text = formatFirebaseDiagnostics(
       input({
-        status: { ...brokenCliStatus(), cli: { ...brokenCliStatus().cli, present: true, version: "15.34.2", failure: null, reason: null } },
+        status: {
+          ...brokenCliStatus(),
+          cli: {
+            ...brokenCliStatus().cli,
+            present: true,
+            version: "15.34.2",
+            failure: null,
+            reason: null,
+          },
+        },
         projectAlias: "default",
         projectId: "acme-prod",
         backends: refusedBackends(),
@@ -201,14 +218,21 @@ describe("a refused deploy", () => {
           failure: {
             kind: "missing_permission",
             title: "The signed-in account lacks a permission on acme-prod",
-            next_step: "Ask a project owner to grant your account a role with access to Firebase App Hosting.",
+            next_step:
+              "Ask a project owner to grant your account a role with access to Firebase App Hosting.",
             permission: null,
             role: null,
             api: null,
           },
           attempts: [
             attempt({
-              argv: ["firebase", "apphosting:rollouts:create", "web", "--git-commit", "0123456789abcdef0123456789abcdef01234567"],
+              argv: [
+                "firebase",
+                "apphosting:rollouts:create",
+                "web",
+                "--git-commit",
+                "0123456789abcdef0123456789abcdef01234567",
+              ],
               started_at_ms: Date.UTC(2026, 10, 14, 9, 3, 0),
               stderr_tail: "HTTP Error: 403",
             }),
@@ -230,8 +254,12 @@ describe("describeAccount", () => {
     expect(describeAccount({ checked: false, email: null, reason: "spawn failed" })).toContain(
       "couldn't be asked (spawn failed)",
     );
-    expect(describeAccount({ checked: true, email: null, reason: null })).toContain("nobody is signed in");
-    expect(describeAccount({ checked: true, email: "ada@example.com", reason: null })).toBe("ada@example.com");
+    expect(describeAccount({ checked: true, email: null, reason: null })).toContain(
+      "nobody is signed in",
+    );
+    expect(describeAccount({ checked: true, email: "ada@example.com", reason: null })).toBe(
+      "ada@example.com",
+    );
   });
 });
 

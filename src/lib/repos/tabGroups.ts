@@ -183,7 +183,9 @@ export function computeTabLayout(
   grouping: GroupingOptions = {},
 ): TabLayoutResult {
   const collapsedSet = new Set(
-    Array.from(collapsedGroups).map((g) => normalizeGroupName(g)).filter((g): g is string => g !== null),
+    Array.from(collapsedGroups)
+      .map((g) => normalizeGroupName(g))
+      .filter((g): g is string => g !== null),
   );
   const collapsedInactiveSet = new Set(
     Array.from(grouping.collapsedInactiveGroups ?? [])
@@ -365,7 +367,10 @@ export function computeTabLayout(
   const stackHeaders: StackHeaderItem[] = [];
   const toNode = (pending: PendingNode): StripNode => {
     if (pending.kind === "tab") {
-      return { kind: "tab", item: tabItem(pending.tab, pending.index, pending.group, null, [pending.tab]) };
+      return {
+        kind: "tab",
+        item: tabItem(pending.tab, pending.index, pending.group, null, [pending.tab]),
+      };
     }
     if (pending.kind === "group") {
       return {
@@ -452,14 +457,20 @@ export function computeTabLayout(
     let activeShown = false;
     for (const child of node.children) {
       // Groups do not nest, so a child is a tab or a stack.
-      const unit = child.kind === "tab" ? [child.item.tab] : child.kind === "stack" ? child.members.map((m) => m.tab) : [];
+      const unit =
+        child.kind === "tab"
+          ? [child.item.tab]
+          : child.kind === "stack"
+            ? child.members.map((m) => m.tab)
+            : [];
       const childHidden = collapseHides(header.group, unit);
       if (childHidden) hiddenTabs += unit.length;
       // A folded stack shows its active checkout on its header.
       else if (unit.some((tab) => tab.isActive)) activeShown = true;
       emit(child, childHidden);
     }
-    header.collapsedInactiveCount = header.isCollapsed && collapsedSet.has(header.group) ? 0 : hiddenTabs;
+    header.collapsedInactiveCount =
+      header.isCollapsed && collapsedSet.has(header.group) ? 0 : hiddenTabs;
     header.hidesActiveTab = header.hasActiveTab && !activeShown;
   };
   for (const node of tree) emit(node, false);

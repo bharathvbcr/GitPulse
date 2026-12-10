@@ -30,12 +30,7 @@ describe("InsightsView", () => {
   it("keeps every pane lazy", () => {
     // Opening Insights for the activity heatmap must not pay for the coverage
     // parser, the dependency and secrets scanners or the disk walker.
-    for (const loader of [
-      "loadPulse",
-      "loadCoverage",
-      "loadHealth",
-      "loadStorage",
-    ]) {
+    for (const loader of ["loadPulse", "loadCoverage", "loadHealth", "loadStorage"]) {
       expect(source).toContain(`${loader}: ViewLoader`);
       expect(source).toContain(`load={${loader}}`);
     }
@@ -53,7 +48,7 @@ describe("InsightsView", () => {
     // The {:else} arm is the default, and it must agree with the registry's
     // first section or the segmented control would highlight the wrong pane.
     expect(source).toContain("{:else}");
-    expect(source).toContain('load={loadPulse}');
+    expect(source).toContain("load={loadPulse}");
     expect(sectionsFor("insights")[0].id).toBe("pulse");
   });
 

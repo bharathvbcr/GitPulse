@@ -2,14 +2,23 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { SESSION_GONE_MARKERS, createTerminalInput, inputIsDead, sessionIsGone } from "./inputQueue";
+import {
+  SESSION_GONE_MARKERS,
+  createTerminalInput,
+  inputIsDead,
+  sessionIsGone,
+} from "./inputQueue";
 
-const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+const tick = async () => {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+};
 
 describe("terminal input transport", () => {
   it("delivers a large bracketed Unicode paste in order without splitting UTF-8 characters", async () => {
     const chunks: string[] = [];
-    const queue = createTerminalInput(async (chunk) => { chunks.push(chunk); }, vi.fn());
+    const queue = createTerminalInput(async (chunk) => {
+      chunks.push(chunk);
+    }, vi.fn());
     const paste = "\x1b[200~" + "世界🚀é".repeat(25000) + "\x1b[201~";
     expect(queue.write(paste)).toBe(true);
     expect(queue.write("after")).toBe(true);
@@ -26,7 +35,10 @@ describe("terminal input transport", () => {
     const chunks: string[] = [];
     const queue = createTerminalInput(async (s) => {
       chunks.push(s);
-      if (chunks.length === 1) await new Promise<void>((r) => { finish = r; });
+      if (chunks.length === 1)
+        await new Promise<void>((r) => {
+          finish = r;
+        });
     }, vi.fn());
     queue.write("start");
     for (let i = 0; i < 10000; i++) queue.write(String(i % 10));
@@ -36,7 +48,8 @@ describe("terminal input transport", () => {
     expect(chunks.join("")).toBe("start" + "0123456789".repeat(1000));
   });
   it("rejects an oversized paste atomically and visibly", async () => {
-    const send = vi.fn(async () => {}), error = vi.fn();
+    const send = vi.fn(async () => {}),
+      error = vi.fn();
     const queue = createTerminalInput(send, error);
     expect(queue.write("x".repeat(1024 * 1024 + 1))).toBe(false);
     expect(send).not.toHaveBeenCalled();
@@ -46,7 +59,8 @@ describe("terminal input transport", () => {
     expect(send).toHaveBeenCalledWith("ok", false);
   });
   it("rejects malformed Unicode before any part of a paste crosses JSON IPC", async () => {
-    const send = vi.fn(async () => {}), error = vi.fn();
+    const send = vi.fn(async () => {}),
+      error = vi.fn();
     const queue = createTerminalInput(send, error);
     for (const malformed of ["a\ud800b", "\udc00", "x".repeat(20000) + "\udfff"]) {
       expect(queue.write(malformed)).toBe(false);
@@ -55,12 +69,17 @@ describe("terminal input transport", () => {
     expect(send).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("Invalid Unicode"), false);
     expect(queue.write("🚀")).toBe(true);
-    await queue.idle(); expect(send).toHaveBeenCalledWith("🚀", false);
+    await queue.idle();
+    expect(send).toHaveBeenCalledWith("🚀", false);
   });
   it("never retries a failed write or delivers queued input after the session is gone", async () => {
-    const send = vi.fn(async () => { throw new Error("Terminal session 'x' not found"); }), error = vi.fn();
+    const send = vi.fn(async () => {
+        throw new Error("Terminal session 'x' not found");
+      }),
+      error = vi.fn();
     const queue = createTerminalInput(send, error);
-    queue.write("a"); queue.write("b");
+    queue.write("a");
+    queue.write("b");
     await queue.idle();
     expect(send).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("not found"), true);
@@ -72,11 +91,16 @@ describe("terminal input transport", () => {
     const delivered: string[] = [];
     let fail = true;
     const send = vi.fn(async (data: string) => {
-      if (fail) { fail = false; throw new Error("Terminal input timed out after writing 3 of 6 bytes"); }
-      delivered.push(data);
-    }), error = vi.fn();
+        if (fail) {
+          fail = false;
+          throw new Error("Terminal input timed out after writing 3 of 6 bytes");
+        }
+        delivered.push(data);
+      }),
+      error = vi.fn();
     const queue = createTerminalInput(send, error);
-    queue.write("a"); queue.write("b");
+    queue.write("a");
+    queue.write("b");
     await queue.idle();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("not delivered"), false);
     expect(error).not.toHaveBeenCalledWith(expect.anything(), true);
@@ -88,15 +112,25 @@ describe("terminal input transport", () => {
   });
   it("drops queued input on disposal even when an old write later completes", async () => {
     let finish: (() => void) | undefined;
-    const send = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+    const send = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          finish = r;
+        }),
+    );
     const queue = createTerminalInput(send, vi.fn());
-    queue.write("a"); queue.write("b"); queue.dispose(); finish?.();
+    queue.write("a");
+    queue.write("b");
+    queue.dispose();
+    finish?.();
     await queue.idle();
     expect(send).toHaveBeenCalledTimes(1);
   });
   it("keeps a character and the erases that follow it once each and in order", async () => {
     const chunks: string[] = [];
-    const queue = createTerminalInput(async (chunk) => { chunks.push(chunk); }, vi.fn());
+    const queue = createTerminalInput(async (chunk) => {
+      chunks.push(chunk);
+    }, vi.fn());
     expect(queue.write("ab")).toBe(true);
     expect(queue.write("\x7f")).toBe(true);
     expect(queue.write("\x7f")).toBe(true);
@@ -110,14 +144,19 @@ describe("terminal input transport", () => {
     // "slow host" suite): 5 s is when the user is told, not when input dies.
     vi.useFakeTimers();
     try {
-      const error = vi.fn(), send = vi.fn(() => new Promise<void>(() => {}));
+      const error = vi.fn(),
+        send = vi.fn(() => new Promise<void>(() => {}));
       const queue = createTerminalInput(send, error);
-      queue.write("a"); queue.write("b");
-      await vi.advanceTimersByTimeAsync(61_000); await tick();
+      queue.write("a");
+      queue.write("b");
+      await vi.advanceTimersByTimeAsync(61_000);
+      await tick();
       expect(error).toHaveBeenCalledWith(expect.stringContaining("no answer"), true);
       expect(send).toHaveBeenCalledTimes(1);
       await queue.idle();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -144,7 +183,10 @@ function stallableClock() {
 }
 
 describe("terminal input on a slow host", () => {
-  const later = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await tick(); };
+  const later = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await tick();
+  };
 
   it("a send that answers at 6 s does not stop the queue; what was typed meanwhile goes out after it, once", async () => {
     // The defect: any send slower than a 5 s wall-clock deadline ended the tab's
@@ -152,11 +194,20 @@ describe("terminal input on a slow host", () => {
     // process, an agent included, because the host was slow for 5 seconds.
     vi.useFakeTimers();
     try {
-      const events: string[] = [], onError = vi.fn(), onSlow = vi.fn((m: string | null) => events.push(m ? "slow" : "clear"));
+      const events: string[] = [],
+        onError = vi.fn(),
+        onSlow = vi.fn((m: string | null) => events.push(m ? "slow" : "clear"));
       let n = 0;
       const send = vi.fn((data: string) => {
         events.push(`send:${data}`);
-        return n++ === 0 ? new Promise<void>((r) => setTimeout(() => { events.push("answered:a"); r(); }, 6000)) : Promise.resolve();
+        return n++ === 0
+          ? new Promise<void>((r) =>
+              setTimeout(() => {
+                events.push("answered:a");
+                r();
+              }, 6000),
+            )
+          : Promise.resolve();
       });
       const queue = createTerminalInput(send, onError, { onSlow });
       queue.write("a");
@@ -175,15 +226,19 @@ describe("terminal input on a slow host", () => {
       expect(send.mock.calls.map((c) => c[0])).toEqual(["a", "b"]);
       await queue.idle();
       expect(queue.write("c")).toBe(true);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a send that never answers is fatal only at the hard bound, and says what is actually known", async () => {
     vi.useFakeTimers();
     try {
-      const onError = vi.fn(), send = vi.fn(() => new Promise<void>(() => {}));
+      const onError = vi.fn(),
+        send = vi.fn(() => new Promise<void>(() => {}));
       const queue = createTerminalInput(send, onError, { onSlow: vi.fn() });
-      queue.write("a"); queue.write("b");
+      queue.write("a");
+      queue.write("b");
       await later(59_000);
       expect(onError).not.toHaveBeenCalled();
       expect(queue.write("c")).toBe(true);
@@ -197,15 +252,24 @@ describe("terminal input on a slow host", () => {
       expect(send).toHaveBeenCalledTimes(1);
       expect(queue.write("d")).toBe(false);
       await queue.idle();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not count time the page itself was blocked as backend latency", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), onError = vi.fn(), onSlow = vi.fn();
+      const clock = stallableClock(),
+        onError = vi.fn(),
+        onSlow = vi.fn();
       let answer!: () => void;
-      const send = vi.fn(() => new Promise<void>((r) => { answer = r; }));
+      const send = vi.fn(
+        () =>
+          new Promise<void>((r) => {
+            answer = r;
+          }),
+      );
       const queue = createTerminalInput(send, onError, { onSlow, clock });
       queue.write("a");
       await later(1000);
@@ -213,35 +277,51 @@ describe("terminal input on a slow host", () => {
       // that send took 9.2 s; the backend had 1.2 s of it.
       await clock.block(8000);
       await later(250);
-      answer(); await later(0);
+      answer();
+      await later(0);
       await queue.idle();
       expect(onSlow).not.toHaveBeenCalled();
       expect(onError).not.toHaveBeenCalled();
       expect(queue.write("b")).toBe(true);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a send that is slow in earnest still reaches the hard bound across repeated page stalls", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), onError = vi.fn();
-      const queue = createTerminalInput(() => new Promise<void>(() => {}), onError, { onSlow: vi.fn(), clock });
+      const clock = stallableClock(),
+        onError = vi.fn();
+      const queue = createTerminalInput(() => new Promise<void>(() => {}), onError, {
+        onSlow: vi.fn(),
+        clock,
+      });
       queue.write("a");
-      for (let i = 0; i < 5; i++) { await later(5000); await clock.block(20_000); }
+      for (let i = 0; i < 5; i++) {
+        await later(5000);
+        await clock.block(20_000);
+      }
       expect(onError).not.toHaveBeenCalled();
       // 25 s counted so far (five 5 s runs); the 100 s of blocks are not.
       await later(30_000);
       expect(onError).not.toHaveBeenCalled();
       await later(7_000);
       expect(onError).toHaveBeenCalledWith(expect.stringContaining("no answer"), true);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("pauses the hard bound while the window is hidden", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), onError = vi.fn();
-      const queue = createTerminalInput(() => new Promise<void>(() => {}), onError, { onSlow: vi.fn(), clock });
+      const clock = stallableClock(),
+        onError = vi.fn();
+      const queue = createTerminalInput(() => new Promise<void>(() => {}), onError, {
+        onSlow: vi.fn(),
+        clock,
+      });
       queue.write("a");
       await later(10_000);
       clock.hiddenNow = true;
@@ -252,41 +332,60 @@ describe("terminal input on a slow host", () => {
       expect(onError).not.toHaveBeenCalled();
       await later(6_000);
       expect(onError).toHaveBeenCalledWith(expect.stringContaining("no answer"), true);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retracts the notice when the slow send is rejected, and drops the queue as before", async () => {
     vi.useFakeTimers();
     try {
-      const onError = vi.fn(), onSlow = vi.fn();
-      const send = vi.fn(() => new Promise<void>((_, reject) => setTimeout(() => reject(new Error("pty write failed")), 7000)));
+      const onError = vi.fn(),
+        onSlow = vi.fn();
+      const send = vi.fn(
+        () =>
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error("pty write failed")), 7000),
+          ),
+      );
       const queue = createTerminalInput(send, onError, { onSlow });
-      queue.write("a"); queue.write("b");
+      queue.write("a");
+      queue.write("b");
       await later(8000);
       expect(onSlow.mock.calls.map((c) => c[0] === null)).toEqual([false, true]);
       expect(onError).toHaveBeenCalledWith(expect.stringContaining("not delivered"), false);
       expect(send).toHaveBeenCalledTimes(1);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a slow send whose answer is that the session is gone is fatal on that evidence, not at a bound", async () => {
     vi.useFakeTimers();
     try {
       const onError = vi.fn();
-      const send = vi.fn(() => new Promise<void>((_, reject) => setTimeout(() => reject(new Error("Terminal session 'x' not found")), 9000)));
+      const send = vi.fn(
+        () =>
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error("Terminal session 'x' not found")), 9000),
+          ),
+      );
       const queue = createTerminalInput(send, onError, { onSlow: vi.fn() });
       queue.write("a");
       await later(8000);
       expect(onError).not.toHaveBeenCalled();
       await later(2000);
       expect(onError).toHaveBeenCalledWith(expect.stringContaining("not found"), true);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stops watching a send once the queue is disposed", async () => {
     vi.useFakeTimers();
     try {
-      const onError = vi.fn(), onSlow = vi.fn();
+      const onError = vi.fn(),
+        onSlow = vi.fn();
       const queue = createTerminalInput(() => new Promise<void>(() => {}), onError, { onSlow });
       queue.write("a");
       await later(6000);
@@ -296,16 +395,26 @@ describe("terminal input on a slow host", () => {
       expect(vi.getTimerCount()).toBe(0);
       expect(onError).not.toHaveBeenCalled();
       expect(onSlow).toHaveBeenLastCalledWith(null);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
 it("preserves legacy mouse bytes in order alongside UTF-8 typing", async () => {
-  const sent: Array<{data:string; binary:boolean}> = [];
-  const queue = createTerminalInput(async (data, binary) => { sent.push({data,binary}); }, vi.fn());
-  queue.write("界"); queue.write("\x1b[M\x80\xff", true); queue.write("after");
+  const sent: Array<{ data: string; binary: boolean }> = [];
+  const queue = createTerminalInput(async (data, binary) => {
+    sent.push({ data, binary });
+  }, vi.fn());
+  queue.write("界");
+  queue.write("\x1b[M\x80\xff", true);
+  queue.write("after");
   await queue.idle();
-  expect(sent).toEqual([{data:"界",binary:false},{data:"\x1b[M\x80\xff",binary:true},{data:"after",binary:false}]);
+  expect(sent).toEqual([
+    { data: "界", binary: false },
+    { data: "\x1b[M\x80\xff", binary: true },
+    { data: "after", binary: false },
+  ]);
 });
 
 /**
@@ -317,10 +426,13 @@ it("preserves legacy mouse bytes in order alongside UTF-8 typing", async () => {
  */
 describe("backend answers the input queue reads as a session that is gone", () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-  const rust = (file: string) => readFileSync(join(repoRoot, "src-tauri", "src", "terminal", file), "utf8");
+  const rust = (file: string) =>
+    readFileSync(join(repoRoot, "src-tauri", "src", "terminal", file), "utf8");
 
   it("uses Rust's SESSION_GONE_MARKERS, word for word", () => {
-    const declared = rust("mod.rs").match(/pub const SESSION_GONE_MARKERS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/);
+    const declared = rust("mod.rs").match(
+      /pub const SESSION_GONE_MARKERS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/,
+    );
     expect(declared, "SESSION_GONE_MARKERS declaration not found").not.toBeNull();
     const markers = [...(declared?.[1] ?? "").matchAll(/"([^"]*)"/g)].map((m) => m[1]);
     expect(markers.length).toBeGreaterThan(0);
@@ -337,7 +449,11 @@ describe("backend answers the input queue reads as a session that is gone", () =
     ["executor.rs", "The terminal {} queue is full ({} waiting); try again in a moment", false],
     ["executor.rs", "{operation} panicked: {}", false],
     ["executor.rs", "Could not start a terminal {name} thread: {error}", false],
-    ["input.rs", "Terminal input timed out after writing {written} of {} bytes; input was not retried", false],
+    [
+      "input.rs",
+      "Terminal input timed out after writing {written} of {} bytes; input was not retried",
+      false,
+    ],
     ["input.rs", "Terminal input made no progress after {written} of {} bytes", false],
     ["input.rs", "Terminal input failed after {written} of {} bytes: {e}", false],
     ["mod.rs", "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}", false],
@@ -346,7 +462,9 @@ describe("backend answers the input queue reads as a session that is gone", () =
   ];
   for (const [file, literal, gone] of ANSWERS) {
     it(`${gone ? "gone" : "not gone"}: ${literal}`, () => {
-      expect(rust(file), `${file} no longer says this; reclassify it here`).toContain(`"${literal}"`);
+      expect(rust(file), `${file} no longer says this; reclassify it here`).toContain(
+        `"${literal}"`,
+      );
       expect(sessionIsGone(literal)).toBe(gone);
       expect(sessionIsGone(new Error(literal))).toBe(gone);
       // Only the hard bound, never a backend answer, is fatal without being gone.
@@ -359,12 +477,18 @@ describe("backend answers the input queue reads as a session that is gone", () =
     const onError = vi.fn();
     let first = true;
     const queue = createTerminalInput(async (data) => {
-      if (first) { first = false; throw new Error("The terminal input queue is full (64 waiting); try again in a moment"); }
+      if (first) {
+        first = false;
+        throw new Error("The terminal input queue is full (64 waiting); try again in a moment");
+      }
       sent.push(data);
     }, onError);
     queue.write("lost");
     await queue.idle();
-    expect(onError).toHaveBeenCalledWith(expect.stringMatching(/^Some input was not delivered and was dropped\. .*queue is full/), false);
+    expect(onError).toHaveBeenCalledWith(
+      expect.stringMatching(/^Some input was not delivered and was dropped\. .*queue is full/),
+      false,
+    );
     expect(queue.write("next")).toBe(true);
     queue.write("after");
     await queue.idle();

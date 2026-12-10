@@ -1,5 +1,9 @@
 import { createListenerTracker } from "../dom/listenerTracker";
-import { bindForegroundChanges, readBackgroundDocument, readHiddenDocument } from "../runtime/foreground";
+import {
+  bindForegroundChanges,
+  readBackgroundDocument,
+  readHiddenDocument,
+} from "../runtime/foreground";
 import { subscribeWorkbenchChanges } from "./client";
 
 export interface LiveLoaderOptions<Mode> {
@@ -86,7 +90,10 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
   /** Reads in a row that failed; only counted when `retry` is set. */
   let failures = 0;
   /** How long the next change-driven read waits for the failures so far; 0 when the last one landed. */
-  const backoffMs = () => (options.retry && failures > 0 ? Math.min(options.retry.maxMs, options.retry.baseMs * 2 ** (failures - 1)) : 0);
+  const backoffMs = () =>
+    options.retry && failures > 0
+      ? Math.min(options.retry.maxMs, options.retry.baseMs * 2 ** (failures - 1))
+      : 0;
 
   async function load(mode?: Mode): Promise<void> {
     if (!options.canRun() || disposed) return;
@@ -127,16 +134,24 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
    */
   function schedule(): void {
     if (!options.canRun() || disposed || timer !== undefined) return;
-    if (loading) { owed = true; return; }
+    if (loading) {
+      owed = true;
+      return;
+    }
     // A change after the whole backoff has passed with nothing scheduled finds a source that may have recovered.
     if (failures > 0 && Date.now() - lastReadAt >= backoffMs()) failures = 0;
-    const gap = Math.max(lastReadAt + (options.minGapMs ?? LIVE_MIN_GAP_MS), lastReadAt + backoffMs()) - Date.now();
-    timer = setTimeout(() => {
-      timer = undefined;
-      // A read began meanwhile (an explicit load): this one waits for it.
-      if (loading) owed = true;
-      else void load();
-    }, Math.max(options.delayMs ?? 200, gap));
+    const gap =
+      Math.max(lastReadAt + (options.minGapMs ?? LIVE_MIN_GAP_MS), lastReadAt + backoffMs()) -
+      Date.now();
+    timer = setTimeout(
+      () => {
+        timer = undefined;
+        // A read began meanwhile (an explicit load): this one waits for it.
+        if (loading) owed = true;
+        else void load();
+      },
+      Math.max(options.delayMs ?? 200, gap),
+    );
   }
 
   function cancelScheduled(): void {
@@ -173,17 +188,21 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
     }): () => void {
       const listeners = createListenerTracker();
       const returned = createLiveReturn();
-      listeners.track(subscribeWorkbenchChanges({
-        changed: schedule,
-        unavailable: (message) => {
-          if (!disposed) handlers.onUnavailable(message);
-        },
-      }));
-      listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => {
-        const visible = liveOnScreen();
-        handlers.onVisibility(visible);
-        if (returned(visible)) schedule();
-      }));
+      listeners.track(
+        subscribeWorkbenchChanges({
+          changed: schedule,
+          unavailable: (message) => {
+            if (!disposed) handlers.onUnavailable(message);
+          },
+        }),
+      );
+      listeners.track(
+        bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => {
+          const visible = liveOnScreen();
+          handlers.onVisibility(visible);
+          if (returned(visible)) schedule();
+        }),
+      );
       return () => listeners.dispose();
     },
   };

@@ -18,12 +18,32 @@
 
 <main class="flex flex-col gap-3 p-3 bg-background text-textPrimary max-w-3xl">
   <section data-create="branch">
-    <PullRequestCreate repoPath="/fixture/GitPulse" slug="acme/gitpulse" headBranch="feat/search" defaultBase="main" {onCreated} onCancel={() => {}} />
+    <PullRequestCreate
+      repoPath="/fixture/GitPulse"
+      slug="acme/gitpulse"
+      headBranch="feat/search"
+      defaultBase="main"
+      {onCreated}
+      onCancel={() => {}}
+    />
   </section>
   <section data-create="detached">
-    <PullRequestCreate repoPath="/fixture/GitPulse" slug="acme/gitpulse" headBranch={null} defaultBase="main" {onCreated} onCancel={() => {}} />
+    <PullRequestCreate
+      repoPath="/fixture/GitPulse"
+      slug="acme/gitpulse"
+      headBranch={null}
+      defaultBase="main"
+      {onCreated}
+      onCancel={() => {}}
+    />
   </section>
   {#each NUMBERS as number (number)}
-    <PullRequestDetail repoPath="/fixture/GitPulse" {number} slug="acme/gitpulse" {onChanged} {onCheckedOut} />
+    <PullRequestDetail
+      repoPath="/fixture/GitPulse"
+      {number}
+      slug="acme/gitpulse"
+      {onChanged}
+      {onCheckedOut}
+    />
   {/each}
 </main>

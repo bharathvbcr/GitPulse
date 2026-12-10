@@ -24,11 +24,17 @@ describe("agent launch arguments from the renderer", () => {
   it("gives Claude Code its prompt behind the separator, as one literal argument", () => {
     // `claude -- <prompt>` makes everything after `--` positional; the
     // backend puts its flags in front of this, never behind.
-    expect(agentPromptArgs("claude", "Fix the failing test")).toEqual(["--", "Fix the failing test"]);
+    expect(agentPromptArgs("claude", "Fix the failing test")).toEqual([
+      "--",
+      "Fix the failing test",
+    ]);
   });
 
   it("leaves Antigravity's own prompt flag last", () => {
-    expect(agentPromptArgs("agy", "Look at this")).toEqual(["--prompt-interactive", "Look at this"]);
+    expect(agentPromptArgs("agy", "Look at this")).toEqual([
+      "--prompt-interactive",
+      "Look at this",
+    ]);
   });
 
   it("a promptless agent launch contributes nothing", () => {

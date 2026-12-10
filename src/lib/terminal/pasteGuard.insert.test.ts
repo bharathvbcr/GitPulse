@@ -3,9 +3,18 @@ import { PASTE_END, planInsert } from "./pasteGuard";
 
 describe("planInsert: text GitPulse inserts into a session", () => {
   it("types a single line as before, and pastes it only into a bracketed shell", () => {
-    expect(planInsert("@a.ts#L1 ", { bracketed: false, shell: false })).toEqual({ kind: "input", text: "@a.ts#L1 " });
-    expect(planInsert("@a.ts#L1 ", { bracketed: true, shell: false })).toEqual({ kind: "input", text: "@a.ts#L1 " });
-    expect(planInsert("@a.ts#L1 ", { bracketed: true, shell: true })).toEqual({ kind: "paste", text: "@a.ts#L1 " });
+    expect(planInsert("@a.ts#L1 ", { bracketed: false, shell: false })).toEqual({
+      kind: "input",
+      text: "@a.ts#L1 ",
+    });
+    expect(planInsert("@a.ts#L1 ", { bracketed: true, shell: false })).toEqual({
+      kind: "input",
+      text: "@a.ts#L1 ",
+    });
+    expect(planInsert("@a.ts#L1 ", { bracketed: true, shell: true })).toEqual({
+      kind: "paste",
+      text: "@a.ts#L1 ",
+    });
   });
 
   it("pastes a block of lines as one bracketed paste into an agent or a shell", () => {
@@ -25,6 +34,8 @@ describe("planInsert: text GitPulse inserts into a session", () => {
   });
 
   it("refuses a block that carries a control character", () => {
-    expect(planInsert(`a${String.fromCharCode(3)}\nb`, { bracketed: true, shell: true }).kind).toBe("refuse");
+    expect(planInsert(`a${String.fromCharCode(3)}\nb`, { bracketed: true, shell: true }).kind).toBe(
+      "refuse",
+    );
   });
 });

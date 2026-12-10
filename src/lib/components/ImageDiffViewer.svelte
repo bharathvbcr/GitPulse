@@ -70,14 +70,20 @@
   }
 </script>
 
-<div class="flex-1 flex flex-col bg-background h-full text-xs font-sans select-none overflow-hidden">
+<div
+  class="flex-1 flex flex-col bg-background h-full text-xs font-sans select-none overflow-hidden"
+>
   <div class="gp-header justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <Image size={15} class="text-accent shrink-0" />
       <span class="font-medium text-textPrimary truncate">{filePath}</span>
     </div>
     <div class="flex items-center gap-2 shrink-0">
-      <div class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5" role="group" aria-label="Image canvas surface">
+      <div
+        class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5"
+        role="group"
+        aria-label="Image canvas surface"
+      >
         <button
           type="button"
           onclick={() => selectCanvas("light")}
@@ -122,21 +128,27 @@
           aria-pressed={mode === "2up"}
           data-active={mode === "2up" ? "true" : "false"}
           class="gp-seg-btn"
-        >2-up</button>
+        >
+          2-up
+        </button>
         <button
           type="button"
           onclick={() => (mode = "swipe")}
           aria-pressed={mode === "swipe"}
           data-active={mode === "swipe" ? "true" : "false"}
           class="gp-seg-btn"
-        >Swipe</button>
+        >
+          Swipe
+        </button>
         <button
           type="button"
           onclick={() => (mode = "onion")}
           aria-pressed={mode === "onion"}
           data-active={mode === "onion" ? "true" : "false"}
           class="gp-seg-btn"
-        >Onion skin</button>
+        >
+          Onion skin
+        </button>
       </div>
     </div>
   </div>
@@ -156,14 +168,22 @@
         <TriangleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1">
           <p class="font-semibold">Couldn't read this image.</p>
-          <p class="mt-0.5 text-textMuted">{error ?? newError ?? oldError ?? "The image couldn't be read."}</p>
+          <p class="mt-0.5 text-textMuted">
+            {error ?? newError ?? oldError ?? "The image couldn't be read."}
+          </p>
         </div>
         {#if onRetry}
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>
+            Try again
+          </button>
         {/if}
       </div>
     {:else if !oldSrc && !newSrc}
-      <EmptyState icon={Image} title="No image on either side" hint="This change has no image data to compare." />
+      <EmptyState
+        icon={Image}
+        title="No image on either side"
+        hint="This change has no image data to compare."
+      />
     {:else if mode === "2up"}
       <div class="flex gap-8 items-center">
         <div class="flex flex-col items-center gap-2">
@@ -176,7 +196,9 @@
               <img
                 src={oldSrc}
                 alt={`Before version of ${filePath}`}
-                class={isSvgDiff ? "w-full h-full object-contain p-3" : "max-w-full max-h-full object-contain"}
+                class={isSvgDiff
+                  ? "w-full h-full object-contain p-3"
+                  : "max-w-full max-h-full object-contain"}
               />
             {:else}
               <span class="text-textMuted text-xs">{OLD_ABSENT}</span>
@@ -194,7 +216,9 @@
               <img
                 src={newSrc}
                 alt={`After version of ${filePath}`}
-                class={isSvgDiff ? "w-full h-full object-contain p-3" : "max-w-full max-h-full object-contain"}
+                class={isSvgDiff
+                  ? "w-full h-full object-contain p-3"
+                  : "max-w-full max-h-full object-contain"}
               />
             {:else}
               <span class="text-textMuted text-xs">{NEW_ABSENT}</span>
@@ -210,11 +234,19 @@
           data-image-canvas={stageSurfaceAttr}
         >
           {#if newSrc}
-            <img src={newSrc} alt={`After version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" />
+            <img
+              src={newSrc}
+              alt={`After version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+            />
           {/if}
           <div class="absolute inset-0 overflow-hidden" style="width: {swipePosition}%;">
             {#if oldSrc}
-              <img src={oldSrc} alt={`Before version of ${filePath}`} class="absolute inset-0 w-80 h-80 object-contain" />
+              <img
+                src={oldSrc}
+                alt={`Before version of ${filePath}`}
+                class="absolute inset-0 w-80 h-80 object-contain"
+              />
             {/if}
             <span class="absolute inset-y-0 right-0 w-0.5 bg-accent" aria-hidden="true"></span>
           </div>
@@ -236,10 +268,19 @@
           data-image-canvas={stageSurfaceAttr}
         >
           {#if oldSrc}
-            <img src={oldSrc} alt={`Before version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" />
+            <img
+              src={oldSrc}
+              alt={`Before version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+            />
           {/if}
           {#if newSrc}
-            <img src={newSrc} alt={`After version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" style="opacity: {opacity / 100};" />
+            <img
+              src={newSrc}
+              alt={`After version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+              style="opacity: {opacity / 100};"
+            />
           {/if}
         </div>
         {@render absentNotes()}

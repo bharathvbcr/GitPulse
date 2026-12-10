@@ -129,11 +129,22 @@ export function countWrites(region: string, name: string): { plain: number; comp
   const prop = `(?:\\.[A-Za-z_$][\\w$]*|\\[[^\\]]+\\])+`;
   const plain = [...region.matchAll(new RegExp(`(?<![=!<>+\\-*/%&|^])${n}\\s*=(?!=)`, "g"))].length;
   const compound =
-    [...region.matchAll(new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"))].length +
+    [
+      ...region.matchAll(
+        new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"),
+      ),
+    ].length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${END}`, "g"))].length +
     // `$state` is a proxy: `scanned.path = x` reads and writes the same
     // binding. Counting only `scanned =` missed the HealthPanel shape.
-    [...region.matchAll(new RegExp(`${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`, "g"))].length +
+    [
+      ...region.matchAll(
+        new RegExp(
+          `${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`,
+          "g",
+        ),
+      ),
+    ].length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${prop}`, "g"))].length;
   return { plain, compound };
 }
@@ -183,7 +194,10 @@ export const SVELTE_RUNES = new Set([
   "host",
 ]);
 
-const STORE_WRITE = new RegExp(String.raw`${OWN}([A-Za-z_$][\w$]*)\.(set|update|setError)\s*\(`, "g");
+const STORE_WRITE = new RegExp(
+  String.raw`${OWN}([A-Za-z_$][\w$]*)\.(set|update|setError)\s*\(`,
+  "g",
+);
 
 /** `$name` auto-subscriptions, by store name. */
 const STORE_READ = new RegExp(String.raw`${OWN}\$([A-Za-z_$][\w$]*)`, "g");
@@ -252,7 +266,10 @@ function collectFromScript(
   raw: string,
   code: string,
   offset: number,
-): Pick<ScanResult, "violations" | "effects" | "callbackSites" | "storeSites" | "statesSeen" | "runeModules"> {
+): Pick<
+  ScanResult,
+  "violations" | "effects" | "callbackSites" | "storeSites" | "statesSeen" | "runeModules"
+> {
   const violations: Violation[] = [];
   let effects = 0;
   let callbackSites = 0;
@@ -329,7 +346,8 @@ function collectFromScript(
       const name = wm[1];
       const method = wm[2];
       if (!storeReads.has(name)) continue;
-      const reads = [...storeRegion.matchAll(new RegExp(`${OWN}\\$${word(name)}${END}`, "g"))].length;
+      const reads = [...storeRegion.matchAll(new RegExp(`${OWN}\\$${word(name)}${END}`, "g"))]
+        .length;
       violations.push({
         file: fileName,
         line,
@@ -379,7 +397,15 @@ export function scan(): ScanResult {
       runeModules += part.runeModules;
     }
   }
-  return { violations, files: files.length, runeModules, effects, callbackSites, storeSites, statesSeen };
+  return {
+    violations,
+    files: files.length,
+    runeModules,
+    effects,
+    callbackSites,
+    storeSites,
+    statesSeen,
+  };
 }
 
 function formatViolation(v: Violation): string {
@@ -483,7 +509,9 @@ describe("no $effect reads the state it writes through a synchronous callback", 
     const pulse = scanSnippet(pulseLoaded);
     expect(pulse.violations.some((v) => v.api === "body" && v.state === "loadedPath")).toBe(true);
     const storage = scanSnippet(storageBody);
-    expect(storage.violations.some((v) => v.api === "body" && v.state === "historyVersion")).toBe(true);
+    expect(storage.violations.some((v) => v.api === "body" && v.state === "historyVersion")).toBe(
+      true,
+    );
     const fixed = scanSnippet(`
       let loadedPath = null;
       $effect(() => {
@@ -528,7 +556,9 @@ describe("no $effect reads the state it writes through a synchronous callback", 
     expect(setShape.violations.some((v) => v.state === "items" && v.api === "set")).toBe(true);
     const updateShape = scanSnippet(`
       $effect(() => { const v = $items; items.update((n) => n); });`);
-    expect(updateShape.violations.some((v) => v.state === "items" && v.api === "update")).toBe(true);
+    expect(updateShape.violations.some((v) => v.state === "items" && v.api === "update")).toBe(
+      true,
+    );
   });
 
   it("flags $state property mutation in an $effect body", () => {

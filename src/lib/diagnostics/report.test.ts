@@ -28,16 +28,17 @@ describe("createReporter", () => {
   it("logs a runtime fault raw but hands the banner a plain sentence", () => {
     const sink = makeSink();
     const report = createReporter(sink);
-    const banner = report("fleet", new TypeError("Cannot read properties of undefined (reading 'invoke')"));
+    const banner = report(
+      "fleet",
+      new TypeError("Cannot read properties of undefined (reading 'invoke')"),
+    );
     expect(banner).toBe(INTERNAL_ERROR_COPY);
     expect(sink.recorded[0]?.message).toContain("Cannot read properties of undefined");
   });
 
   it("redacts a secret-bearing IPC rejection before it can reach UI state", () => {
     const detail = formatDiagnosticFailure(
-      new Error(
-        "Authorization: Bearer opaque-rejection https://me:password@example.test/r",
-      ),
+      new Error("Authorization: Bearer opaque-rejection https://me:password@example.test/r"),
     );
     expect(detail).toContain("Authorization: Bearer <redacted>");
     expect(detail).toContain("https://me:<redacted>@example.test/r");
@@ -50,9 +51,7 @@ describe("createReporter", () => {
     const report = createReporter(sink);
     const banner = report("blame", new Error("nope"));
     expect(banner).toBe("nope");
-    expect(sink.recorded).toEqual([
-      { severity: "warning", source: "blame", message: "nope" },
-    ]);
+    expect(sink.recorded).toEqual([{ severity: "warning", source: "blame", message: "nope" }]);
   });
 
   it("routes opts.severity 'error' through sink.error with the same banner text", () => {
@@ -107,7 +106,10 @@ describe("formatDisplayFailure", () => {
   it("shows plain copy for a runtime fault and records the raw text under the source", () => {
     try {
       diagnostics.clear();
-      const shown = formatDisplayFailure(new TypeError("Cannot read properties of undefined (reading 'invoke')"), "coverage");
+      const shown = formatDisplayFailure(
+        new TypeError("Cannot read properties of undefined (reading 'invoke')"),
+        "coverage",
+      );
       expect(shown).toBe(INTERNAL_ERROR_COPY);
       const entries = get(diagnostics);
       expect(entries).toHaveLength(1);
@@ -121,7 +123,10 @@ describe("formatDisplayFailure", () => {
   it("keeps a backend failure's own words, redacted, and records nothing", () => {
     try {
       diagnostics.clear();
-      const shown = formatDisplayFailure(new Error("fatal: unable to access 'https://me:hunter2@example.test/r'"), "coverage");
+      const shown = formatDisplayFailure(
+        new Error("fatal: unable to access 'https://me:hunter2@example.test/r'"),
+        "coverage",
+      );
       expect(shown).toContain("fatal: unable to access");
       expect(shown).not.toContain("hunter2");
       expect(get(diagnostics)).toHaveLength(0);

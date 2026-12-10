@@ -5,11 +5,7 @@ import path from "node:path";
 import { get } from "svelte/store";
 import { render } from "svelte/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import {
-  applyAgentTree,
-  flattenAgentTree,
-  projectAgentPlane,
-} from "../../src/lib/agents/plane";
+import { applyAgentTree, flattenAgentTree, projectAgentPlane } from "../../src/lib/agents/plane";
 import AgentsView from "../../src/lib/components/AgentsView.svelte";
 import {
   MENU_LIMITS,
@@ -146,10 +142,9 @@ describe("[Tier 2] [R4] F7 — Claude Code Notification Boundaries", () => {
   });
 
   it("post-HOOK_SHADOW (>10s) bare terminal BEL and informational OSC do NOT overwrite standing blocking hook or OSC detail", async () => {
-    const res = await execCargoSuite(
-      ["--lib", "alerts::tests::post_hook_shadow_bare_bell"],
-      { timeoutMs: 300_000 },
-    );
+    const res = await execCargoSuite(["--lib", "alerts::tests::post_hook_shadow_bare_bell"], {
+      timeoutMs: 300_000,
+    });
     assertCargoPassed(res, "post_hook_shadow_bare_bell");
 
     const bellRes = await execCargoSuite(
@@ -334,7 +329,9 @@ describe("[Tier 2] [R4] F7 — Claude Code Notification Boundaries", () => {
       1_000,
     );
     expect(idleParsed?.attention).toBeTruthy();
-    expect((idleParsed!.attention as unknown as Record<string, unknown>).urgency).toBe("informational");
+    expect((idleParsed!.attention as unknown as Record<string, unknown>).urgency).toBe(
+      "informational",
+    );
     expect(asksForReader(idleParsed!.attention!.kind)).toBe(false);
   }, 300_000);
 
@@ -1114,7 +1111,9 @@ describe("[Tier 2] [R4] gitpulse-hook adversarial stdin, flag order, oversized S
     });
     expect(hostile.exitCode).toBe(0);
     expect(hostile.receivedJson).toHaveLength(1);
-    expect(Buffer.byteLength(JSON.stringify(hostile.receivedJson[0]), "utf8")).toBeLessThanOrEqual(8192);
+    expect(Buffer.byteLength(JSON.stringify(hostile.receivedJson[0]), "utf8")).toBeLessThanOrEqual(
+      8192,
+    );
 
     // 16-way concurrent burst across Claude & Antigravity routes
     const burst = await Promise.all(
@@ -1168,7 +1167,9 @@ describe("[Tier 2] [R4] gitpulse-hook adversarial stdin, flag order, oversized S
         const err: Buffer[] = [];
         child.stderr.on("data", (c: Buffer) => err.push(c));
         child.once("error", reject);
-        child.once("close", (code) => resolve({ code: code ?? 1, stderr: Buffer.concat(err).toString("utf8") }));
+        child.once("close", (code) =>
+          resolve({ code: code ?? 1, stderr: Buffer.concat(err).toString("utf8") }),
+        );
       });
     try {
       expect((await runGit(["init", "-b", "main"], repoDir)).code).toBe(0);
@@ -1181,27 +1182,33 @@ describe("[Tier 2] [R4] gitpulse-hook adversarial stdin, flag order, oversized S
         JSON.stringify({ nested: { name: "wrong-name" }, name: "wt-top-second", cwd: repoDir }),
       ].entries()) {
         const expectedName = idx === 0 ? "wt-top-first" : "wt-top-second";
-        const res = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-          const child = spawn(
-            "sh",
-            [path.join(process.cwd(), "plugins/gitpulse/hooks/gitpulse-worktree.sh"), "/nonexistent/gitpulse-hook", "worktree-create"],
-            { cwd: repoDir, stdio: ["pipe", "pipe", "pipe"] },
-          );
-          const out: Buffer[] = [];
-          const err: Buffer[] = [];
-          child.stdout.on("data", (c: Buffer) => out.push(c));
-          child.stderr.on("data", (c: Buffer) => err.push(c));
-          child.once("error", reject);
-          child.once("close", (code) =>
-            resolve({
-              code: code ?? 1,
-              stdout: Buffer.concat(out).toString("utf8"),
-              stderr: Buffer.concat(err).toString("utf8"),
-            }),
-          );
-          child.stdin.write(payload);
-          child.stdin.end();
-        });
+        const res = await new Promise<{ code: number; stdout: string; stderr: string }>(
+          (resolve, reject) => {
+            const child = spawn(
+              "sh",
+              [
+                path.join(process.cwd(), "plugins/gitpulse/hooks/gitpulse-worktree.sh"),
+                "/nonexistent/gitpulse-hook",
+                "worktree-create",
+              ],
+              { cwd: repoDir, stdio: ["pipe", "pipe", "pipe"] },
+            );
+            const out: Buffer[] = [];
+            const err: Buffer[] = [];
+            child.stdout.on("data", (c: Buffer) => out.push(c));
+            child.stderr.on("data", (c: Buffer) => err.push(c));
+            child.once("error", reject);
+            child.once("close", (code) =>
+              resolve({
+                code: code ?? 1,
+                stdout: Buffer.concat(out).toString("utf8"),
+                stderr: Buffer.concat(err).toString("utf8"),
+              }),
+            );
+            child.stdin.write(payload);
+            child.stdin.end();
+          },
+        );
         expect(res.code, res.stderr).toBe(0);
         expect(res.stdout.trim()).toBe(path.join(repoDir, ".claude/worktrees", expectedName));
         expect(existsSync(path.join(repoDir, ".claude/worktrees", expectedName))).toBe(true);

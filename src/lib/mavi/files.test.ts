@@ -10,8 +10,12 @@ describe("changedPaths", () => {
         line({ type: "user", tool_use_result: { filePath: "/r/src/a.ts", structuredPatch: [] } }),
         line({ type: "user", tool_use_result: { filePath: "/elsewhere/b.ts" } }),
         line({ type: "assistant", message: { content: [] } }),
-        line({ type: "mavi_turn_files", turn: 1, moved: [{ path: "package-lock.json", code: " M" }] }),
-        { line: "not json \"tool_use_result\" \"filePath\"" },
+        line({
+          type: "mavi_turn_files",
+          turn: 1,
+          moved: [{ path: "package-lock.json", code: " M" }],
+        }),
+        { line: 'not json "tool_use_result" "filePath"' },
       ]),
     ).toEqual(["src/a.ts", "package-lock.json"]);
   });
@@ -28,7 +32,10 @@ describe("Windows paths", () => {
   });
 
   it("reports an edit under a Windows root as a relative path", () => {
-    const line = JSON.stringify({ type: "user", tool_use_result: { filePath: "C:\\repo\\src\\a.ts" } });
+    const line = JSON.stringify({
+      type: "user",
+      tool_use_result: { filePath: "C:\\repo\\src\\a.ts" },
+    });
     expect(changedPaths("C:\\repo", [{ line }])).toEqual(["src/a.ts"]);
   });
 });

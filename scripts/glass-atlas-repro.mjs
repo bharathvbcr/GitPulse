@@ -44,13 +44,16 @@ export function summarize(rows) {
     const bad = runs.filter((row) => row.twinPixels > 0);
     const px = runs.map((row) => row.twinPixels).sort((a, b) => a - b);
     return [
-      arm.padEnd(16), `n=${runs.length}`, `corrupt=${bad.length}/${runs.length}`,
+      arm.padEnd(16),
+      `n=${runs.length}`,
+      `corrupt=${bad.length}/${runs.length}`,
       `px[min/med/max]=${px[0]}/${px[Math.floor(px.length / 2)]}/${px.at(-1)}`,
       `blankPx=${runs.reduce((sum, row) => sum + row.blankPixels, 0)}`,
       `yardstickWobble=${runs.reduce((sum, row) => sum + row.twinRepeatPixels, 0)}`,
       `refreshHeals=${bad.filter((row) => row.afterRefreshPixels === 0).length}/${bad.length}`,
       `atlasHeals=${bad.filter((row) => row.afterAtlasPixels === 0).length}/${bad.length}`,
-      `dpr=${runs[0].dpr}`, `build=${runs[0].sig}`,
+      `dpr=${runs[0].dpr}`,
+      `build=${runs[0].sig}`,
     ].join(" ");
   });
 }
@@ -60,11 +63,19 @@ async function main() {
   const xtermDir = process.env.GLASS_XTERM ?? null;
   if (xtermDir) {
     for (const name of ["xterm", "addon-webgl"]) {
-      console.log(name, JSON.parse(readFileSync(path.resolve(xtermDir, "@xterm", name, "package.json"), "utf8")).version);
+      console.log(
+        name,
+        JSON.parse(readFileSync(path.resolve(xtermDir, "@xterm", name, "package.json"), "utf8"))
+          .version,
+      );
     }
   }
   const { results, errors, rows } = await runHarnessPage({
-    engine: /** @type {"chrome" | "webkit"} */ (engine), page: PAGE, query, deadlineSeconds: Number(seconds), xtermDir,
+    engine: /** @type {"chrome" | "webkit"} */ (engine),
+    page: PAGE,
+    query,
+    deadlineSeconds: Number(seconds),
+    xtermDir,
     chromeArgs: (process.env.GLASS_CHROME_ARGS ?? "").split(" ").filter(Boolean),
   });
   const failed = results.filter((check) => !check.pass);
@@ -82,5 +93,8 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
 }

@@ -6,7 +6,10 @@ export type WorktreeTaskRead =
   | { path: string; taskId: string | null; ok: true }
   | { path: string; taskId: null; ok: false; detail: string };
 
-type TaskCall = <T>(command: string, args: { repoPath: string; worktreePath: string }) => Promise<T>;
+type TaskCall = <T>(
+  command: string,
+  args: { repoPath: string; worktreePath: string },
+) => Promise<T>;
 
 /**
  * The task each worktree is bound to, in the order given, at most

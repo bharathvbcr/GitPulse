@@ -4,7 +4,11 @@ import RepoGroupPicker from "./RepoGroupPicker.svelte";
 
 const noop = () => {};
 
-function picker(props: { current?: string | null; groups?: string[]; parentFolder?: string | null }) {
+function picker(props: {
+  current?: string | null;
+  groups?: string[];
+  parentFolder?: string | null;
+}) {
   return render(RepoGroupPicker, {
     props: {
       title: props.current ? "Change group" : "Add to group",
@@ -18,11 +22,15 @@ function picker(props: { current?: string | null; groups?: string[]; parentFolde
   }).body;
 }
 
-const choices = (body: string) => [...body.matchAll(/data-group-choice="([^"]+)"/g)].map((m) => m[1]);
+const choices = (body: string) =>
+  [...body.matchAll(/data-group-choice="([^"]+)"/g)].map((m) => m[1]);
 
 describe("RepoGroupPicker", () => {
   it("lists every open group, the parent folder and a new group, after a back row", () => {
-    const body = picker({ groups: ["web", "ops", "tools", "a", "b", "c", "d"], parentFolder: "devtools" });
+    const body = picker({
+      groups: ["web", "ops", "tools", "a", "b", "c", "d"],
+      parentFolder: "devtools",
+    });
     // No cap: the old prompt named only five groups.
     expect(choices(body)).toEqual(["web", "ops", "tools", "a", "b", "c", "d"]);
     expect(body).toContain('data-group-parent="devtools"');
@@ -47,7 +55,11 @@ describe("RepoGroupPicker", () => {
 
   it("hides the parent folder row when there is none or the tab is already in it", () => {
     expect(picker({ groups: ["web"], parentFolder: null })).not.toContain("data-group-parent");
-    const inIt = picker({ current: "devtools", groups: ["devtools", "web"], parentFolder: "devtools" });
+    const inIt = picker({
+      current: "devtools",
+      groups: ["devtools", "web"],
+      parentFolder: "devtools",
+    });
     expect(inIt).not.toContain("data-group-parent");
     expect(choices(inIt)).toEqual(["web"]);
   });

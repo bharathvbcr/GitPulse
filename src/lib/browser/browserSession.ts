@@ -167,14 +167,18 @@ export type PageEvent =
 export type HistoryStep = "back" | "forward" | "reload";
 
 export const browserIpc = {
-  open: (id: string, url: string, bounds: PaneBounds) => invoke<void>("cmd_browser_open", { id, url, bounds }),
-  setBounds: (id: string, bounds: PaneBounds) => invoke<void>("cmd_browser_set_bounds", { id, bounds }),
-  setVisible: (id: string, visible: boolean) => invoke<void>("cmd_browser_set_visible", { id, visible }),
+  open: (id: string, url: string, bounds: PaneBounds) =>
+    invoke<void>("cmd_browser_open", { id, url, bounds }),
+  setBounds: (id: string, bounds: PaneBounds) =>
+    invoke<void>("cmd_browser_set_bounds", { id, bounds }),
+  setVisible: (id: string, visible: boolean) =>
+    invoke<void>("cmd_browser_set_visible", { id, visible }),
   navigate: (id: string, url: string) => invoke<void>("cmd_browser_navigate", { id, url }),
   go: (id: string, to: HistoryStep) => invoke<void>("cmd_browser_go", { id, to }),
   close: (id: string) => invoke<void>("cmd_browser_close", { id }),
   snapshot: (id: string) => invoke<string>("cmd_browser_snapshot", { id }),
-  snapshotPreview: (id: string) => invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id }),
+  snapshotPreview: (id: string) =>
+    invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id }),
   inspectPoint: (
     id: string,
     x: number,
@@ -314,7 +318,8 @@ export const DEFAULT_ADDRESS = "http://localhost:3000/";
 export function normalizeAddress(input: string): string {
   const typed = input.trim();
   if (/^\d{1,5}(\/.*)?$/.test(typed)) return `http://localhost:${typed}`;
-  if (/^(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(\/.*)?$/i.test(typed)) return `http://${typed}`;
+  if (/^(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(\/.*)?$/i.test(typed))
+    return `http://${typed}`;
   return typed;
 }
 
@@ -373,7 +378,13 @@ export function sameBounds(a: PaneBounds | null, b: PaneBounds | null): boolean 
 }
 
 /** Hit-test points along one axis: both ends (pulled in by `inset`) and evenly between. */
-function axisPoints(start: number, length: number, inset: number, spacing: number, max: number): number[] {
+function axisPoints(
+  start: number,
+  length: number,
+  inset: number,
+  spacing: number,
+  max: number,
+): number[] {
   const from = start + inset;
   const to = start + length - inset;
   if (to <= from) return [];
@@ -389,7 +400,12 @@ function axisPoints(start: number, length: number, inset: number, spacing: numbe
  * tall is always hit; smaller ones are found by `overlapsRect` when they are
  * portaled to the body, which every menu, dialog and toast is.
  */
-export function samplePoints(rect: CssRect, inset = 3, spacing = 64, maxPerAxis = 10): { x: number; y: number }[] {
+export function samplePoints(
+  rect: CssRect,
+  inset = 3,
+  spacing = 64,
+  maxPerAxis = 10,
+): { x: number; y: number }[] {
   const xs = axisPoints(rect.left, rect.width, inset, spacing, maxPerAxis);
   const ys = axisPoints(rect.top, rect.height, inset, spacing, maxPerAxis);
   return xs.flatMap((x) => ys.map((y) => ({ x, y })));
@@ -449,12 +465,14 @@ export function paneShown(state: {
 }
 
 function sanitizeInlineToken(raw: string, maxChars: number): string {
-  return raw
-    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
+  return (
+    raw
+      // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
+      .replace(/[\x00-\x1f\x7f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxChars)
+  );
 }
 
 /**
@@ -466,8 +484,9 @@ export function formatPickedElementReference(pngPath: string, pick: BrowserEleme
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
   const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[[\]]/g, "");
-  const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
-    .replace(/[<>[\]]/g, "");
+  const cleanSelector = (
+    sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element"
+  ).replace(/[<>[\]]/g, "");
   const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
@@ -547,7 +566,11 @@ export async function cropSnapshotToElementBlob(
   pick: BrowserElementPick,
   paddingCssPx?: number,
 ): Promise<Blob | null> {
-  if (typeof document === "undefined" || typeof fetch !== "function" || typeof createImageBitmap !== "function") {
+  if (
+    typeof document === "undefined" ||
+    typeof fetch !== "function" ||
+    typeof createImageBitmap !== "function"
+  ) {
     return null;
   }
   try {

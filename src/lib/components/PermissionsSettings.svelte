@@ -189,7 +189,8 @@
         <h3 class="gp-label">App install &amp; signing identity</h3>
         {#if !filtering}
           <p class="text-textMuted text-micro mt-1">
-            Where Waylode is running from and whether operating system privacy grants persist across launches.
+            Where Waylode is running from and whether operating system privacy grants persist across
+            launches.
           </p>
         {/if}
       </div>
@@ -223,15 +224,14 @@
 
       <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <span
-            class="gp-pill {badgeClass(signing.tone)}"
-            data-testid="permissions-signing-badge"
-          >
+          <span class="gp-pill {badgeClass(signing.tone)}" data-testid="permissions-signing-badge">
             <ShieldCheck size={10} />
             {signing.label}
           </span>
           <span
-            class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
+            class="gp-pill {badgeClass(
+              bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted',
+            )}"
             data-testid="permissions-applications-badge"
           >
             {bundle.in_applications
@@ -273,7 +273,9 @@
       <h3 class="gp-label">Operating system permissions</h3>
       {#if !filtering}
         <p class="text-textMuted text-micro mt-1">
-          Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName($hostPlatform.os)} directly when needed.
+          Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName(
+            $hostPlatform.os,
+          )} directly when needed.
         </p>
       {/if}
     </div>
@@ -385,12 +387,17 @@
 
     {#if trustedRepos.length === 0}
       <p class="text-micro text-textMuted" data-testid="permissions-trusted-empty">
-        No individual repository approvals are recorded. Repositories inside a trusted folder (Settings, Agents, Trusted folders) are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools without asking; scripts, installs, agents and terminals in it still need your approval.
+        No individual repository approvals are recorded. Repositories inside a trusted folder
+        (Settings, Agents, Trusted folders) are trusted without one. A repository whose Git setup
+        runs no code opens for Git and read-only tools without asking; scripts, installs, agents and
+        terminals in it still need your approval.
       </p>
     {:else}
       <div class="flex flex-col gap-2" data-testid="permissions-trusted-list">
         {#each trustedRepos as entry (entry.path)}
-          <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex items-start justify-between gap-3">
+          <div
+            class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex items-start justify-between gap-3"
+          >
             <div class="min-w-0 flex-1">
               <div class="font-mono text-meta text-textPrimary break-all">{entry.path}</div>
               <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
@@ -403,9 +410,7 @@
                   </span>
                 {/if}
                 {#if entry.exists === false}
-                  <span class="gp-pill border-warn/35 bg-warn/15 text-warn">
-                    Folder missing
-                  </span>
+                  <span class="gp-pill border-warn/35 bg-warn/15 text-warn"> Folder missing </span>
                 {/if}
               </div>
             </div>
@@ -438,7 +443,8 @@
       </h3>
       {#if !filtering}
         <p class="text-textMuted text-micro mt-1">
-          Hardware sensors, personal user data, and remote tracking that Waylode neither asks for nor collects.
+          Hardware sensors, personal user data, and remote tracking that Waylode neither asks for
+          nor collects.
         </p>
       {/if}
     </div>
@@ -459,7 +465,10 @@
     </div>
 
     <p class="text-micro text-textMuted leading-relaxed">
-      Local-first guarantee: Waylode reads only the repositories and configuration files you choose to open. Repository state, code maps, and task boards stay on your computer; network calls occur only when you fetch or push Git remotes, query GitHub, install optional tools, check releases, or configure a remote AI provider.
+      Local-first guarantee: Waylode reads only the repositories and configuration files you choose
+      to open. Repository state, code maps, and task boards stay on your computer; network calls
+      occur only when you fetch or push Git remotes, query GitHub, install optional tools, check
+      releases, or configure a remote AI provider.
     </p>
   </div>
 </div>

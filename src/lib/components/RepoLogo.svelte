@@ -7,7 +7,12 @@
 <script lang="ts">
   import { logoInitials, monogramColor } from "../repos/repoLogo";
   import { logoSubject, repoLogos, tabForLogo, type LogoTab } from "../repos/repoLogos";
-  import { lookupGroupColor, normalizeTabColor, TAB_COLOR_INK, type TabColor } from "../repos/tabColors";
+  import {
+    lookupGroupColor,
+    normalizeTabColor,
+    TAB_COLOR_INK,
+    type TabColor,
+  } from "../repos/tabColors";
   import { normalizeGroupName } from "../repos/tabGroups";
   import { repoStore } from "../stores/repoStore";
 
@@ -56,7 +61,9 @@
     class: className = "",
   }: Props = $props();
 
-  const resolvedTab = $derived(tab === undefined ? tabForLogo(path, $repoStore.openTabs, pathOptions) : tab);
+  const resolvedTab = $derived(
+    tab === undefined ? tabForLogo(path, $repoStore.openTabs, pathOptions) : tab,
+  );
   const subject = $derived(logoSubject(path, resolvedTab, pathOptions, name));
   const effectiveColor = $derived.by((): TabColor | null => {
     if (color !== undefined) return color;
@@ -101,7 +108,9 @@
 
 <span
   use:whenSeen
-  class="repo-logo relative inline-grid shrink-0 place-items-center {muted ? 'opacity-60' : ''} {className}"
+  class="repo-logo relative inline-grid shrink-0 place-items-center {muted
+    ? 'opacity-60'
+    : ''} {className}"
   style:width="{size}px"
   style:height="{size}px"
   aria-hidden="true"
@@ -114,12 +123,17 @@
       class="repo-logo-behind absolute"
       style:inset="0"
       style:border-radius="{radius}px"
-      style:transform="translate({Math.max(2, Math.round(size * 0.16))}px, {-Math.max(2, Math.round(size * 0.16))}px)"
+      style:transform="translate({Math.max(2, Math.round(size * 0.16))}px, {-Math.max(
+        2,
+        Math.round(size * 0.16),
+      )}px)"
       style:background-color={TAB_COLOR_INK[tile]}
     ></span>
   {/if}
   <span
-    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error ? 'ring-1 ring-danger' : ''}"
+    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error
+      ? 'ring-1 ring-danger'
+      : ''}"
     style:border-radius="{radius}px"
     style:background-color={showImage ? "transparent" : TAB_COLOR_INK[tile]}
     style:font-size="{fontSize}px"
@@ -142,8 +156,20 @@
     {/if}
   </span>
   {#if pinned}
-    <span class="repo-logo-pin absolute grid place-items-center rounded-full bg-accent" data-logo-pinned>
-      <svg viewBox="0 0 10 10" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <span
+      class="repo-logo-pin absolute grid place-items-center rounded-full bg-accent"
+      data-logo-pinned
+    >
+      <svg
+        viewBox="0 0 10 10"
+        width="6"
+        height="6"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <path d="M5 6.6V9.2M3 1h4M3.6 1.1l-.5 3.1L1.8 5.6h6.4L6.9 4.2l-.5-3.1" />
       </svg>
     </span>

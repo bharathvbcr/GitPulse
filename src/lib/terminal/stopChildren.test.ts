@@ -31,7 +31,10 @@ describe("stopChildrenQuestion", () => {
 });
 
 describe("Stop children call site", () => {
-  const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
+  const source = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"),
+    "utf8",
+  );
   const start = source.indexOf("async function stopActiveChildren()");
   const end = source.indexOf("function handleAgentOpenFile(", start);
   const body = source.slice(start, end);
@@ -43,7 +46,7 @@ describe("Stop children call site", () => {
 
   it("asks, destructively, before closing any child, and stops when declined", () => {
     const ask = body.indexOf("askConfirm(");
-    const close = body.indexOf(".close(\"stop_children\")");
+    const close = body.indexOf('.close("stop_children")');
     expect(ask).toBeGreaterThan(-1);
     expect(close).toBeGreaterThan(ask);
     expect(body).toContain("destructive: true");

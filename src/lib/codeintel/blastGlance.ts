@@ -26,12 +26,7 @@ import { firstClause, summarizeWalkIncomplete } from "./walkIncomplete";
  * some seeds, so the shape of the miss is unknown rather than one-sided.
  */
 export type BlastConfidence =
-  | "unavailable"
-  | "partial"
-  | "floor"
-  | "ceiling"
-  | "approximate"
-  | "exact";
+  "unavailable" | "partial" | "floor" | "ceiling" | "approximate" | "exact";
 
 export interface BlastGlance {
   /** Plain-language sentence. Always carries the qualification. */

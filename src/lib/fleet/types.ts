@@ -362,13 +362,7 @@ export interface CommitsCellValue {
 
 /** Why a row is worth looking at, worst first. Mirrors wipSummary's ordering. */
 export type FleetSeverity =
-  | "conflicts"
-  | "operation"
-  | "unknown"
-  | "uncommitted"
-  | "unpushed"
-  | "stash"
-  | "clean";
+  "conflicts" | "operation" | "unknown" | "uncommitted" | "unpushed" | "stash" | "clean";
 
 /** Whether this row has a live session behind it. */
 export type FleetPresence = "open" | "recent";
@@ -384,7 +378,13 @@ export interface FleetRow {
   readonly headline: string;
 
   /* Tier 0 — free, from the live session. Absent entirely on recents rows. */
-  readonly changes: Cell<{ files: number; staged: number; conflicted: number; additions: number; deletions: number }>;
+  readonly changes: Cell<{
+    files: number;
+    staged: number;
+    conflicted: number;
+    additions: number;
+    deletions: number;
+  }>;
   readonly sync: Cell<{ ahead: number; behind: number; stash: number }>;
   /** Present when the filesystem watch is not confirmed live. */
   readonly watchWarning: string | null;

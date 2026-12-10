@@ -159,7 +159,14 @@
   }
 
   function handleModeChord(event: KeyboardEvent): boolean {
-    if (event.key === "F3" && !event.metaKey && !event.ctrlKey && !event.altKey && activeMode === "find" && hasMatches) {
+    if (
+      event.key === "F3" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      activeMode === "find" &&
+      hasMatches
+    ) {
       event.preventDefault();
       event.stopPropagation();
       onstep(event.shiftKey ? -1 : 1);
@@ -208,7 +215,9 @@
     use:fileSearchControl={controlHandle}
     role="search"
     aria-label={activeMode === "line" ? "Go to line" : label}
-    class="find-open flex h-7 {supportsGoToLine ? 'min-w-60 basis-64' : 'min-w-44 basis-44'} max-w-80 shrink grow items-center gap-0.5 rounded-full border border-edgeStrong bg-background pl-2.5 pr-0.5"
+    class="find-open flex h-7 {supportsGoToLine
+      ? 'min-w-60 basis-64'
+      : 'min-w-44 basis-44'} max-w-80 shrink grow items-center gap-0.5 rounded-full border border-edgeStrong bg-background pl-2.5 pr-0.5"
     data-find-field
     data-find-mode={activeMode}
   >
@@ -227,7 +236,9 @@
       />
       {#if !parsedLine.empty}
         <span
-          class="shrink-0 px-1 tabular-nums text-micro {parsedLine.invalid ? 'text-danger' : 'text-textMuted'}"
+          class="shrink-0 px-1 tabular-nums text-micro {parsedLine.invalid
+            ? 'text-danger'
+            : 'text-textMuted'}"
           aria-live="polite"
           data-find-status
         >
@@ -245,7 +256,9 @@
         onclick={submitLine}
         title="Jump to line (Enter)"
         data-goto-submit
-      >Go</button>
+      >
+        Go
+      </button>
       <button
         type="button"
         class="gp-seg-btn shrink-0 px-1.5! text-micro"
@@ -253,14 +266,18 @@
         title="{label} ({shortcut})"
         aria-label="Switch to find"
         data-find-mode-toggle
-      ><Search size={12} aria-hidden="true" /></button>
+      >
+        <Search size={12} aria-hidden="true" />
+      </button>
       <button
         type="button"
         class="gp-icon-btn shrink-0"
         onclick={collapse}
         title="Close go to line (Escape)"
         aria-label="Close go to line"
-      ><X size={13} /></button>
+      >
+        <X size={13} />
+      </button>
     {:else}
       <Search size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
       <input
@@ -274,19 +291,59 @@
       />
       {#if query.trim()}
         <span
-          class="shrink-0 px-1 tabular-nums text-micro {invalid && colonJump === null ? 'text-danger' : 'text-textMuted'}"
+          class="shrink-0 px-1 tabular-nums text-micro {invalid && colonJump === null
+            ? 'text-danger'
+            : 'text-textMuted'}"
           aria-live="polite"
           data-find-status
-        >{colonJump !== null
-          ? colonJump.column !== null
-            ? `Line ${colonJump.line}, Col ${colonJump.column}`
-            : `Line ${colonJump.line}`
-          : status}</span>
+        >
+          {colonJump !== null
+            ? colonJump.column !== null
+              ? `Line ${colonJump.line}, Col ${colonJump.column}`
+              : `Line ${colonJump.line}`
+            : status}
+        </span>
       {/if}
-      <button type="button" class="gp-seg-btn shrink-0 px-1.5! text-micro" data-active={caseSensitive} aria-pressed={caseSensitive} onclick={() => (caseSensitive = !caseSensitive)} title="Match case">Aa</button>
-      <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={regex} aria-pressed={regex} onclick={() => (regex = !regex)} title="Regular expression">.*</button>
-      <button type="button" class="gp-icon-btn shrink-0" disabled={!hasMatches} onclick={() => onstep(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match"><ChevronUp size={13} /></button>
-      <button type="button" class="gp-icon-btn shrink-0" disabled={!hasMatches} onclick={() => onstep(1)} title="Next match (Enter)" aria-label="Next match"><ChevronDown size={13} /></button>
+      <button
+        type="button"
+        class="gp-seg-btn shrink-0 px-1.5! text-micro"
+        data-active={caseSensitive}
+        aria-pressed={caseSensitive}
+        onclick={() => (caseSensitive = !caseSensitive)}
+        title="Match case"
+      >
+        Aa
+      </button>
+      <button
+        type="button"
+        class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro"
+        data-active={regex}
+        aria-pressed={regex}
+        onclick={() => (regex = !regex)}
+        title="Regular expression"
+      >
+        .*
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        disabled={!hasMatches}
+        onclick={() => onstep(-1)}
+        title="Previous match (Shift+Enter)"
+        aria-label="Previous match"
+      >
+        <ChevronUp size={13} />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        disabled={!hasMatches}
+        onclick={() => onstep(1)}
+        title="Next match (Enter)"
+        aria-label="Next match"
+      >
+        <ChevronDown size={13} />
+      </button>
       {#if supportsGoToLine}
         <button
           type="button"
@@ -296,9 +353,19 @@
           title="Go to line{goToShortcut ? ` (${goToShortcut})` : ''}"
           aria-label="Switch to go to line"
           data-goto-mode-toggle
-        ><Hash size={12} aria-hidden="true" /></button>
+        >
+          <Hash size={12} aria-hidden="true" />
+        </button>
       {/if}
-      <button type="button" class="gp-icon-btn shrink-0" onclick={collapse} title="Close find (Escape)" aria-label="Close find"><X size={13} /></button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        onclick={collapse}
+        title="Close find (Escape)"
+        aria-label="Close find"
+      >
+        <X size={13} />
+      </button>
     {/if}
   </div>
 {:else}

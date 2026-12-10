@@ -13,9 +13,8 @@ vi.mock("../platform", async (importOriginal) => {
   };
 });
 
-const { loadIdleMemoryMode, resetIdleMemoryStateForTests, saveIdleMemoryMode } = await import(
-  "../runtime/idleShedderWiring"
-);
+const { loadIdleMemoryMode, resetIdleMemoryStateForTests, saveIdleMemoryMode } =
+  await import("../runtime/idleShedderWiring");
 const { default: IdleMemorySetting } = await import("./IdleMemorySetting.svelte");
 
 const source = readFileSync(new URL("./IdleMemorySetting.svelte", import.meta.url), "utf8");
@@ -27,7 +26,10 @@ beforeEach(() => {
 
 describe("IdleMemorySetting", () => {
   it("compiles cleanly without Svelte warnings and uses SettingSegment", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "IdleMemorySetting.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "IdleMemorySetting.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toContain("SettingSegment");
     expect(source).toContain("gitpulse-ptyd");

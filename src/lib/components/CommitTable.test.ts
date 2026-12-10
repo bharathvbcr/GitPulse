@@ -38,7 +38,9 @@ describe("CommitTable graph node hover", () => {
     );
     expect(effect).toContain("untrack(() => {");
     expect(effect).toContain("viewport.scrollLeft = next");
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("viewport.scrollLeft = next"));
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
+      effect.indexOf("viewport.scrollLeft = next"),
+    );
   });
 });
 
@@ -103,9 +105,7 @@ describe("CommitTable graph horizontal overflow", () => {
   });
 
   it("does not GPU-promote the scroll container (transform kills overflow in WKWebView)", () => {
-    const classMatch = source.match(
-      /bind:this=\{graphViewport\}\s+class="([^"]+)"/,
-    );
+    const classMatch = source.match(/bind:this=\{graphViewport\}\s+class="([^"]+)"/);
     expect(classMatch?.[1]).toContain("overflow-x-auto");
     expect(classMatch?.[1]).not.toContain("gp-gpu");
   });
@@ -158,10 +158,13 @@ describe("CommitTable failed and loading reloads", () => {
   it("exposes the error banner and progress bar to assistive tech", () => {
     const banner = source.slice(
       source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"),
-      source.indexOf("class=\"relative isolate flex min-w-0 shrink-0"),
+      source.indexOf('class="relative isolate flex min-w-0 shrink-0'),
     );
     expect(banner).toContain('role="alert"');
-    const bar = source.slice(source.indexOf("{#if $graphStore.isLoading}"), source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"));
+    const bar = source.slice(
+      source.indexOf("{#if $graphStore.isLoading}"),
+      source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"),
+    );
     expect(bar).toContain('role="status"');
     expect(bar).toContain('aria-label="Loading commits"');
     expect(source).toContain("aria-busy={$graphStore.isLoading}");
@@ -175,7 +178,9 @@ describe("CommitTable failed and loading reloads", () => {
   it("dims the previous filter's rows and says so when a refining reload failed", () => {
     expect(source).toContain("$graphStore.errorRequest?.refining === true");
     expect(source).toContain("{previousFilterShown ? 'opacity-60' : ''}");
-    expect(source).toContain("Showing the previous filter's results — the new filter failed to load.");
+    expect(source).toContain(
+      "Showing the previous filter's results — the new filter failed to load.",
+    );
   });
 });
 
@@ -187,7 +192,10 @@ describe("CommitTable scroll on a new filter", () => {
     expect(start).toBeGreaterThan(-1);
     expect(block).toContain("normalizeGraphQuery($filterStore.searchQuery)");
     expect(block).toContain('$filterStore.selectedBranch ?? ""');
-    const switchBranch = block.slice(block.indexOf("path !== landedPath"), block.indexOf("if (loading) return;"));
+    const switchBranch = block.slice(
+      block.indexOf("path !== landedPath"),
+      block.indexOf("if (loading) return;"),
+    );
     expect(switchBranch).toContain("landedSignature = signature;");
     expect(switchBranch).toContain("return;");
     expect(switchBranch).not.toContain("scrollTop");
@@ -199,7 +207,9 @@ describe("CommitTable scroll on a new filter", () => {
     expect(block).toContain("scrollTopForNewFilter({");
     expect(block).toContain("container.scrollTop = next;");
     expect(block).toContain("scrollTop = next;");
-    expect(block.indexOf("if (loading) return;")).toBeLessThan(block.indexOf("scrollTopForNewFilter({"));
+    expect(block.indexOf("if (loading) return;")).toBeLessThan(
+      block.indexOf("scrollTopForNewFilter({"),
+    );
   });
 });
 
@@ -208,7 +218,10 @@ describe("CommitTable single current commit", () => {
     expect(source).toContain("resolveCurrentCommitId");
     expect(source).toContain("isSelected={currentId === row.id}");
     expect(source).not.toContain("isSelected={$repoStore.selectedCommitId === row.id}");
-    const selectedIdFn = source.slice(source.indexOf("function selectedId()"), source.indexOf("function paintNow()"));
+    const selectedIdFn = source.slice(
+      source.indexOf("function selectedId()"),
+      source.indexOf("function paintNow()"),
+    );
     expect(selectedIdFn).toContain("return currentId;");
   });
 
@@ -220,8 +233,12 @@ describe("CommitTable single current commit", () => {
     const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')));
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(
+      history.indexOf('{#if list === "moves"}'),
+    );
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(
+      history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')),
+    );
     const start = reconciler.indexOf("let reconcileSeen");
     expect(start).toBeGreaterThan(-1);
     const effect = reconciler.slice(start, reconciler.indexOf("</script>"));

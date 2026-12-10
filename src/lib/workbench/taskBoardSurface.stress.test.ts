@@ -15,7 +15,12 @@
  * gap between a linear parse and a catastrophic one is orders of magnitude.
  */
 import { describe, expect, it } from "vitest";
-import { MAX_QUICK_ADD_LENGTH, parseQuickAdd, parseQuickAddDue, quickAddDraft } from "./taskQuickAdd";
+import {
+  MAX_QUICK_ADD_LENGTH,
+  parseQuickAdd,
+  parseQuickAddDue,
+  quickAddDraft,
+} from "./taskQuickAdd";
 import {
   hiddenColumnReport,
   sanitizeCardFields,
@@ -38,7 +43,15 @@ import {
 import { wallClockBudget } from "../testing/wallClock";
 
 /** Names that exist on every object and have bitten this codebase before. */
-const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf"];
+const POLLUTION = [
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+];
 
 /** Characters that look like nothing and are not nothing. */
 /**
@@ -51,17 +64,37 @@ const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf
 const INVISIBLE = ["\u202e", "\u200b", "\u00a0", "\u0000", "\u001b", "\u007f"];
 
 const HOSTILE = [
-  "", " ", "\t\n", ...INVISIBLE,
-  "!".repeat(500), "#".repeat(500), "@".repeat(500), "~".repeat(500), "^".repeat(500),
-  "due:".repeat(200), "::".repeat(300), "a".repeat(MAX_QUICK_ADD_LENGTH + 50),
+  "",
+  " ",
+  "\t\n",
+  ...INVISIBLE,
+  "!".repeat(500),
+  "#".repeat(500),
+  "@".repeat(500),
+  "~".repeat(500),
+  "^".repeat(500),
+  "due:".repeat(200),
+  "::".repeat(300),
+  "a".repeat(MAX_QUICK_ADD_LENGTH + 50),
   "!!!! ### @@@ ~~~ ^^^ due:due:due: :::: title",
-  "Fix  the retry loop", "Fix the loop \r\n\r\n :: notes",
-  ...POLLUTION.flatMap((name) => [`t !${name}`, `t #${name}`, `t @${name}`, `t ~${name}`, `t ^${name}`, `t due:${name}`]),
+  "Fix  the retry loop",
+  "Fix the loop \r\n\r\n :: notes",
+  ...POLLUTION.flatMap((name) => [
+    `t !${name}`,
+    `t #${name}`,
+    `t @${name}`,
+    `t ~${name}`,
+    `t ^${name}`,
+    `t due:${name}`,
+  ]),
 ];
 
 describe("quick add under hostile input", () => {
   it("never yields a non-string, a prototype member, or an unparsed marker", () => {
-    const repositories = [{ id: "r1", name: "GitPulse" }, { id: "r2", name: "Manvi" }];
+    const repositories = [
+      { id: "r1", name: "GitPulse" },
+      { id: "r2", name: "Manvi" },
+    ];
     for (const input of HOSTILE) {
       const parsed = parseQuickAdd(input, { repositories, now: 1_760_000_000_000 });
       expect(typeof parsed.title, JSON.stringify(input)).toBe("string");
@@ -69,7 +102,13 @@ describe("quick add under hostile input", () => {
       expect(Array.isArray(parsed.labels), JSON.stringify(input)).toBe(true);
       // A value read out of a plain-object lookup can be a function, and it
       // would travel all the way into an IPC payload before anything noticed.
-      for (const value of [parsed.priority, parsed.owner, parsed.kind, parsed.repositoryId, parsed.dueAt]) {
+      for (const value of [
+        parsed.priority,
+        parsed.owner,
+        parsed.kind,
+        parsed.repositoryId,
+        parsed.dueAt,
+      ]) {
         expect(typeof value, JSON.stringify(input)).not.toBe("function");
         expect(["string", "number", "object"], JSON.stringify(input)).toContain(typeof value);
       }
@@ -77,8 +116,10 @@ describe("quick add under hostile input", () => {
         expect(typeof label, JSON.stringify(input)).toBe("string");
         expect(label.length, JSON.stringify(input)).toBeGreaterThan(0);
       }
-      if (parsed.priority !== null) expect([0, 1, 2, 3], JSON.stringify(input)).toContain(parsed.priority);
-      if (parsed.dueAt !== null) expect(Number.isSafeInteger(parsed.dueAt), JSON.stringify(input)).toBe(true);
+      if (parsed.priority !== null)
+        expect([0, 1, 2, 3], JSON.stringify(input)).toContain(parsed.priority);
+      if (parsed.dueAt !== null)
+        expect(Number.isSafeInteger(parsed.dueAt), JSON.stringify(input)).toBe(true);
       // Markers must not survive into the title; that is the whole promise.
       expect(parsed.title.startsWith("!"), JSON.stringify(input)).toBe(false);
       expect(parsed.title.startsWith("#"), JSON.stringify(input)).toBe(false);
@@ -116,13 +157,26 @@ describe("quick add under hostile input", () => {
     // would fail if someone reached for a convenient nested quantifier.
     const nasty = `${"!high ".repeat(300)}${"#label ".repeat(300)}${"due:friday ".repeat(60)}title`;
     const started = performance.now();
-    for (let i = 0; i < 40; i++) parseQuickAdd(nasty.slice(0, MAX_QUICK_ADD_LENGTH), { repositories: [] });
+    for (let i = 0; i < 40; i++)
+      parseQuickAdd(nasty.slice(0, MAX_QUICK_ADD_LENGTH), { repositories: [] });
     expect(performance.now() - started).toBeLessThan(wallClockBudget(3_000));
   });
 
   it("refuses every due value it cannot place on the calendar", () => {
     const now = Date.UTC(2026, 8, 12, 10, 0, 0);
-    for (const value of ["", " ", "never", "friday13", "2026-13-45", "+0d", "+9999999d", "-3d", "due:", ...INVISIBLE, ...POLLUTION]) {
+    for (const value of [
+      "",
+      " ",
+      "never",
+      "friday13",
+      "2026-13-45",
+      "+0d",
+      "+9999999d",
+      "-3d",
+      "due:",
+      ...INVISIBLE,
+      ...POLLUTION,
+    ]) {
       const parsed = parseQuickAddDue(value, now);
       expect(parsed === null || Number.isSafeInteger(parsed), JSON.stringify(value)).toBe(true);
       if (parsed !== null) expect(parsed, JSON.stringify(value)).toBeGreaterThan(0);
@@ -131,7 +185,21 @@ describe("quick add under hostile input", () => {
 });
 
 describe("saved board preferences under a corrupted store", () => {
-  const GARBAGE = [null, undefined, 0, "", "inbox", {}, NaN, [], [null], [{}], ["nonsense"], [...POLLUTION], Object.create(null)];
+  const GARBAGE = [
+    null,
+    undefined,
+    0,
+    "",
+    "inbox",
+    {},
+    NaN,
+    [],
+    [null],
+    [{}],
+    ["nonsense"],
+    [...POLLUTION],
+    Object.create(null),
+  ];
 
   it("never hides every column, whatever was stored", () => {
     for (const value of [...GARBAGE, [...STATUSES], [...STATUSES, ...STATUSES]]) {
@@ -140,8 +208,14 @@ describe("saved board preferences under a corrupted store", () => {
       expect(hidden.length, JSON.stringify(value)).toBeLessThan(STATUSES.length);
       for (const status of hidden) expect(STATUSES, JSON.stringify(value)).toContain(status);
       // And the board drawn from it always has something on it.
-      const counts = Object.fromEntries(STATUSES.map((status) => [status, 0])) as Record<TaskStatus, number>;
-      expect(visibleBoardStatuses(hidden, counts, false).length, JSON.stringify(value)).toBeGreaterThan(0);
+      const counts = Object.fromEntries(STATUSES.map((status) => [status, 0])) as Record<
+        TaskStatus,
+        number
+      >;
+      expect(
+        visibleBoardStatuses(hidden, counts, false).length,
+        JSON.stringify(value),
+      ).toBeGreaterThan(0);
     }
   });
 
@@ -166,7 +240,9 @@ describe("saved board preferences under a corrupted store", () => {
   });
 
   it("never reports hidden work it cannot count", () => {
-    const counts = Object.fromEntries(STATUSES.map((status, index) => [status, index * 7])) as Record<TaskStatus, number>;
+    const counts = Object.fromEntries(
+      STATUSES.map((status, index) => [status, index * 7]),
+    ) as Record<TaskStatus, number>;
     for (const value of GARBAGE) {
       const report = hiddenColumnReport(sanitizeHiddenStatuses(value), counts);
       if (!report) continue;
@@ -175,17 +251,29 @@ describe("saved board preferences under a corrupted store", () => {
       expect(report.summary.trim().length).toBeGreaterThan(0);
       expect(report.statuses.length).toBeGreaterThan(0);
       // The count must equal what it claims to be summarizing.
-      expect(report.tasks).toBe(report.statuses.reduce((total, status) => total + counts[status], 0));
+      expect(report.tasks).toBe(
+        report.statuses.reduce((total, status) => total + counts[status], 0),
+      );
     }
   });
 });
 
 describe("the context menu under hostile selections", () => {
-  const card = (over: Record<string, unknown> = {}) => ({
-    id: "c1", revision: 1, title: "Card", status: "ready" as TaskStatus, priority: 2,
-    kind: "bug", owner: null, due_at: null, labels: [] as string[],
-    repository_ids: ["r"], primary_repository_id: "r", ...over,
-  }) as never;
+  const card = (over: Record<string, unknown> = {}) =>
+    ({
+      id: "c1",
+      revision: 1,
+      title: "Card",
+      status: "ready" as TaskStatus,
+      priority: 2,
+      kind: "bug",
+      owner: null,
+      due_at: null,
+      labels: [] as string[],
+      repository_ids: ["r"],
+      primary_repository_id: "r",
+      ...over,
+    }) as never;
 
   it("always offers a usable row, and never a checked-and-enabled current value", () => {
     const selections = [
@@ -193,7 +281,9 @@ describe("the context menu under hostile selections", () => {
       [card(), card({ id: "c2", status: "done", priority: 0 })],
       [card({ owner: " " }), card({ owner: "x".repeat(400) })],
       [card({ labels: POLLUTION }), card({ labels: ["ci"] })],
-      Array.from({ length: 60 }, (_, i) => card({ id: `c${i}`, status: STATUSES[i % STATUSES.length] })),
+      Array.from({ length: 60 }, (_, i) =>
+        card({ id: `c${i}`, status: STATUSES[i % STATUSES.length] }),
+      ),
     ];
     for (const cards of selections) {
       for (const busy of [false, true]) {
@@ -219,7 +309,9 @@ describe("the context menu under hostile selections", () => {
         // Type-ahead must land on a row that exists, or report none.
         for (const query of ["", "z", " ", "move", "m".repeat(50), ...INVISIBLE, ...POLLUTION]) {
           const index = typeAheadIndex(items, query, 0);
-          expect(index === -1 || (index >= 0 && index < items.length), JSON.stringify(query)).toBe(true);
+          expect(index === -1 || (index >= 0 && index < items.length), JSON.stringify(query)).toBe(
+            true,
+          );
         }
       }
     }
@@ -240,7 +332,12 @@ describe("the context menu under hostile selections", () => {
 describe("the handoff gate under hostile settings", () => {
   it("restores something launchable from any stored value, and never bypass", () => {
     const stored = [
-      null, undefined, 0, "", [], {},
+      null,
+      undefined,
+      0,
+      "",
+      [],
+      {},
       { provider: "claude", kind: "managed", permission: "bypass" },
       { provider: "nonsense", kind: "nonsense", permission: "nonsense" },
       Object.fromEntries(POLLUTION.map((name) => [name, name])),
@@ -248,7 +345,9 @@ describe("the handoff gate under hostile settings", () => {
     ];
     for (const value of stored) {
       const settings = sanitizeHandoff(value);
-      expect(["codex", "claude", "grok", "agy"], JSON.stringify(value)).toContain(settings.provider);
+      expect(["codex", "claude", "grok", "agy"], JSON.stringify(value)).toContain(
+        settings.provider,
+      );
       expect(["external_terminal", "managed"], JSON.stringify(value)).toContain(settings.kind);
       expect(settings.permission, JSON.stringify(value)).not.toBe("bypass");
       // Reconciling is idempotent, so a round trip cannot drift.
@@ -267,15 +366,25 @@ describe("the handoff gate under hostile settings", () => {
     const settings = sanitizeHandoff(null);
     for (const checkout of ["", " ", "\n", "/", "x".repeat(5_000), ...INVISIBLE, ...POLLUTION]) {
       if (normalizeCheckout(checkout)) continue;
-      const gate = handoffGate({ checkout, settings, acknowledgedBypass: false, dirty: false, busy: false });
+      const gate = handoffGate({
+        checkout,
+        settings,
+        acknowledgedBypass: false,
+        dirty: false,
+        busy: false,
+      });
       expect(gate.ok, JSON.stringify(checkout)).toBe(false);
       expect(gate.reason.trim().length, JSON.stringify(checkout)).toBeGreaterThan(0);
     }
     // One reason at a time, in the order the reader should act on them.
-    expect(handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: true }).reason)
-      .toBe("A launch is already in progress.");
-    expect(handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: false }).reason)
-      .toContain("Save your task edits");
+    expect(
+      handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: true })
+        .reason,
+    ).toBe("A launch is already in progress.");
+    expect(
+      handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: false })
+        .reason,
+    ).toContain("Save your task edits");
   });
 
   it("never offers the same checkout twice, however the fixture spells it", () => {
@@ -290,14 +399,18 @@ describe("the handoff gate under hostile settings", () => {
     ];
     for (const caseInsensitive of [true, false]) {
       const candidates = checkoutCandidates("r", repositories, tabs, { caseInsensitive });
-      const keys = candidates.map((candidate) => (caseInsensitive ? candidate.path.toLowerCase() : candidate.path));
+      const keys = candidates.map((candidate) =>
+        caseInsensitive ? candidate.path.toLowerCase() : candidate.path,
+      );
       expect(new Set(keys).size, String(caseInsensitive)).toBe(keys.length);
       for (const candidate of candidates) {
         expect(normalizeCheckout(candidate.path), candidate.path).toBeTruthy();
         expect(candidate.label.trim().length).toBeGreaterThan(0);
       }
     }
-    expect(checkoutCandidates("missing", repositories, tabs, { caseInsensitive: true })).toEqual([]);
+    expect(checkoutCandidates("missing", repositories, tabs, { caseInsensitive: true })).toEqual(
+      [],
+    );
   });
 });
 
@@ -312,10 +425,24 @@ describe("the handoff gate under hostile settings", () => {
  * a number, a missing field — must not count as archived.
  */
 describe("the archive seam under hostile selections", () => {
-  const task = (archived: unknown, id = "t") => ({ id, archived }) as { id: string; archived: boolean };
+  const task = (archived: unknown, id = "t") =>
+    ({ id, archived }) as { id: string; archived: boolean };
   const NOT_TRUE: unknown[] = [
-    undefined, null, "", "true", "TRUE", " true ", 0, 1, false, {}, [], "archived", "done",
-    ...POLLUTION, ...INVISIBLE.map((mark) => `true${mark}`),
+    undefined,
+    null,
+    "",
+    "true",
+    "TRUE",
+    " true ",
+    0,
+    1,
+    false,
+    {},
+    [],
+    "archived",
+    "done",
+    ...POLLUTION,
+    ...INVISIBLE.map((mark) => `true${mark}`),
   ];
 
   it("treats exactly one value as archived, whatever the wire sent", () => {
@@ -335,7 +462,9 @@ describe("the archive seam under hostile selections", () => {
     const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
     for (let trial = 0; trial < 2000; trial += 1) {
       const size = Math.floor(next() * 6);
-      const cards = Array.from({ length: size }, (_, i) => task(pool[Math.floor(next() * pool.length)], `t${i}`));
+      const cards = Array.from({ length: size }, (_, i) =>
+        task(pool[Math.floor(next() * pool.length)], `t${i}`),
+      );
       const state = archiveState(cards);
       const wanted = archivable(cards);
       const nothingToDo = cards.length === 0 || state === "all";
@@ -363,11 +492,22 @@ describe("the archive seam under hostile selections", () => {
   });
 
   it("offers the menu's Archive row exactly when the batch would write something", () => {
-    const menuCard = (archived: boolean, id: string, status: TaskStatus) => ({
-      id, revision: 1, title: "Card", status, priority: 2, kind: "bug",
-      owner: null, due_at: null, labels: [] as string[],
-      repository_ids: ["r"], primary_repository_id: "r", archived, completed_at: null,
-    }) as never;
+    const menuCard = (archived: boolean, id: string, status: TaskStatus) =>
+      ({
+        id,
+        revision: 1,
+        title: "Card",
+        status,
+        priority: 2,
+        kind: "bug",
+        owner: null,
+        due_at: null,
+        labels: [] as string[],
+        repository_ids: ["r"],
+        primary_repository_id: "r",
+        archived,
+        completed_at: null,
+      }) as never;
     const selections: boolean[][] = [
       [false],
       [true],
@@ -379,7 +519,9 @@ describe("the archive seam under hostile selections", () => {
     for (const flags of selections) {
       // Every status appears, archived or not: the status must not decide.
       const cards = flags.map((flag, i) => menuCard(flag, `c${i}`, STATUSES[i % STATUSES.length]));
-      const row = taskMenuItems({ cards, column: null, busy: false }).find((item) => item.id === "archive");
+      const row = taskMenuItems({ cards, column: null, busy: false }).find(
+        (item) => item.id === "archive",
+      );
       expect(row, JSON.stringify(flags)).toBeDefined();
       // The row and the write agree: enabled exactly when something changes.
       const writes = archivable(flags.map((archived, i) => ({ id: `c${i}`, archived }))).length;
@@ -388,6 +530,9 @@ describe("the archive seam under hostile selections", () => {
     }
     // Busy closes it regardless of what the write would have done.
     const cards = [menuCard(false, "c0", "ready")];
-    expect(taskMenuItems({ cards, column: null, busy: true }).find((item) => item.id === "archive")?.disabled).toBe(true);
+    expect(
+      taskMenuItems({ cards, column: null, busy: true }).find((item) => item.id === "archive")
+        ?.disabled,
+    ).toBe(true);
   });
 });

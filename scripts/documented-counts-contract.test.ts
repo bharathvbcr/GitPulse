@@ -295,14 +295,15 @@ describe("promotional drafts state the real counts too", () => {
    * A draft that states no counts passes: there is no claim to be wrong.
    */
   for (const draft of LOCAL_DRAFTS) {
-    it.skipIf(process.env.GITPULSE_CHECK_LOCAL_DRAFTS !== "1" || !existsSync(fileURLToPath(docUrl(draft))))(`${draft} matches the code`, () => {
+    it.skipIf(
+      process.env.GITPULSE_CHECK_LOCAL_DRAFTS !== "1" || !existsSync(fileURLToPath(docUrl(draft))),
+    )(`${draft} matches the code`, () => {
       expectClaims([draft], HANDLER_CLAIM, handlerCount(), "handler", false);
       expectClaims([draft], VIEW_CLAIM, REGISTERED_VIEWS.length, "view", false);
       expectClaims([draft], FIELD_CLAIM, fieldCount(), "field", false);
     });
   }
 });
-
 
 describe("documentation does not cite files that will not exist", () => {
   const root = fileURLToPath(new URL("..", import.meta.url));
@@ -367,9 +368,11 @@ describe("the MCP server's documented surface matches its code", () => {
   ] as const;
 
   it("states the real number of devmap_* tools", () => {
-    const names = [...read("src-tauri/src/mcp/devmap_parity.rs")
-      .match(/TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/)![1]
-      .matchAll(/"(devmap_\w+)"/g)];
+    const names = [
+      ...read("src-tauri/src/mcp/devmap_parity.rs")
+        .match(/TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/)![1]
+        .matchAll(/"(devmap_\w+)"/g),
+    ];
     expect(names.length).toBeGreaterThan(0);
     const claim = /\((\d+) tools:/.exec(read(SKILL));
     expect(claim, `${SKILL} must state how many devmap_* tools it maps`).toBeTruthy();
@@ -415,9 +418,7 @@ describe("the contract-test table in CONTRIBUTING stays honest", () => {
    * plain unit test, and the honest fix would look like noise.
    */
   const SCRIPT_UNIT_TESTS = new Set(
-    files.filter((name) =>
-      existsSync(fileURLToPath(new URL(`./${name}.mjs`, import.meta.url))),
-    ),
+    files.filter((name) => existsSync(fileURLToPath(new URL(`./${name}.mjs`, import.meta.url)))),
   );
   // vite-config tests vite.config.ts, the one script-shaped test whose subject
   // is not a sibling .mjs.
@@ -435,9 +436,7 @@ describe("the contract-test table in CONTRIBUTING stays honest", () => {
 
   it("mentions every contract test that is not a script's own unit test", () => {
     const undocumented = files.filter(
-      (name) =>
-        !SCRIPT_UNIT_TESTS.has(name) &&
-        !contributing.includes(`\`${name}\``),
+      (name) => !SCRIPT_UNIT_TESTS.has(name) && !contributing.includes(`\`${name}\``),
     );
     expect(undocumented).toEqual([]);
   });

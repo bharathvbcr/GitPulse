@@ -16,7 +16,9 @@ import {
 const ID = "6f0a6d1e-1111-4222-8333-444455556666";
 const OTHER = "0a0a0a0a-2222-4333-8444-555566667777";
 
-function memory(initial: Record<string, string> = {}): HostedStorage & { data: Record<string, string> } {
+function memory(
+  initial: Record<string, string> = {},
+): HostedStorage & { data: Record<string, string> } {
   const data = { ...initial };
   return {
     data,
@@ -44,7 +46,11 @@ describe("hostedAgent session flag detection and argument generation", () => {
   });
 
   it("does not assign a sessionId or alter args on a fresh Antigravity launch", () => {
-    const { args, sessionId } = withSessionId(["--prompt-interactive", "fix bug"], () => ID.toUpperCase(), "agy");
+    const { args, sessionId } = withSessionId(
+      ["--prompt-interactive", "fix bug"],
+      () => ID.toUpperCase(),
+      "agy",
+    );
     expect(sessionId).toBeNull();
     expect(args).toEqual(["--prompt-interactive", "fix bug"]);
   });
@@ -55,7 +61,12 @@ describe("hostedAgent session flag detection and argument generation", () => {
   });
 
   it("leaves a Claude launch that already names a conversation unchanged", () => {
-    for (const given of [["--resume", OTHER], ["-r", OTHER], [`--resume=${OTHER}`], ["--session-id", OTHER]]) {
+    for (const given of [
+      ["--resume", OTHER],
+      ["-r", OTHER],
+      [`--resume=${OTHER}`],
+      ["--session-id", OTHER],
+    ]) {
       const out = withSessionId(given, () => ID, "claude");
       expect(out.args).toEqual(given);
       expect(out.sessionId).toBe(OTHER);
@@ -73,7 +84,10 @@ describe("hostedAgent session flag detection and argument generation", () => {
   it("recognizes existing --continue or -c flag for Antigravity without adding another", () => {
     expect(carriesSession(["--continue"])).toBe(true);
     expect(carriesSession(["-c"])).toBe(true);
-    expect(withSessionId(["--continue"], () => ID, "agy")).toEqual({ args: ["--continue"], sessionId: null });
+    expect(withSessionId(["--continue"], () => ID, "agy")).toEqual({
+      args: ["--continue"],
+      sessionId: null,
+    });
     expect(withSessionId(["-c"], () => ID, "agy")).toEqual({ args: ["-c"], sessionId: null });
   });
 
@@ -136,7 +150,11 @@ describe("conversationForStart provider routing", () => {
       newId: () => OTHER,
       provider: "agy",
     });
-    expect(resumedAgy).toEqual({ args: undefined, sessionId: ID, resume: { session_id: ID, fork: false } });
+    expect(resumedAgy).toEqual({
+      args: undefined,
+      sessionId: ID,
+      resume: { session_id: ID, fork: false },
+    });
     expect(store.get(ID)?.provider).toBe("agy");
 
     const resumedClaude = conversationForStart(store, {
@@ -147,7 +165,11 @@ describe("conversationForStart provider routing", () => {
       newId: () => ID,
       provider: "claude",
     });
-    expect(resumedClaude).toEqual({ args: undefined, sessionId: OTHER, resume: { session_id: OTHER, fork: false } });
+    expect(resumedClaude).toEqual({
+      args: undefined,
+      sessionId: OTHER,
+      resume: { session_id: OTHER, fork: false },
+    });
     expect(store.get(OTHER)?.provider).toBe("claude");
   });
 
@@ -241,7 +263,9 @@ describe("hostedAgent store persistence, bounds, and migration", () => {
     expect(readHostedAgent({ sessionId: ID, repoPath: "x".repeat(5000), startedAt: 1 })).toBeNull();
     expect(readHostedAgent({ sessionId: ID, repoPath: "/r", startedAt: Number.NaN })).toBeNull();
     expect(readHostedAgent({ sessionId: "not-a-uuid", repoPath: "/r", startedAt: 1 })).toBeNull();
-    expect(readHostedAgent({ sessionId: ID, repoPath: "/r", startedAt: 1, provider: "agy" })).toMatchObject({
+    expect(
+      readHostedAgent({ sessionId: ID, repoPath: "/r", startedAt: 1, provider: "agy" }),
+    ).toMatchObject({
       sessionId: ID,
       provider: "agy",
       terminalId: null,
@@ -260,7 +284,9 @@ describe("hostedAgent store persistence, bounds, and migration", () => {
 });
 
 describe("settleConversation and exit handling", () => {
-  const exit = (overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {}) => ({
+  const exit = (
+    overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {},
+  ) => ({
     signal: "",
     ended_by_gitpulse: false,
     error: null,
@@ -274,7 +300,11 @@ describe("settleConversation and exit handling", () => {
     expect(endedFromOutside(exit())).toBe(false);
     expect(endedFromOutside(exit({ ended_by_gitpulse: true }))).toBe(false);
     // GitPulse ended due to failure/error: should be resumable
-    expect(endedFromOutside(exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Stalled output" }))).toBe(true);
+    expect(
+      endedFromOutside(
+        exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Stalled output" }),
+      ),
+    ).toBe(true);
   });
 
   it("forgets on clean close and preserves on outside signal", () => {
@@ -306,7 +336,9 @@ describe("createResumers", () => {
 });
 
 describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", () => {
-  const exit = (overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {}) => ({
+  const exit = (
+    overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {},
+  ) => ({
     signal: "",
     ended_by_gitpulse: false,
     error: null,
@@ -339,7 +371,10 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
     // "unknown" keeps the stored record so a later check can still inspect it, without offering Resume
     store.begin(launch(OTHER, "agy"));
     settleConversation(store, OTHER, exit({ signal: "Hangup: 1" }));
-    const unknown = resolveTranscriptAnswer(store, OTHER, "agy", { state: "unknown", reason: "disk busy" });
+    const unknown = resolveTranscriptAnswer(store, OTHER, "agy", {
+      state: "unknown",
+      reason: "disk busy",
+    });
     expect(unknown.offer).toBeNull();
     expect(unknown.note).toContain("disk busy");
     expect(store.get(OTHER)).toBeDefined();
@@ -362,7 +397,9 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
     // Clean exit, GitPulse-owned close, explicit UUID session, or Claude never uses agy --continue sentinel
     expect(unindexedExitOffer("agy", null, "closed")).toBeNull();
     expect(unindexedExitOffer("agy", null, exit({ signal: "" }))).toBeNull();
-    expect(unindexedExitOffer("agy", null, exit({ signal: "Terminated: 15", ended_by_gitpulse: true }))).toBeNull();
+    expect(
+      unindexedExitOffer("agy", null, exit({ signal: "Terminated: 15", ended_by_gitpulse: true })),
+    ).toBeNull();
     expect(unindexedExitOffer("agy", ID, exit({ signal: "Terminated: 15" }))).toBeNull();
     expect(unindexedExitOffer("claude", null, exit({ signal: "Terminated: 15" }))).toBeNull();
 
@@ -372,7 +409,13 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
       attach: null,
       resumeId: sentinel,
       args: ["--prompt-interactive", "initial prompt should not repeat"],
-      record: { repoPath: "/work/repo", startDir: "packages/web", mode: "edit", startedAt: 10, provider: "agy" },
+      record: {
+        repoPath: "/work/repo",
+        startDir: "packages/web",
+        mode: "edit",
+        startedAt: 10,
+        provider: "agy",
+      },
       provider: "agy",
     });
     expect(continued).toEqual({
@@ -387,7 +430,13 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
       attach: null,
       resumeId: ID,
       args: [],
-      record: { repoPath: "/work/repo", startDir: null, mode: "edit", startedAt: 20, provider: "agy" },
+      record: {
+        repoPath: "/work/repo",
+        startDir: null,
+        mode: "edit",
+        startedAt: 20,
+        provider: "agy",
+      },
       provider: "agy",
     });
     expect(explicit).toEqual({

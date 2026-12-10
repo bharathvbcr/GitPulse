@@ -14,14 +14,24 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import {
+    worktreeSetupNotices,
+    type WorktreeHooksPreview,
+    type WorktreeInfo,
+    type WorktreeRouteInfo,
+  } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
   import { invoke } from "../ipc/invoke";
   import { reportPanelError } from "../diagnostics/report";
-  import { currentRepoPath, repoStore, type MutationOutcome, type MutationTarget } from "../stores/repoStore";
+  import {
+    currentRepoPath,
+    repoStore,
+    type MutationOutcome,
+    type MutationTarget,
+  } from "../stores/repoStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -54,7 +64,13 @@
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
-  import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
+  import {
+    agentKind,
+    agentKindLabel,
+    agentSessionSlug,
+    isAgentWorktree,
+    isGitPulseLane,
+  } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
@@ -63,10 +79,13 @@
   import { MERGE_MODES } from "../branches/mergeSelection";
   import { runStateLabel } from "../workbench/taskHandoff";
   import { openTaskForRun } from "../workbench/taskOpen";
-  import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
+  import {
+    hostedClaude,
+    resolveClaudeForkSource,
+    resolveTranscriptAnswer,
+  } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
-
 
   let worktrees = $state<WorktreeInfo[]>([]);
   /**
@@ -122,7 +141,9 @@
     if (!repo || !runHooks) return;
     hooksBusy = true;
     try {
-      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", {
+        repoPath: repo,
+      });
       if ($repoStore.currentPath === repo) hooksPreview = preview;
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
@@ -178,9 +199,7 @@
   let inflight: AsyncGuard | null = null;
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
-  const dirtyQueueIndex = $derived(
-    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
-  );
+  const dirtyQueueIndex = $derived(dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath));
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
    * Live task attempts, read once per load when this repository has a
@@ -292,7 +311,10 @@
       // The rows render diff stats, divergence from the default branch and dev-server
       // routes, which only the full scan measures; a listing that does not
       // ask is the cheap one.
-      const next = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "full" });
+      const next = await invoke<WorktreeInfo[]>("cmd_list_worktrees", {
+        repoPath: repo,
+        depth: "full",
+      });
       if (!guard.isLive()) return;
       worktrees = next;
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
@@ -320,7 +342,11 @@
       if (!guard.isLive()) return;
       taskView = view;
       taskStateError = null;
-      const reads = await loadWorktreeTasks(invoke, repo, list.map((wt) => wt.path));
+      const reads = await loadWorktreeTasks(
+        invoke,
+        repo,
+        list.map((wt) => wt.path),
+      );
       if (!guard.isLive()) return;
       // Each read stands on its own: one failing marks its row and no other.
       const resolved: Record<string, string | null> = {};
@@ -447,7 +473,12 @@
       const outcome = wt.is_locked
         ? await repoStore.unlockWorktree(wt.path, target, true)
         : await repoStore.lockWorktree(wt.path, target, true);
-      if (!outcome.ok) return showFailure(outcome, wt.is_locked ? "Couldn't unlock the worktree" : "Couldn't lock the worktree", epoch);
+      if (!outcome.ok)
+        return showFailure(
+          outcome,
+          wt.is_locked ? "Couldn't unlock the worktree" : "Couldn't lock the worktree",
+          epoch,
+        );
       // `load()` reads the ACTIVE repository; after a switch that is not the
       // one this lock was for, and the new one has just loaded itself.
       if (!tabScope.isCurrent(epoch)) return;
@@ -502,7 +533,8 @@
       if (!outcome.ok) return showFailure(outcome, "Couldn't create the worktree", epoch);
       // Created, but not everything it was asked to do happened. Said now,
       // while the reader still knows which worktree they just made.
-      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create"))
+        toastStore.warning(notice);
       if (!repoStore.targetIsActive(target)) return;
       newPath = "";
       newBranch = "";
@@ -559,20 +591,27 @@
     try {
       trusted = await repoStore.trustRepo(targetPath);
     } catch (cause) {
-      return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      return showFailure(
+        { ok: false, cause, error: describeError(cause, "worktrees") },
+        "Couldn't remove the worktree",
+        epoch,
+      );
     }
     if (!trusted) return;
     // The trust prompt can sit open while the reader goes elsewhere: the
     // removal runs only in the repository whose row was confirmed, and says so
     // when that is no longer in front.
     if (!repoStore.targetIsActive(target)) {
-      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
+      toastStore.error(
+        "Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.",
+      );
       return;
     }
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
     if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
     // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove"))
+      toastStore.warning(notice);
     // T-F09: a tab on the removed directory is stranded on a deleted path,
     // active or not. Only the active one used to close; a background tab
     // stayed open, held a tab slot, and was re-reported by every workspace
@@ -620,11 +659,17 @@
       try {
         trusted = await repoStore.trustRepo(wt.path);
       } catch (cause) {
-        return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't fork the worktree", epoch);
+        return showFailure(
+          { ok: false, cause, error: describeError(cause, "worktrees") },
+          "Couldn't fork the worktree",
+          epoch,
+        );
       }
       if (!trusted) return;
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Couldn't fork the worktree. The repository changed while it was waiting; nothing was run.");
+        toastStore.error(
+          "Couldn't fork the worktree. The repository changed while it was waiting; nothing was run.",
+        );
         return;
       }
       const outcome = await repoStore.addWorktree(
@@ -652,7 +697,9 @@
         const forkTrusted = await repoStore.trustRepo(created.path);
         if (!forkTrusted) return;
       } catch (cause) {
-        toastStore.warning(`Fork created at ${created.path}, but trust check failed: ${describeError(cause, "worktrees")}`);
+        toastStore.warning(
+          `Fork created at ${created.path}, but trust check failed: ${describeError(cause, "worktrees")}`,
+        );
         return;
       }
       const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
@@ -672,7 +719,9 @@
       });
       const activeForkPath = opened ? (readyPath ?? created.path) : null;
       if (!activeForkPath) {
-        toastStore.warning(`Forked worktree at ${created.path}, but its repository tab couldn't open.`);
+        toastStore.warning(
+          `Forked worktree at ${created.path}, but its repository tab couldn't open.`,
+        );
         return;
       }
       if (!sourceSessionId) {
@@ -686,7 +735,10 @@
       };
       const checked = resolveTranscriptAnswer(hostedClaude, sourceSessionId, "claude", answer);
       if (!checked.offer) {
-        toastStore.warning(checked.note ?? "Forked worktree, but the source Claude transcript could not be verified.");
+        toastStore.warning(
+          checked.note ??
+            "Forked worktree, but the source Claude transcript could not be verified.",
+        );
         return;
       }
       repoStore.setTerminalOpen(true);
@@ -696,7 +748,9 @@
           name: `${wt.name} (forked)`,
         });
       } catch (launchCause) {
-        toastStore.warning(`Forked worktree opened, but Claude session fork didn't launch: ${describeError(launchCause, "terminal")}`);
+        toastStore.warning(
+          `Forked worktree opened, but Claude session fork didn't launch: ${describeError(launchCause, "terminal")}`,
+        );
       }
     } finally {
       if (tabScope.isCurrent(epoch)) forkingPath = null;
@@ -709,7 +763,9 @@
    * two it will do. Compared the way the tab strip compares paths.
    */
   const hasOpenTab = $derived((wt: WorktreeInfo) =>
-    $repoStore.openTabs.some((tab) => sameRepo(tab.path, wt.path, { caseInsensitive: isCaseInsensitiveFs() })),
+    $repoStore.openTabs.some((tab) =>
+      sameRepo(tab.path, wt.path, { caseInsensitive: isCaseInsensitiveFs() }),
+    ),
   );
 
   /** Nothing to list but the main checkout: the panel explains instead. */
@@ -753,14 +809,20 @@
       try {
         trusted = await repoStore.trustRepo(wt.path);
       } catch (cause) {
-        return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't merge the worktree", epoch);
+        return showFailure(
+          { ok: false, cause, error: describeError(cause, "worktrees") },
+          "Couldn't merge the worktree",
+          epoch,
+        );
       }
       if (!trusted) return;
       // The trust prompt can sit open while the reader goes elsewhere. The
       // merge is the destructive one: it runs only in the repository whose
       // row was confirmed, and says so when that is no longer in front.
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Couldn't merge the worktree. The repository changed while it was waiting; nothing was run.");
+        toastStore.error(
+          "Couldn't merge the worktree. The repository changed while it was waiting; nothing was run.",
+        );
         return;
       }
       const outcome = await repoStore.worktreeMergeTeardown(
@@ -779,7 +841,14 @@
       if (!merged) {
         // The host answered without saying what it did: never read as a clean
         // merge, never silent, and the rows are reloaded to show what is there.
-        showFailure({ ok: false, error: "The host did not report what the merge did; check the worktree list." }, "Couldn't confirm the merge", epoch);
+        showFailure(
+          {
+            ok: false,
+            error: "The host did not report what the merge did; check the worktree list.",
+          },
+          "Couldn't confirm the merge",
+          epoch,
+        );
         if (tabScope.isCurrent(epoch)) await load();
         return;
       }
@@ -788,7 +857,9 @@
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
       // that is still there keeps its tab.
-      const stranded = merged.worktree_removed ? $repoStore.openTabs.find((tab) => tab.path === wt.path) : undefined;
+      const stranded = merged.worktree_removed
+        ? $repoStore.openTabs.find((tab) => tab.path === wt.path)
+        : undefined;
       if (stranded) await repoStore.closeTab(stranded.id);
       if (!repoStore.targetIsActive(target)) return;
       await load();
@@ -884,7 +955,9 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, {
+        verifyInScratch: batchVerifyInScratch,
+      });
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -911,7 +984,9 @@
         }
       }
       if (failedCount === 0) {
-        toastStore.success(`Landed ${landedCount} worktree${landedCount === 1 ? "" : "s"} into ${res.target_branch}.`);
+        toastStore.success(
+          `Landed ${landedCount} worktree${landedCount === 1 ? "" : "s"} into ${res.target_branch}.`,
+        );
       } else {
         toastStore.warning(`Land Queue: ${landedCount} landed, ${failedCount} held/failed.`);
       }
@@ -1054,8 +1129,16 @@
         aria-label="Sparse checkout paths"
         class="gp-field w-full font-mono"
       />
-      <Checkbox label="Share build caches (reflink / clonefile)" checked={cowCaches} onchange={(next) => (cowCaches = next)} />
-      <Checkbox label="Seed the code map index (copy-on-write clone, then built here)" checked={seedDevmap} onchange={(next) => (seedDevmap = next)} />
+      <Checkbox
+        label="Share build caches (reflink / clonefile)"
+        checked={cowCaches}
+        onchange={(next) => (cowCaches = next)}
+      />
+      <Checkbox
+        label="Seed the code map index (copy-on-write clone, then built here)"
+        checked={seedDevmap}
+        onchange={(next) => (seedDevmap = next)}
+      />
       <Checkbox
         label="Link to the main code map instead of copying it (Waylode only)"
         description="Only Waylode reads the link; the code map tool that agents run does not, and builds a full index beside it."
@@ -1071,7 +1154,10 @@
         }}
       />
       {#if runHooks}
-        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
+        <div
+          class="rounded-xl bg-surface p-1.5 text-micro text-textMuted"
+          data-testid="worktree-hooks-consent"
+        >
           {#if hooksError}
             <p class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
@@ -1082,12 +1168,20 @@
             <p>
               {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
             </p>
-            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
+            <pre
+              class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}
               <p class="mt-1">Approved. Editing the file asks again.</p>
             {:else}
               <p class="mt-1">Not approved: nothing runs until you approve exactly this text.</p>
-              <button type="button" class="gp-btn mt-1" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
+              <button
+                type="button"
+                class="gp-btn mt-1"
+                data-variant="primary"
+                data-size="sm"
+                disabled={hooksBusy}
+                onclick={approveHooks}
+              >
                 Approve these hooks
               </button>
             {/if}
@@ -1096,7 +1190,13 @@
       {/if}
       <div class="flex items-center justify-between">
         <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
-        <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
+        <button
+          type="submit"
+          disabled={isCreating || !newPath.trim()}
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+        >
           {isCreating ? "Adding…" : "Add"}
         </button>
       </div>
@@ -1108,7 +1208,10 @@
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
-    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
+    <div
+      class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro"
+      data-testid="worktrees-queue-bar"
+    >
       {#if dirtyQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
@@ -1153,7 +1256,9 @@
               batchConfirm = false;
             }}
           >
-            {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
+            {batchSelected.size === eligibleLand.length
+              ? "Clear queue"
+              : `Select ${eligibleLand.length} clean`}
           </button>
           <button
             type="button"
@@ -1188,7 +1293,10 @@
         </div>
         {#if batchConfirm}
           <p class="text-warn" role="status">
-            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
+            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size ===
+            1
+              ? ""
+              : "es"}.
           </p>
         {/if}
       {/if}
@@ -1198,7 +1306,11 @@
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>
               <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                {out.ok
+                  ? out.already_landed
+                    ? "already landed"
+                    : "landed"
+                  : (out.error_code ?? "held")}
               </span>
             </div>
           {/each}
@@ -1211,8 +1323,14 @@
     <div class="px-2 py-1"><Skeleton variant="tree-row" count={2} /></div>
   {:else}
     {#if onlyMain && !showAddForm}
-      <div class="mx-1 mb-1 px-2 py-1.5 rounded-xl bg-surface/50 text-micro text-textMuted" data-testid="worktrees-empty">
-        <p>No linked worktrees yet. A worktree checks out another branch in its own folder, so you can work on two things without stashing.</p>
+      <div
+        class="mx-1 mb-1 px-2 py-1.5 rounded-xl bg-surface/50 text-micro text-textMuted"
+        data-testid="worktrees-empty"
+      >
+        <p>
+          No linked worktrees yet. A worktree checks out another branch in its own folder, so you
+          can work on two things without stashing.
+        </p>
         <button
           type="button"
           class="gp-btn mt-1"
@@ -1229,7 +1347,7 @@
           class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
             {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
         >
-         <!--
+          <!--
            Line one is the name's alone; line two carries everything that used
            to compete with it.
 
@@ -1243,109 +1361,131 @@
            Branch rows hit this first and answered it the same way; the
            reasoning is written up in `sidebar/metrics.ts`.
          -->
-         <div class="relative flex items-center gap-1.5 min-w-0">
-          {#if !wt.is_main && !wt.is_bare && !wt.is_locked && wt.branch && wt.dirty_files === 0}
-            <Checkbox
-              ariaLabel={`Select ${wt.name} for Land Queue`}
-              checked={batchSelected.has(wt.path)}
-              onchange={(next) => toggleBatchSelect(wt.path, next)}
-            />
-          {/if}
-          <button
-            class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
-            onclick={() => open(wt)}
-            title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
-          >
-            <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
-            <!-- Glyphs only, never text: the two marks small enough to share
+          <div class="relative flex items-center gap-1.5 min-w-0">
+            {#if !wt.is_main && !wt.is_bare && !wt.is_locked && wt.branch && wt.dirty_files === 0}
+              <Checkbox
+                ariaLabel={`Select ${wt.name} for Land Queue`}
+                checked={batchSelected.has(wt.path)}
+                onchange={(next) => toggleBatchSelect(wt.path, next)}
+              />
+            {/if}
+            <button
+              class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+              onclick={() => open(wt)}
+              title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null
+                ? (wt.scan_note ?? 'not scanned')
+                : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note
+                ? '\n' + wt.scan_note
+                : ''}"
+            >
+              <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
+              <!-- Glyphs only, never text: the two marks small enough to share
                  line one without taking back what the name just gained. -->
-            <span class="ml-auto flex items-center gap-1 shrink-0">
-              {#if wt.is_locked}
-                <Lock size={10} class="text-textMuted" />
-              {/if}
-              {#if wt.is_prunable}
-                <AlertTriangle size={10} class="text-warn" />
-              {/if}
-            </span>
-          </button>
-          <!-- Overlaid, not in flow. In flow, this invisible rail of six buttons
+              <span class="ml-auto flex items-center gap-1 shrink-0">
+                {#if wt.is_locked}
+                  <Lock size={10} class="text-textMuted" />
+                {/if}
+                {#if wt.is_prunable}
+                  <AlertTriangle size={10} class="text-warn" />
+                {/if}
+              </span>
+            </button>
+            <!-- Overlaid, not in flow. In flow, this invisible rail of six buttons
                kept ~98px of line one reserved at all times, and the name gave
                it up: the same truncation the two-line row was built to end.
                It covers the name's tail only while it is shown, and takes no
                clicks while hidden; Tab still reaches it, which is what shows
                it to a keyboard. -->
-          <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto">
-            <button
-              onclick={() => open(wt)}
-              title={hasOpenTab(wt) ? "Show tab" : "Open"}
-              aria-label={hasOpenTab(wt) ? `Show the open tab for ${wt.name}` : `Open ${wt.name}`}
-              class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+            <div
+              class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
             >
-              <ExternalLink size={11} />
-            </button>
-            <button
-              onclick={() => void forkLane(wt)}
-              disabled={forkingPath === wt.path}
-              title={forkingPath === wt.path ? "Forking…" : forkConfirmPath === wt.path ? "Click Fork once more to create forked worktree" : "Fork this worktree and its Claude session"}
-              aria-label="Fork {wt.name}"
-              data-testid="worktree-fork"
-              class="p-0.5 rounded-full {forkingPath === wt.path ? 'opacity-50 cursor-not-allowed' : forkConfirmPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
-            >
-              <GitFork size={11} class={forkingPath === wt.path ? "animate-pulse" : ""} />
-            </button>
-            {#if !wt.is_main}
-              <!-- The armed confirm is said once, inline under the row; the
+              <button
+                onclick={() => open(wt)}
+                title={hasOpenTab(wt) ? "Show tab" : "Open"}
+                aria-label={hasOpenTab(wt) ? `Show the open tab for ${wt.name}` : `Open ${wt.name}`}
+                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+              >
+                <ExternalLink size={11} />
+              </button>
+              <button
+                onclick={() => void forkLane(wt)}
+                disabled={forkingPath === wt.path}
+                title={forkingPath === wt.path
+                  ? "Forking…"
+                  : forkConfirmPath === wt.path
+                    ? "Click Fork once more to create forked worktree"
+                    : "Fork this worktree and its Claude session"}
+                aria-label="Fork {wt.name}"
+                data-testid="worktree-fork"
+                class="p-0.5 rounded-full {forkingPath === wt.path
+                  ? 'opacity-50 cursor-not-allowed'
+                  : forkConfirmPath === wt.path
+                    ? 'text-accent'
+                    : 'hover:bg-surfaceHover hover:text-accent'}"
+              >
+                <GitFork size={11} class={forkingPath === wt.path ? "animate-pulse" : ""} />
+              </button>
+              {#if !wt.is_main}
+                <!-- The armed confirm is said once, inline under the row; the
                    button keeps one stable name so it is not described twice. -->
+                <button
+                  onclick={() => void mergeTeardown(wt)}
+                  disabled={mergingPath === wt.path}
+                  title={mergingPath === wt.path
+                    ? "Merging…"
+                    : "Merge into the default branch and remove this worktree"}
+                  aria-label="Merge {wt.name} into the default branch and remove it"
+                  class="p-0.5 rounded-full {mergingPath === wt.path
+                    ? 'opacity-50 cursor-not-allowed'
+                    : mergeConfirmPath === wt.path
+                      ? 'text-warn'
+                      : 'hover:bg-surfaceHover hover:text-accent'}"
+                >
+                  <GitMerge size={11} class={mergingPath === wt.path ? "animate-spin" : ""} />
+                </button>
+                <button
+                  onclick={() => void syncCowCaches(wt)}
+                  title="Sync build cache via CoW reflink"
+                  aria-label="Sync build cache"
+                  class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                >
+                  <RefreshCw size={10} />
+                </button>
+                <button
+                  onclick={() => void toggleLock(wt)}
+                  title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
+                  aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
+                  class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                >
+                  {#if wt.is_locked}
+                    <Unlock size={11} />
+                  {:else}
+                    <Lock size={11} />
+                  {/if}
+                </button>
+                <button
+                  onclick={() => void remove(wt)}
+                  title={removeArmTitle(wt)}
+                  aria-label={removeArmTitle(wt)}
+                  class="p-0.5 rounded-full {removingPath === wt.path
+                    ? 'text-danger'
+                    : 'hover:text-danger'}"
+                >
+                  <Trash2 size={11} />
+                </button>
+              {/if}
               <button
-                onclick={() => void mergeTeardown(wt)}
-                disabled={mergingPath === wt.path}
-                title={mergingPath === wt.path ? "Merging…" : "Merge into the default branch and remove this worktree"}
-                aria-label="Merge {wt.name} into the default branch and remove it"
-                class="p-0.5 rounded-full {mergingPath === wt.path ? 'opacity-50 cursor-not-allowed' : mergeConfirmPath === wt.path ? 'text-warn' : 'hover:bg-surfaceHover hover:text-accent'}"
-              >
-                <GitMerge size={11} class={mergingPath === wt.path ? "animate-spin" : ""} />
-              </button>
-              <button
-                onclick={() => void syncCowCaches(wt)}
-                title="Sync build cache via CoW reflink"
-                aria-label="Sync build cache"
+                onclick={() => void fetchAiSummary(wt)}
+                title="Show high-density status & AI summary"
+                aria-label="AI summary for {wt.name}"
                 class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
               >
-                <RefreshCw size={10} />
+                <Sparkles size={10} />
               </button>
-              <button
-                onclick={() => void toggleLock(wt)}
-                title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
-                aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
-              >
-                {#if wt.is_locked}
-                  <Unlock size={11} />
-                {:else}
-                  <Lock size={11} />
-                {/if}
-              </button>
-              <button
-                onclick={() => void remove(wt)}
-                title={removeArmTitle(wt)}
-                aria-label={removeArmTitle(wt)}
-                class="p-0.5 rounded-full {removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
-              >
-                <Trash2 size={11} />
-              </button>
-            {/if}
-            <button
-              onclick={() => void fetchAiSummary(wt)}
-              title="Show high-density status & AI summary"
-              aria-label="AI summary for {wt.name}"
-              class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
-            >
-              <Sparkles size={10} />
-            </button>
+            </div>
           </div>
-         </div>
 
-         <!--
+          <!--
            Line two: the branch, the session chips, and the change count.
 
            `overflow-hidden` plus the right-edge fade is load-bearing rather
@@ -1356,45 +1496,55 @@
            actually reaches the last 14px, so a clipped row looks clipped
            instead of looking like a shorter branch name.
          -->
-         <div class="flex items-center gap-1 min-w-0 leading-none">
-          <span
-            class="flex-1 min-w-0 flex items-center gap-1 overflow-hidden"
-            style="mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent); -webkit-mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent);"
-          >
-            {#if isAgentWorktree(wt.path)}
-              {@const kind = agentKind(wt.path)}
-              {@const slug = agentSessionSlug(wt.path)}
-              {@const lane = isGitPulseLane(kind) ? liveRunIn(wt.path, liveRuns) : undefined}
-              {#if lane}
-                <!-- A GitPulse task worktree with a live attempt: which task,
-                     what its agent is doing, and the way back to it. -->
-                <button
-                  type="button"
-                  class="gp-chip shrink-0 min-w-0 max-w-[60%] cursor-pointer hover:bg-accent/20"
-                  data-tone="accent"
-                  data-kind="count"
-                  data-testid="worktree-task"
-                  title="Open the task this worktree's agent is working on: {lane.task_title} ({runStateLabel(lane.state)})"
-                  onclick={() => void showLaneTask(lane)}
-                >{lane.task_title || "Task"} · {runStateLabel(lane.state)}</button>
-              {:else}
-                <span
-                  class="gp-chip shrink-0"
-                  data-tone="accent"
-                  data-kind="count"
-                  title="{isGitPulseLane(kind) ? 'Waylode task worktree' : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind) ? ' — no agent is running in it' : ''}{slug ? `: ${slug}` : ''}"
-                >{agentKindLabel(kind)}</span>
-              {/if}
-            {/if}
-            {#if wt.is_bare}
-              <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
-            {/if}
+          <div class="flex items-center gap-1 min-w-0 leading-none">
             <span
-              class="truncate text-micro font-mono text-textMuted"
-            >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
-          </span>
-          {#if removingPath === wt.path}
-            <!--
+              class="flex-1 min-w-0 flex items-center gap-1 overflow-hidden"
+              style="mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent); -webkit-mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent);"
+            >
+              {#if isAgentWorktree(wt.path)}
+                {@const kind = agentKind(wt.path)}
+                {@const slug = agentSessionSlug(wt.path)}
+                {@const lane = isGitPulseLane(kind) ? liveRunIn(wt.path, liveRuns) : undefined}
+                {#if lane}
+                  <!-- A GitPulse task worktree with a live attempt: which task,
+                     what its agent is doing, and the way back to it. -->
+                  <button
+                    type="button"
+                    class="gp-chip shrink-0 min-w-0 max-w-[60%] cursor-pointer hover:bg-accent/20"
+                    data-tone="accent"
+                    data-kind="count"
+                    data-testid="worktree-task"
+                    title="Open the task this worktree's agent is working on: {lane.task_title} ({runStateLabel(
+                      lane.state,
+                    )})"
+                    onclick={() => void showLaneTask(lane)}
+                  >
+                    {lane.task_title || "Task"} · {runStateLabel(lane.state)}
+                  </button>
+                {:else}
+                  <span
+                    class="gp-chip shrink-0"
+                    data-tone="accent"
+                    data-kind="count"
+                    title="{isGitPulseLane(kind)
+                      ? 'Waylode task worktree'
+                      : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind)
+                      ? ' — no agent is running in it'
+                      : ''}{slug ? `: ${slug}` : ''}"
+                  >
+                    {agentKindLabel(kind)}
+                  </span>
+                {/if}
+              {/if}
+              {#if wt.is_bare}
+                <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
+              {/if}
+              <span class="truncate text-micro font-mono text-textMuted">
+                {wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}
+              </span>
+            </span>
+            {#if removingPath === wt.path}
+              <!--
               The armed confirm reads here, under the trash button that armed
               it, rather than inside the action cluster on line one. There it
               was a 119px sentence spliced into the same flex line as the
@@ -1408,19 +1558,24 @@
               row's edge. `harness/branches.html` measures that, because line
               two must not be what finally breaks it.
             -->
-            <span class="shrink-0 text-micro font-semibold text-danger whitespace-nowrap">
-              {typeof wt.dirty_files === "number" && wt.dirty_files > 0
-              ? `Discard ${wt.dirty_files} changed files?`
-              : wt.dirty_files === null
-                ? "Not scanned — clean remove?"
-                : "Remove?"}
-            </span>
-          {:else if (wt.dirty_files ?? 0) > 0}
-            <button type="button" class="shrink-0 rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
-              title="Preview {wt.dirty_files} uncommitted changes in {wt.path}"
-              onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
-          {/if}
-         </div>
+              <span class="shrink-0 text-micro font-semibold text-danger whitespace-nowrap">
+                {typeof wt.dirty_files === "number" && wt.dirty_files > 0
+                  ? `Discard ${wt.dirty_files} changed files?`
+                  : wt.dirty_files === null
+                    ? "Not scanned — clean remove?"
+                    : "Remove?"}
+              </span>
+            {:else if (wt.dirty_files ?? 0) > 0}
+              <button
+                type="button"
+                class="shrink-0 rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
+                title="Preview {wt.dirty_files} uncommitted changes in {wt.path}"
+                onclick={() => void repoStore.previewUncommitted(wt.path)}
+              >
+                {wt.dirty_files} changed
+              </button>
+            {/if}
+          </div>
 
           <!-- Portless / Localhost routes badge -->
           {#if wt.active_routes && wt.active_routes.length > 0}
@@ -1429,7 +1584,9 @@
                 <button
                   type="button"
                   onclick={() => void openRoute(wt, route.url)}
-                  title="Open {route.url} in browser ({route.is_portless ? 'Portless: ' + route.hostname : 'Localhost'})"
+                  title="Open {route.url} in browser ({route.is_portless
+                    ? 'Portless: ' + route.hostname
+                    : 'Localhost'})"
                   class="gp-chip shrink-0 cursor-pointer font-mono hover:bg-ok/25"
                   data-tone="ok"
                   data-kind="count"
@@ -1448,13 +1605,21 @@
           {#if wt.diff_stat || wt.main_divergence}
             <div class="flex items-center gap-2 text-micro font-mono text-textMuted pt-0.5 min-w-0">
               {#if wt.diff_stat && (wt.diff_stat.insertions > 0 || wt.diff_stat.deletions > 0)}
-                <span title="HEAD± uncommitted changes: +{wt.diff_stat.insertions} -{wt.diff_stat.deletions} ({wt.diff_stat.files_changed} files)">
-                  HEAD± <span class="text-ok font-semibold">+{wt.diff_stat.insertions}</span> <span class="text-danger font-semibold">-{wt.diff_stat.deletions}</span>
+                <span
+                  title="HEAD± uncommitted changes: +{wt.diff_stat.insertions} -{wt.diff_stat
+                    .deletions} ({wt.diff_stat.files_changed} files)"
+                >
+                  HEAD± <span class="text-ok font-semibold">+{wt.diff_stat.insertions}</span>
+                  <span class="text-danger font-semibold">-{wt.diff_stat.deletions}</span>
                 </span>
               {/if}
               {#if wt.main_divergence && (wt.main_divergence.ahead > 0 || wt.main_divergence.behind > 0)}
-                <span title="divergence from the default branch: {wt.main_divergence.ahead} ahead, {wt.main_divergence.behind} behind">
-                  base↕ <span class="text-accent font-semibold">↑{wt.main_divergence.ahead}</span> <span class="text-warn font-semibold">↓{wt.main_divergence.behind}</span>
+                <span
+                  title="divergence from the default branch: {wt.main_divergence.ahead} ahead, {wt
+                    .main_divergence.behind} behind"
+                >
+                  base↕ <span class="text-accent font-semibold">↑{wt.main_divergence.ahead}</span>
+                  <span class="text-warn font-semibold">↓{wt.main_divergence.behind}</span>
                 </span>
               {/if}
             </div>
@@ -1462,7 +1627,8 @@
 
           {#if mergeConfirmPath === wt.path}
             <div class="text-micro font-semibold text-warn pt-0.5" role="status">
-              Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge again to confirm.
+              Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge
+              again to confirm.
             </div>
             <Checkbox
               label="Squash into one commit"
@@ -1476,13 +1642,21 @@
           {/if}
 
           {#if forkConfirmPath === wt.path}
-            <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
-              Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
+            <div
+              class="text-micro font-semibold text-accent pt-0.5"
+              role="status"
+              data-testid="worktree-fork-confirm"
+            >
+              Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into
+              a new worktree? Click Fork once more to run.
             </div>
           {/if}
 
           {#if aiSummaries[wt.path]}
-            <div class="text-micro font-mono text-textMuted bg-surface/80 rounded px-1.5 py-0.5 mt-0.5 truncate" title={aiSummaries[wt.path]}>
+            <div
+              class="text-micro font-mono text-textMuted bg-surface/80 rounded px-1.5 py-0.5 mt-0.5 truncate"
+              title={aiSummaries[wt.path]}
+            >
               ⚡ {aiSummaries[wt.path]}
             </div>
           {:else if loadingSummaries[wt.path]}
@@ -1502,33 +1676,43 @@
             <div class="flex items-center gap-1 pl-1 pb-0.5 min-w-0">
               {#if bindingErrors[wt.path]}
                 <!-- Not bound and not unbound: the binding could not be read. -->
-                <span class="text-micro text-warn truncate" title={bindingErrors[wt.path]}>task state unavailable</span>
+                <span class="text-micro text-warn truncate" title={bindingErrors[wt.path]}>
+                  task state unavailable
+                </span>
               {:else if bound}
                 <span
-                  class="gp-chip shrink-0 font-mono" data-tone="accent" data-kind="count"
+                  class="gp-chip shrink-0 font-mono"
+                  data-tone="accent"
+                  data-kind="count"
                   title="Mutations in this worktree are judged against {bound}'s planned files"
-                >{bound}</span>
+                >
+                  {bound}
+                </span>
                 {#if scopes[bound]}
                   {@const sc = scopes[bound]}
                   <span
                     class="shrink-0 text-micro text-textMuted"
-                    title="Planned: {sc.planned_files.join(', ') || 'nothing'}{sc.agent_appended_files
-                      .length
+                    title="Planned: {sc.planned_files.join(', ') || 'nothing'}{sc
+                      .agent_appended_files.length
                       ? `\nAgent-appended: ${sc.agent_appended_files.join(', ')}`
                       : ''}{sc.forbidden_changes.length
                       ? `\nForbidden: ${sc.forbidden_changes.join(', ')}`
                       : ''}"
-                  >{sc.planned_files.length} planned{sc.agent_appended_files.length
-                    ? ` +${sc.agent_appended_files.length} widened`
-                    : ""}</span>
+                  >
+                    {sc.planned_files.length} planned{sc.agent_appended_files.length
+                      ? ` +${sc.agent_appended_files.length} widened`
+                      : ""}
+                  </span>
                 {/if}
                 {#if lease}
                   <span
                     class="shrink-0 text-micro text-textMuted truncate"
-                    title="Leased by {lease.owner}{lease.agent ? ` (${lease.agent})` : ''}{lease.expires_at
-                      ? `, expires ${lease.expires_at}`
-                      : ', no expiry'}"
-                  >{lease.agent ?? lease.owner}{lease.expires_at ? "" : " · no expiry"}</span>
+                    title="Leased by {lease.owner}{lease.agent
+                      ? ` (${lease.agent})`
+                      : ''}{lease.expires_at ? `, expires ${lease.expires_at}` : ', no expiry'}"
+                  >
+                    {lease.agent ?? lease.owner}{lease.expires_at ? "" : " · no expiry"}
+                  </span>
                 {:else}
                   <!--
                     Bound but unleased is a real state, not a missing one: the
@@ -1544,7 +1728,9 @@
                   class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100"
                   data-variant="ghost"
                   data-size="sm"
-                >unbind</button>
+                >
+                  unbind
+                </button>
               {:else if taskView.leases.length > 0}
                 <select
                   class="gp-select"
@@ -1568,7 +1754,10 @@
               The store reports its own error; a read that threw has no store
               answer at all, which is the same "we do not know".
             -->
-            <div class="pl-1 pb-0.5 text-micro text-warn truncate" title={taskView?.error ?? taskStateError ?? ""}>
+            <div
+              class="pl-1 pb-0.5 text-micro text-warn truncate"
+              title={taskView?.error ?? taskStateError ?? ""}
+            >
               task state unavailable
             </div>
           {/if}

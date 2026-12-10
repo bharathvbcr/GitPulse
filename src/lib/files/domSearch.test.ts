@@ -124,7 +124,10 @@ class FakeElement extends FakeNode {
   readonly classList = new FakeClassList();
   scrollCalls: unknown[] = [];
 
-  constructor(tagName: string, readonly ownerDocument: FakeDocument) {
+  constructor(
+    tagName: string,
+    readonly ownerDocument: FakeDocument,
+  ) {
     super();
     this.tagName = tagName.toUpperCase();
   }
@@ -143,7 +146,9 @@ class FakeElement extends FakeNode {
 
   get textContent(): string {
     return this.childNodes
-      .map((child) => (child instanceof FakeText ? child.nodeValue : (child as FakeElement).textContent))
+      .map((child) =>
+        child instanceof FakeText ? child.nodeValue : (child as FakeElement).textContent,
+      )
       .join("");
   }
 
@@ -211,7 +216,10 @@ class FakeDocument {
             list.push(child);
           }
         } else {
-          if (child instanceof FakeElement && ["SCRIPT", "STYLE", "NOSCRIPT"].includes(child.tagName)) {
+          if (
+            child instanceof FakeElement &&
+            ["SCRIPT", "STYLE", "NOSCRIPT"].includes(child.tagName)
+          ) {
             const probe = new FakeText("x");
             probe.parentNode = child;
             if (filter.acceptNode(probe) === 2) continue;
@@ -272,7 +280,9 @@ describe("domSearch", () => {
     const root = doc.createElement("div");
     root.appendChild(doc.createTextNode("aaa"));
 
-    const syntaxErr = applyDomHighlights(root as unknown as HTMLElement, "(unclosed", { regex: true });
+    const syntaxErr = applyDomHighlights(root as unknown as HTMLElement, "(unclosed", {
+      regex: true,
+    });
     expect(syntaxErr.marks).toEqual([]);
     expect(syntaxErr.result).toEqual({
       matches: [],
@@ -314,7 +324,9 @@ describe("domSearch", () => {
     expect(p.textContent).toBe("Find foo and another Foo here");
 
     // Re-running with case sensitivity narrows to the single lowercase match and cleans up old marks first.
-    const sensitive = applyDomHighlights(root as unknown as HTMLElement, "foo", { caseSensitive: true });
+    const sensitive = applyDomHighlights(root as unknown as HTMLElement, "foo", {
+      caseSensitive: true,
+    });
     expect(sensitive.marks).toHaveLength(1);
     expect(sensitive.marks[0].textContent).toBe("foo");
 

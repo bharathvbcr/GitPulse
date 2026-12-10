@@ -15,7 +15,13 @@ export interface GitPreflight {
   message: string | null;
 }
 
-const STATUSES: readonly GitPreflightStatus[] = ["ok", "missing", "outdated", "broken", "unchecked"];
+const STATUSES: readonly GitPreflightStatus[] = [
+  "ok",
+  "missing",
+  "outdated",
+  "broken",
+  "unchecked",
+];
 
 /** Refuses malformed IPC rather than reading it as "git is fine". */
 export function parseGitPreflight(value: unknown): GitPreflight {
@@ -26,7 +32,11 @@ export function parseGitPreflight(value: unknown): GitPreflight {
     throw new Error("Invalid git preflight status");
   }
   const text = (field: unknown) => (typeof field === "string" ? field : null);
-  return { status: status as GitPreflightStatus, version: text(record.version), message: text(record.message) };
+  return {
+    status: status as GitPreflightStatus,
+    version: text(record.version),
+    message: text(record.message),
+  };
 }
 
 /**
@@ -56,7 +66,8 @@ export function identityProblem(name: string, email: string): string | null {
   const n = name.trim();
   const e = email.trim();
   // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
-  if (!n || n.length > 256 || /[\u0000-\u001f\u007f]/.test(n)) return "Enter a name of 1 to 256 printable characters.";
+  if (!n || n.length > 256 || /[\u0000-\u001f\u007f]/.test(n))
+    return "Enter a name of 1 to 256 printable characters.";
   if (/[<>]/.test(n)) return "A name cannot contain < or >.";
   const at = e.lastIndexOf("@");
   // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching

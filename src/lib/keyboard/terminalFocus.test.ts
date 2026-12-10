@@ -20,7 +20,9 @@ describe("keys typed into a terminal", () => {
 
   it("gives Ctrl+K and every other plain Control chord to the shell", () => {
     expect(shellOwnsKey({ target: inTerminal, ctrlKey: true, metaKey: false })).toBe(true);
-    expect(shellOwnsKey({ target: inTerminal, ctrlKey: true, metaKey: false, altKey: true })).toBe(true);
+    expect(shellOwnsKey({ target: inTerminal, ctrlKey: true, metaKey: false, altKey: true })).toBe(
+      true,
+    );
   });
 
   it("leaves Command chords, unmodified keys, and keys outside a terminal to the app", () => {

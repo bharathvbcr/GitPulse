@@ -179,7 +179,11 @@ function itemOf(event: LedgerEvent, detail: Record<string, unknown> | null): Tim
   // its detail says its result was read. A row from before results were paired
   // has no such word and is `unobserved` too.
   const observed = detail?.result === "ok" || detail?.result === "error";
-  const outcome: ItemOutcome = !observed ? "unobserved" : event.outcome === "failed" ? "failed" : "ok";
+  const outcome: ItemOutcome = !observed
+    ? "unobserved"
+    : event.outcome === "failed"
+      ? "failed"
+      : "ok";
   return {
     id: event.id,
     kind: edit ? "edit" : isTestCommand(event.object ?? "") ? "test" : "command",
@@ -202,15 +206,21 @@ export interface Transition {
   id: number;
 }
 
-function transitionOf(event: LedgerEvent, detail: Record<string, unknown> | null): Transition | null {
+function transitionOf(
+  event: LedgerEvent,
+  detail: Record<string, unknown> | null,
+): Transition | null {
   const name = detail?.event;
-  if (typeof name !== "string" || !(SESSION_STATE_EVENTS as readonly string[]).includes(name)) return null;
+  if (typeof name !== "string" || !(SESSION_STATE_EVENTS as readonly string[]).includes(name))
+    return null;
   const atMs = finiteTime(event);
   return atMs === null ? null : { atMs, event: name as SessionStateEvent, id: event.id };
 }
 
 function secondsToMs(seconds: number | null | undefined): number | null {
-  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+    ? seconds * 1000
+    : null;
 }
 
 /** Spans of a segment list, adjacent equal states joined. */
@@ -328,10 +338,22 @@ export function segmentsFrom(
  * waiting on that tool, not working. A command with no measured duration
  * leaves its span as it was, so unmeasured tool time stays `working`.
  */
-export function withToolWaits(segments: StateSegment[], items: readonly TimelineItem[]): StateSegment[] {
+export function withToolWaits(
+  segments: StateSegment[],
+  items: readonly TimelineItem[],
+): StateSegment[] {
   const waits = items
-    .filter((item) => item.kind !== "edit" && item.atMs !== null && item.durationMs !== null && item.durationMs > 0)
-    .map((item) => ({ from: item.atMs as number, to: (item.atMs as number) + (item.durationMs as number) }))
+    .filter(
+      (item) =>
+        item.kind !== "edit" &&
+        item.atMs !== null &&
+        item.durationMs !== null &&
+        item.durationMs > 0,
+    )
+    .map((item) => ({
+      from: item.atMs as number,
+      to: (item.atMs as number) + (item.durationMs as number),
+    }))
     .sort((a, b) => a.from - b.from);
   if (waits.length === 0) return segments;
   const out: StateSegment[] = [];
@@ -343,12 +365,20 @@ export function withToolWaits(segments: StateSegment[], items: readonly Timeline
     let cursor = segment.startMs;
     const end = segment.endMs;
     const piece = (state: SegmentKind, from: number, to: number, cause: SessionStateEvent | null) =>
-      out.push({ state, startMs: from, endMs: to, durationMs: to - from, bound: "observed", cause });
+      out.push({
+        state,
+        startMs: from,
+        endMs: to,
+        durationMs: to - from,
+        bound: "observed",
+        cause,
+      });
     for (const wait of waits) {
       const from = Math.max(wait.from, cursor);
       const to = Math.min(wait.to, end);
       if (to <= from) continue;
-      if (from > cursor) piece("working", cursor, from, cursor === segment.startMs ? segment.cause : null);
+      if (from > cursor)
+        piece("working", cursor, from, cursor === segment.startMs ? segment.cause : null);
       piece("waiting_tool", from, to, null);
       cursor = to;
     }
@@ -420,7 +450,9 @@ export function projectRunTimeline(
         const usage = detail?.usage;
         if (usage === null || typeof usage !== "object") break;
         const counts = usage as Record<string, unknown>;
-        const parts = [counts.input, counts.output, counts.cache_read, counts.cache_creation].map(count);
+        const parts = [counts.input, counts.output, counts.cache_read, counts.cache_creation].map(
+          count,
+        );
         // A response whose counts are not all numbers is not summed in part.
         if (parts.some((part) => part === null)) break;
         input += parts[0] as number;
@@ -435,7 +467,10 @@ export function projectRunTimeline(
         break;
     }
   }
-  items.sort((a, b) => (a.atMs ?? Number.POSITIVE_INFINITY) - (b.atMs ?? Number.POSITIVE_INFINITY) || a.id - b.id);
+  items.sort(
+    (a, b) =>
+      (a.atMs ?? Number.POSITIVE_INFINITY) - (b.atMs ?? Number.POSITIVE_INFINITY) || a.id - b.id,
+  );
   const segments = withToolWaits(segmentsFrom(transitions, window, nowMs), items);
   const spentMs: Partial<Record<SegmentKind, number>> = {};
   for (const segment of segments) {
@@ -474,11 +509,18 @@ export function formatTokens(count: number): string {
 }
 
 /** The share of the known time each state took, for drawing a single bar. */
-export function segmentShares(segments: readonly StateSegment[]): { state: SegmentKind; pct: number }[] {
-  const known = segments.filter((segment) => segment.durationMs !== null && segment.state !== "ended");
+export function segmentShares(
+  segments: readonly StateSegment[],
+): { state: SegmentKind; pct: number }[] {
+  const known = segments.filter(
+    (segment) => segment.durationMs !== null && segment.state !== "ended",
+  );
   const total = known.reduce((sum, segment) => sum + (segment.durationMs as number), 0);
   if (total <= 0) return [];
-  return known.map((segment) => ({ state: segment.state, pct: ((segment.durationMs as number) / total) * 100 }));
+  return known.map((segment) => ({
+    state: segment.state,
+    pct: ((segment.durationMs as number) / total) * 100,
+  }));
 }
 
 /** `1h 12m working · 3m 05s waiting on a tool`, known states only. */
@@ -486,15 +528,17 @@ export function spentSummary(spentMs: Partial<Record<SegmentKind, number>>): str
   const order: SegmentKind[] = ["working", "waiting_tool", "waiting_you", "idle", "unknown"];
   return order
     .filter((state) => spentMs[state] !== undefined)
-    .map((state) => `${formatDuration(spentMs[state] ?? null)} ${SEGMENT_LABELS[state].toLowerCase()}`)
+    .map(
+      (state) => `${formatDuration(spentMs[state] ?? null)} ${SEGMENT_LABELS[state].toLowerCase()}`,
+    )
     .join(" · ");
 }
 
 /** The instant a segment starts, as an ISO string, for a `title`. */
 export function segmentTitle(segment: StateSegment): string {
   const start = new Date(segment.startMs).toISOString();
-  const spent = segment.durationMs === null ? "length not known" : formatDuration(segment.durationMs);
+  const spent =
+    segment.durationMs === null ? "length not known" : formatDuration(segment.durationMs);
   const tail = segment.bound === "now" ? " so far" : "";
   return `${SEGMENT_LABELS[segment.state]} from ${start}, ${spent}${tail}`;
 }
-

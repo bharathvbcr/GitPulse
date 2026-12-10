@@ -58,8 +58,10 @@ function literalEnd(text: string, i: number): number {
     let depth = 0;
     for (let j = i; j < text.length - 1; j++) {
       const pair = text.slice(j, j + 2);
-      if (pair === "/*") { depth++; j++; }
-      else if (pair === "*/") {
+      if (pair === "/*") {
+        depth++;
+        j++;
+      } else if (pair === "*/") {
         j++;
         if (--depth === 0) return j + 1;
       }
@@ -95,7 +97,7 @@ function literalEnd(text: string, i: number): number {
 /** The index just past the `}` that closes the `{` at `open`. */
 function blockEnd(text: string, open: number): number {
   let depth = 0;
-  for (let i = open; i < text.length; ) {
+  for (let i = open; i < text.length;) {
     const lit = literalEnd(text, i);
     if (lit > i) {
       i = lit;
@@ -111,7 +113,7 @@ function blockEnd(text: string, open: number): number {
 /** The index just past the item starting at `from`: up to its `;`, or through its `{ .. }` body. */
 function itemEnd(text: string, from: number): number {
   let parens = 0;
-  for (let i = from; i < text.length; ) {
+  for (let i = from; i < text.length;) {
     const lit = literalEnd(text, i);
     if (lit > i) {
       i = lit;
@@ -137,7 +139,7 @@ function itemEnd(text: string, from: number): number {
 function withoutTestItems(text: string): string {
   const attr = /#\[cfg\((?:all\()?test\b[^\n]*\]/y;
   let out = "";
-  for (let i = 0; i < text.length; ) {
+  for (let i = 0; i < text.length;) {
     const lit = literalEnd(text, i);
     if (lit > i) {
       out += text.slice(i, lit);
@@ -176,7 +178,8 @@ function harnessProduction(): Map<string, string> {
  * `x.call("a.b", ..)`, `call_typed::<T>("a.b", ..)`, `call_in_slot(owner, "a.b", ..)`.
  * An op is `hello` or dotted lowercase words, which a path or message is not.
  */
-const OP_LITERAL_ARG = /\bcall\w*(?:::<[^>]*>)?\(\s*(?:&?(?:mut\s+)?[\w.:]+\s*,\s*){0,2}"(hello|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"/g;
+const OP_LITERAL_ARG =
+  /\bcall\w*(?:::<[^>]*>)?\(\s*(?:&?(?:mut\s+)?[\w.:]+\s*,\s*){0,2}"(hello|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"/g;
 
 function literalOpCalls(source: string): string[] {
   return [...source.matchAll(OP_LITERAL_ARG)].map((m) => m[1]);
@@ -229,10 +232,18 @@ describe("the serve contract", () => {
   });
 
   it("matches Manvi's copy when Manvi is checked out beside this repo", () => {
-    const roots = [process.env.GITPULSE_MANVI_ROOT, path.resolve(REPO, "..", "Manvi"), path.resolve(REPO, "..", "..", "..", "..", "Manvi")];
-    const manvi = roots.find((root) => root && existsSync(path.join(root, "contracts", "serve.ops.schema.json")));
+    const roots = [
+      process.env.GITPULSE_MANVI_ROOT,
+      path.resolve(REPO, "..", "Manvi"),
+      path.resolve(REPO, "..", "..", "..", "..", "Manvi"),
+    ];
+    const manvi = roots.find(
+      (root) => root && existsSync(path.join(root, "contracts", "serve.ops.schema.json")),
+    );
     if (!manvi) return; // not checked out: nothing to compare, and the checks below still run
-    expect(read("contracts", "serve.ops.schema.json")).toBe(readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"));
+    expect(read("contracts", "serve.ops.schema.json")).toBe(
+      readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"),
+    );
   });
 });
 
@@ -316,12 +327,28 @@ describe("the ops GitPulse names are served", () => {
   });
 
   it("the profile worker allowlist names only served ops", () => {
-    const allow = /matches!\(\s*op,([\s\S]*?)\)\s*\{\s*return Err\(HarnessError::Protocol\(\s*"unsupported profile worker operation"/.exec(sidecarRs);
+    const allow =
+      /matches!\(\s*op,([\s\S]*?)\)\s*\{\s*return Err\(HarnessError::Protocol\(\s*"unsupported profile worker operation"/.exec(
+        sidecarRs,
+      );
     expect(allow, "profile worker allowlist not found").not.toBeNull();
     const ops = [...allow![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(ops.filter((op) => !served.has(op))).toEqual([]);
     expect(ops).toHaveLength(17);
-    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue"]));
+    expect(ops).toEqual(
+      expect.arrayContaining([
+        "work.verify.task",
+        "work.verify.get",
+        "work.scan.gaps",
+        "work.scan.get",
+        "work.scan.cancel",
+        "work.enhancements.refine",
+        "work.assist.complete",
+        "work.tasks.suggest",
+        "work.tasks.organize",
+        "work.runs.managed.continue",
+      ]),
+    );
   });
 
   it("what GitPulse sends work.verify.task and work.verify.get is declared, and nothing required is missing", () => {
@@ -352,13 +379,17 @@ describe("the ops GitPulse names are served", () => {
     expect(op).not.toBeNull();
     expect(contract.ops.optional).toContain(op![1]);
     // What GitPulse reads back is a subset of what Manvi answers.
-    expect(declared("ManagedContinueResult")).toEqual(expect.arrayContaining(["state", "request_id", "turn", "max_turns", "idle_deadline"]));
+    expect(declared("ManagedContinueResult")).toEqual(
+      expect.arrayContaining(["state", "request_id", "turn", "max_turns", "idle_deadline"]),
+    );
 
     const prepAt = managedRs.indexOf("pub(crate) fn prepare_params(");
     expect(prepAt, "prepare_params not found").toBeGreaterThanOrEqual(0);
     const prepRest = managedRs.slice(prepAt);
     const prepKeys = paramKeys(prepRest.slice(0, prepRest.search(/\n\}\n/)));
-    expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]));
+    expect(prepKeys).toEqual(
+      expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]),
+    );
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
   });
@@ -377,8 +408,12 @@ describe("the ops GitPulse names are served", () => {
     expect(undeclared(ref, "GapScanReadParams")).toEqual([]);
     expect(missingRequired(ref, "GapScanReadParams")).toEqual([]);
     // refine: id, request_id and expected_revision come from the generation request; the root is added by the host.
-    expect(workbenchRs).toMatch(/params\["repo_root"\] = json!\(root\);\s*return self\.worker_call\("work\.enhancements\.refine"/);
-    expect(declared("RefineParams")).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "repo_root"]));
+    expect(workbenchRs).toMatch(
+      /params\["repo_root"\] = json!\(root\);\s*return self\.worker_call\("work\.enhancements\.refine"/,
+    );
+    expect(declared("RefineParams")).toEqual(
+      expect.arrayContaining(["id", "request_id", "expected_revision", "repo_root"]),
+    );
   });
 
   it("what GitPulse sends work.assist.complete is declared, and max_output_tokens is always sent", () => {
@@ -395,7 +430,9 @@ describe("the ops GitPulse names are served", () => {
       expect(undeclared(keys, "AssistCompleteParams")).toEqual([]);
       expect(missingRequired(keys, "AssistCompleteParams")).toEqual([]);
     }
-    expect(declared("AssistCompleteParams")).toEqual(expect.arrayContaining(["system", "user", "max_output_tokens", "dry_run"]));
+    expect(declared("AssistCompleteParams")).toEqual(
+      expect.arrayContaining(["system", "user", "max_output_tokens", "dry_run"]),
+    );
   });
 
   it("the evidence type the completion gate reads is the one Manvi stores a verification under", () => {
@@ -432,15 +469,22 @@ describe("every op the harness sends is a named, contract-checked constant", () 
     for (const [file, text] of harnessProduction()) {
       if (file === "protocol.rs") continue;
       // `serve.sock` and `serve.log` are file names; only the contract's ops count.
-      for (const m of text.matchAll(/"(serve\.[a-z_]+)"/g)) if (served.has(m[1])) offenders.push(`${file}: ${m[1]}`);
+      for (const m of text.matchAll(/"(serve\.[a-z_]+)"/g))
+        if (served.has(m[1])) offenders.push(`${file}: ${m[1]}`);
     }
     expect(offenders).toEqual([]);
   });
 
   it("the literal-op scan sees a literal in a call (it is not vacuous)", () => {
-    expect(literalOpCalls('let raw = self.call("serve.stop_all", None, t)?;')).toEqual(["serve.stop_all"]);
-    expect(literalOpCalls('call_in_slot(\n owner,\n "policy.check",\n None)')).toEqual(["policy.check"]);
-    expect(literalOpCalls("sidecar::call_typed::<PrepareResult>(OP_CHAT_PREPARE, params, t)")).toEqual([]);
+    expect(literalOpCalls('let raw = self.call("serve.stop_all", None, t)?;')).toEqual([
+      "serve.stop_all",
+    ]);
+    expect(literalOpCalls('call_in_slot(\n owner,\n "policy.check",\n None)')).toEqual([
+      "policy.check",
+    ]);
+    expect(
+      literalOpCalls("sidecar::call_typed::<PrepareResult>(OP_CHAT_PREPARE, params, t)"),
+    ).toEqual([]);
     expect(literalOpCalls("self.call(OP_SERVE_STATUS, None, t)")).toEqual([]);
     expect(literalOpCalls('self.call("not an op", None, t)')).toEqual([]);
   });
@@ -467,7 +511,8 @@ describe("every op the harness sends is a named, contract-checked constant", () 
     expect(kept).toContain("pub struct Kept");
     expect(literalOpCalls(kept)).toEqual(["serve.status"]);
     // A test-only function or statement inside production code goes too; its neighbours stay.
-    const stmt = '#[cfg(test)]\nlet lent = sidecar::call("a.b", None);\nlet kept = self.call("c.d", None);\n';
+    const stmt =
+      '#[cfg(test)]\nlet lent = sidecar::call("a.b", None);\nlet kept = self.call("c.d", None);\n';
     expect(literalOpCalls(withoutTestItems(stmt))).toEqual(["c.d"]);
     expect(withoutTestItems(inline).split("\n")).toHaveLength(inline.split("\n").length);
   });
@@ -483,7 +528,9 @@ describe("every op the harness sends is a named, contract-checked constant", () 
   });
 
   it("the serve ops the hosted lane sends are constants, served, and the shapes Rust reads are declared", () => {
-    const ops = Object.fromEntries([...protocolRs.matchAll(/pub const (OP_\w+): &str = "([^"]+)";/g)].map((m) => [m[1], m[2]]));
+    const ops = Object.fromEntries(
+      [...protocolRs.matchAll(/pub const (OP_\w+): &str = "([^"]+)";/g)].map((m) => [m[1], m[2]]),
+    );
     expect(ops.OP_SERVE_STATUS).toBe("serve.status");
     expect(ops.OP_SERVE_STOP_ALL).toBe("serve.stop_all");
     expect(served.has("serve.status") && served.has("serve.stop_all")).toBe(true);
@@ -493,7 +540,9 @@ describe("every op the harness sends is a named, contract-checked constant", () 
     // What it reads back of serve.status ...
     const hostedRs = read("src-tauri", "src", "harness", "hosted.rs");
     const status = structFields(hostedRs, "ServeStatus");
-    expect(status).toEqual(expect.arrayContaining(["protocol", "owner_id", "process_id", "controller", "jobs"]));
+    expect(status).toEqual(
+      expect.arrayContaining(["protocol", "owner_id", "process_id", "controller", "jobs"]),
+    );
     expect(undeclared(status, "ServeStatusResult")).toEqual([]);
     const job = structFields(hostedRs, "ServeJob");
     expect(job).toEqual(expect.arrayContaining(["id", "phase"]));

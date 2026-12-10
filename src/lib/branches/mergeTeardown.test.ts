@@ -3,10 +3,30 @@ import { MergeTeardownFailure, readMergeTeardownError } from "./mergeTeardown";
 import type { MergeTeardownError } from "./types";
 
 const valid: MergeTeardownError[] = [
-  { code: "conflict", message: "conflicted", paths: ["a.txt"], total: 1, rolled_back: true, rollback_error: null },
-  { code: "conflict", message: "conflicted", paths: [], total: 0, rolled_back: false, rollback_error: "index.lock exists" },
+  {
+    code: "conflict",
+    message: "conflicted",
+    paths: ["a.txt"],
+    total: 1,
+    rolled_back: true,
+    rollback_error: null,
+  },
+  {
+    code: "conflict",
+    message: "conflicted",
+    paths: [],
+    total: 0,
+    rolled_back: false,
+    rollback_error: "index.lock exists",
+  },
   { code: "moved", message: "moved", branch: "b", expected: "e", actual: "a" },
-  { code: "base_mismatch", message: "mismatch", base_branch: "main", target_branch: "dev", base_oid: "abc" },
+  {
+    code: "base_mismatch",
+    message: "mismatch",
+    base_branch: "main",
+    target_branch: "dev",
+    base_oid: "abc",
+  },
   { code: "squash_parked", message: "parked" },
   { code: "refused", message: "no" },
   { code: "candidate_failed", message: "the candidate failed", candidate: "abc" },
@@ -32,14 +52,43 @@ describe("readMergeTeardownError", () => {
       null,
       undefined,
       42,
-      { code: "conflict", message: "m", paths: "a.txt", total: 1, rolled_back: true, rollback_error: null },
-      { code: "conflict", message: "m", paths: ["a"], total: -1, rolled_back: true, rollback_error: null },
-      { code: "conflict", message: "m", paths: ["a"], total: 1, rolled_back: "yes", rollback_error: null },
+      {
+        code: "conflict",
+        message: "m",
+        paths: "a.txt",
+        total: 1,
+        rolled_back: true,
+        rollback_error: null,
+      },
+      {
+        code: "conflict",
+        message: "m",
+        paths: ["a"],
+        total: -1,
+        rolled_back: true,
+        rollback_error: null,
+      },
+      {
+        code: "conflict",
+        message: "m",
+        paths: ["a"],
+        total: 1,
+        rolled_back: "yes",
+        rollback_error: null,
+      },
       { code: "moved", message: "m", branch: "b" },
       { code: "base_mismatch", message: "m", base_branch: "x" },
       { code: "squash_parked" },
       { code: "squash_parked", message: "   " },
-      { code: "conflict", message: "m", paths: ["a"], total: 1, rolled_back: true, rollback_error: null, candidate: 1 },
+      {
+        code: "conflict",
+        message: "m",
+        paths: ["a"],
+        total: 1,
+        rolled_back: true,
+        rollback_error: null,
+        candidate: 1,
+      },
       { code: "candidate_failed", message: "m" },
       { code: "candidate_failed", message: "m", candidate: 1 },
       { code: "held", reason: "checkout_dirty", message: "m" },
@@ -48,6 +97,7 @@ describe("readMergeTeardownError", () => {
       { code: "write_tree_unavailable" },
       { code: "exploded", message: "m" },
       { message: "no code" },
-    ]) expect(readMergeTeardownError(bad), JSON.stringify(bad)).toBeNull();
+    ])
+      expect(readMergeTeardownError(bad), JSON.stringify(bad)).toBeNull();
   });
 });

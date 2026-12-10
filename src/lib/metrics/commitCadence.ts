@@ -132,7 +132,10 @@ export function bucketCommitsByDay(
   // so the leading empty days reflect absent data rather than a quiet period.
   const oldestCommitMs = commits
     .filter(isUsable)
-    .reduce((oldest, commit) => Math.min(oldest, commit.timestamp * 1000), Number.POSITIVE_INFINITY);
+    .reduce(
+      (oldest, commit) => Math.min(oldest, commit.timestamp * 1000),
+      Number.POSITIVE_INFINITY,
+    );
   const partial = !Number.isFinite(oldestCommitMs) || oldestCommitMs > windowStart;
 
   return {

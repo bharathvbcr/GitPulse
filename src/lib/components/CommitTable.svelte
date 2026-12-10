@@ -8,7 +8,11 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
+  import {
+    avatarUrlFor,
+    githubAvatarsVersion,
+    requestAuthorAvatars,
+  } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
     AVATAR_STYLES,
@@ -30,10 +34,7 @@
   import { formatTimestamp } from "../ui/timestampStyle";
   import { acquireGpu2dContext } from "../canvas/gpuContext";
   import { diagnostics } from "../diagnostics/diagnostics";
-  import {
-    createGraphStaticCache,
-    createOffscreenSurface,
-  } from "../canvas/graphCache";
+  import { createGraphStaticCache, createOffscreenSurface } from "../canvas/graphCache";
   import { paintGraphFrame } from "../canvas/graphComposite";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { observeResize } from "../dom/observeResize";
@@ -60,11 +61,7 @@
     type TooltipPlacement,
   } from "../canvas/graphInteraction";
   import { portal } from "../dom/portal";
-  import {
-    clampScrollTop,
-    computeWindow,
-    ensureNonEmptyWindow,
-  } from "../dom/virtualWindow";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
 
   /**
    * Rows drawn beyond the viewport on each side.
@@ -281,16 +278,19 @@
     }
     const missing = missingParentsOf(row);
     if (missing.length > 0) {
-      const which = missing.length === 1
-        ? `Parent ${missing[0].slice(0, 7)} is`
-        : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
+      const which =
+        missing.length === 1
+          ? `Parent ${missing[0].slice(0, 7)} is`
+          : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
       parts.push(
         `${which} outside the loaded history${$graphStore.hasMore ? "; load older history to follow it" : ""}.`,
       );
     }
     const count = authorCountFor(row);
     if (count !== null && count > 0) {
-      parts.push(`${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`);
+      parts.push(
+        `${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`,
+      );
     }
     return parts.join(" ");
   }
@@ -301,11 +301,7 @@
    * focus (`keyboardVisible` false) only announces; the pointer already
    * has its own affordance and a second card would double the UI.
    */
-  function handleRowFocus(
-    row: VisualCommitRow,
-    element: HTMLElement,
-    keyboardVisible: boolean,
-  ) {
+  function handleRowFocus(row: VisualCommitRow, element: HTMLElement, keyboardVisible: boolean) {
     focusAnnouncement = composeFocusAnnouncement(row);
     if (!keyboardVisible || !root) return;
     tooltipSource = "focus";
@@ -383,34 +379,31 @@
    * once per data/width/density/theme/dpr change; scroll frames just blit the
    * visible strips and stroke the live emphasis rings on top.
    */
-  const graphCache = createGraphStaticCache(
-    (req) => {
-      // Prime with LOOKBACK_ROWS so short connectors crossing strip seams stay
-      // continuous; render() culls to the strip's own height. Long connectors
-      // are excluded here on purpose — paintGraphFrame draws them whole in the
-      // live overlay, since a span beyond the primed lookback cannot be baked
-      // into a tile without a mid-edge seam clip.
-      const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
-      renderer.render(
-        req.ctx,
-        filteredRows,
-        range.from,
-        range.to,
-        req.stripTopCss,
-        undefined,
-        {
-          theme: currentTheme(),
-          viewportHeight: req.viewportCssHeight,
-          skipLongConnectors: true,
-          showAvatars,
-          avatarX: avatarCenterX,
-          avatarImageFor,
-        },
-        null,
-      );
-    },
-    createOffscreenSurface,
-  );
+  const graphCache = createGraphStaticCache((req) => {
+    // Prime with LOOKBACK_ROWS so short connectors crossing strip seams stay
+    // continuous; render() culls to the strip's own height. Long connectors
+    // are excluded here on purpose — paintGraphFrame draws them whole in the
+    // live overlay, since a span beyond the primed lookback cannot be baked
+    // into a tile without a mid-edge seam clip.
+    const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
+    renderer.render(
+      req.ctx,
+      filteredRows,
+      range.from,
+      range.to,
+      req.stripTopCss,
+      undefined,
+      {
+        theme: currentTheme(),
+        viewportHeight: req.viewportCssHeight,
+        skipLongConnectors: true,
+        showAvatars,
+        avatarX: avatarCenterX,
+        avatarImageFor,
+      },
+      null,
+    );
+  }, createOffscreenSurface);
 
   function currentTheme(): GraphTheme {
     if (!cachedTheme) cachedTheme = themeFromCss(canvas);
@@ -612,10 +605,7 @@
   function handleCanvasMouseMove(e: PointerEvent) {
     lastPointer = { x: e.clientX, y: e.clientY };
     if (gutterPan && graphViewport && (e.buttons & 1) !== 0) {
-      if (
-        !gutterPan.moved &&
-        isGraphPanGesture(gutterPan.x, gutterPan.y, e.clientX, e.clientY)
-      ) {
+      if (!gutterPan.moved && isGraphPanGesture(gutterPan.x, gutterPan.y, e.clientX, e.clientY)) {
         gutterPan.moved = true;
         graphPanning = true;
         tooltipRow = null;
@@ -623,11 +613,7 @@
         hoveredCommitId = null;
       }
       if (gutterPan.moved) {
-        const next = graphDragScrollLeft(
-          gutterPan.scrollLeft,
-          gutterPan.x,
-          e.clientX,
-        );
+        const next = graphDragScrollLeft(gutterPan.scrollLeft, gutterPan.x, e.clientX);
         panGraphHorizontally(graphViewport, next - graphViewport.scrollLeft);
         return;
       }
@@ -711,11 +697,7 @@
     // object, so reading and writing `scrollLeft` here is the same loop as
     // `scanned.path = path` — and subpixel rounding can keep the write live.
     untrack(() => {
-      const next = clampGraphScrollLeft(
-        viewport.scrollLeft,
-        graphViewportWidth,
-        graphContentWidth,
-      );
+      const next = clampGraphScrollLeft(viewport.scrollLeft, graphViewportWidth, graphContentWidth);
       if (viewport.scrollLeft !== next) viewport.scrollLeft = next;
       if (graphScrollLeft !== next) graphScrollLeft = next;
     });
@@ -723,11 +705,27 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
-    Array.of<unknown>(filteredRows, startIndex, endIndex, containerHeight, graphContentWidth, graphViewportWidth, selectedCommitId, currentId);
+    Array.of<unknown>(
+      filteredRows,
+      startIndex,
+      endIndex,
+      containerHeight,
+      graphContentWidth,
+      graphViewportWidth,
+      selectedCommitId,
+      currentId,
+    );
     // The canvas ring must not wait on the async diff round-trip: selecting
     // updates graphStore synchronously, repoStore's selectedCommitId only after
     // the diff resolves (or never, when it fails). Both are dependencies.
-    Array.of<unknown>($graphStore.selectedCommit, $graphStore.headId, $densityStore, $interfaceStore.density, $interfaceStore.showGraphAvatars, $interfaceStore.graphWidthMode);
+    Array.of<unknown>(
+      $graphStore.selectedCommit,
+      $graphStore.headId,
+      $densityStore,
+      $interfaceStore.density,
+      $interfaceStore.showGraphAvatars,
+      $interfaceStore.graphWidthMode,
+    );
     renderer.setGlobalDensity($interfaceStore.density);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
@@ -939,7 +937,9 @@
       role="alert"
     >
       <div class="flex w-full min-w-0 items-center gap-2">
-        <span class="truncate" title={$graphStore.error}>Couldn't load commits. {$graphStore.error}</span>
+        <span class="truncate" title={$graphStore.error}>
+          Couldn't load commits. {$graphStore.error}
+        </span>
         <button
           class="gp-btn shrink-0"
           data-size="sm"
@@ -974,7 +974,9 @@
   >
     <div
       bind:this={graphViewport}
-      class="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden gp-graph-hscroll cursor-pointer {graphPanning ? 'cursor-grabbing' : ''}"
+      class="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden gp-graph-hscroll cursor-pointer {graphPanning
+        ? 'cursor-grabbing'
+        : ''}"
       onclick={handleCanvasClick}
       onpointerdown={handleGraphPointerDown}
       onpointermove={handleCanvasMouseMove}
@@ -1015,8 +1017,7 @@
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}
             mergeTarget={closeTargetById.get(row.id) ?? null}
-            onFocusRow={(element, keyboardVisible) =>
-              handleRowFocus(row, element, keyboardVisible)}
+            onFocusRow={(element, keyboardVisible) => handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
@@ -1027,9 +1028,19 @@
     {#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}
       <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
         {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
-          <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
+          <EmptyState
+            icon={GitCommit}
+            title="No commits yet"
+            hint="This repository has no commits. Make one and it shows up here."
+            compact
+          />
         {:else}
-          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
+          <EmptyState
+            icon={GitCommit}
+            title="No commits match the filters"
+            hint="Clear the search or the branch filter to see the full history."
+            compact
+          />
         {/if}
       </div>
     {/if}

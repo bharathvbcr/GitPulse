@@ -35,7 +35,9 @@ function mix(fill: Rgb, surface: Rgb): Rgb {
 
 /** Every paint code is read over, built from a derived palette's own tokens. */
 function codeBackgrounds(tokens: Record<string, string>): Rgb[] {
-  const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key]));
+  const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) =>
+    triplet(tokens[key]),
+  );
   return [
     ...surfaces,
     ...surfaces.flatMap((surface) =>
@@ -50,27 +52,43 @@ function themeBlock(appearance: Appearance): string {
 }
 
 describe("shipped syntax colours (the starting point for a custom palette)", () => {
-  it.each(["dark", "light"] as const)("matches the %s block of app.css, role for role", (appearance) => {
-    const block = themeBlock(appearance);
-    for (const key of SYNTAX_KEYS) {
-      const match = block.match(new RegExp(`${key}:\\s*oklch\\(([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)\\)`));
-      expect(match, `${key} in ${appearance}`).not.toBeNull();
-      if (!match) continue;
-      expect(SHIPPED_SYNTAX[appearance][key]).toEqual({ l: Number(match[1]), c: Number(match[2]), h: Number(match[3]) });
-    }
-  });
+  it.each(["dark", "light"] as const)(
+    "matches the %s block of app.css, role for role",
+    (appearance) => {
+      const block = themeBlock(appearance);
+      for (const key of SYNTAX_KEYS) {
+        const match = block.match(
+          new RegExp(`${key}:\\s*oklch\\(([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)\\)`),
+        );
+        expect(match, `${key} in ${appearance}`).not.toBeNull();
+        if (!match) continue;
+        expect(SHIPPED_SYNTAX[appearance][key]).toEqual({
+          l: Number(match[1]),
+          c: Number(match[2]),
+          h: Number(match[3]),
+        });
+      }
+    },
+  );
 
-  it.each(["dark", "light"] as const)("is left alone by the guard on the shipped %s base", (appearance) => {
-    const result = deriveTokens(
-      { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(triplet(appearance === "dark" ? "128 158 255" : "48 64 175")), contrast: SHIPPED_CONTRAST },
-      appearance,
-    );
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    for (const key of SYNTAX_KEYS) {
-      expect(result.report.find((entry) => entry.key === key)?.adjusted, key).toBe(false);
-    }
-  });
+  it.each(["dark", "light"] as const)(
+    "is left alone by the guard on the shipped %s base",
+    (appearance) => {
+      const result = deriveTokens(
+        {
+          base: SHIPPED_BASE_HEX[appearance],
+          accent: formatHex(triplet(appearance === "dark" ? "128 158 255" : "48 64 175")),
+          contrast: SHIPPED_CONTRAST,
+        },
+        appearance,
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      for (const key of SYNTAX_KEYS) {
+        expect(result.report.find((entry) => entry.key === key)?.adjusted, key).toBe(false);
+      }
+    },
+  );
 });
 
 describe("syntax colours under a custom palette", () => {
@@ -106,15 +124,27 @@ describe("syntax colours under a custom palette", () => {
     for (const key of SYNTAX_KEYS) {
       const colour = rgbFunction(result.syntax[key]);
       for (const bg of backgrounds) {
-        expect(contrastRatio(colour, bg), `${key} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(
+          contrastRatio(colour, bg),
+          `${key} on rgb(${bg.map(Math.round).join(" ")})`,
+        ).toBeGreaterThanOrEqual(TEXT_MIN);
       }
-      expect(result.report.find((entry) => entry.key === key)?.adjusted, `${key} should have been moved`).toBe(true);
+      expect(
+        result.report.find((entry) => entry.key === key)?.adjusted,
+        `${key} should have been moved`,
+      ).toBe(true);
     }
   });
 
   it("never returns stale syntax colours for a very dark base in light mode: the palette is refused or the colours pass", () => {
     const result = deriveTokens(
-      { base: "#0b0e17", accent: "#809eff", contrast: SHIPPED_CONTRAST, text: "#f4f4fa", textMuted: "#c8cadc" },
+      {
+        base: "#0b0e17",
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        text: "#f4f4fa",
+        textMuted: "#c8cadc",
+      },
       "light",
     );
     if (!result.ok) {
@@ -123,24 +153,37 @@ describe("syntax colours under a custom palette", () => {
     }
     const backgrounds = codeBackgrounds(result.tokens);
     for (const key of SYNTAX_KEYS) {
-      for (const bg of backgrounds) expect(contrastRatio(rgbFunction(result.syntax[key]), bg), key).toBeGreaterThanOrEqual(TEXT_MIN);
+      for (const bg of backgrounds)
+        expect(contrastRatio(rgbFunction(result.syntax[key]), bg), key).toBeGreaterThanOrEqual(
+          TEXT_MIN,
+        );
     }
   });
 
-  it.each(["dark", "light"] as const)("holds on every preset accent's selected-line tint (%s)", (appearance) => {
-    for (const preset of ACCENTS) {
-      const result = deriveTokens(
-        { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(preset.rgb[appearance]), contrast: SHIPPED_CONTRAST },
-        appearance,
-      );
-      expect(result.ok, preset.id).toBe(true);
-      if (!result.ok) continue;
-      const backgrounds = codeBackgrounds(result.tokens);
-      for (const key of SYNTAX_KEYS as readonly SyntaxKey[]) {
-        for (const bg of backgrounds) {
-          expect(contrastRatio(rgbFunction(result.syntax[key]), bg), `${preset.id} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+  it.each(["dark", "light"] as const)(
+    "holds on every preset accent's selected-line tint (%s)",
+    (appearance) => {
+      for (const preset of ACCENTS) {
+        const result = deriveTokens(
+          {
+            base: SHIPPED_BASE_HEX[appearance],
+            accent: formatHex(preset.rgb[appearance]),
+            contrast: SHIPPED_CONTRAST,
+          },
+          appearance,
+        );
+        expect(result.ok, preset.id).toBe(true);
+        if (!result.ok) continue;
+        const backgrounds = codeBackgrounds(result.tokens);
+        for (const key of SYNTAX_KEYS as readonly SyntaxKey[]) {
+          for (const bg of backgrounds) {
+            expect(
+              contrastRatio(rgbFunction(result.syntax[key]), bg),
+              `${preset.id} ${key}`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
         }
       }
-    }
-  });
+    },
+  );
 });

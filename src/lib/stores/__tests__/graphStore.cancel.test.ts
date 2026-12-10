@@ -6,13 +6,20 @@ const EMPTY: CommitGraphPayload = { rows: [], head_id: null, refs: [], has_more:
 /** Graph reads that wait on the test, with the abort signal each was sent with. */
 function backend(onAbort: "abort" | "cancellation" = "abort") {
   const reads: Array<{ query: unknown; signal: AbortSignal | undefined; answer: () => void }> = [];
-  const invoke = ((cmd: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal }) =>
+  const invoke = ((
+    cmd: string,
+    args?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) =>
     new Promise<unknown>((resolve, reject) => {
       if (cmd !== "cmd_get_commit_graph") return resolve(null);
       reads.push({ query: args?.query, signal: options?.signal, answer: () => resolve(EMPTY) });
       // What the backend's answer to a cancelled read looks like, when it
       // reaches a caller before that caller's own abort does.
-      const refusal = onAbort === "cancellation" ? { kind: "read_cancelled", message: "git read cancelled: its caller is gone" } : new DOMException("aborted", "AbortError");
+      const refusal =
+        onAbort === "cancellation"
+          ? { kind: "read_cancelled", message: "git read cancelled: its caller is gone" }
+          : new DOMException("aborted", "AbortError");
       options?.signal?.addEventListener("abort", () => reject(refusal), { once: true });
     })) as unknown as InvokeFn;
   return { reads, store: createGraphStore({ invoke }) };

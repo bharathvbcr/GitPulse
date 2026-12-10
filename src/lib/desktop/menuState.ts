@@ -39,7 +39,10 @@ import {
   type PathIdentityOptions,
 } from "../repos/paths";
 
-export interface MenuLabel { id: string; text: string }
+export interface MenuLabel {
+  id: string;
+  text: string;
+}
 export interface MenuRepository {
   path: string;
   label: string;
@@ -144,15 +147,37 @@ export interface MenuState {
   status: StatusCard;
 }
 
-const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions", "toggle-theme",
-  "theme-system", "theme-light", "theme-dark", "fleet", "agents", "palette"];
+const GLOBAL_ACTIONS = [
+  "open",
+  "clone",
+  "settings",
+  "shortcuts",
+  "diagnostics",
+  "documentation",
+  "release-notes",
+  "report-issue",
+  "setup-tools",
+  "safe-mode",
+  "walkthrough",
+  "permissions",
+  "toggle-theme",
+  "theme-system",
+  "theme-light",
+  "theme-dark",
+  "fleet",
+  "agents",
+  "palette",
+];
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
 export function menuText(value: string, max = 240): string {
   // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   const text = value.replace(/[\u0000-\u001f\u007f]/g, " ");
-  return Array.from(text).length > max ? Array.from(text).slice(0, max - 1).join("") + "…" : text;
+  return Array.from(text).length > max
+    ? Array.from(text)
+        .slice(0, max - 1)
+        .join("") + "…"
+    : text;
 }
 
 /**
@@ -302,7 +327,15 @@ function urgencyRank(urgency: MenuAgentRequest["urgency"]): number {
 export interface MenuAgentBoardInput {
   runs: readonly Pick<
     TaskRun,
-    "id" | "kind" | "state" | "session_id" | "provider" | "task_title" | "cwd" | "updated_at" | "expires_at"
+    | "id"
+    | "kind"
+    | "state"
+    | "session_id"
+    | "provider"
+    | "task_title"
+    | "cwd"
+    | "updated_at"
+    | "expires_at"
   >[];
   pending: ReadonlyMap<string, Pick<PendingRequests, "count" | "more">>;
   clock?: number;
@@ -341,7 +374,10 @@ export function projectMenuAgentState(
       const id = cleanRequestId("term", sessionId);
       if (!id) continue;
       const record = bySessionId.get(sessionId);
-      const provider = resolveProvider(record?.launcher, session.title ?? record?.title ?? record?.label);
+      const provider = resolveProvider(
+        record?.launcher,
+        session.title ?? record?.title ?? record?.label,
+      );
       const urgency: "blocking" | "error" =
         classifyAttentionUrgency(attention, bellAsks) === "error" ? "error" : "blocking";
       const rawRepoPath = record?.repoPath ?? activeRepoPath ?? "";
@@ -376,7 +412,9 @@ export function projectMenuAgentState(
   }
 
   const clock = board.clock ?? Date.now();
-  const liveManagedRuns = board.runs.filter((run) => run.kind === "managed" && holdsCheckout(run, clock));
+  const liveManagedRuns = board.runs.filter(
+    (run) => run.kind === "managed" && holdsCheckout(run, clock),
+  );
   for (const run of liveManagedRuns) {
     const pending = board.pending.get(run.id);
     if (!pending || pending.count <= 0) continue;
@@ -471,7 +509,8 @@ export function projectMenuAgentState(
       agentRequests.length < MENU_LIMITS.agentRequests
         ? 0
         : (clampCount(hidden, MENU_LIMITS.agentsWaiting) ?? 0),
-    agentsRunning: clampCount(runningFromTerminals + runningManagedExtra, MENU_LIMITS.agentsWaiting) ?? 0,
+    agentsRunning:
+      clampCount(runningFromTerminals + runningManagedExtra, MENU_LIMITS.agentsWaiting) ?? 0,
     agentsInformational: clampCount(informational, MENU_LIMITS.agentsWaiting) ?? 0,
   };
 }
@@ -502,7 +541,7 @@ function activityIndex(
     if (existing) existing.push(...actions);
     else index.set(key, [...actions]);
   }
-  return (path) => (path === null ? [] : index.get(identityKey(path, options)) ?? []);
+  return (path) => (path === null ? [] : (index.get(identityKey(path, options)) ?? []));
 }
 
 export function buildMenuState(
@@ -547,7 +586,9 @@ export function buildMenuState(
   // Keyed by id: state.rs rejects a payload that labels the same item twice,
   // and `apply_presentation` would silently honour only the first row anyway.
   const labels = new Map<string, MenuLabel>();
-  const allow = (id: string, condition: boolean) => { if (condition) enabled.add(id); };
+  const allow = (id: string, condition: boolean) => {
+    if (condition) enabled.add(id);
+  };
   const label = (id: string, text: string) => labels.set(id, { id, text: menuText(text) });
   const labelText = (id: string) => labels.get(id)?.text;
   const menuBusy = activityIndex(activity, options);
@@ -557,7 +598,9 @@ export function buildMenuState(
   const loaded = hasRepo && !repo.isLoading && !repo.error;
   const idle = loaded && busy.length === 0;
   const worktree = idle && !repo.isBare && !repo.operation.probeFailed;
-  const conflicts = new Set(repo.statuses.filter((file) => file.is_conflicted).map((file) => file.path)).size;
+  const conflicts = new Set(
+    repo.statuses.filter((file) => file.is_conflicted).map((file) => file.path),
+  ).size;
   const changes = new Set(repo.statuses.map((file) => file.path)).size;
   const mutable = worktree && !blocksOtherMutations(repo.operation) && conflicts === 0;
   const operation = repo.operation.operation;
@@ -575,7 +618,9 @@ export function buildMenuState(
   // `jumpTargetIndex` the jump itself resolves with: ⌘n needs an nth stop and
   // ⌘9 needs any, because it selects the last. `jumpStops` counts stops as the
   // strip draws them (a folded worktree stack is one), never open tabs.
-  REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
+  REPO_TAB_JUMP_IDS.forEach((id, index) =>
+    allow(id, jumpTargetIndex(index + 1, jumpStops) !== null),
+  );
   for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
   allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
   allow("copy-branch", loaded && !!repo.currentBranch);
@@ -591,17 +636,35 @@ export function buildMenuState(
   allow("stage-all", worktree && repo.statuses.some(hasUnstagedChanges));
   allow("unstage-all", worktree && repo.statuses.some((file) => file.is_staged));
   for (const action of ["continue", "abort", "skip"] as const) {
-    allow(`operation-${action}`, worktree && !!operation?.available.includes(action)
-      && (action !== "continue" || conflicts === 0));
-    label(`operation-${action}`, operation ? `${actionLabel(operation.kind, action)}${action === "continue" ? "" : "…"}`
-      : `${action[0].toUpperCase()}${action.slice(1)} Operation${action === "continue" ? "" : "…"}`);
+    allow(
+      `operation-${action}`,
+      worktree &&
+        !!operation?.available.includes(action) &&
+        (action !== "continue" || conflicts === 0),
+    );
+    label(
+      `operation-${action}`,
+      operation
+        ? `${actionLabel(operation.kind, action)}${action === "continue" ? "" : "…"}`
+        : `${action[0].toUpperCase()}${action.slice(1)} Operation${action === "continue" ? "" : "…"}`,
+    );
   }
-  for (const [id, active, text] of [["fetch", "Fetching…", "Fetch"], ["pull", "Pulling…", "Pull"],
-    ["push", "Pushing…", "Push"], ["stash", "Stashing…", "Stash Working Tree"],
-    ["stash-pop", "Popping Stash…", "Pop Stash"], ["stage-all", "Staging…", "Stage All"],
-    ["unstage-all", "Unstaging…", "Unstage All"]]) {
+  for (const [id, active, text] of [
+    ["fetch", "Fetching…", "Fetch"],
+    ["pull", "Pulling…", "Pull"],
+    ["push", "Pushing…", "Push"],
+    ["stash", "Stashing…", "Stash Working Tree"],
+    ["stash-pop", "Popping Stash…", "Pop Stash"],
+    ["stage-all", "Staging…", "Stage All"],
+    ["unstage-all", "Unstaging…", "Unstage All"],
+  ]) {
     const kind = id === "stage-all" ? "stage" : id === "unstage-all" ? "unstage" : id;
-    label(id, busy.includes(kind) || busy.includes(id) || (id === "stash-pop" && busy.includes("unstash")) ? active : text);
+    label(
+      id,
+      busy.includes(kind) || busy.includes(id) || (id === "stash-pop" && busy.includes("unstash"))
+        ? active
+        : text,
+    );
   }
   // The dock belongs to the active repository tab, so the menu reads the repo
   // state rather than a workspace preference: switching to a repository whose
@@ -614,52 +677,120 @@ export function buildMenuState(
   if (prefs.globalSurface === "agents") checked.add("agents");
   for (const view of REGISTERED_VIEWS) {
     allow(`tab-${view.id}`, hasRepo && !viewDisabled(view.id, disabledFeatures));
-    if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id) checked.add(`tab-${view.id}`);
+    if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id)
+      checked.add(`tab-${view.id}`);
     for (const section of view.sections ?? []) {
       const id = `section:${view.id}:${section.id}`;
       allow(id, hasRepo && !sectionDisabled(view.id, section.id, disabledFeatures));
-      if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id && resolveSection(view.id, repo.viewSections[view.id]) === section.id) checked.add(id);
+      if (
+        hasRepo &&
+        prefs.globalSurface === "repository" &&
+        repo.activeTab === view.id &&
+        resolveSection(view.id, repo.viewSections[view.id]) === section.id
+      )
+        checked.add(id);
     }
   }
   const gitBusy = repoBusy(repo.currentPath);
   // The "" key is a bulk sweep's own token, not a repository; its repositories are counted themselves.
-  const workingRepos = Object.entries(gitActivity).filter(([path, actions]) => path !== "" && actions.length);
+  const workingRepos = Object.entries(gitActivity).filter(
+    ([path, actions]) => path !== "" && actions.length,
+  );
   const totalBusy = workingRepos.reduce((sum, [, actions]) => sum + actions.length, 0);
-  const status = !hasRepo ? "No repository" : repo.isLoading ? "Loading…"
-    : repo.error ? "Status unavailable" : repo.operation.probeFailed ? "Operation unavailable"
-    : repo.isBare ? "Bare repository" : [changes ? `${changes} changed` : "Clean",
-      conflicts ? `${conflicts} conflict${conflicts === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+  const status = !hasRepo
+    ? "No repository"
+    : repo.isLoading
+      ? "Loading…"
+      : repo.error
+        ? "Status unavailable"
+        : repo.operation.probeFailed
+          ? "Operation unavailable"
+          : repo.isBare
+            ? "Bare repository"
+            : [
+                changes ? `${changes} changed` : "Clean",
+                conflicts ? `${conflicts} conflict${conflicts === 1 ? "" : "s"}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
   // By identity, not by spelling: the tab carries the normalised path and
   // `currentPath` the OS-native one, so on Windows this matched nothing and the
   // card fell back to a bare basename instead of the disambiguated tab label.
-  const activeRepo = repo.openTabs.find((tab) => sameRepo(tab.path, repo.currentPath ?? "", options));
+  const activeRepo = repo.openTabs.find((tab) =>
+    sameRepo(tab.path, repo.currentPath ?? "", options),
+  );
   const branch = repo.currentBranch ?? (hasRepo ? "Detached / unborn HEAD" : "");
-  const staged = new Set(repo.statuses.filter((file) => file.is_staged).map((file) => file.path)).size;
-  const branchInfo = repo.branches.find((entry) => entry.is_current && entry.name === repo.currentBranch);
+  const staged = new Set(repo.statuses.filter((file) => file.is_staged).map((file) => file.path))
+    .size;
+  const branchInfo = repo.branches.find(
+    (entry) => entry.is_current && entry.name === repo.currentBranch,
+  );
   const tracking = loaded && branchInfo?.upstream && !branchInfo.is_gone ? branchInfo : null;
-  const sync = tracking && (tracking.ahead_count || tracking.behind_count)
-    ? `↑${tracking.ahead_count} ↓${tracking.behind_count}` : "";
-  const watch = repo.watch.status === "degraded" ? "Polling · live updates unavailable" :
-    repo.watch.status === "watching" ? "Live updates" : "Live updates pending";
-  const details = hasRepo ? [`Repository: ${repo.currentPath}`, `Branch: ${branch}`,
-    ...(!loaded ? [status] : [`${changes} changed · ${staged} staged · ${conflicts} conflicts`,
-      repo.stashFailed ? "Stashes unavailable" : `${repo.stashEntries.length} listed stashes`,
-      tracking ? `${tracking.ahead_count} ahead · ${tracking.behind_count} behind ${tracking.upstream} (${
-        repo.fetchedAt == null ? "never fetched" : `fetched ${formatFetchAge(repo.fetchedAt)}`
-      })`
-        : branchInfo?.is_gone ? "Upstream no longer exists" : branchInfo ? "No upstream configured" : "Upstream status unavailable", watch]),
-    ...(operation ? [headline(operation)] : [])] : [];
-  if (totalBusy) details.push(`${totalBusy} Git action${totalBusy === 1 ? "" : "s"} running${workingRepos.length > 8 ? ` · showing 8 of ${workingRepos.length} repositories` : ""}`,
-    ...workingRepos
-      .slice(0, 8).map(([path, actions]) => `${path.split(/[\\/]/).pop()}: ${actions.join(", ")}`));
-  const trayTarget = !hasRepo ? "open" : !loaded || repo.operation.probeFailed ? "refresh"
-    : conflicts || changes || operation || gitBusy.length || !enabled.has("section:history:graph")
-      ? "section:work:overview" : "section:history:graph";
-  const brief = !hasRepo ? "Open a repository…" : !loaded || repo.operation.probeFailed ? status
-    : conflicts ? `Resolve ${conflicts} conflict${conflicts === 1 ? "" : "s"}`
-    : gitBusy.length ? labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0]) ?? "Git action running…"
-    : changes ? `${changes} changed${staged ? ` · ${staged} staged` : ""}`
-    : operation ? headline(operation) : status;
+  const sync =
+    tracking && (tracking.ahead_count || tracking.behind_count)
+      ? `↑${tracking.ahead_count} ↓${tracking.behind_count}`
+      : "";
+  const watch =
+    repo.watch.status === "degraded"
+      ? "Polling · live updates unavailable"
+      : repo.watch.status === "watching"
+        ? "Live updates"
+        : "Live updates pending";
+  const details = hasRepo
+    ? [
+        `Repository: ${repo.currentPath}`,
+        `Branch: ${branch}`,
+        ...(!loaded
+          ? [status]
+          : [
+              `${changes} changed · ${staged} staged · ${conflicts} conflicts`,
+              repo.stashFailed
+                ? "Stashes unavailable"
+                : `${repo.stashEntries.length} listed stashes`,
+              tracking
+                ? `${tracking.ahead_count} ahead · ${tracking.behind_count} behind ${tracking.upstream} (${
+                    repo.fetchedAt == null
+                      ? "never fetched"
+                      : `fetched ${formatFetchAge(repo.fetchedAt)}`
+                  })`
+                : branchInfo?.is_gone
+                  ? "Upstream no longer exists"
+                  : branchInfo
+                    ? "No upstream configured"
+                    : "Upstream status unavailable",
+              watch,
+            ]),
+        ...(operation ? [headline(operation)] : []),
+      ]
+    : [];
+  if (totalBusy)
+    details.push(
+      `${totalBusy} Git action${totalBusy === 1 ? "" : "s"} running${workingRepos.length > 8 ? ` · showing 8 of ${workingRepos.length} repositories` : ""}`,
+      ...workingRepos
+        .slice(0, 8)
+        .map(([path, actions]) => `${path.split(/[\\/]/).pop()}: ${actions.join(", ")}`),
+    );
+  const trayTarget = !hasRepo
+    ? "open"
+    : !loaded || repo.operation.probeFailed
+      ? "refresh"
+      : conflicts || changes || operation || gitBusy.length || !enabled.has("section:history:graph")
+        ? "section:work:overview"
+        : "section:history:graph";
+  const brief = !hasRepo
+    ? "Open a repository…"
+    : !loaded || repo.operation.probeFailed
+      ? status
+      : conflicts
+        ? `Resolve ${conflicts} conflict${conflicts === 1 ? "" : "s"}`
+        : gitBusy.length
+          ? (labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0]) ??
+            "Git action running…")
+          : changes
+            ? `${changes} changed${staged ? ` · ${staged} staged` : ""}`
+            : operation
+              ? headline(operation)
+              : status;
   const elsewhere = totalBusy - gitBusy.length;
   // The switcher rows and the active pointer have to agree exactly: state.rs
   // rejects the whole payload when a row's `active` flag disagrees with
@@ -699,8 +830,12 @@ export function buildMenuState(
   const repositories: MenuRepository[] = shown.map(({ tab, path }) => {
     // A parked tab's counts are as old as its last read, and a tab restore
     // never read has none: neither is a number worth showing.
-    const countsKnown = !tab.isLoading && !tab.error && !tab.isBare &&
-      tab.countsKnown !== false && tab.watch !== "parked";
+    const countsKnown =
+      !tab.isLoading &&
+      !tab.error &&
+      !tab.isBare &&
+      tab.countsKnown !== false &&
+      tab.watch !== "parked";
     return {
       path,
       label: menuText(tab.label),
@@ -714,14 +849,14 @@ export function buildMenuState(
   // at a repository the switcher does not list is the other half of the same
   // rejection.
   const activePath = repositories.find((entry) => entry.active)?.path ?? null;
-  const effectiveWaiting = clampCount(
-    agentState ? agentState.agentsWaiting : agentsWaiting,
-    MENU_LIMITS.agentsWaiting,
-  ) ?? 0;
+  const effectiveWaiting =
+    clampCount(agentState ? agentState.agentsWaiting : agentsWaiting, MENU_LIMITS.agentsWaiting) ??
+    0;
   const waitPart = effectiveWaiting > 0 ? `${effectiveWaiting} waiting` : null;
-  const gitPart = !prefs.statusIconCounts || !hasRepo || !loaded || repo.isBare
-    ? null
-    : [String(changes), conflicts ? `⚠${conflicts}` : null].filter(Boolean).join(" · ");
+  const gitPart =
+    !prefs.statusIconCounts || !hasRepo || !loaded || repo.isBare
+      ? null
+      : [String(changes), conflicts ? `⚠${conflicts}` : null].filter(Boolean).join(" · ");
   let trayTitle: string | null = null;
   if (waitPart && gitPart) {
     const combined = `${waitPart} · ${gitPart}`;
@@ -734,7 +869,9 @@ export function buildMenuState(
   } else if (gitPart) {
     trayTitle = menuText(gitPart, MENU_LIMITS.trayTitleChars);
   }
-  const agentRequests = agentState ? agentState.agentRequests.slice(0, MENU_LIMITS.agentRequests) : [];
+  const agentRequests = agentState
+    ? agentState.agentRequests.slice(0, MENU_LIMITS.agentRequests)
+    : [];
   const agentRequestsHidden =
     agentState && agentRequests.length >= MENU_LIMITS.agentRequests
       ? (clampCount(agentState.agentRequestsHidden, MENU_LIMITS.agentsWaiting) ?? 0)
@@ -767,40 +904,94 @@ export function buildMenuState(
     hideDockWhenClosed: prefs.hideDockWhenClosed,
     trayTitle,
     status: {
-      repository: menuText(activeRepo?.label ?? repo.currentPath?.split(/[\\/]/).pop() ?? "Waylode", 100),
+      repository: menuText(
+        activeRepo?.label ?? repo.currentPath?.split(/[\\/]/).pop() ?? "Waylode",
+        100,
+      ),
       branch: menuText(branch, 120),
       changed: loaded && !repo.isBare ? changes : null,
       staged: loaded && !repo.isBare ? staged : null,
       conflicts: loaded && !repo.operation.probeFailed ? conflicts : null,
-      ahead: tracking?.ahead_count ?? null, behind: tracking?.behind_count ?? null,
+      ahead: tracking?.ahead_count ?? null,
+      behind: tracking?.behind_count ?? null,
       upstream: tracking?.upstream ? menuText(tracking.upstream, 120) : null,
-      headline: menuText(!hasRepo ? "Your work, at a glance" : !loaded || repo.operation.probeFailed ? status
-        : conflicts ? "Conflicts need your attention" : gitBusy.length ? brief
-        : operation ? headline(operation) : repo.isBare ? "Bare repository" : changes ? "Ready to review" : "All changes committed", 200),
-      tone: !loaded ? (repo.error ? "warning" : "neutral") : conflicts || repo.operation.probeFailed ? "warning"
-        : gitBusy.length ? "busy" : changes || operation ? "changed" : "clean",
-      primaryLabel: !hasRepo ? "Open repository" : trayTarget === "refresh" ? "Try again"
-        : conflicts ? "Resolve conflicts" : trayTarget === "section:history:graph" ? "View history" : "Review changes",
+      headline: menuText(
+        !hasRepo
+          ? "Your work, at a glance"
+          : !loaded || repo.operation.probeFailed
+            ? status
+            : conflicts
+              ? "Conflicts need your attention"
+              : gitBusy.length
+                ? brief
+                : operation
+                  ? headline(operation)
+                  : repo.isBare
+                    ? "Bare repository"
+                    : changes
+                      ? "Ready to review"
+                      : "All changes committed",
+        200,
+      ),
+      tone: !loaded
+        ? repo.error
+          ? "warning"
+          : "neutral"
+        : conflicts || repo.operation.probeFailed
+          ? "warning"
+          : gitBusy.length
+            ? "busy"
+            : changes || operation
+              ? "changed"
+              : "clean",
+      primaryLabel: !hasRepo
+        ? "Open repository"
+        : trayTarget === "refresh"
+          ? "Try again"
+          : conflicts
+            ? "Resolve conflicts"
+            : trayTarget === "section:history:graph"
+              ? "View history"
+              : "Review changes",
       // A watch state is a backend payload, and state.rs accepts exactly three
       // spellings of it. An unrecognised one reads as "not known yet", which is
       // what it is, rather than taking the whole menu down with it.
       watchStatus: (MENU_WATCH_STATUSES as readonly string[]).includes(repo.watch.status)
-        ? repo.watch.status : "unknown",
+        ? repo.watch.status
+        : "unknown",
       reduceMotion: prefs.reduceMotion,
       stashes: loaded && !repo.isBare && !repo.stashFailed ? repo.stashEntries.length : null,
       operation: operation ? menuText(headline(operation), 120) : null,
       activity: gitBusy.length
-        ? menuText(labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0])
-          ?? "Git action running…", 72)
+        ? menuText(
+            labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0]) ?? "Git action running…",
+            72,
+          )
         : null,
       elsewhere: Math.max(0, elsewhere),
       fetchedAt: loaded ? repo.fetchedAt : null,
     },
     trayDetails: details.slice(0, MENU_LIMITS.trayDetails).map((detail) => menuText(detail)),
-    traySummary: { id: trayTarget, text: menuText([brief, sync,
-      repo.watch.status === "degraded" ? "Not live" : "", elsewhere ? `${elsewhere} running elsewhere` : ""].filter(Boolean).join(" · "), 72) },
-    trayDetail: hasRepo ? [menuText(activeRepo?.label ?? repo.currentPath?.split(/[\\/]/).pop() ?? "Repository", 32),
-      menuText(branch, 36)].join(" · ") : "Waylode",
+    traySummary: {
+      id: trayTarget,
+      text: menuText(
+        [
+          brief,
+          sync,
+          repo.watch.status === "degraded" ? "Not live" : "",
+          elsewhere ? `${elsewhere} running elsewhere` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        72,
+      ),
+    },
+    trayDetail: hasRepo
+      ? [
+          menuText(activeRepo?.label ?? repo.currentPath?.split(/[\\/]/).pop() ?? "Repository", 32),
+          menuText(branch, 36),
+        ].join(" · ")
+      : "Waylode",
     agentsWaiting: effectiveWaiting,
     agentRequests,
     agentRequestsHidden,
@@ -832,7 +1023,8 @@ export function statusShortcuts(state: MenuState): StatusShortcut[] {
 
 export function statusInsights(card: StatusCard): StatusInsight[] {
   const items: StatusInsight[] = [];
-  if (card.operation) items.push({ id: "section:work:overview", text: card.operation, tone: "warning" });
+  if (card.operation)
+    items.push({ id: "section:work:overview", text: card.operation, tone: "warning" });
   if (card.activity) items.push({ id: "section:work:overview", text: card.activity, tone: "busy" });
   if (card.elsewhere > 0) {
     items.push({
@@ -846,7 +1038,12 @@ export function statusInsights(card: StatusCard): StatusInsight[] {
 
 /** Copy, refresh and appearance stay in the popover; navigation still opens GitPulse. */
 export function statusKeepsPopover(id: string): boolean {
-  return id === "refresh" || id === "toggle-theme" || id.startsWith("copy-") || id.startsWith("activate-repo:");
+  return (
+    id === "refresh" ||
+    id === "toggle-theme" ||
+    id.startsWith("copy-") ||
+    id.startsWith("activate-repo:")
+  );
 }
 
 export function statusDetailRows(lines: string[]): { label: string | null; value: string }[] {
@@ -872,12 +1069,17 @@ export function statusKeyAction(
   const can = (id: string) => snapshot.enabled.includes(id);
   if (event.key === "a" || event.key === "A") return can("agents") ? { id: "agents" } : null;
   if (event.key === "r" || event.key === "R") return can("refresh") ? { id: "refresh" } : null;
-  if (event.key === "Enter") return can(snapshot.traySummary.id) ? { id: snapshot.traySummary.id } : null;
+  if (event.key === "Enter")
+    return can(snapshot.traySummary.id) ? { id: snapshot.traySummary.id } : null;
   const card = snapshot.status;
-  if (event.key === "1" && can("section:work:overview") && card.changed) return { id: "section:work:overview" };
-  if (event.key === "2" && can("section:work:overview") && card.staged) return { id: "section:work:overview" };
-  if (event.key === "3" && can("section:work:overview") && card.conflicts) return { id: "section:work:overview" };
-  if (event.key === "4" && can("section:work:overview") && card.stashes) return { id: "section:work:overview" };
+  if (event.key === "1" && can("section:work:overview") && card.changed)
+    return { id: "section:work:overview" };
+  if (event.key === "2" && can("section:work:overview") && card.staged)
+    return { id: "section:work:overview" };
+  if (event.key === "3" && can("section:work:overview") && card.conflicts)
+    return { id: "section:work:overview" };
+  if (event.key === "4" && can("section:work:overview") && card.stashes)
+    return { id: "section:work:overview" };
   return null;
 }
 
@@ -887,9 +1089,24 @@ export function statusKeyAction(
  * prompt of their own, because a second prompt retires the first as cancelled.
  */
 const HELD_WHILE_PROMPTING: ReadonlySet<string> = new Set([
-  "activate-repo", "focus-agent", "open", "open-recent", "open-repo", "close-tab", "next-repo-tab", "prev-repo-tab", "reopen-repo-tab", "clone",
-  "create-branch", "rename-branch", "quick-commit", "stash", "stash-pop",
-  "operation-continue", "operation-abort", "operation-skip",
+  "activate-repo",
+  "focus-agent",
+  "open",
+  "open-recent",
+  "open-repo",
+  "close-tab",
+  "next-repo-tab",
+  "prev-repo-tab",
+  "reopen-repo-tab",
+  "clone",
+  "create-branch",
+  "rename-branch",
+  "quick-commit",
+  "stash",
+  "stash-pop",
+  "operation-continue",
+  "operation-abort",
+  "operation-skip",
   ...REPO_TAB_JUMP_IDS,
 ]);
 
@@ -914,8 +1131,12 @@ export function blockedWhilePromptingCommand(name: string): boolean {
 
 /** Prompts capture an identity and revalidate it after every await before invoking Git. */
 export function sameMenuContext(before: RepoState, after: RepoState): boolean {
-  return before.currentPath === after.currentPath && before.generation === after.generation
-    && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
+  return (
+    before.currentPath === after.currentPath &&
+    before.generation === after.generation &&
+    before.currentBranch === after.currentBranch &&
+    before.activeTabId === after.activeTabId
+  );
 }
 
 /**
@@ -962,13 +1183,27 @@ export function canDispatchMenuEvent(
     return !!event.path && isPathAmong(event.path, repo.recentRepos, options);
   }
   if (event.id === "activate-repo") {
-    return !!event.path && state.repositories.some((entry) => sameRepo(entry.path, event.path ?? "", options));
+    return (
+      !!event.path &&
+      state.repositories.some((entry) => sameRepo(entry.path, event.path ?? "", options))
+    );
   }
   if (event.id === "focus-agent") {
     return Boolean(event.path);
   }
   if (!menuActionEnabled(state, event.id)) return false;
-  const global = GLOBAL_ACTIONS.includes(event.id) || ["zoom-in", "zoom-out", "reset-zoom", "check-updates",
-    "clear-recents", "next-repo-tab", "prev-repo-tab", "reopen-repo-tab", ...REPO_TAB_JUMP_IDS].includes(event.id);
+  const global =
+    GLOBAL_ACTIONS.includes(event.id) ||
+    [
+      "zoom-in",
+      "zoom-out",
+      "reset-zoom",
+      "check-updates",
+      "clear-recents",
+      "next-repo-tab",
+      "prev-repo-tab",
+      "reopen-repo-tab",
+      ...REPO_TAB_JUMP_IDS,
+    ].includes(event.id);
   return global || sameRepo(event.repo_path ?? "", repo.currentPath ?? "", options);
 }

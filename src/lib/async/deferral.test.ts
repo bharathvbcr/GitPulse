@@ -29,8 +29,10 @@ const processGate = readFileSync(
 describe("deferred-under-load marker", () => {
   it("matches DEFERRED_MARKER in the Rust spawn gate", () => {
     const match = processGate.match(/const DEFERRED_MARKER:\s*&str\s*=\s*"([^"]*)"\s*;/);
-    expect(match, "DEFERRED_MARKER declaration not found in src-tauri/src/engine/process/gate.rs").not
-      .toBeNull();
+    expect(
+      match,
+      "DEFERRED_MARKER declaration not found in src-tauri/src/engine/process/gate.rs",
+    ).not.toBeNull();
     expect(DEFERRED_UNDER_LOAD_MARKER).toBe(match?.[1]);
   });
 
@@ -38,7 +40,10 @@ describe("deferred-under-load marker", () => {
     const marker = processGate.match(/const TIMEOUT_MARKER:\s*&str\s*=\s*"([^"]*)"\s*;/);
     const suffix = processGate.match(/const SLOT_WAIT_SUFFIX:\s*&str\s*=\s*"([^"]*)"\s*;/);
     expect(marker, "TIMEOUT_MARKER declaration not found in engine/process/gate.rs").not.toBeNull();
-    expect(suffix, "SLOT_WAIT_SUFFIX declaration not found in engine/process/gate.rs").not.toBeNull();
+    expect(
+      suffix,
+      "SLOT_WAIT_SUFFIX declaration not found in engine/process/gate.rs",
+    ).not.toBeNull();
     expect(RUN_TIMEOUT_MARKER).toBe(marker?.[1]);
     expect(SLOT_WAIT_SUFFIX).toBe(suffix?.[1]);
   });
@@ -46,9 +51,15 @@ describe("deferred-under-load marker", () => {
   it("calls a write's outcome unknown only when it started and hit its deadline", () => {
     expect(outcomeUnknown("gh timed out after 90s")).toBe(true);
     expect(outcomeUnknown("gh timed out after 90.000s waiting for a process slot")).toBe(false);
-    expect(outcomeUnknown("gh deferred under load after 2.000s: the git spawn rate limit admitted nothing sooner")).toBe(false);
+    expect(
+      outcomeUnknown(
+        "gh deferred under load after 2.000s: the git spawn rate limit admitted nothing sooner",
+      ),
+    ).toBe(false);
     expect(outcomeUnknown("gh cancelled before spawn")).toBe(false);
-    expect(outcomeUnknown("gh: To get started with GitHub CLI, please run: gh auth login")).toBe(false);
+    expect(outcomeUnknown("gh: To get started with GitHub CLI, please run: gh auth login")).toBe(
+      false,
+    );
     expect(outcomeUnknown("")).toBe(false);
   });
 
@@ -58,9 +69,9 @@ describe("deferred-under-load marker", () => {
         "git status deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner",
       ),
     ).toBe(true);
-    expect(isDeferredUnderLoad("git status timed out after 90.000s waiting for a process slot")).toBe(
-      false,
-    );
+    expect(
+      isDeferredUnderLoad("git status timed out after 90.000s waiting for a process slot"),
+    ).toBe(false);
     expect(isDeferredUnderLoad("git status timed out after 90s")).toBe(false);
   });
 

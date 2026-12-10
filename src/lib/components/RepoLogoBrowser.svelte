@@ -4,7 +4,11 @@
   const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
 
   /** A thumbnail's state: loading, drawn, not a drawable logo, or not readable. */
-  type Thumb = { state: "loading" } | { state: "ready"; url: string } | { state: "unusable" } | { state: "failed" };
+  type Thumb =
+    | { state: "loading" }
+    | { state: "ready"; url: string }
+    | { state: "unusable" }
+    | { state: "failed" };
 </script>
 
 <script lang="ts">
@@ -12,7 +16,13 @@
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import Dialog from "./Dialog.svelte";
-  import { logoDirOf, logoFolderView, logoParentDir, MAX_BROWSE_SHOWN, type LogoImageList } from "../repos/repoLogo";
+  import {
+    logoDirOf,
+    logoFolderView,
+    logoParentDir,
+    MAX_BROWSE_SHOWN,
+    type LogoImageList,
+  } from "../repos/repoLogo";
   import { logoSubject, repoLogos, type LogoTab } from "../repos/repoLogos";
 
   /**
@@ -194,34 +204,54 @@
   }
 </script>
 
-<Dialog bind:open size="lg" title={`Choose a logo for ${subject.name}`} onclose={close} initialFocus={() => searchEl}>
+<Dialog
+  bind:open
+  size="lg"
+  title={`Choose a logo for ${subject.name}`}
+  onclose={close}
+  initialFocus={() => searchEl}
+>
   <div class="flex flex-col gap-2" data-logo-browser>
     <div class="flex flex-wrap items-center gap-2">
       <nav
         aria-label="Folder"
-        class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-meta transition-opacity {query.trim() ? 'opacity-50' : ''}"
+        class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-meta transition-opacity {query.trim()
+          ? 'opacity-50'
+          : ''}"
       >
         <button
           type="button"
-          class="rounded px-1 py-0.5 hover:bg-surfaceHover {dir === '' ? 'font-semibold text-textPrimary' : 'text-textMuted'}"
+          class="rounded px-1 py-0.5 hover:bg-surfaceHover {dir === ''
+            ? 'font-semibold text-textPrimary'
+            : 'text-textMuted'}"
           aria-current={dir === "" ? "location" : undefined}
           data-browse-crumb=""
           onclick={() => openFolder("")}
-        >{subject.name}</button>
+        >
+          {subject.name}
+        </button>
         {#each crumbs as crumb (crumb.path)}
           <ChevronRight size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
           <button
             type="button"
-            class="max-w-48 truncate rounded px-1 py-0.5 hover:bg-surfaceHover {crumb.path === dir ? 'font-semibold text-textPrimary' : 'text-textMuted'}"
+            class="max-w-48 truncate rounded px-1 py-0.5 hover:bg-surfaceHover {crumb.path === dir
+              ? 'font-semibold text-textPrimary'
+              : 'text-textMuted'}"
             aria-current={crumb.path === dir ? "location" : undefined}
             data-browse-crumb={crumb.path}
             onclick={() => openFolder(crumb.path)}
-          >{crumb.name}</button>
+          >
+            {crumb.name}
+          </button>
         {/each}
       </nav>
       <label class="relative w-56 max-w-full">
         <span class="sr-only">Search all images</span>
-        <Search size={13} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
+        <Search
+          size={13}
+          class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+          aria-hidden="true"
+        />
         <input
           bind:this={searchEl}
           bind:value={query}
@@ -246,9 +276,20 @@
       {:else if list.total === 0}
         This repository has no image files. Its tab shows initials.
       {:else if query.trim() !== ""}
-        {view.total === 0 ? "No images match" : view.total === 1 ? "1 image matches" : `${view.total} images match`}{view.total > MAX_BROWSE_SHOWN ? `; showing the first ${MAX_BROWSE_SHOWN}` : ""}
+        {view.total === 0
+          ? "No images match"
+          : view.total === 1
+            ? "1 image matches"
+            : `${view.total} images match`}{view.total > MAX_BROWSE_SHOWN
+          ? `; showing the first ${MAX_BROWSE_SHOWN}`
+          : ""}
       {:else}
-        {list.total === 1 ? "1 image" : `${list.total} images`} in this repository{list.total > list.paths.length ? `; the first ${list.paths.length} can be browsed` : ""}{view.total > MAX_BROWSE_SHOWN ? `. This folder shows ${MAX_BROWSE_SHOWN} of ${view.total}: filter to find the rest` : ""}
+        {list.total === 1 ? "1 image" : `${list.total} images`} in this repository{list.total >
+        list.paths.length
+          ? `; the first ${list.paths.length} can be browsed`
+          : ""}{view.total > MAX_BROWSE_SHOWN
+          ? `. This folder shows ${MAX_BROWSE_SHOWN} of ${view.total}: filter to find the rest`
+          : ""}
       {/if}
     </div>
 
@@ -275,7 +316,9 @@
           >
             <Folder size={22} class="text-textMuted" aria-hidden="true" />
             <span class="w-full truncate text-meta text-textPrimary">{folder.name}</span>
-            <span class="text-micro text-textMuted">{folder.images === 1 ? "1 image" : `${folder.images} images`}</span>
+            <span class="text-micro text-textMuted">
+              {folder.images === 1 ? "1 image" : `${folder.images} images`}
+            </span>
           </button>
         {/each}
         {#each view.files as path (path)}
@@ -303,9 +346,16 @@
             }}
             ondblclick={() => use(path)}
           >
-            <span class="grid size-12 place-items-center overflow-hidden rounded-md bg-background p-1">
+            <span
+              class="grid size-12 place-items-center overflow-hidden rounded-md bg-background p-1"
+            >
               {#if thumb?.state === "ready"}
-                <img src={thumb.url} alt="" class="h-full w-full object-contain" draggable="false" />
+                <img
+                  src={thumb.url}
+                  alt=""
+                  class="h-full w-full object-contain"
+                  draggable="false"
+                />
               {:else if unusable}
                 <ImageOff size={18} class="text-textMuted" aria-hidden="true" />
               {/if}
@@ -337,6 +387,8 @@
       disabled={!canUse}
       data-browse-use
       onclick={() => use()}
-    >Use as logo</button>
+    >
+      Use as logo
+    </button>
   {/snippet}
 </Dialog>

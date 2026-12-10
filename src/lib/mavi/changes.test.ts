@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import {
+  allTurnTotals,
+  changedTurns,
+  collectChanges,
+  describeCode,
+  hasAnyChange,
+  parsePatch,
+} from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -21,10 +28,19 @@ describe("parsePatch", () => {
     const { hunks, binary } = parsePatch(patch);
     expect(binary).toBe(false);
     expect(hunks).toEqual([
-      { oldStart: 3, oldLines: 2, newStart: 3, newLines: 3, lines: [" keep", "-old", "+new", "+more"] },
+      {
+        oldStart: 3,
+        oldLines: 2,
+        newStart: 3,
+        newLines: 3,
+        lines: [" keep", "-old", "+new", "+more"],
+      },
       { oldStart: 10, oldLines: 1, newStart: 11, newLines: 1, lines: ["-x", "+y"] },
     ]);
-    expect(parsePatch("Binary files a/x.png and b/x.png differ")).toEqual({ hunks: [], binary: true });
+    expect(parsePatch("Binary files a/x.png and b/x.png differ")).toEqual({
+      hunks: [],
+      binary: true,
+    });
   });
 });
 
@@ -48,10 +64,34 @@ describe("changedTurns and hasAnyChange", () => {
     const state = emptyThread();
     expect(hasAnyChange(state)).toBe(false);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/r/a.ts", old_string: "a", new_string: "b" } }] } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Edit",
+              input: { file_path: "/r/a.ts", old_string: "a", new_string: "b" },
+            },
+          ],
+        },
+      }),
+    );
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2 }));
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "c", turn: 3 }));
-    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 3, available: true, moved: [{ path: "x", code: " M" }] }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_files",
+        turn: 3,
+        available: true,
+        moved: [{ path: "x", code: " M" }],
+      }),
+    );
     expect(changedTurns(state)).toEqual([3, 1]);
     expect(hasAnyChange(state)).toBe(true);
   });
@@ -63,8 +103,35 @@ describe("collectChanges on an SSH thread", () => {
     // fingerprint both name files by their absolute path on the host.
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/home/me/app/src/a.ts", old_string: "a", new_string: "b" } }] } }));
-    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 1, available: true, moved: [{ path: "/home/me/app/src/a.ts", code: " M" }, { path: "/home/me/app/out.log", code: "??" }] }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Edit",
+              input: { file_path: "/home/me/app/src/a.ts", old_string: "a", new_string: "b" },
+            },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_files",
+        turn: 1,
+        available: true,
+        moved: [
+          { path: "/home/me/app/src/a.ts", code: " M" },
+          { path: "/home/me/app/out.log", code: "??" },
+        ],
+      }),
+    );
     const changes = collectChanges(state, null, { kind: "thread" });
     expect(changes.map((c) => [c.path, c.attributed, c.code])).toEqual([
       ["/home/me/app/src/a.ts", true, " M"],
@@ -76,9 +143,15 @@ describe("collectChanges on an SSH thread", () => {
 
   it("warns about a turn whose baseline could not be read, and not about one outside Git", () => {
     const state = emptyThread();
-    applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1, baseline: "no_repo" }));
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_user", text: "a", turn: 1, baseline: "no_repo" }),
+    );
     expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
-    applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }),
+    );
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 });

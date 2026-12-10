@@ -130,7 +130,11 @@ function parseVerdictPayload<TData>(rawBody: string): BrowserVerdict<TData> {
     // Allow direct JSON body fallback if a test page ever posts raw JSON.
     parsed = JSON.parse(rawBody);
   }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { results?: unknown }).results)) {
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    !Array.isArray((parsed as { results?: unknown }).results)
+  ) {
     throw new Error(`Invalid browser verdict payload: ${rawBody.slice(0, 500)}`);
   }
   const obj = parsed as Partial<BrowserVerdict<TData>> & { results: BrowserCheckRow[] };
@@ -227,7 +231,9 @@ async function removeProfileWithRetry(dir: string, waitForViteSettle = false): P
   }
 
   if (existsSync(dir)) {
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(
+      () => {},
+    );
   }
 }
 

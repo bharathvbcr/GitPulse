@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { fenceLogs, formatLogsSection, LOGS_CAP_BYTES, sanitizeLogs } from "./taskLogs";
 
-const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf"];
+const POLLUTION = [
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+];
 const INVISIBLE = ["\u202e", "\u200b", "\u00a0", "\u0000", "\u001b", "\u007f"];
 
 describe("raw logs under hostile paste", () => {
@@ -38,7 +46,10 @@ describe("raw logs under hostile paste", () => {
       expect(Number.isSafeInteger(result.keptBytes), JSON.stringify(input)).toBe(true);
       expect(result.text.includes("\0"), JSON.stringify(input)).toBe(false);
       expect(result.text.includes("\u001b"), JSON.stringify(input)).toBe(false);
-      expect(new TextEncoder().encode(result.text).length, JSON.stringify(input)).toBeLessThanOrEqual(LOGS_CAP_BYTES);
+      expect(
+        new TextEncoder().encode(result.text).length,
+        JSON.stringify(input),
+      ).toBeLessThanOrEqual(LOGS_CAP_BYTES);
       expect(result.text.isWellFormed(), JSON.stringify(input)).toBe(true);
     }
   });

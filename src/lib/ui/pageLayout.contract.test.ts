@@ -16,8 +16,18 @@ const css = read("src/app.css");
 
 /** The pages design-lint rule 19 always reads: the survey pages plus Health. */
 const PAGES = [
-  "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
-  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
+  "StoragePanel",
+  "FirebasePanel",
+  "GitHubPanel",
+  "CodeStackViewer",
+  "WorkView",
+  "HygienePanel",
+  "RepoPanel",
+  "OutgoingCommitReview",
+  "CoverageViewer",
+  "GlobalCleaner",
+  "AgentsView",
+  "HealthPanel",
 ].map((n) => `src/lib/components/${n}.svelte`);
 
 /** A width that is not a cap: the parent's own measure, or none. */
@@ -26,7 +36,7 @@ const NOT_A_CAP = /^max-w-(?:full|none|min|max|fit|0|\[\d*\.?\d+%\]|\[var\(.*\)\
 /** Every `max-w-*` token on a tag that does not state a reason with `data-width-cap="..."`. */
 function unmarkedCaps(source: string): string[] {
   let markup = source;
-  for (let prev = ""; prev !== markup; ) {
+  for (let prev = ""; prev !== markup;) {
     prev = markup;
     markup = dropElements(dropElements(stripMarkupComments(markup), "script"), "style");
   }
@@ -69,12 +79,16 @@ describe("page layout utilities", () => {
 
   it("gp-page owns the buffer under the last section, at least the widest section gap", () => {
     expect(utility("gp-page")).toMatch(/padding-block-end:\s*var\(--gp-space-6\)/);
-    expect(utility("gp-page-body")).toMatch(/padding:\s*var\(--gp-page-pad\) var\(--gp-page-pad\) 0/);
+    expect(utility("gp-page-body")).toMatch(
+      /padding:\s*var\(--gp-page-pad\) var\(--gp-page-pad\) 0/,
+    );
   });
 
   it("gp-page-body steps padding and gap on the container, from the spacing tokens", () => {
     const body = utility("gp-page-body");
-    const steps = [...body.matchAll(/@container gp-page \(min-width: ([\d.]+rem)\)/g)].map((m) => m[1]);
+    const steps = [...body.matchAll(/@container gp-page \(min-width: ([\d.]+rem)\)/g)].map(
+      (m) => m[1],
+    );
     expect(steps, "regular and wide steps").toEqual(["40rem", "72rem"]);
     expect(body).toContain("var(--gp-pad)");
     expect(body).toMatch(/--gp-page-pad:\s*var\(--gp-space-4\)/);
@@ -86,7 +100,9 @@ describe("page layout utilities", () => {
     for (const name of ["gp-page", "gp-page-body", "gp-page-section", "gp-page-grid"]) {
       expect(utility(name), name).not.toMatch(/max-width|max-inline-size/);
     }
-    expect(utility("gp-page-grid")).toMatch(/repeat\(auto-fit,\s*minmax\(min\(100%,\s*var\(--gp-page-col\)\),\s*1fr\)\)/);
+    expect(utility("gp-page-grid")).toMatch(
+      /repeat\(auto-fit,\s*minmax\(min\(100%,\s*var\(--gp-page-col\)\),\s*1fr\)\)/,
+    );
     expect(utility("gp-prose")).toMatch(/max-inline-size:\s*72ch/);
   });
 });
@@ -96,7 +112,8 @@ describe("migrated pages carry no fixed content cap", () => {
   // design-lint rule 19 is the authority (it also finds new pages by what they render).
   it("design-lint rule 19 always reads the same pages", () => {
     const lint = read("scripts/design-lint.mjs");
-    for (const file of PAGES) expect(lint, file).toContain(file.replace("src/lib/components/", "").replace(".svelte", ""));
+    for (const file of PAGES)
+      expect(lint, file).toContain(file.replace("src/lib/components/", "").replace(".svelte", ""));
   });
 
   for (const file of PAGES) {
@@ -108,7 +125,9 @@ describe("migrated pages carry no fixed content cap", () => {
   it("the cap scan itself sees a cap, a variant of one, and honours a reason", () => {
     expect(unmarkedCaps('<div class="gp-notice max-w-2xl"></div>')).toEqual(["max-w-2xl"]);
     expect(unmarkedCaps('<div class="@md:max-w-xl"></div>')).toEqual(["max-w-xl"]);
-    expect(unmarkedCaps('<select class="max-w-40" data-width-cap="one select"></select>')).toEqual([]);
+    expect(unmarkedCaps('<select class="max-w-40" data-width-cap="one select"></select>')).toEqual(
+      [],
+    );
     expect(unmarkedCaps('<span class="max-w-full max-w-[40%]"></span>')).toEqual([]);
   });
 
@@ -129,14 +148,31 @@ describe("migrated pages carry no fixed content cap", () => {
 
   it("no page-layout class is keyed to a viewport breakpoint", () => {
     const files = [
-      "StoragePanel", "GitHubPanel", "HealthPanel", "WorkView", "GlobalCleaner", "PolicyActivity",
-      "ManviConnection", "BranchTagCleanup", "FleetPulse", "pulse/PulseView", "pulse/PulseDora",
-      "pulse/PulseHygiene", "pulse/PulseCodeAge", "pulse/PulseRhythm", "pulse/PulseKnowledgeMap",
-      "pulse/PulseExtensionChurn", "health/HostLoadSection",
+      "StoragePanel",
+      "GitHubPanel",
+      "HealthPanel",
+      "WorkView",
+      "GlobalCleaner",
+      "PolicyActivity",
+      "ManviConnection",
+      "BranchTagCleanup",
+      "FleetPulse",
+      "pulse/PulseView",
+      "pulse/PulseDora",
+      "pulse/PulseHygiene",
+      "pulse/PulseCodeAge",
+      "pulse/PulseRhythm",
+      "pulse/PulseKnowledgeMap",
+      "pulse/PulseExtensionChurn",
+      "health/HostLoadSection",
     ];
     for (const name of files) {
       const text = read(`src/lib/components/${name}.svelte`);
-      expect(text.match(/(?<![\w@:-])(?:sm|md|lg|xl|2xl):(?:grid-cols|col-span|flex-row|flex-col)/g) ?? [], name).toEqual([]);
+      expect(
+        text.match(/(?<![\w@:-])(?:sm|md|lg|xl|2xl):(?:grid-cols|col-span|flex-row|flex-col)/g) ??
+          [],
+        name,
+      ).toEqual([]);
     }
   });
 });

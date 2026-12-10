@@ -1,9 +1,5 @@
 <script lang="ts">
-  import {
-    healthSection,
-    healthSectionDomId,
-    healthSectionHeadingId,
-  } from "../../health/sections";
+  import { healthSection, healthSectionDomId, healthSectionHeadingId } from "../../health/sections";
   import { formatSectionCount, isBounded, type SectionCount } from "../../health/counts";
   import { toneLabel } from "../../health/format";
   import { roleTone } from "./tone";
@@ -74,10 +70,14 @@
         {#if count}
           <!-- The count and its disclosure are one string from one owner, so
                a bounded section cannot print only what survived the bound. -->
-          <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+          <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">
+            ({formatSectionCount(count)})
+          </span>
         {/if}
         {#if tone}
-          <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+          <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>
+            {toneLabel(tone)}
+          </span>
         {/if}
       </h3>
       {@render actions?.()}

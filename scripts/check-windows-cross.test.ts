@@ -78,8 +78,12 @@ describe("check-windows-cross", () => {
     );
     expect(missing.ok).toBe(false);
     if (!missing.ok) {
-      expect(missing.reasons.some((r) => r.includes("rustup target add x86_64-pc-windows-msvc"))).toBe(true);
-      expect(missing.reasons.some((r) => r.includes("cargo install --locked cargo-xwin"))).toBe(true);
+      expect(
+        missing.reasons.some((r) => r.includes("rustup target add x86_64-pc-windows-msvc")),
+      ).toBe(true);
+      expect(missing.reasons.some((r) => r.includes("cargo install --locked cargo-xwin"))).toBe(
+        true,
+      );
       const llvmReason = missing.reasons.find((r) => r.includes("Missing LLVM MSVC cross tools"));
       expect(llvmReason).toBeDefined();
       for (const tool of ["clang-cl", "lld-link", "llvm-lib", "llvm-rc"]) {
@@ -91,7 +95,8 @@ describe("check-windows-cross", () => {
     const present = checkPrerequisites(
       opts,
       (program) => {
-        if (program === "rustup") return { status: 0, stdout: "aarch64-apple-darwin\nx86_64-pc-windows-msvc\n" };
+        if (program === "rustup")
+          return { status: 0, stdout: "aarch64-apple-darwin\nx86_64-pc-windows-msvc\n" };
         return { status: 0, stdout: "ok\n" };
       },
       {},
@@ -110,18 +115,23 @@ describe("check-windows-cross", () => {
     const arm64Split = resolveCrossEnv(
       baseEnv,
       "darwin",
-      (p) => p === path.posix.join(arm64Llvm, "clang-cl") || p === path.posix.join(arm64Lld, "lld-link"),
+      (p) =>
+        p === path.posix.join(arm64Llvm, "clang-cl") || p === path.posix.join(arm64Lld, "lld-link"),
     );
     expect(arm64Split.addedLlvmBin).toBe(arm64Llvm);
     expect(arm64Split.addedLldBin).toBe(arm64Lld);
     expect(arm64Split.addedBins).toEqual([arm64Llvm, arm64Lld]);
-    expect(arm64Split.env.PATH).toBe(`${arm64Llvm}${path.posix.delimiter}${arm64Lld}${path.posix.delimiter}/usr/bin:/bin`);
+    expect(arm64Split.env.PATH).toBe(
+      `${arm64Llvm}${path.posix.delimiter}${arm64Lld}${path.posix.delimiter}/usr/bin:/bin`,
+    );
 
     // Older Homebrew LLVM bundles `lld-link` inside `/usr/local/opt/llvm/bin`.
     const intelBundled = resolveCrossEnv(
       baseEnv,
       "darwin",
-      (p) => p === path.posix.join(intelLlvm, "clang-cl") || p === path.posix.join(intelLlvm, "lld-link"),
+      (p) =>
+        p === path.posix.join(intelLlvm, "clang-cl") ||
+        p === path.posix.join(intelLlvm, "lld-link"),
     );
     expect(intelBundled.addedLlvmBin).toBe(intelLlvm);
     expect(intelBundled.addedLldBin).toBeNull();
@@ -143,10 +153,8 @@ describe("check-windows-cross", () => {
     expect(lldOnly.env.PATH).toBe(`${intelLld}${path.posix.delimiter}${intelLlvm}:/usr/bin`);
 
     // Untouched when all 4 tools are already on PATH.
-    const alreadyOnPath = resolveCrossEnv(
-      { PATH: "/custom/llvm/bin:/usr/bin" },
-      "darwin",
-      (p) => p.startsWith(path.posix.join("/custom/llvm/bin", "")),
+    const alreadyOnPath = resolveCrossEnv({ PATH: "/custom/llvm/bin:/usr/bin" }, "darwin", (p) =>
+      p.startsWith(path.posix.join("/custom/llvm/bin", "")),
     );
     expect(alreadyOnPath.addedLlvmBin).toBeNull();
     expect(alreadyOnPath.addedLldBin).toBeNull();
@@ -164,7 +172,10 @@ describe("check-windows-cross", () => {
   it("honors embed-resource RC_<target> / RC_<target_underscored> / RC precedence", () => {
     const target = WINDOWS_TARGETS.x64;
     expect(resolveRcCompiler(target, {})).toEqual({ program: "llvm-rc", envVar: null });
-    expect(resolveRcCompiler(target, { RC: "/custom/rc" })).toEqual({ program: "/custom/rc", envVar: "RC" });
+    expect(resolveRcCompiler(target, { RC: "/custom/rc" })).toEqual({
+      program: "/custom/rc",
+      envVar: "RC",
+    });
     expect(
       resolveRcCompiler(target, {
         RC: "/custom/rc",
@@ -184,7 +195,8 @@ describe("check-windows-cross", () => {
       (program, args) => {
         if (program === "rustup") return { status: 0, stdout: `${target}\n` };
         if (program === "llvm-rc") return enoent();
-        if (program === "/opt/windres") return { status: args[0] === "-V" ? 0 : 1, stdout: "GNU windres\n" };
+        if (program === "/opt/windres")
+          return { status: args[0] === "-V" ? 0 : 1, stdout: "GNU windres\n" };
         return { status: 0, stdout: "ok\n" };
       },
       { RC: "/opt/windres" },
@@ -202,7 +214,9 @@ describe("check-windows-cross", () => {
     );
     expect(brokenCustomRc.ok).toBe(false);
     if (!brokenCustomRc.ok) {
-      expect(brokenCustomRc.reasons.some((r) => r.includes("/missing/rc") && r.includes("RC"))).toBe(true);
+      expect(
+        brokenCustomRc.reasons.some((r) => r.includes("/missing/rc") && r.includes("RC")),
+      ).toBe(true);
     }
   });
 });

@@ -58,7 +58,8 @@
     return {
       duration: motionMs("base"),
       easing: spatial,
-      css: (t: number, u: number) => `opacity: ${t}; transform: translate3d(0, ${u * VIEW_RISE_PX}px, 0)`,
+      css: (t: number, u: number) =>
+        `opacity: ${t}; transform: translate3d(0, ${u * VIEW_RISE_PX}px, 0)`,
     };
   }
 
@@ -139,13 +140,20 @@
     <span class="text-sm text-textPrimary">{name} couldn't be loaded.</span>
     <span class="text-meta text-textMuted max-w-md">{failure}</span>
     <span class="text-meta text-textMuted max-w-md">
-      This view ships as its own chunk, so a failed load means the install is
-      incomplete — not that the view has nothing to show.
+      This view ships as its own chunk, so a failed load means the install is incomplete — not that
+      the view has nothing to show.
     </span>
     <!-- A button, rather than telling the user to reopen the window: a
          transient fetch failure is the common case, and retrying in place
          keeps the rest of the session (open tabs, terminal, selection). -->
-    <button type="button" class="gp-btn mt-1" onclick={() => { failure = null; attempt += 1; }}>
+    <button
+      type="button"
+      class="gp-btn mt-1"
+      onclick={() => {
+        failure = null;
+        attempt += 1;
+      }}
+    >
       Try again
     </button>
   </div>

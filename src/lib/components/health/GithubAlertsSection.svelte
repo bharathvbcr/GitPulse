@@ -94,9 +94,10 @@
   <div role="status" data-testid="github-alerts-partial" class="gp-notice" data-tone="warn">
     <div class="min-w-0 flex-1">
       Incomplete: the {missingTiers.join(", ")} severity
-      {missingTiers.length === 1 ? "tier" : "tiers"} of {noun} couldn't be fetched, so alerts
-      of {missingTiers.length === 1 ? "that severity" : "those severities"} may be missing.
-      Check GitHub alerts again to fill the gap.
+      {missingTiers.length === 1 ? "tier" : "tiers"} of {noun} couldn't be fetched, so alerts of {missingTiers.length ===
+      1
+        ? "that severity"
+        : "those severities"} may be missing. Check GitHub alerts again to fill the gap.
     </div>
   </div>
 {/snippet}
@@ -108,8 +109,8 @@
     <div role="status" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">
         Not checked. Use <span class="font-medium">Check GitHub alerts</span>
-        above to fetch them — no result has been loaded for this repository, which is
-        not the same as there being none.
+        above to fetch them — no result has been loaded for this repository, which is not the same as
+        there being none.
       </div>
     </div>
   {:else if report.error}

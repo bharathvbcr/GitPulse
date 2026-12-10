@@ -166,12 +166,17 @@
     aria-expanded={open}
     onclick={toggle}
     class="inline-flex items-center gap-1.5 text-textMuted hover:text-textPrimary transition-colors shrink-0"
-    title="{mix.dominant.language} {mix.dominant.percentage}% — click for the full language breakdown"
+    title="{mix.dominant.language} {mix.dominant
+      .percentage}% — click for the full language breakdown"
   >
-    <span class="h-1.5 w-9 flex rounded-full overflow-hidden bg-background ring-1 ring-border/50 shrink-0">
+    <span
+      class="h-1.5 w-9 flex rounded-full overflow-hidden bg-background ring-1 ring-border/50 shrink-0"
+    >
       {#each mix.stats as lang (lang.language)}
         <span
-          style="width: {Number.isFinite(lang.percentage) ? lang.percentage : 0}%; background-color: {lang.color_hex};"
+          style="width: {Number.isFinite(lang.percentage)
+            ? lang.percentage
+            : 0}%; background-color: {lang.color_hex};"
         ></span>
       {/each}
     </span>
@@ -197,7 +202,10 @@
     <span class="font-medium">Notes only</span>
   </button>
 {:else if mix.failed}
-  <span class="inline-flex items-center gap-1 text-warn shrink-0" title="The language scan failed; see Diagnostics">
+  <span
+    class="inline-flex items-center gap-1 text-warn shrink-0"
+    title="The language scan failed; see Diagnostics"
+  >
     <span>⚠</span><span>Languages</span>
   </span>
 {/if}
@@ -205,7 +213,8 @@
 {#if open}
   <div
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     data-language-panel
     role="dialog"
     aria-label="Language breakdown"
@@ -245,10 +254,14 @@
     </div>
 
     {#if mix.stats.length > 0}
-      <div class="h-1.5 flex rounded-full overflow-hidden bg-background ring-1 ring-border/50 mb-2.5">
+      <div
+        class="h-1.5 flex rounded-full overflow-hidden bg-background ring-1 ring-border/50 mb-2.5"
+      >
         {#each mix.stats as lang (lang.language)}
           <div
-            style="width: {Number.isFinite(lang.percentage) ? lang.percentage : 0}%; background-color: {lang.color_hex};"
+            style="width: {Number.isFinite(lang.percentage)
+              ? lang.percentage
+              : 0}%; background-color: {lang.color_hex};"
             title={tipFor(lang)}
           ></div>
         {/each}

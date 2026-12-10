@@ -41,13 +41,13 @@ export interface SubtaskRollupMetrics {
 export function decomposeTask(
   parentKey: string,
   parentTitle: string,
-  subtasks: Array<string | SubtaskDraft>
+  subtasks: Array<string | SubtaskDraft>,
 ): DecomposedTaskPlan {
   const normalizedSubtasks = subtasks.map((item, index) => {
     const isString = typeof item === "string";
     const title = isString ? item.trim() : item.title.trim();
-    const description = isString ? "" : item.description ?? "";
-    const status = isString ? "ready" : item.status ?? "ready";
+    const description = isString ? "" : (item.description ?? "");
+    const status = isString ? "ready" : (item.status ?? "ready");
     const key = `${parentKey}-sub-${index + 1}`;
 
     return {
@@ -69,9 +69,7 @@ export function decomposeTask(
 /**
  * Computes progress rollup metrics across a set of child subtask statuses.
  */
-export function calculateSubtaskRollup(
-  subtaskStatuses: readonly string[]
-): SubtaskRollupMetrics {
+export function calculateSubtaskRollup(subtaskStatuses: readonly string[]): SubtaskRollupMetrics {
   const total = subtaskStatuses.length;
   if (total === 0) {
     return {
@@ -184,12 +182,10 @@ export function parseSubtaskLines(rawText: string, maxItems = SUBTASK_COUNT_LIMI
 export function splitCriteriaIntoSubtasks(
   criteria: readonly string[],
   existingTitles: readonly string[] = [],
-  maxItems = SUBTASK_COUNT_LIMIT
+  maxItems = SUBTASK_COUNT_LIMIT,
 ): string[] {
   const existing = new Set(
-    existingTitles
-      .map((t) => normalizeSubtaskTitle(t).toLowerCase())
-      .filter((t) => t.length > 0)
+    existingTitles.map((t) => normalizeSubtaskTitle(t).toLowerCase()).filter((t) => t.length > 0),
   );
   const candidates = parseSubtaskLines(criteria.join("\n"), SUBTASK_COUNT_LIMIT);
   const cap =
@@ -198,4 +194,3 @@ export function splitCriteriaIntoSubtasks(
       : SUBTASK_COUNT_LIMIT;
   return candidates.filter((title) => !existing.has(title.toLowerCase())).slice(0, cap);
 }
-

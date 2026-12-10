@@ -42,7 +42,11 @@ function matches(node: StripNode, unit: StripUnit): boolean {
 }
 
 function locate(tree: StripNode[], unit: StripUnit): Location | null {
-  const walk = (siblings: StripNode[], group: string | null, stack: string | null): Location | null => {
+  const walk = (
+    siblings: StripNode[],
+    group: string | null,
+    stack: string | null,
+  ): Location | null => {
     for (let index = 0; index < siblings.length; index += 1) {
       const node = siblings[index];
       if (matches(node, unit)) return { siblings, index, group, stack };
@@ -62,7 +66,8 @@ function locate(tree: StripNode[], unit: StripUnit): Location | null {
 /** The unit a tab moves as: its folded stack when it is inside one. */
 export function unitForTab(layout: TabLayoutResult, tabId: string): StripUnit | null {
   const stack = layout.stacks.find((item) => item.tabIds.includes(tabId));
-  if (stack) return stack.isExpanded ? { kind: "tab", id: tabId } : { kind: "stack", key: stack.key };
+  if (stack)
+    return stack.isExpanded ? { kind: "tab", id: tabId } : { kind: "stack", key: stack.key };
   return layout.order.includes(tabId) ? { kind: "tab", id: tabId } : null;
 }
 
@@ -114,7 +119,11 @@ function stepDestination(at: Location, delta: number): number | null {
   }
   const direction = Math.sign(delta);
   let remaining = Math.abs(delta);
-  for (let index = at.index + direction; index >= 0 && index < at.siblings.length; index += direction) {
+  for (
+    let index = at.index + direction;
+    index >= 0 && index < at.siblings.length;
+    index += direction
+  ) {
     if (!drawn(at.siblings[index])) continue;
     remaining -= 1;
     if (remaining === 0) return index;
@@ -132,7 +141,11 @@ export function moveUnit(layout: TabLayoutResult, unit: StripUnit, delta: number
 }
 
 /** New stored order with the unit first or last among its siblings. */
-export function moveUnitToEdge(layout: TabLayoutResult, unit: StripUnit, edge: "start" | "end"): string[] | null {
+export function moveUnitToEdge(
+  layout: TabLayoutResult,
+  unit: StripUnit,
+  edge: "start" | "end",
+): string[] | null {
   const at = locate(layout.tree, unit);
   if (!at) return null;
   return reorderAt(layout, at, edge === "start" ? 0 : at.siblings.length - 1);
@@ -221,7 +234,11 @@ export function activationStops(layout: TabLayoutResult): string[] {
 }
 
 /** The stop `step` away from the active tab, wrapping; null with fewer than two stops. */
-export function cycleStop(layout: TabLayoutResult, activeId: string | null, step: 1 | -1): string | null {
+export function cycleStop(
+  layout: TabLayoutResult,
+  activeId: string | null,
+  step: 1 | -1,
+): string | null {
   const stops = activationStops(layout);
   if (stops.length < 2) return null;
   const index = activeId ? stops.indexOf(activeId) : -1;

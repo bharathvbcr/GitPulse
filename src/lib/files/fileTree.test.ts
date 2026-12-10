@@ -103,7 +103,10 @@ describe("flattenFileTree", () => {
   });
 
   it("collapsing a dir hides its entire subtree but keeps the dir row", () => {
-    const rows = rowsOf(["src/lib/a.ts", "src/lib/sub/b.ts", "src/main.rs"], (p) => p === "src/lib");
+    const rows = rowsOf(
+      ["src/lib/a.ts", "src/lib/sub/b.ts", "src/main.rs"],
+      (p) => p === "src/lib",
+    );
     // The collapsed dir row stays in place among its sorted siblings; only
     // the subtree beneath it disappears.
     expect(rows.map((r) => r.path)).toEqual(["src", "src/lib", "src/main.rs"]);

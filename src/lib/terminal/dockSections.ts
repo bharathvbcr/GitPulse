@@ -28,16 +28,34 @@ export interface DockSectionInfo {
 }
 
 export const DOCK_SECTIONS: readonly DockSectionInfo[] = [
-  { id: "shell", label: "Shell", hint: "The workspace: every session in this repository — shells, agents, files and splits" },
-  { id: "agents", label: "Agents", hint: "Every agent session, here and in other repositories; pick one to return to it in Shell" },
-  { id: "files", label: "Explorer", hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)" },
-  { id: "console", label: "Console", hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one" },
+  {
+    id: "shell",
+    label: "Shell",
+    hint: "The workspace: every session in this repository — shells, agents, files and splits",
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    hint: "Every agent session, here and in other repositories; pick one to return to it in Shell",
+  },
+  {
+    id: "files",
+    label: "Explorer",
+    hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)",
+  },
+  {
+    id: "console",
+    label: "Console",
+    hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one",
+  },
 ];
 
 export const DOCK_SECTION_STORAGE_KEY = "gitpulse.dock.section";
 
 export function normalizeDockSection(raw: unknown): DockSection {
-  return raw === "agents" || raw === "files" || raw === "console" || raw === "shell" ? raw : "shell";
+  return raw === "agents" || raw === "files" || raw === "console" || raw === "shell"
+    ? raw
+    : "shell";
 }
 
 /**
@@ -51,7 +69,9 @@ export function normalizeDockSection(raw: unknown): DockSection {
  * Matched on `event.code` because Shift and Alt rewrite `event.key`.
  */
 export function dockSectionForChord(
-  event: Pick<KeyboardEvent, "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"> & { key?: string },
+  event: Pick<KeyboardEvent, "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"> & {
+    key?: string;
+  },
   os: string,
 ): DockSection | null {
   if (!event.altKey || !event.shiftKey) return null;
@@ -120,22 +140,39 @@ export type DockStatus =
 export function dockStatus(input: {
   readonly conflictedCount: number;
   readonly collision:
-    | { readonly ok: boolean; readonly overlapping_files: number; readonly shared_worktree_files: number }
+    | {
+        readonly ok: boolean;
+        readonly overlapping_files: number;
+        readonly shared_worktree_files: number;
+      }
     | null
     | undefined;
 }): { primary: DockStatus | null; others: readonly DockStatus[] } {
   const all: DockStatus[] = [];
   const n = input.conflictedCount;
-  if (n > 0) all.push({ kind: "conflict", tone: "danger", label: `${n} ${n === 1 ? "conflict" : "conflicts"}` });
+  if (n > 0)
+    all.push({
+      kind: "conflict",
+      tone: "danger",
+      label: `${n} ${n === 1 ? "conflict" : "conflicts"}`,
+    });
   const c = input.collision;
   if (c && !c.ok) {
     all.push({ kind: "unverified", tone: "neutral", label: "Collisions unverified" });
   } else if (c && c.overlapping_files > 0) {
     const k = c.overlapping_files;
-    all.push({ kind: "collision", tone: "warn", label: `${k} cross-worktree ${k === 1 ? "collision" : "collisions"}` });
+    all.push({
+      kind: "collision",
+      tone: "warn",
+      label: `${k} cross-worktree ${k === 1 ? "collision" : "collisions"}`,
+    });
   } else if (c && c.shared_worktree_files > 0) {
     const k = c.shared_worktree_files;
-    all.push({ kind: "collision", tone: "warn", label: `${k} shared dirty ${k === 1 ? "file" : "files"}` });
+    all.push({
+      kind: "collision",
+      tone: "warn",
+      label: `${k} shared dirty ${k === 1 ? "file" : "files"}`,
+    });
   }
   const rank = { conflict: 0, collision: 1, unverified: 2 } as const;
   all.sort((a, b) => rank[a.kind] - rank[b.kind]);

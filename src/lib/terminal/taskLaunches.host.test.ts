@@ -1,16 +1,39 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import {
-  awaitedTabIds, consumeTaskTerminal, consumeTaskTerminalRequest, enqueueTaskTerminal, heldElsewhere, holdTaskTerminal, hostTabFor, launchFor,
-  pruneTaskTerminals, releaseTaskTerminal, requestFor, taskTerminalHolds, taskTerminalRequests, type HostCandidate, type TaskTerminalRequest,
+  awaitedTabIds,
+  consumeTaskTerminal,
+  consumeTaskTerminalRequest,
+  enqueueTaskTerminal,
+  heldElsewhere,
+  holdTaskTerminal,
+  hostTabFor,
+  launchFor,
+  pruneTaskTerminals,
+  releaseTaskTerminal,
+  requestFor,
+  taskTerminalHolds,
+  taskTerminalRequests,
+  type HostCandidate,
+  type TaskTerminalRequest,
 } from "./taskLaunches";
 
 const opts = { caseInsensitive: false };
 const FAMILY = "/repo/.git";
-const tab = (id: string, path: string, extra: Partial<HostCandidate> = {}): HostCandidate => ({ id, path, family: FAMILY, familyRoot: "/repo", ...extra });
+const tab = (id: string, path: string, extra: Partial<HostCandidate> = {}): HostCandidate => ({
+  id,
+  path,
+  family: FAMILY,
+  familyRoot: "/repo",
+  ...extra,
+});
 const worktree = (name: string) => `/repo/.gitpulse/worktrees/${name}`;
 const request = (runId: string, repoPath: string, family?: string): TaskTerminalRequest => ({
-  runId, repoPath, provider: "claude", title: runId, ...(family ? { family } : {}),
+  runId,
+  repoPath,
+  provider: "claude",
+  title: runId,
+  ...(family ? { family } : {}),
 });
 
 describe("hostTabFor: which open tab's dock takes a task terminal", () => {
@@ -27,7 +50,11 @@ describe("hostTabFor: which open tab's dock takes a task terminal", () => {
   });
 
   it("is the repository's own checkout for a worktree with no tab of its own", () => {
-    const tabs = [tab("other", worktree("b")), tab("main", "/repo"), tab("x", "/elsewhere", { family: "/elsewhere/.git", familyRoot: "/elsewhere" })];
+    const tabs = [
+      tab("other", worktree("b")),
+      tab("main", "/repo"),
+      tab("x", "/elsewhere", { family: "/elsewhere/.git", familyRoot: "/elsewhere" }),
+    ];
     expect(hostTabFor(request("r", worktree("a"), FAMILY), tabs, opts)?.id).toBe("main");
   });
 
@@ -58,8 +85,13 @@ describe("the dock and the panel agree on the host", () => {
   it("hosts exactly the tab the panel will take the request in, for many worktrees at once", () => {
     // Forty agents in forty worktrees of one repository with only its own
     // checkout open: one panel hosts all of them, and no other tab is asked.
-    const tabs = [tab("main", "/repo"), tab("x", "/elsewhere", { family: "/elsewhere/.git", familyRoot: "/elsewhere" })];
-    const requests = Array.from({ length: 40 }, (_, i) => request(`r${i}`, worktree(`w${i}`), FAMILY));
+    const tabs = [
+      tab("main", "/repo"),
+      tab("x", "/elsewhere", { family: "/elsewhere/.git", familyRoot: "/elsewhere" }),
+    ];
+    const requests = Array.from({ length: 40 }, (_, i) =>
+      request(`r${i}`, worktree(`w${i}`), FAMILY),
+    );
     expect([...awaitedTabIds(tabs, requests, opts)]).toEqual(["main"]);
     expect(requestFor(requests, "/repo", opts, tabs)?.runId).toBe("r0");
     expect(requestFor(requests, "/elsewhere", opts, tabs)).toBeUndefined();
@@ -84,10 +116,12 @@ describe("the dock and the panel agree on the host", () => {
 });
 
 describe("a request held by the panel that opened a tab for it", () => {
-  const a = Symbol("panel-a"), b = Symbol("panel-b");
+  const a = Symbol("panel-a"),
+    b = Symbol("panel-b");
   afterEach(() => {
     for (const each of get(taskTerminalRequests)) consumeTaskTerminalRequest(each);
-    releaseTaskTerminal(a); releaseTaskTerminal(b);
+    releaseTaskTerminal(a);
+    releaseTaskTerminal(b);
   });
 
   it("is not taken by another panel while it waits for its slot, even when the host moves", () => {
@@ -113,19 +147,26 @@ describe("a request held by the panel that opened a tab for it", () => {
     consumeTaskTerminalRequest(req);
     expect(get(taskTerminalHolds).size).toBe(0);
 
-    enqueueTaskTerminal(req); holdTaskTerminal(req, a);
+    enqueueTaskTerminal(req);
+    holdTaskTerminal(req, a);
     consumeTaskTerminal("r");
     expect(get(taskTerminalHolds).size).toBe(0);
 
-    enqueueTaskTerminal(req); holdTaskTerminal(req, a);
-    expect(pruneTaskTerminals([{ id: "r", state: "cancelled", expires_at: 0 }], Date.now())).toEqual(["r"]);
+    enqueueTaskTerminal(req);
+    holdTaskTerminal(req, a);
+    expect(
+      pruneTaskTerminals([{ id: "r", state: "cancelled", expires_at: 0 }], Date.now()),
+    ).toEqual(["r"]);
     expect(get(taskTerminalHolds).size).toBe(0);
   });
 
   it("is released wholesale when its panel goes, leaving other panels' holds alone", () => {
-    const one = request("r1", worktree("a"), FAMILY), two = request("r2", worktree("b"), FAMILY);
-    enqueueTaskTerminal(one); enqueueTaskTerminal(two);
-    holdTaskTerminal(one, a); holdTaskTerminal(two, b);
+    const one = request("r1", worktree("a"), FAMILY),
+      two = request("r2", worktree("b"), FAMILY);
+    enqueueTaskTerminal(one);
+    enqueueTaskTerminal(two);
+    holdTaskTerminal(one, a);
+    holdTaskTerminal(two, b);
     releaseTaskTerminal(a);
     expect(heldElsewhere(one, b)).toBe(false);
     expect(heldElsewhere(two, a)).toBe(true);
@@ -134,7 +175,9 @@ describe("a request held by the panel that opened a tab for it", () => {
 
 describe("launchFor: where a hosted process runs", () => {
   it("names the checkout when the panel belongs to another", () => {
-    expect(launchFor(request("r", worktree("a"), FAMILY), "/repo", opts)).toMatchObject({ checkout: worktree("a") });
+    expect(launchFor(request("r", worktree("a"), FAMILY), "/repo", opts)).toMatchObject({
+      checkout: worktree("a"),
+    });
   });
   it("leaves its own checkout's request untouched", () => {
     const own = request("r", "/repo", FAMILY);

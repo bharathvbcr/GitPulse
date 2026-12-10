@@ -1,17 +1,13 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
 
-
   // Survives the per-tab remount so revisiting the stack view renders the
   // last-known hierarchy instantly; the fetch then refreshes it in place.
   const stackCache = createRepoPanelCache<StackHierarchyPayload>();
 </script>
 
 <script lang="ts">
-  import type {
-    StackHierarchyPayload,
-    StackedBranchNode,
-  } from "../stack/types";
+  import type { StackHierarchyPayload, StackedBranchNode } from "../stack/types";
   import {
     cascadePlan,
     describeCascade,
@@ -127,9 +123,7 @@
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
 
-  const hasSubmittableStack = $derived(
-    stackNodes.some((node) => node.parent_branch_name !== null),
-  );
+  const hasSubmittableStack = $derived(stackNodes.some((node) => node.parent_branch_name !== null));
 
   async function openSubmitStackPreview() {
     const repoPath = $repoStore.currentPath;
@@ -185,7 +179,8 @@
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
           const pushed = await repoStore.push(undefined, item.branch, false, target);
-          if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
+          if (!pushed.ok)
+            throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
         if (item.action === "create") {
@@ -215,9 +210,7 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          manualBaseUpdates.push(`gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`);
         }
       }
       invalidateGitHubContext(repoPath);
@@ -444,7 +437,11 @@
             {#if i > 0}
               <span aria-hidden="true">›</span>
             {/if}
-            <span class={i === stackBreadcrumb.breadcrumb_chain.length - 1 ? "text-accent font-medium" : ""}>
+            <span
+              class={i === stackBreadcrumb.breadcrumb_chain.length - 1
+                ? "text-accent font-medium"
+                : ""}
+            >
               {segment}
             </span>
           {/each}
@@ -465,7 +462,11 @@
         <Send size={12} />
         <span>Submit / Sync Stack</span>
       </button>
-      <button onclick={() => loadStack()} disabled={isLoading || restackingKey !== null} class="gp-btn shrink-0">
+      <button
+        onclick={() => loadStack()}
+        disabled={isLoading || restackingKey !== null}
+        class="gp-btn shrink-0"
+      >
         <RefreshCw size={13} class={isLoading ? "animate-spin" : ""} />
         <span>Refresh</span>
       </button>
@@ -485,8 +486,16 @@
 
   {#if loadError}
     <div role="alert" class="gp-notice items-center justify-between gap-3" data-tone="danger">
-      <span class="min-w-0 truncate" title={loadError}>{describeFailure({ verb: "load", object: "the stack" }, loadError).headline} {loadError}</span>
-      <button onclick={() => loadStack()} disabled={isLoading || restackingKey !== null} class="gp-btn shrink-0" data-size="sm">
+      <span class="min-w-0 truncate" title={loadError}>
+        {describeFailure({ verb: "load", object: "the stack" }, loadError).headline}
+        {loadError}
+      </span>
+      <button
+        onclick={() => loadStack()}
+        disabled={isLoading || restackingKey !== null}
+        class="gp-btn shrink-0"
+        data-size="sm"
+      >
         <RefreshCw size={12} class={isLoading ? "animate-spin" : ""} />
         <span>Try again</span>
       </button>
@@ -504,10 +513,11 @@
     <div class="gp-notice text-meta" data-tone="warn">
       <CircleAlert size={14} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
       <span>
-        {behindRows.length} branch{behindRows.length === 1 ? "" : "es"} here {behindRows.length === 1
+        {behindRows.length} branch{behindRows.length === 1 ? "" : "es"} here {behindRows.length ===
+        1
           ? "is"
-          : "are"} behind {stackDefaultBranch ?? "the default branch"}. Updating a branch carries everything stacked
-        above it along; nothing below it moves.
+          : "are"} behind {stackDefaultBranch ?? "the default branch"}. Updating a branch carries
+        everything stacked above it along; nothing below it moves.
       </span>
     </div>
   {/if}
@@ -519,7 +529,8 @@
           {@const node = row.node}
           {@const facts = stackBranchFacts(node.branch_name, $repoStore.branches)}
           {@const isCurrent = node.branch_name === $repoStore.currentBranch}
-          {@const isRoot = node.parent_branch_name === null && node.branch_name === stackDefaultBranch}
+          {@const isRoot =
+            node.parent_branch_name === null && node.branch_name === stackDefaultBranch}
           <li style="padding-left: {row.depth * 20}px">
             <div
               aria-busy={restackingKey === node.branch_name}
@@ -539,9 +550,14 @@
                 ></span>
               {/if}
               <div class="flex items-start gap-2.5 min-w-0">
-                <GitBranch size={15} class="mt-0.5 shrink-0 {isCurrent ? 'text-accent' : 'text-textMuted'}" />
+                <GitBranch
+                  size={15}
+                  class="mt-0.5 shrink-0 {isCurrent ? 'text-accent' : 'text-textMuted'}"
+                />
                 <div class="min-w-0">
-                  <div class="font-medium text-textPrimary text-sm flex items-center gap-2 flex-wrap">
+                  <div
+                    class="font-medium text-textPrimary text-sm flex items-center gap-2 flex-wrap"
+                  >
                     <span class="truncate">{node.branch_name}</span>
                     {#if isCurrent}
                       <span class="gp-chip font-mono" data-tone="accent">HEAD</span>
@@ -555,7 +571,9 @@
                       <span
                         class="gp-chip font-mono"
                         data-tone="warn"
-                        title="{facts.behindBase} commit{facts.behindBase === 1 ? '' : 's'} on {facts.comparedTo ?? 'the base'} that this branch does not have"
+                        title="{facts.behindBase} commit{facts.behindBase === 1
+                          ? ''
+                          : 's'} on {facts.comparedTo ?? 'the base'} that this branch does not have"
                       >
                         {facts.behindBase} behind {facts.comparedTo ?? "base"}
                       </span>
@@ -565,20 +583,36 @@
                          branch looks like. -->
                     {#if facts?.upstream}
                       {#if facts.upstream.gone}
-                        <span class="gp-chip font-mono" data-tone="danger" title="{facts.upstream.name} no longer exists on the remote">
+                        <span
+                          class="gp-chip font-mono"
+                          data-tone="danger"
+                          title="{facts.upstream.name} no longer exists on the remote"
+                        >
                           upstream gone
                         </span>
                       {:else if facts.upstream.ahead > 0 || facts.upstream.behind > 0}
-                        <span class="text-micro font-mono text-textMuted inline-flex items-center gap-0.5" title="Against {facts.upstream.name}">
-                          {#if facts.upstream.ahead > 0}<ArrowUp size={10} />{facts.upstream.ahead}{/if}
-                          {#if facts.upstream.behind > 0}<ArrowDown size={10} />{facts.upstream.behind}{/if}
+                        <span
+                          class="text-micro font-mono text-textMuted inline-flex items-center gap-0.5"
+                          title="Against {facts.upstream.name}"
+                        >
+                          {#if facts.upstream.ahead > 0}<ArrowUp size={10} />{facts.upstream
+                              .ahead}{/if}
+                          {#if facts.upstream.behind > 0}<ArrowDown size={10} />{facts.upstream
+                              .behind}{/if}
                         </span>
                       {/if}
                     {:else if facts}
-                      <span class="text-micro font-mono text-textMuted" title="No tracking branch is configured">untracked</span>
+                      <span
+                        class="text-micro font-mono text-textMuted"
+                        title="No tracking branch is configured"
+                      >
+                        untracked
+                      </span>
                     {/if}
                   </div>
-                  <div class="mt-0.5 text-textMuted text-meta font-mono flex flex-wrap items-center gap-x-2">
+                  <div
+                    class="mt-0.5 text-textMuted text-meta font-mono flex flex-wrap items-center gap-x-2"
+                  >
                     <span>
                       {node.parent_branch_name
                         ? `on ${node.parent_branch_name} +${node.commit_count_ahead_of_parent}`
@@ -591,7 +625,9 @@
                     {#if facts && facts.lastCommitTimestamp > 0}
                       <span aria-hidden="true">·</span>
                       <span title={facts.lastSummary}>
-                        {$timestampFormat.text(facts.lastCommitTimestamp)}{facts.lastAuthor ? ` by ${facts.lastAuthor}` : ""}
+                        {$timestampFormat.text(facts.lastCommitTimestamp)}{facts.lastAuthor
+                          ? ` by ${facts.lastAuthor}`
+                          : ""}
                       </span>
                     {/if}
                   </div>
@@ -617,7 +653,9 @@
                       {#if restackingKey === node.branch_name}
                         Updating…
                       {:else if plan.length > 1}
-                        <span class="inline-flex items-center gap-1"><ArrowUpFromLine size={11} />Update {plan.length}</span>
+                        <span class="inline-flex items-center gap-1">
+                          <ArrowUpFromLine size={11} />Update {plan.length}
+                        </span>
                       {:else}
                         Restack
                       {/if}
@@ -646,9 +684,9 @@
       <p class="mt-3 flex items-start gap-1.5 text-micro leading-relaxed text-textMuted">
         <Info size={11} class="mt-px shrink-0" />
         <span>
-          A branch appears here as a child only while it sits on its parent's current tip. Git records no
-          “cut from” link, so a branch left behind by a rebase of its parent shows up as its own root, not as a
-          stale child.
+          A branch appears here as a child only while it sits on its parent's current tip. Git
+          records no “cut from” link, so a branch left behind by a rebase of its parent shows up as
+          its own root, not as a stale child.
         </span>
       </p>
     </div>
@@ -723,12 +761,17 @@
                 />
               {:else if item.action === "update_base" && item.existingPr}
                 <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
+                  <span class="truncate">
+                    gh pr edit {item.existingPr.number} --base {item.baseBranch}
+                  </span>
                   <button
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
+                    onclick={() =>
+                      void copyText(
+                        `gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`,
+                      )}
                   >
                     Copy cmd
                   </button>
@@ -762,7 +805,12 @@
         {/if}
 
         <div class="flex items-center justify-end gap-2">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => (submitModalOpen = false)}
+          >
             Close
           </button>
           <button

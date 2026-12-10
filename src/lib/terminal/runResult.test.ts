@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  formatRunDetail,
-  formatRunSummary,
-  runPassed,
-  type TerminalRunResult,
-} from "./runResult";
+import { formatRunDetail, formatRunSummary, runPassed, type TerminalRunResult } from "./runResult";
 
 function result(overrides: Partial<TerminalRunResult> = {}): TerminalRunResult {
   return {
@@ -36,7 +31,8 @@ describe("formatRunDetail never discards a captured stream", () => {
     const detail = formatRunDetail(
       result({
         stderr_tail: "mainloop: caught unexpected SystemExit!",
-        stdout_tail: 'INTERNALERROR> File "bench/stress_test.py", line 944, in <module>\nSystemExit: 0',
+        stdout_tail:
+          'INTERNALERROR> File "bench/stress_test.py", line 944, in <module>\nSystemExit: 0',
       }),
     );
     expect(detail).toContain("mainloop: caught unexpected SystemExit!");
@@ -84,9 +80,7 @@ describe("formatRunDetail never discards a captured stream", () => {
   });
 
   it("distinguishes a silent success", () => {
-    expect(formatRunDetail(result({ exit_code: 0 }))).toContain(
-      "Command completed (exit 0)",
-    );
+    expect(formatRunDetail(result({ exit_code: 0 }))).toContain("Command completed (exit 0)");
   });
 });
 
@@ -169,16 +163,22 @@ const GO_TEST_LINK_FAILURE = [
 
 describe("formatRunSummary names the cause of a failed run", () => {
   it("skips cargo-llvm-cov's info banner for the manifest error beneath it", () => {
-    const summary = formatRunSummary(result({ exit_code: 101, stderr_tail: CARGO_LLVM_COV_MANIFEST_ERROR }));
+    const summary = formatRunSummary(
+      result({ exit_code: 101, stderr_tail: CARGO_LLVM_COV_MANIFEST_ERROR }),
+    );
     expect(summary).toMatch(/^error: ojas-metal\/Cargo\.toml: can't find `metal_bench` example/);
   });
 
   it("skips rustc's file pointer and gutter instead of summarizing them", () => {
     const summary = formatRunSummary(
       result({
-        stderr_tail: [" --> src/lib.rs:10:5", "  |", "10 |     missing", "  |     ^^^^^^^", "error: boom"].join(
-          "\n",
-        ),
+        stderr_tail: [
+          " --> src/lib.rs:10:5",
+          "  |",
+          "10 |     missing",
+          "  |     ^^^^^^^",
+          "error: boom",
+        ].join("\n"),
       }),
     );
     expect(summary).toBe("error: boom");
@@ -201,22 +201,33 @@ describe("formatRunSummary names the cause of a failed run", () => {
   });
 
   it("falls back to a verdict line when no cause is printed", () => {
-    expect(formatRunSummary(result({ stdout_tail: "ok  \tpkg/a\nFAIL\tpkg/b\nFAIL" }))).toBe("FAIL\tpkg/b");
+    expect(formatRunSummary(result({ stdout_tail: "ok  \tpkg/a\nFAIL\tpkg/b\nFAIL" }))).toBe(
+      "FAIL\tpkg/b",
+    );
   });
 
   it("strips terminal colour codes rather than showing them", () => {
-    const summary = formatRunSummary(result({ stderr_tail: "\u001b[1m\u001b[31merror\u001b[0m: boom" }));
+    const summary = formatRunSummary(
+      result({ stderr_tail: "\u001b[1m\u001b[31merror\u001b[0m: boom" }),
+    );
     expect(summary).toBe("error: boom");
   });
 
   it("keeps a passed run's first line, so success summaries do not change", () => {
     expect(
-      formatRunSummary(result({ exit_code: 0, stderr_tail: "info: cargo-llvm-cov currently setting cfg(coverage)" })),
+      formatRunSummary(
+        result({
+          exit_code: 0,
+          stderr_tail: "info: cargo-llvm-cov currently setting cfg(coverage)",
+        }),
+      ),
     ).toBe("info: cargo-llvm-cov currently setting cfg(coverage)");
   });
 
   it("stays one bounded line for hostile output", () => {
-    const summary = formatRunSummary(result({ stderr_tail: `error: ${"x".repeat(50_000)}\r\nsecond` }));
+    const summary = formatRunSummary(
+      result({ stderr_tail: `error: ${"x".repeat(50_000)}\r\nsecond` }),
+    );
     expect(summary).not.toContain("\n");
     expect(summary.length).toBeLessThanOrEqual(401);
   });
@@ -241,7 +252,15 @@ describe("hostile and malformed payloads", () => {
   });
 
   it("never renders a nonsense duration", () => {
-    for (const bad of [null, undefined, NaN, Infinity, -Infinity, -1, "long" as unknown as number]) {
+    for (const bad of [
+      null,
+      undefined,
+      NaN,
+      Infinity,
+      -Infinity,
+      -1,
+      "long" as unknown as number,
+    ]) {
       const summary = formatRunSummary(result({ timed_out: true, duration_ms: bad as number }));
       expect(summary).toContain("Timed out after");
       expect(summary).not.toMatch(/NaN|Infinity|-\d/);

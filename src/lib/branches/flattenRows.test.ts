@@ -93,15 +93,16 @@ describe("flattenRows", () => {
   it("renders collapsed sections as their header alone", () => {
     const sections = groupBranches(
       [branch({ name: "main" })],
-      [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }]
+      [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }],
     );
     const rows = flattenRows(sections, collapseMap({}));
     // Remote/tags default collapsed; here only the tags section exists.
     const kinds = rows.map((r) => r.kind);
     expect(kinds.filter((k) => k === "tag")).toHaveLength(0);
     const open = flattenRows(sections, () => false);
-    expect(open.filter((r) => r.kind === "tag").map((r) => (r.kind === "tag" ? r.tag.name : "")))
-      .toEqual(["v1.0.0"]);
+    expect(
+      open.filter((r) => r.kind === "tag").map((r) => (r.kind === "tag" ? r.tag.name : "")),
+    ).toEqual(["v1.0.0"]);
     expect(open.filter((r) => r.kind === "tag").every((r) => r.depth === 0)).toBe(true);
   });
 
@@ -124,8 +125,14 @@ describe("flattenRows", () => {
       "b:local:dup",
       "b:local:feat/dup",
     ]);
-    expect(keys.filter((k) => k.startsWith("b:remote:"))).toEqual(["b:remote:origin:origin/feat/dup"]);
-    expect(keys.filter((k) => k.startsWith("f:"))).toEqual(["f:local/bugfix", "f:local/feat", "f:remote:origin/feat"]);
+    expect(keys.filter((k) => k.startsWith("b:remote:"))).toEqual([
+      "b:remote:origin:origin/feat/dup",
+    ]);
+    expect(keys.filter((k) => k.startsWith("f:"))).toEqual([
+      "f:local/bugfix",
+      "f:local/feat",
+      "f:remote:origin/feat",
+    ]);
     expect(keys.filter((k) => k.startsWith("s:"))).toEqual(["s:local", "s:remote:origin"]);
   });
 
@@ -133,7 +140,7 @@ describe("flattenRows", () => {
     const sections = groupBranches(
       [branch({ name: "feat/auth" }), branch({ name: "main" })],
       [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }],
-      new Set(["feat/auth"])
+      new Set(["feat/auth"]),
     );
     const rows = flattenRows(sections, () => false);
     expect(rows.map((r) => r.key)).toEqual([

@@ -45,11 +45,7 @@
 </script>
 
 {#if current.phase !== "idle" || offered}
-  <div
-    class="gp-card space-y-2 p-3"
-    data-testid="commit-graph-write"
-    data-phase={current.phase}
-  >
+  <div class="gp-card space-y-2 p-3" data-testid="commit-graph-write" data-phase={current.phase}>
     {#if current.phase === "idle" || current.phase === "previewing"}
       <button
         type="button"
@@ -75,11 +71,15 @@
       </p>
       <code
         class="block select-all font-mono text-meta text-textPrimary"
-        data-testid="commit-graph-write-argv">{current.plan.argv.join(" ")}</code
+        data-testid="commit-graph-write-argv"
       >
+        {current.plan.argv.join(" ")}
+      </code>
       <p class="text-meta text-textMuted">
         Writes under
-        <code class="font-mono text-textPrimary" data-testid="commit-graph-write-dir">{current.plan.common_dir}</code>
+        <code class="font-mono text-textPrimary" data-testid="commit-graph-write-dir">
+          {current.plan.common_dir}
+        </code>
         (shared by every worktree of this repository). Stops after {current.plan.timeout_secs} s.
       </p>
       <div class="flex gap-2">

@@ -75,7 +75,9 @@ export function createBrowseQueue(deps: BrowseDeps) {
         try {
           await handle(next);
         } catch (cause) {
-          deps.fail(`An agent's browser session for ${next.url.slice(0, 200)} did not open: ${formatError(cause)}`);
+          deps.fail(
+            `An agent's browser session for ${next.url.slice(0, 200)} did not open: ${formatError(cause)}`,
+          );
         }
       }
     } finally {
@@ -87,7 +89,9 @@ export function createBrowseQueue(deps: BrowseDeps) {
     /** Queues `request`; false (and a notice) when the queue is full. */
     push(request: BrowseRequest): boolean {
       if (waiting.length >= MAX_QUEUED_BROWSE) {
-        deps.fail(`An agent's browser session for ${request.url.slice(0, 200)} was not opened: ${MAX_QUEUED_BROWSE} requests are already waiting.`);
+        deps.fail(
+          `An agent's browser session for ${request.url.slice(0, 200)} was not opened: ${MAX_QUEUED_BROWSE} requests are already waiting.`,
+        );
         return false;
       }
       waiting.push(request);
@@ -111,7 +115,10 @@ export async function installBrowseRequests(): Promise<UnlistenFn> {
   const queue = createBrowseQueue({
     async open(repo) {
       let canonical: string | null = null;
-      const opened = await repoStore.openRepo(repo, { activate: true, onReady: (path) => (canonical = path) });
+      const opened = await repoStore.openRepo(repo, {
+        activate: true,
+        onReady: (path) => (canonical = path),
+      });
       return opened ? (canonical ?? repo) : null;
     },
     showDock: () => repoStore.setTerminalOpen(true),

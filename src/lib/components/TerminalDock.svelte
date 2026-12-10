@@ -81,7 +81,11 @@
   import { nudgedPaneHeight, startPaneDrag } from "../ui/paneHeight";
   import { panelModes } from "../ui/panelMode";
   import { LAYERS } from "../ui/layers";
-  import { floatingPanelDismiss, isWindowDragDoubleClick, pageDoubleClickHidesPanel } from "../ui/panelDismiss";
+  import {
+    floatingPanelDismiss,
+    isWindowDragDoubleClick,
+    pageDoubleClickHidesPanel,
+  } from "../ui/panelDismiss";
   import { popover, type PopoverOptions } from "../ui/popover";
 
   /**
@@ -136,7 +140,9 @@
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     const next = new Set(
-      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
+      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, {
+        caseInsensitive: isCaseInsensitiveFs(),
+      }),
     );
     for (const spawn of $pendingChildSpawns) {
       for (const tab of openTabs) {
@@ -158,10 +164,13 @@
   let hostedIds = $state(new Set<string>());
   let hostedOrder: string[] = [];
   // The tab ids and paths as a value: repoStore rebuilds openTabs on every publish.
-  const openTabIdsKey = $derived($repoStore.openTabs.map((tab) => `${tab.id}\u0000${tab.path}`).join("\n"));
+  const openTabIdsKey = $derived(
+    $repoStore.openTabs.map((tab) => `${tab.id}\u0000${tab.path}`).join("\n"),
+  );
   const activeTabId = $derived($repoStore.activeTabId);
   $effect(() => {
-    const entries = openTabIdsKey === "" ? [] : openTabIdsKey.split("\n").map((line) => line.split("\u0000"));
+    const entries =
+      openTabIdsKey === "" ? [] : openTabIdsKey.split("\n").map((line) => line.split("\u0000"));
     const ids = entries.map(([id]) => id);
     const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
     const liveSessions = $terminalSessions;
@@ -183,7 +192,10 @@
     hostedOrder = pruned.order;
     const same =
       pruned.hosted.size === hostedIds.size && [...pruned.hosted].every((id) => hostedIds.has(id));
-    if (!same) untrack(() => { hostedIds = pruned.hosted; });
+    if (!same)
+      untrack(() => {
+        hostedIds = pruned.hosted;
+      });
   });
 
   const hostedTabs = $derived(
@@ -276,7 +288,10 @@
       const active = document.activeElement;
       if (isOpen) {
         returnFocusTo =
-          active instanceof HTMLElement && active !== document.body && !host?.contains(active) && !active.closest(DOCK_TRIGGER)
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          !host?.contains(active) &&
+          !active.closest(DOCK_TRIGGER)
             ? active
             : null;
         return;
@@ -371,7 +386,10 @@
     const opened = await repoStore.openRepo(rootPath);
     if (!opened) return;
     const activePath = get(currentRepoPath);
-    if (!activePath || !sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })) {
+    if (
+      !activePath ||
+      !sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })
+    ) {
       return;
     }
     clearExplorerBrowseFolder();
@@ -467,7 +485,12 @@
   $effect(() => {
     const column = host?.parentElement;
     if (!column || !open) return;
-    const scope = { panel: "[data-terminal-dock]", trigger: DOCK_TRIGGER, column, page: "[data-viewbar]" };
+    const scope = {
+      panel: "[data-terminal-dock]",
+      trigger: DOCK_TRIGGER,
+      column,
+      page: "[data-viewbar]",
+    };
     const onDoubleClick = (event: MouseEvent) => {
       if (isWindowDragDoubleClick(event.composedPath())) return;
       if (pageDoubleClickHidesPanel(event.target, scope)) onClose();
@@ -538,96 +561,106 @@
     bind:this={host}
     use:popover={dockDismissOptions}
     class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
-    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
-    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class:h-full={!overlay && $interfaceStore.terminalDockPosition === "right"}
+    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === "right"}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{!overlay && $interfaceStore.terminalDockPosition === 'right'
+      ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}`
+      : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay
+      ? ` z-index: ${LAYERS.STICKY};`
+      : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock
     data-dock-mode={overlay ? "overlay" : "docked"}
     data-dock-position={overlay ? "overlay" : $interfaceStore.terminalDockPosition}
   >
-  <div
-    bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
-    style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
-    data-dock-sheet
-    data-phase={phase}
-  >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
+    <div
+      bind:this={sheet}
+      class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay
+        ? 'shadow-float'
+        : ''}"
+      style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
+      data-dock-sheet
+      data-phase={phase}
+    >
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
          sidebar's resize handle uses — a focusable `separator` carrying
          aria-valuenow/min/max, which the spec defines as interactive
          precisely because it is focusable. The rule treats every `separator`
          as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
-      title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
-      onpointerdown={startDrag}
-      onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
-        ? 'bg-accent/50'
-        : ''}"
-    ></div>
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the dock"
+        aria-valuenow={height}
+        aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
+        aria-valuemax={heightCeiling}
+        title="Drag to resize · ↑/↓ to nudge"
+        tabindex="0"
+        onpointerdown={startDrag}
+        onkeydown={handleSeparatorKey}
+        class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+          ? 'bg-accent/50'
+          : ''}"
+      ></div>
 
-    {#if hostedTabs.length === 0}
-    <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
-      <PanelBottom size={12} class="text-accent shrink-0" />
-      <span class="text-meta font-medium text-textPrimary">Dock</span>
-      <div class="flex-1"></div>
-      <button
-        type="button"
-        onclick={onClose}
-        class="gp-icon-btn" data-size="sm"
-        title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
-        aria-label="Hide the dock"
-      >
-        <ChevronDown size={13} />
-      </button>
-    </div>
-    {/if}
-
-    <div class="flex-1 min-h-0 relative">
-      {#each hostedTabs as tab (tab.id)}
-        <!-- Absolute so a hidden sibling keeps its box: a panel laid out at
-             zero height would reflow its xterm to a 1-row grid. -->
-        <div
-          class="absolute inset-0 flex flex-col"
-          class:hidden={tab.id !== $repoStore.activeTabId}
-          data-terminal-host={tab.id}
-        >
-          <LazyView
-            {load}
-            name="the terminal"
-            props={{
-              repoPath: tab.path,
-              visible: open && tab.id === $repoStore.activeTabId,
-              dockDragging: dragging,
-              onClose,
-              expanded,
-              onToggleExpanded: () => (expanded = !expanded),
-              dockMode: overlay ? "overlay" : "docked",
-              onToggleDockMode: () => panelModes.toggle("dock"),
-              onGoToSession: goToSession,
-              onOpenInCodeView: openInCodeView,
-              onOpenExternalInCodeView: openExternalInCodeView,
-              onOpenExplorerPage: openExplorerPage,
-              onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
-                addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
-              checkouts: $repoStore.openTabs,
-            }}
-          />
+      {#if hostedTabs.length === 0}
+        <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
+          <PanelBottom size={12} class="text-accent shrink-0" />
+          <span class="text-meta font-medium text-textPrimary">Dock</span>
+          <div class="flex-1"></div>
+          <button
+            type="button"
+            onclick={onClose}
+            class="gp-icon-btn"
+            data-size="sm"
+            title="Hide the dock ({shortcutTextLabel(
+              '⌃`',
+              $hostPlatform.os,
+            )}) — sessions keep running"
+            aria-label="Hide the dock"
+          >
+            <ChevronDown size={13} />
+          </button>
         </div>
-      {/each}
+      {/if}
+
+      <div class="flex-1 min-h-0 relative">
+        {#each hostedTabs as tab (tab.id)}
+          <!-- Absolute so a hidden sibling keeps its box: a panel laid out at
+             zero height would reflow its xterm to a 1-row grid. -->
+          <div
+            class="absolute inset-0 flex flex-col"
+            class:hidden={tab.id !== $repoStore.activeTabId}
+            data-terminal-host={tab.id}
+          >
+            <LazyView
+              {load}
+              name="the terminal"
+              props={{
+                repoPath: tab.path,
+                visible: open && tab.id === $repoStore.activeTabId,
+                dockDragging: dragging,
+                onClose,
+                expanded,
+                onToggleExpanded: () => (expanded = !expanded),
+                dockMode: overlay ? "overlay" : "docked",
+                onToggleDockMode: () => panelModes.toggle("dock"),
+                onGoToSession: goToSession,
+                onOpenInCodeView: openInCodeView,
+                onOpenExternalInCodeView: openExternalInCodeView,
+                onOpenExplorerPage: openExplorerPage,
+                onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
+                  addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
+                checkouts: $repoStore.openTabs,
+              }}
+            />
+          </div>
+        {/each}
+      </div>
     </div>
-  </div>
   </div>
 {/if}

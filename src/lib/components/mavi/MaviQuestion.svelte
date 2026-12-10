@@ -38,7 +38,9 @@
     const current = pickOf(index);
     let labels: string[];
     if (multi) {
-      labels = current.labels.includes(label) ? current.labels.filter((l) => l !== label) : [...current.labels, label];
+      labels = current.labels.includes(label)
+        ? current.labels.filter((l) => l !== label)
+        : [...current.labels, label];
     } else {
       labels = [label];
     }
@@ -47,10 +49,18 @@
   }
   function typeOther(index: number, value: string, multi: boolean) {
     const current = pickOf(index);
-    picks[index] = { labels: multi ? current.labels : value.trim() ? [] : current.labels, other: value };
+    picks[index] = {
+      labels: multi ? current.labels : value.trim() ? [] : current.labels,
+      other: value,
+    };
   }
 
-  let answers = $derived(buildAnswers(questions, questions.map((_, i) => picks[i])));
+  let answers = $derived(
+    buildAnswers(
+      questions,
+      questions.map((_, i) => picks[i]),
+    ),
+  );
 
   async function run(action: () => Promise<void>) {
     if (busy) return;
@@ -77,7 +87,11 @@
   tabindex="-1"
 >
   <header class="flex items-center gap-2 text-xs">
-    <MessageCircleQuestion size={14} class="{open ? 'text-warn' : 'text-textMuted'} shrink-0" aria-hidden="true" />
+    <MessageCircleQuestion
+      size={14}
+      class="{open ? 'text-warn' : 'text-textMuted'} shrink-0"
+      aria-hidden="true"
+    />
     <span class="font-medium text-textPrimary">
       {open ? "The agent is asking you" : declined ? "You declined to answer" : "You answered"}
     </span>
@@ -101,7 +115,9 @@
               />
               <span>
                 <span class="text-textPrimary">{option.label}</span>
-                {#if option.description}<span class="block text-meta text-textMuted">{option.description}</span>{/if}
+                {#if option.description}<span class="block text-meta text-textMuted">
+                    {option.description}
+                  </span>{/if}
               </span>
             </label>
           {/each}
@@ -116,14 +132,18 @@
           />
         </div>
       {:else if given}
-        <p class="mt-1 text-xs text-textSecondary select-text">{given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}</p>
+        <p class="mt-1 text-xs text-textSecondary select-text">
+          {given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}
+        </p>
       {/if}
     </fieldset>
   {/each}
 
   {#if !open}
     {#if declined}
-      <p class="mt-1 text-meta text-textMuted">Nothing was chosen. The agent was told this is not consent.</p>
+      <p class="mt-1 text-meta text-textMuted">
+        Nothing was chosen. The agent was told this is not consent.
+      </p>
     {:else if !given && tool.result}
       <p class="mt-1 text-xs text-textSecondary whitespace-pre-wrap select-text">{tool.result}</p>
     {/if}

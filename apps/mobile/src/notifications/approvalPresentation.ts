@@ -1,4 +1,7 @@
-import { assertNoLockScreenApproveActions, type NotificationCategorySpec } from "../../plugins/with-nse";
+import {
+  assertNoLockScreenApproveActions,
+  type NotificationCategorySpec,
+} from "../../plugins/with-nse";
 
 /** The slice of expo-notifications that approval presentation uses. */
 export interface ApprovalNotificationsModule {
@@ -65,7 +68,12 @@ export function registerApprovalNotificationPresentation(
   notifications.setNotificationHandler?.({
     handleNotification: async () => {
       await registered;
-      return { shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: true };
+      return {
+        shouldShowBanner: true,
+        shouldShowList: true,
+        shouldPlaySound: true,
+        shouldSetBadge: true,
+      };
     },
   });
 

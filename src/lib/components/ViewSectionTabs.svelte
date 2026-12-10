@@ -68,7 +68,12 @@
     return sectionsFor(view).filter((section) => listed.has(section.id));
   });
   const active = $derived(activeSectionFor(view, $repoStore.viewSections));
-  const activeIndex = $derived(Math.max(0, sections.findIndex((s) => s.id === active)));
+  const activeIndex = $derived(
+    Math.max(
+      0,
+      sections.findIndex((s) => s.id === active),
+    ),
+  );
   const groupLabel = $derived(VIEW_REGISTRY[view].label);
 
   let list: HTMLDivElement | undefined = $state();
@@ -141,7 +146,9 @@
         data-section={section.id}
         data-tip-guide={guideKey}
         onclick={() => repoStore.setViewSection(view, section.id)}
-        class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1 text-meta! {isActive ? 'px-2!' : 'px-1.5! @min-[1100px]:px-2!'}"
+        class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1 text-meta! {isActive
+          ? 'px-2!'
+          : 'px-1.5! @min-[1100px]:px-2!'}"
       >
         {#if macos && isActive}
           <span
@@ -157,14 +164,20 @@
         <!-- The active label always shows. The others show from 1100px (the
              view bar's container width, HEADER_SPEC section 4) and are icons
              below it, where the aria-label keeps their names. -->
-        <span class={isActive ? "" : "hidden @min-[1100px]:inline"} data-section-label>{section.label}</span>
+        <span class={isActive ? "" : "hidden @min-[1100px]:inline"} data-section-label>
+          {section.label}
+        </span>
         {#if flag}
           <!-- A <b>, not a <span>: the Mac liquid tabs make every span in a
                tab position:relative, which would pull the badge into the row. -->
           <b
-            class="gp-attention-badge {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"
-            aria-hidden="true">{flag.count ?? ""}</b
+            class="gp-attention-badge {flag.tone === 'rose'
+              ? 'bg-danger'
+              : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"
+            aria-hidden="true"
           >
+            {flag.count ?? ""}
+          </b>
         {/if}
       </button>
     {/each}

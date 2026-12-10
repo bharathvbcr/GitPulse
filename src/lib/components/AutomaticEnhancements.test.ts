@@ -6,7 +6,10 @@ const source = readFileSync(new URL("./AutomaticEnhancements.svelte", import.met
 
 describe("AutomaticEnhancements", () => {
   it("compiles", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "AutomaticEnhancements.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "AutomaticEnhancements.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 

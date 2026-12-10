@@ -6,7 +6,15 @@
    * line; a call with output expands again to show it.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
+  import {
+    ChevronRight,
+    LoaderCircle,
+    TriangleAlert,
+    FileCode2,
+    Ban,
+    Copy,
+    Check,
+  } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
   import { copyText } from "../../desktop/clipboard";
@@ -86,26 +94,43 @@
     aria-expanded={expanded}
     onclick={toggleGroup}
   >
-    <ChevronRight size={12} class="mavi-chevron shrink-0 {expanded ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+    <ChevronRight
+      size={12}
+      class="mavi-chevron shrink-0 {expanded ? 'mavi-chevron-open' : ''}"
+      aria-hidden="true"
+    />
     {#if running}
       <LoaderCircle size={12} class="shrink-0 text-accent animate-spin" aria-hidden="true" />
     {/if}
     <span class="truncate">{summary}</span>
     {#if failed > 0}
-      <span class="gp-chip shrink-0" data-tone="danger" data-kind="count" title="{failed} failed or denied">
-        <TriangleAlert size={10} aria-hidden="true" /> {failed}
+      <span
+        class="gp-chip shrink-0"
+        data-tone="danger"
+        data-kind="count"
+        title="{failed} failed or denied"
+      >
+        <TriangleAlert size={10} aria-hidden="true" />
+        {failed}
       </span>
     {/if}
   </button>
   {#if running && !expanded}
     <div class="mavi-live text-meta text-textMuted truncate">
-      <span class="animate-pulse">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+      <span class="animate-pulse">
+        {activity ?? `${running.name}: ${describeTool(running, root)}`}
+      </span>
     </div>
   {/if}
   {#if editedFiles.length}
     <div class="flex flex-wrap gap-1.5 mt-1.5 ml-4">
       {#each editedFiles.slice(0, 8) as file (file)}
-        <button class="gp-chip" data-tone="accent" title="Show the change to {file}" onclick={() => onOpenFile(file)}>
+        <button
+          class="gp-chip"
+          data-tone="accent"
+          title="Show the change to {file}"
+          onclick={() => onOpenFile(file)}
+        >
           <FileCode2 size={10} aria-hidden="true" />{file}
         </button>
       {/each}
@@ -123,9 +148,17 @@
             aria-expanded={openCall === tool.id}
             onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
           >
-            <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+            <ChevronRight
+              size={11}
+              class="mavi-chevron shrink-0 text-faint {openCall === tool.id
+                ? 'mavi-chevron-open'
+                : ''}"
+              aria-hidden="true"
+            />
             <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
-            <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
+            <span class="truncate font-mono text-textMuted flex-1 min-w-0">
+              {describeTool(tool, root)}
+            </span>
             {#if statusText}
               <span
                 class="shrink-0 text-micro inline-flex items-center gap-1"
@@ -144,12 +177,20 @@
               {#if isEditTool(tool.name) && tool.patch}
                 <MaviHunks hunks={tool.patch} maxLines={200} />
                 {#if path}
-                  <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
+                  <button
+                    class="gp-btn mt-1.5"
+                    data-variant="ghost"
+                    onclick={() => onOpenFile(shortPath(path, root))}
+                  >
+                    Show in changes
+                  </button>
                 {/if}
               {:else}
-                {@const outputText = tool.result || JSON.stringify(tool.input, null, 2).slice(0, 3000)}
+                {@const outputText =
+                  tool.result || JSON.stringify(tool.input, null, 2).slice(0, 3000)}
                 <div class="relative">
-                  <pre class="mavi-output mavi-output-copyable font-mono text-meta select-text">{outputText}</pre>
+                  <pre
+                    class="mavi-output mavi-output-copyable font-mono text-meta select-text">{outputText}</pre>
                   <span class="mavi-copy-anchor">
                     <button
                       type="button"
@@ -181,7 +222,9 @@
     padding: 4px 8px;
     margin-left: -8px;
     border-radius: var(--gp-r-sm);
-    transition: color var(--gp-dur-fast) var(--gp-ease-effect), background-color var(--gp-dur-fast) var(--gp-ease-effect);
+    transition:
+      color var(--gp-dur-fast) var(--gp-ease-effect),
+      background-color var(--gp-dur-fast) var(--gp-ease-effect);
   }
   .mavi-group-head:hover {
     color: rgb(var(--c-text));

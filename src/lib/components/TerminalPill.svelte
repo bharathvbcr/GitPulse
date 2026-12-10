@@ -178,7 +178,6 @@
   }
 
   onDestroy(() => clearTimeout(closeTimer));
-
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} />
@@ -219,13 +218,20 @@
         {#if terminalPill.highlightedLauncher}
           <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
         {/if}
-        <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
+        <span
+          class="min-w-0 max-w-[8rem] truncate font-mono opacity-80"
+          data-testid="terminal-pill-summary"
+        >
+          {terminalPill.summary}
+        </span>
       {/if}
       {#if terminalPill.alive > 0}
         <span
           class="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent/25 px-1 font-mono leading-none text-accent"
           data-testid="terminal-pill-count"
-        >{terminalPill.alive}</span>
+        >
+          {terminalPill.alive}
+        </span>
       {/if}
     </button>
   </div>
@@ -234,16 +240,24 @@
       {pillEl}
       {terminalPill}
       focusSearchOnMount={focusSearchOnOpen}
-      onSearchFocused={() => { focusSearchOnOpen = false; }}
+      onSearchFocused={() => {
+        focusSearchOnOpen = false;
+      }}
       onPointerEnter={showMenu}
       onPointerLeave={onPointerLeaveMenu}
       onFocusIn={showMenu}
       onFocusOut={onPillFocusOut}
       onClose={closeMenu}
       onToggleDock={toggleDock}
-      onActivity={(patch) => { activity = { ...untrack(() => activity), ...patch }; }}
-      onBuildQueue={(queue) => { buildQueue = queue; }}
-      onLaunchingChange={(busy) => { menuLaunching = busy; }}
+      onActivity={(patch) => {
+        activity = { ...untrack(() => activity), ...patch };
+      }}
+      onBuildQueue={(queue) => {
+        buildQueue = queue;
+      }}
+      onLaunchingChange={(busy) => {
+        menuLaunching = busy;
+      }}
     />
   {/if}
 {/if}

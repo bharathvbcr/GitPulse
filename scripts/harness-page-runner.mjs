@@ -32,9 +32,17 @@ import { allowWebkitPage } from "./webkit-allow-list.mjs";
  *   installed ones.
  * @returns {Promise<{ results: { name: string, pass: boolean }[], errors: string[], rows: any[] }>}
  */
-export async function runHarnessPage({ engine, page, query, deadlineSeconds, xtermDir = null, chromeArgs = [] }) {
+export async function runHarnessPage({
+  engine,
+  page,
+  query,
+  deadlineSeconds,
+  xtermDir = null,
+  chromeArgs = [],
+}) {
   if (engine !== "chrome" && engine !== "webkit") throw new Error("engine is chrome or webkit");
-  if (engine === "webkit" && process.platform !== "darwin") throw new Error("The WebKit runner requires macOS");
+  if (engine === "webkit" && process.platform !== "darwin")
+    throw new Error("The WebKit runner requires macOS");
   const profile = await mkdtemp(path.join(tmpdir(), "gitpulse-measure-"));
   const reportPath = `/__gp_result/${randomUUID()}`;
   /** @type {import('node:child_process').ChildProcess | undefined} */
@@ -46,7 +54,10 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
   /** @type {Promise<string>} */
   const verdict = new Promise((resolve, reject) => {
     deliver = resolve;
-    timer = setTimeout(() => reject(new Error(`no verdict in ${deadlineSeconds}s`)), deadlineSeconds * 1000);
+    timer = setTimeout(
+      () => reject(new Error(`no verdict in ${deadlineSeconds}s`)),
+      deadlineSeconds * 1000,
+    );
   });
   verdict.catch(() => {});
 
@@ -57,14 +68,21 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       server.middlewares.use(reportPath, (request, response) => {
         let html = "";
         request.setEncoding("utf8");
-        request.on("data", (chunk) => { html += chunk; });
-        request.on("end", () => { response.end("ok"); deliver(html); });
+        request.on("data", (chunk) => {
+          html += chunk;
+        });
+        request.on("end", () => {
+          response.end("ok");
+          deliver(html);
+        });
       });
     },
   };
   const xterm = xtermDir ? path.resolve(xtermDir, "@xterm") : null;
   const server = await createServer({
-    resolve: xterm ? { alias: [{ find: /^@xterm\/(xterm|addon-webgl)(.*)$/, replacement: `${xterm}/$1$2` }] } : {},
+    resolve: xterm
+      ? { alias: [{ find: /^@xterm\/(xterm|addon-webgl)(.*)$/, replacement: `${xterm}/$1$2` }] }
+      : {},
     plugins: [receiver],
     cacheDir: path.join(profile, "vite-cache"),
     optimizeDeps: { entries: [page.replace(/^\//, "")] },
@@ -82,10 +100,17 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       const patched = allowWebkitPage(readFileSync(source, "utf8"), page);
       const copy = path.join(profile, "webkit-measure.swift");
       writeFileSync(copy, patched);
-      browser = execFile("xcrun", ["swift", copy, url, String(deadlineSeconds + 5)], { timeout: (deadlineSeconds + 5) * 1000, maxBuffer: 1 << 20, killSignal: "SIGKILL" });
+      browser = execFile("xcrun", ["swift", copy, url, String(deadlineSeconds + 5)], {
+        timeout: (deadlineSeconds + 5) * 1000,
+        maxBuffer: 1 << 20,
+        killSignal: "SIGKILL",
+      });
     } else {
       const launch = chromeLaunch(chromeBinary(), profile, url);
-      browser = spawn(launch.file, [...launch.args.slice(0, -1), ...chromeArgs, url], { stdio: "ignore", detached: true });
+      browser = spawn(launch.file, [...launch.args.slice(0, -1), ...chromeArgs, url], {
+        stdio: "ignore",
+        detached: true,
+      });
     }
     const html = await verdict;
     const encoded = /data-gp-result="([^"]*)"/.exec(html)?.[1];
@@ -99,7 +124,11 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       // Chrome was started as its own process group; its helpers go with it.
       // The pid is the one this script spawned a moment ago, never a name match.
       if (engine === "chrome" && browser.pid) {
-        try { process.kill(-browser.pid, "SIGKILL"); } catch { browser.kill("SIGKILL"); }
+        try {
+          process.kill(-browser.pid, "SIGKILL");
+        } catch {
+          browser.kill("SIGKILL");
+        }
       } else {
         browser.kill("SIGKILL");
       }

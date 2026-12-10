@@ -22,9 +22,7 @@ const source = readFileSync(
 );
 
 /** Every destination the header chips route to, in markup order. */
-const chipTargets = [...source.matchAll(/openManvi\("([a-z]+)"\)/g)].map(
-  (match) => match[1],
-);
+const chipTargets = [...source.matchAll(/openManvi\("([a-z]+)"\)/g)].map((match) => match[1]);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -44,8 +42,20 @@ function harnessStatus(overrides: Partial<HarnessStatus>): HarnessStatus {
 
 function verdictOf(status: PolicyVerdict["status"]): PolicyVerdict {
   return {
-    status, checked: status !== "unchecked", target: "git push", rule: "no-force-push", severity: "hard",
-    reason: "", demoted: "", grant_id: "", granted_by: "", widened: "", degraded: [], task_id: "", detail: "", detail_code: "",
+    status,
+    checked: status !== "unchecked",
+    target: "git push",
+    rule: "no-force-push",
+    severity: "hard",
+    reason: "",
+    demoted: "",
+    grant_id: "",
+    granted_by: "",
+    widened: "",
+    degraded: [],
+    task_id: "",
+    detail: "",
+    detail_code: "",
   };
 }
 
@@ -56,23 +66,62 @@ function chipTag(body: string): string {
 
 function manviStatus(over: Partial<ManviStatus>): ManviStatus {
   return {
-    state: "ready", detail: "", mode: "cloud", provider: "anthropic", provider_from: "config", model: "claude-sonnet-5-5",
-    model_from: "config", shadowed_by: [], user_config: "", local_base_url: "http://localhost:11434/v1", local_model: "chat",
-    cloud_model: "claude-sonnet-5-5", warnings: [], unsupported: "", selection: { provider: "anthropic", model: "claude-sonnet-5-5" },
+    state: "ready",
+    detail: "",
+    mode: "cloud",
+    provider: "anthropic",
+    provider_from: "config",
+    model: "claude-sonnet-5-5",
+    model_from: "config",
+    shadowed_by: [],
+    user_config: "",
+    local_base_url: "http://localhost:11434/v1",
+    local_model: "chat",
+    cloud_model: "claude-sonnet-5-5",
+    warnings: [],
+    unsupported: "",
+    selection: { provider: "anthropic", model: "claude-sonnet-5-5" },
     ...over,
   };
 }
 
 const ready: AiStatus = {
-  harness: { available: true, binary: "manvi", protocol: 1, posture: "guarded", ops: [], error: "", error_code: "" },
+  harness: {
+    available: true,
+    binary: "manvi",
+    protocol: 1,
+    posture: "guarded",
+    ops: [],
+    error: "",
+    error_code: "",
+  },
   endpoints: [
-    { base_url: "http://localhost:11434/v1", reachable: true, detail: "", models: ["chat", "coder"] },
+    {
+      base_url: "http://localhost:11434/v1",
+      reachable: true,
+      detail: "",
+      models: ["chat", "coder"],
+    },
     { base_url: "http://localhost:1234/v1", reachable: true, detail: "", models: ["chat"] },
-    { base_url: "http://localhost:9999/v1", reachable: false, detail: "offline", models: ["stale-model"] },
+    {
+      base_url: "http://localhost:9999/v1",
+      reachable: false,
+      detail: "offline",
+      models: ["stale-model"],
+    },
   ],
   selected: { base_url: "http://localhost:11434/v1", model: "chat" },
-  model_info: null, model_detail: "", ready: true, detail: "Ready",
-  manvi: manviStatus({ state: "not_installed", mode: "", provider: "", model: "", selection: null }),
+  model_info: null,
+  model_detail: "",
+  ready: true,
+  detail: "Ready",
+  manvi: manviStatus({
+    state: "not_installed",
+    mode: "",
+    provider: "",
+    model: "",
+    selection: null,
+  }),
 };
 
 describe("HarnessBadge destinations", () => {
@@ -114,7 +163,9 @@ describe("HarnessBadge reachability", () => {
     // session to switch tabs on, so the verdict item stops claiming to be a
     // link. Settings opens without one, so the policy item stays live.
     expect(source).toContain("let hasRepo = $derived(Boolean($repoStore.currentPath));");
-    expect(source).toContain(`MANVI_FOCUS_TARGETS[target].destination.kind === "settings" || hasRepo`);
+    expect(source).toContain(
+      `MANVI_FOCUS_TARGETS[target].destination.kind === "settings" || hasRepo`,
+    );
     for (const target of chipTargets) {
       expect(source).toContain(`disabled={!reachableFor("${target}")}`);
     }
@@ -127,8 +178,12 @@ describe("HarnessBadge reachability", () => {
   it("keeps the policy item live and the verdict item disabled without a repository", () => {
     const body = renderState({ lastVerdict: verdictOf("allowed") }, true);
     const menu = body.slice(body.indexOf("data-manvi-menu"));
-    const items = [...menu.matchAll(/<button\b[^>]*role="menuitem"[^>]*>/g)].map((match) => match[0]);
-    const verdictItem = items.find((tag) => tag.includes("Open a repository to see its policy activity."));
+    const items = [...menu.matchAll(/<button\b[^>]*role="menuitem"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    const verdictItem = items.find((tag) =>
+      tag.includes("Open a repository to see its policy activity."),
+    );
     const policyItem = items.find((tag) => tag.includes("Opens Settings → Agents → Manvi policy."));
     expect(verdictItem).toBeDefined();
     expect(verdictItem).toMatch(/\sdisabled(=|\s|>)/);
@@ -153,9 +208,7 @@ describe("HarnessBadge rendering", () => {
   it("renders the Manvi chip and its menu with distinct tooltips", () => {
     const body = renderState({}, true);
     expect(body).toContain("Manvi");
-    const titles = [...body.matchAll(/title="([^"]*)"/g)].map(
-      (match) => match[1],
-    );
+    const titles = [...body.matchAll(/title="([^"]*)"/g)].map((match) => match[1]);
     expect(titles.length).toBeGreaterThanOrEqual(3);
     expect(new Set(titles).size).toBe(titles.length);
     // The chip carries the harness and model state; the menu's select keeps
@@ -164,7 +217,9 @@ describe("HarnessBadge rendering", () => {
     expect(titles[0]).toContain("Manvi policy status has not been checked yet.");
     expect(titles[1]).toContain("Choose a local model.");
     expect(titles[1]).not.toContain("Open a repository");
-    expect(titles.some((title) => title.includes("Opens Settings → Agents → Manvi policy."))).toBe(true);
+    expect(titles.some((title) => title.includes("Opens Settings → Agents → Manvi policy."))).toBe(
+      true,
+    );
     expect(titles.some((title) => title.includes("Open a repository"))).toBe(false);
     expect(body).toContain("disabled");
   });
@@ -253,9 +308,14 @@ describe("HarnessBadge chip", () => {
     for (const status of ["blocked", "unchecked"] as const) {
       vi.restoreAllMocks();
       // A connected harness (ok tone) so the danger/unknown tone can only come from the verdict.
-      const body = renderState({ harness: harnessStatus({ available: true }), lastVerdict: verdictOf(status) }, false);
+      const body = renderState(
+        { harness: harnessStatus({ available: true }), lastVerdict: verdictOf(status) },
+        false,
+      );
       expect(body, status).toContain("gp-chip shrink-0 gap-1.5");
-      expect(body, status).toContain(status === "blocked" ? 'data-tone="danger"' : 'data-tone="unknown"');
+      expect(body, status).toContain(
+        status === "blocked" ? 'data-tone="danger"' : 'data-tone="unknown"',
+      );
     }
   });
 
@@ -285,7 +345,11 @@ describe("HarnessBadge model options", () => {
   });
 
   it("announces the requested model while checking instead of the previous result", () => {
-    const body = renderState({ ai: ready, preferred: { base_url: ready.endpoints[0].base_url, model: "coder" }, isProbing: true });
+    const body = renderState({
+      ai: ready,
+      preferred: { base_url: ready.endpoints[0].base_url, model: "coder" },
+      isProbing: true,
+    });
     expect(body).toContain('role="status"');
     expect(body).toContain("Checking coder…");
     expect(body).not.toContain("chat at http://localhost:11434/v1");
@@ -311,7 +375,10 @@ describe("HarnessBadge model options", () => {
   });
 
   it("does not report a different saved selection as ready", () => {
-    const body = renderState({ ai: ready, preferred: { base_url: ready.endpoints[1].base_url, model: "chat" } });
+    const body = renderState({
+      ai: ready,
+      preferred: { base_url: ready.endpoints[1].base_url, model: "chat" },
+    });
     expect(body).not.toContain("Using chat.");
     expect(body).toContain("chat is unavailable. Choose another model or refresh.");
     expect(body).not.toMatch(/\sbg-accent\/10[\s"]/);
@@ -341,14 +408,21 @@ describe("HarnessBadge model options", () => {
   });
 
   it("selects the saved server and model even while its new probe is pending", () => {
-    const body = renderState({ ai: ready, preferred: { base_url: ready.endpoints[1].base_url, model: "chat" }, isProbing: true });
+    const body = renderState({
+      ai: ready,
+      preferred: { base_url: ready.endpoints[1].base_url, model: "chat" },
+      isProbing: true,
+    });
     expect(body).toContain('aria-busy="true"');
     expect(body).toMatch(/<option value="[^"<>]*1234[^"<>]*" selected="">chat<\/option>/);
     expect(body).not.toMatch(/<option value="[^"<>]*11434[^"<>]*" selected/);
   });
 
   it("preserves a missing saved model while allowing Automatic recovery", () => {
-    const body = renderState({ ai: { ...ready, endpoints: [], selected: null, ready: false }, preferred: { base_url: ready.endpoints[0].base_url, model: "missing" } });
+    const body = renderState({
+      ai: { ...ready, endpoints: [], selected: null, ready: false },
+      preferred: { base_url: ready.endpoints[0].base_url, model: "missing" },
+    });
     expect(body).toMatch(/<option[^>]*selected[^>]*>missing \(unavailable\)<\/option>/);
     expect(body).toContain("No local models available");
     expect(body).toContain('<option value="">Automatic</option>');
@@ -429,11 +503,22 @@ describe("HarnessBadge model options", () => {
 describe("HarnessBadge cloud mode", () => {
   const empty: AiStatus = { ...ready, endpoints: [], ready: false, selected: null };
   const onCloud: AiStatus = { ...empty, manvi: manviStatus({}) };
-  const onLocal: AiStatus = { ...empty, manvi: manviStatus({ mode: "local", provider: "local", model: "chat", selection: { provider: "local", base_url: "http://localhost:11434/v1", model: "chat" } }) };
+  const onLocal: AiStatus = {
+    ...empty,
+    manvi: manviStatus({
+      mode: "local",
+      provider: "local",
+      model: "chat",
+      selection: { provider: "local", base_url: "http://localhost:11434/v1", model: "chat" },
+    }),
+  };
 
   it("shows Cloud on the pill instead of local discovery when Manvi is on Claude", () => {
     const body = renderState({ ai: onCloud }, false);
-    const chip = body.slice(body.indexOf("data-manvi-chip"), body.indexOf("</button>", body.indexOf("data-manvi-chip")));
+    const chip = body.slice(
+      body.indexOf("data-manvi-chip"),
+      body.indexOf("</button>", body.indexOf("data-manvi-chip")),
+    );
     expect(chip).toContain("data-manvi-cloud");
     expect(chip).toContain("Cloud");
     expect(chip).toContain("Sonnet 5.5");

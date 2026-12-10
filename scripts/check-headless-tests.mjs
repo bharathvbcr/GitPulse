@@ -75,7 +75,9 @@ export const CARGO_ARGS = [
  */
 export function headlessTargetDir(env = process.env) {
   const explicit = env.CARGO_TARGET_DIR;
-  const base = explicit ? path.resolve(REPO_ROOT, explicit) : path.join(REPO_ROOT, "src-tauri", "target");
+  const base = explicit
+    ? path.resolve(REPO_ROOT, explicit)
+    : path.join(REPO_ROOT, "src-tauri", "target");
   return path.join(base, "headless");
 }
 
@@ -131,7 +133,8 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(
       formatUsage({
         name: "check-headless-tests",
-        summary: "Run the --no-default-features integration tests and require that the headless-only ones executed.",
+        summary:
+          "Run the --no-default-features integration tests and require that the headless-only ones executed.",
         flags: [],
         exits: "0 passed · 1 failed or no headless test ran · 2 could not run",
       }),
@@ -176,12 +179,16 @@ export async function main(argv = process.argv.slice(2)) {
     child.on("close", (status, signal) => {
       clearTimeout(timer);
       if (timedOut) {
-        console.error(`check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`);
+        console.error(
+          `check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`,
+        );
         resolve(2);
         return;
       }
       if (signal) {
-        console.error(`check-headless-tests: could not finish: cargo was ended by ${signal}, not by the timeout`);
+        console.error(
+          `check-headless-tests: could not finish: cargo was ended by ${signal}, not by the timeout`,
+        );
         resolve(2);
         return;
       }

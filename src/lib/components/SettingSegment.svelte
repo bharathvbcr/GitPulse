@@ -24,7 +24,12 @@
   } = $props();
 </script>
 
-<div class="gp-segmented" role="group" aria-label={ariaLabel} data-size={size === "sm" ? "sm" : undefined}>
+<div
+  class="gp-segmented"
+  role="group"
+  aria-label={ariaLabel}
+  data-size={size === "sm" ? "sm" : undefined}
+>
   {#each options as option (option.value)}
     <button
       type="button"

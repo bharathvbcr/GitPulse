@@ -22,11 +22,7 @@
   } from "../health/hostLoadMetrics";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { hostRelief, reliefChipInput } from "../health/hostRelief";
-  import {
-    hostLoadHistory,
-    hostLoadPulse,
-    hostLoadStatus,
-  } from "../stores/hostLoadStore";
+  import { hostLoadHistory, hostLoadPulse, hostLoadStatus } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
@@ -183,7 +179,9 @@
   <div class="flex flex-col gap-0.5">
     {#if geom.peak !== null}
       <span class="sr-only">
-        {label} over the last 2 minutes: peak {formatPeak(geom.peak, unit)}{geom.latest !== null ? `, latest ${formatPeak(geom.latest, unit)}` : ""}.
+        {label} over the last 2 minutes: peak {formatPeak(geom.peak, unit)}{geom.latest !== null
+          ? `, latest ${formatPeak(geom.latest, unit)}`
+          : ""}.
       </span>
     {/if}
     <svg
@@ -248,7 +246,12 @@
     {:else}
       {#if bar.alertChip}
         <span
-          class="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium {bar.alertChip.tone === 'danger' ? 'bg-danger/15 text-danger' : bar.alertChip.tone === 'warn' ? 'bg-warn/15 text-warn' : 'bg-surfaceHover text-textMuted'}"
+          class="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium {bar.alertChip
+            .tone === 'danger'
+            ? 'bg-danger/15 text-danger'
+            : bar.alertChip.tone === 'warn'
+              ? 'bg-warn/15 text-warn'
+              : 'bg-surfaceHover text-textMuted'}"
         >
           <Gauge size={10} class="shrink-0" aria-hidden="true" />
           <span class="hidden min-[1200px]:inline">{bar.alertChip.text}</span>
@@ -353,7 +356,9 @@
             <span>GPU</span>
           </span>
           <span
-            class="tabular-nums font-semibold {panelModel.gpu.available ? graphToneClass(panelModel.gpu.severity) : 'text-textMuted'}"
+            class="tabular-nums font-semibold {panelModel.gpu.available
+              ? graphToneClass(panelModel.gpu.severity)
+              : 'text-textMuted'}"
           >
             {panelModel.gpu.primaryText}
           </span>
@@ -369,7 +374,9 @@
             )}
           </div>
         {/if}
-        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-micro text-textMuted">
+        <div
+          class="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-micro text-textMuted"
+        >
           <span>{panelModel.gpu.subtext}</span>
           {#if panelModel.gpu.stats.length > 0}
             <span class="tabular-nums">
@@ -402,18 +409,21 @@
           </div>
         {/if}
         {#if panelModel.memory.segments.length > 0}
-          <div class="h-1.5 w-full rounded-full overflow-hidden bg-background flex gap-0.5" aria-hidden="true">
+          <div
+            class="h-1.5 w-full rounded-full overflow-hidden bg-background flex gap-0.5"
+            aria-hidden="true"
+          >
             {#each panelModel.memory.segments as seg (seg.key)}
-              <span
-                class="h-full {SEGMENT_FILL[seg.key]}"
-                style="width: {seg.pctOfTotal}%"
-              ></span>
+              <span class="h-full {SEGMENT_FILL[seg.key]}" style="width: {seg.pctOfTotal}%"></span>
             {/each}
           </div>
-          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-textMuted tabular-nums">
+          <div
+            class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-textMuted tabular-nums"
+          >
             {#each panelModel.memory.segments as seg (seg.key)}
               <span class="inline-flex items-center gap-1">
-                <span class="h-1.5 w-1.5 rounded-full {SEGMENT_FILL[seg.key]}" aria-hidden="true"></span>
+                <span class="h-1.5 w-1.5 rounded-full {SEGMENT_FILL[seg.key]}" aria-hidden="true"
+                ></span>
                 <span>{seg.label} {bytes(seg.bytes)}</span>
               </span>
             {/each}
@@ -421,7 +431,11 @@
         {:else if panelModel.memory.usedPct !== null}
           <div class="h-1.5 w-full rounded-full overflow-hidden bg-background" aria-hidden="true">
             <div
-              class="h-full {panelModel.memory.severity === 'critical' ? 'bg-danger' : panelModel.memory.severity === 'warn' ? 'bg-warn' : 'bg-accent'}"
+              class="h-full {panelModel.memory.severity === 'critical'
+                ? 'bg-danger'
+                : panelModel.memory.severity === 'warn'
+                  ? 'bg-warn'
+                  : 'bg-accent'}"
               style="width: {panelModel.memory.usedPct}%"
             ></div>
           </div>
@@ -448,7 +462,9 @@
           </div>
           <div class="grid grid-cols-4 gap-0.5 text-center text-micro">
             {#each THERMAL_STEPS as stepName, idx (stepName)}
-              <span class="rounded px-1 py-0.5 truncate {stepTone(idx, panelModel.thermal.stepIndex)}">
+              <span
+                class="rounded px-1 py-0.5 truncate {stepTone(idx, panelModel.thermal.stepIndex)}"
+              >
                 {stepName.slice(0, 4)}
               </span>
             {/each}
@@ -480,7 +496,11 @@
           {#if panelModel.storage.usedPct !== null}
             <div class="h-1.5 w-full rounded-full overflow-hidden bg-background" aria-hidden="true">
               <div
-                class="h-full {panelModel.storage.severity === 'critical' ? 'bg-danger' : panelModel.storage.severity === 'warn' ? 'bg-warn' : 'bg-ok'}"
+                class="h-full {panelModel.storage.severity === 'critical'
+                  ? 'bg-danger'
+                  : panelModel.storage.severity === 'warn'
+                    ? 'bg-warn'
+                    : 'bg-ok'}"
                 style="width: {panelModel.storage.usedPct}%"
               ></div>
             </div>

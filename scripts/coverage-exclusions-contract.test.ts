@@ -42,14 +42,20 @@ describe("the coverage exclusion list", () => {
     expect(globs).not.toContain("src/lib/metrics/repoMetrics.ts");
   });
 
-  it.each(code.map((entry) => [entry.glob, entry.comment] as const))("%s names an owner and a review date", (_glob, comment) => {
-    const match = /owner:\s*([^;]+);\s*review by\s*(\d{4}-\d{2}-\d{2})/.exec(comment);
-    expect(match, `no "owner: <who>; review by <YYYY-MM-DD>" in "${comment}"`).not.toBeNull();
-    expect(match![1]!.trim()).not.toBe("");
-    const due = new Date(`${match![2]}T00:00:00Z`);
-    expect(Number.isNaN(due.getTime()), `${match![2]} is not a date`).toBe(false);
-    expect(due.getTime(), `review date ${match![2]} has passed; look at this exclusion again`).toBeGreaterThan(Date.now());
-  });
+  it.each(code.map((entry) => [entry.glob, entry.comment] as const))(
+    "%s names an owner and a review date",
+    (_glob, comment) => {
+      const match = /owner:\s*([^;]+);\s*review by\s*(\d{4}-\d{2}-\d{2})/.exec(comment);
+      expect(match, `no "owner: <who>; review by <YYYY-MM-DD>" in "${comment}"`).not.toBeNull();
+      expect(match![1]!.trim()).not.toBe("");
+      const due = new Date(`${match![2]}T00:00:00Z`);
+      expect(Number.isNaN(due.getTime()), `${match![2]} is not a date`).toBe(false);
+      expect(
+        due.getTime(),
+        `review date ${match![2]} has passed; look at this exclusion again`,
+      ).toBeGreaterThan(Date.now());
+    },
+  );
 
   it("writes the frontend report even when a test fails, so the floor is always measured", () => {
     // Vitest writes no coverage report on a failing run unless told to, which left

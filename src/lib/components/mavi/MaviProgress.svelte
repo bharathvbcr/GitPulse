@@ -47,13 +47,21 @@
           {/if}
           <span class="truncate text-textSecondary" title={item.label}>{item.label}</span>
           {#if item.since !== null}
-            <span class="ml-auto shrink-0 tabular-nums text-textMuted">{elapsed(item.since, now)}</span>
+            <span class="ml-auto shrink-0 tabular-nums text-textMuted">
+              {elapsed(item.since, now)}
+            </span>
           {/if}
         </li>
       {/each}
     </ul>
     {#if progress.items.length > PROGRESS_ROWS}
-      <button type="button" class="gp-btn mt-1" data-variant="ghost" data-size="sm" onclick={() => (expanded = !expanded)}>
+      <button
+        type="button"
+        class="gp-btn mt-1"
+        data-variant="ghost"
+        data-size="sm"
+        onclick={() => (expanded = !expanded)}
+      >
         {expanded ? "Show fewer" : `and ${more} more`}
       </button>
     {/if}

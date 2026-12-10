@@ -51,9 +51,9 @@ describe("glance identity", () => {
         }),
       ),
     ).toBe("CI");
-    expect(
-      glanceName(makeRow({ label: "rollout-7f3", sublabel: "fix the thing on main" })),
-    ).toBe("rollout-7f3");
+    expect(glanceName(makeRow({ label: "rollout-7f3", sublabel: "fix the thing on main" }))).toBe(
+      "rollout-7f3",
+    );
   });
 
   it("caps a leftover long identity without splitting a code point", () => {
@@ -198,7 +198,10 @@ describe("the bar scale", () => {
       [100, Number.NaN],
       [Number.POSITIVE_INFINITY, 100],
     ] as const) {
-      expect(barWidthPct(ms as number | null, longest as number | null), `${ms}/${longest}`).toBeNull();
+      expect(
+        barWidthPct(ms as number | null, longest as number | null),
+        `${ms}/${longest}`,
+      ).toBeNull();
     }
   });
 });
@@ -261,12 +264,14 @@ describe("median settled duration", () => {
 
   it("takes the middle of an odd sample and the mean of the middle two", () => {
     expect(
-      medianSettledDurationMs([settled("1", 10_000), settled("2", 50_000), settled("3", 30_000)], T0)
-        .medianMs,
+      medianSettledDurationMs(
+        [settled("1", 10_000), settled("2", 50_000), settled("3", 30_000)],
+        T0,
+      ).medianMs,
     ).toBe(30_000);
-    expect(
-      medianSettledDurationMs([settled("1", 10_000), settled("2", 40_000)], T0).medianMs,
-    ).toBe(25_000);
+    expect(medianSettledDurationMs([settled("1", 10_000), settled("2", 40_000)], T0).medianMs).toBe(
+      25_000,
+    );
   });
 
   it("does not mutate the caller's array", () => {
@@ -281,9 +286,10 @@ describe("median settled duration", () => {
   it("counts a failed run's duration too", () => {
     // How long a run takes to fail is exactly as interesting as how long it
     // takes to pass — often more.
-    expect(
-      medianSettledDurationMs([settled("1", 20_000, "settled_bad")], T0),
-    ).toEqual({ medianMs: 20_000, sample: 1 });
+    expect(medianSettledDurationMs([settled("1", 20_000, "settled_bad")], T0)).toEqual({
+      medianMs: 20_000,
+      sample: 1,
+    });
   });
 });
 

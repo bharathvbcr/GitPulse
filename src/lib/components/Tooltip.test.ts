@@ -20,7 +20,9 @@ describe("Tooltip canvas hover", () => {
 describe("Tooltip beside an open popup", () => {
   it("stays away from a control whose own menu is open, deciding when the delay ends", () => {
     expect(source).toContain("anchorOwnsOpenPopup(el)");
-    expect(source.indexOf("anchorOwnsOpenPopup(el)")).toBeGreaterThan(source.indexOf("timer = setTimeout"));
+    expect(source.indexOf("anchorOwnsOpenPopup(el)")).toBeGreaterThan(
+      source.indexOf("timer = setTimeout"),
+    );
   });
 });
 
@@ -74,13 +76,17 @@ describe("Tooltip section shortcuts", () => {
     expect(source).toContain("destinationGuide(key, get(hostPlatform).os, guideContext())");
     // The card counts and maps sections the way the header and the key
     // handler do: turned-off features, hidden sections, the open view.
-    expect(source).toMatch(/function guideContext\(\)[\s\S]*activeView: repo\.activeTab[\s\S]*disabled: get\(featureStore\)\.disabled[\s\S]*hiddenSections: get\(interfaceStore\)\.hiddenSections/);
+    expect(source).toMatch(
+      /function guideContext\(\)[\s\S]*activeView: repo\.activeTab[\s\S]*disabled: get\(featureStore\)\.disabled[\s\S]*hiddenSections: get\(interfaceStore\)\.hiddenSections/,
+    );
   });
 });
 
 describe("Tooltip following the pointer along a row", () => {
   it("shows the next tip quickly only after a pointer leaves a showing one", () => {
-    expect(source).toContain("scheduleShow(el, tipShowDelay(performance.now(), warmUntil, anchorControlsPopup(el)))");
+    expect(source).toContain(
+      "scheduleShow(el, tipShowDelay(performance.now(), warmUntil, anchorControlsPopup(el)))",
+    );
     // Leaving an anchor warms; a click or a scroll is a new start.
     expect(source).toMatch(/function onMouseOut[\s\S]*cool\(\)/);
     expect(source).toMatch(/function onDismiss\(\) \{\s*warmUntil = 0;/);
@@ -90,6 +96,8 @@ describe("Tooltip following the pointer along a row", () => {
   it("puts a showing tip away when its anchor opens its own popup later", () => {
     // A quick tip can beat a pill that opens its menu on pointer-enter.
     expect(source).toContain('attributeFilter: ["title", "aria-expanded"]');
-    expect(source).toMatch(/record\.attributeName === "aria-expanded"[\s\S]*anchorOwnsOpenPopup\(el\)/);
+    expect(source).toMatch(
+      /record\.attributeName === "aria-expanded"[\s\S]*anchorOwnsOpenPopup\(el\)/,
+    );
   });
 });

@@ -3,12 +3,23 @@ import { invalidateSharedReads } from "../ipc/invoke";
 import { createForegroundBinding, readHiddenDocument } from "../runtime/foreground";
 import type { InvokeFn } from "../stores/graphStore";
 import type { RepoChange } from "./events";
-import { facetForChange, mergeFacets, repositoryTrustRefused, type HydrationFacet } from "./hydration";
+import {
+  facetForChange,
+  mergeFacets,
+  repositoryTrustRefused,
+  type HydrationFacet,
+} from "./hydration";
 import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
 import type { createSessionBook } from "./sessionBook";
 import type { RepoSession } from "./storeTypes";
 import { createWatchPool } from "./watchPool";
-import { WATCH_ACTIVE, WATCH_NOT_TRUSTED, WATCH_PARKED, watchFailed, type WatchState } from "./watchState";
+import {
+  WATCH_ACTIVE,
+  WATCH_NOT_TRUSTED,
+  WATCH_PARKED,
+  watchFailed,
+  type WatchState,
+} from "./watchState";
 import { createWatcherRefreshPolicy, WATCHER_REFRESH_DEBOUNCE_MS } from "./watcherRefresh";
 
 /**
@@ -19,8 +30,7 @@ import { createWatcherRefreshPolicy, WATCHER_REFRESH_DEBOUNCE_MS } from "./watch
 export const WATCHER_ECHO_SUPPRESS_MS = 2_500;
 
 export type WatchSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+  Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface WatchCoordinatorDeps {
   invoke: InvokeFn;
@@ -214,9 +224,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   }
 
   function refreshOwedFor(path: string): boolean {
-    return watcherRefreshPolicy
-      .owed()
-      .some((key) => sameRepo(key, path, options));
+    return watcherRefreshPolicy.owed().some((key) => sameRepo(key, path, options));
   }
 
   function onActivated(path: string): void {

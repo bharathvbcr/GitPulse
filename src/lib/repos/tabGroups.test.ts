@@ -156,7 +156,13 @@ describe("computeTabLayout", () => {
       ["/code/devtools/repo2", 1],
     ]);
     const tabs = [
-      makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools", isDirty: true, conflictedCount: 1 }),
+      makeTab({
+        id: "t1",
+        path: "/code/devtools/repo1",
+        group: "devtools",
+        isDirty: true,
+        conflictedCount: 1,
+      }),
       makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools", isActive: true }),
     ];
     const layout = computeTabLayout(tabs, ["devtools"], terminalCounts);
@@ -176,7 +182,9 @@ describe("computeTabLayout", () => {
         makeTab({ id: "t4", path: "/code/other/repo4", group: null }),
       ];
 
-      const layout = computeTabLayout(tabs, [], undefined, [], undefined, { collapseInactive: true });
+      const layout = computeTabLayout(tabs, [], undefined, [], undefined, {
+        collapseInactive: true,
+      });
 
       // Group header is not fully collapsed because it has an active tab
       expect(layout.groups[0].isCollapsed).toBe(false);
@@ -210,7 +218,9 @@ describe("computeTabLayout", () => {
         makeTab({ id: "web2", path: "/code/web/2", group: "web" }),
       ];
 
-      const layout = computeTabLayout(tabs, [], undefined, [], undefined, { collapseInactive: true });
+      const layout = computeTabLayout(tabs, [], undefined, [], undefined, {
+        collapseInactive: true,
+      });
 
       const devHeader = layout.groups.find((g) => g.group === "devtools")!;
       const webHeader = layout.groups.find((g) => g.group === "web")!;
@@ -228,27 +238,47 @@ describe("computeTabLayout", () => {
         layout.visibleItems.map((it) =>
           it.kind === "group-header" ? it.group : it.kind === "tab" ? it.tab.id : it.id,
         ),
-      ).toEqual([
-        "devtools",
-        "dev1",
-        "web",
-      ]);
+      ).toEqual(["devtools", "dev1", "web"]);
       expect(layout.visibleTabs.map((t) => t.id)).toEqual(["dev1"]);
     });
 
     it("dynamically shifts visible tabs when active tab changes", () => {
       const makeTabsWithActive = (activeId: string) => [
-        makeTab({ id: "dev1", path: "/code/dev/1", group: "devtools", isActive: activeId === "dev1" }),
-        makeTab({ id: "dev2", path: "/code/dev/2", group: "devtools", isActive: activeId === "dev2" }),
+        makeTab({
+          id: "dev1",
+          path: "/code/dev/1",
+          group: "devtools",
+          isActive: activeId === "dev1",
+        }),
+        makeTab({
+          id: "dev2",
+          path: "/code/dev/2",
+          group: "devtools",
+          isActive: activeId === "dev2",
+        }),
         makeTab({ id: "web1", path: "/code/web/1", group: "web", isActive: activeId === "web1" }),
       ];
 
       // Switch to dev2
-      const layoutDev2 = computeTabLayout(makeTabsWithActive("dev2"), [], undefined, [], undefined, { collapseInactive: true });
+      const layoutDev2 = computeTabLayout(
+        makeTabsWithActive("dev2"),
+        [],
+        undefined,
+        [],
+        undefined,
+        { collapseInactive: true },
+      );
       expect(layoutDev2.visibleTabs.map((t) => t.id)).toEqual(["dev2"]);
 
       // Switch to web1
-      const layoutWeb1 = computeTabLayout(makeTabsWithActive("web1"), [], undefined, [], undefined, { collapseInactive: true });
+      const layoutWeb1 = computeTabLayout(
+        makeTabsWithActive("web1"),
+        [],
+        undefined,
+        [],
+        undefined,
+        { collapseInactive: true },
+      );
       expect(layoutWeb1.visibleTabs.map((t) => t.id)).toEqual(["web1"]);
       expect(layoutWeb1.groups.find((g) => g.group === "devtools")?.isCollapsed).toBe(true);
       expect(layoutWeb1.groups.find((g) => g.group === "web")?.isCollapsed).toBe(false);
@@ -319,7 +349,9 @@ describe("computeTabLayout", () => {
       ).toEqual(["devtools", "t1"]);
 
       // Inactive tab with shells is marked as collapsed inside group
-      const t2Item = layout.allItems.find((it): it is TabItem => it.kind === "tab" && it.id === "t2")!;
+      const t2Item = layout.allItems.find(
+        (it): it is TabItem => it.kind === "tab" && it.id === "t2",
+      )!;
       expect(t2Item.isInsideCollapsedGroup).toBe(true);
     });
 
@@ -374,7 +406,13 @@ describe("computeTabLayout", () => {
 describe("pinned tabs and collapsed groups", () => {
   const grouped = (overrides: Partial<Record<string, Partial<OpenRepoTab>>> = {}) => [
     makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools", ...overrides.t1 }),
-    makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools", pinned: true, ...overrides.t2 }),
+    makeTab({
+      id: "t2",
+      path: "/code/devtools/repo2",
+      group: "devtools",
+      pinned: true,
+      ...overrides.t2,
+    }),
     makeTab({ id: "t3", path: "/code/devtools/repo3", group: "devtools", ...overrides.t3 }),
     makeTab({ id: "t4", path: "/code/other/repo4", group: null, isActive: true, ...overrides.t4 }),
   ];
@@ -393,12 +431,26 @@ describe("pinned tabs and collapsed groups", () => {
 
   it("keeps a pinned tab on screen when inactive tabs are collapsed, and does not count it as hidden", () => {
     const active = grouped({ t1: { isActive: true }, t4: { isActive: false } });
-    const layout = computeTabLayout(active, [], undefined, [], { enabled: false }, { collapseInactive: true });
+    const layout = computeTabLayout(
+      active,
+      [],
+      undefined,
+      [],
+      { enabled: false },
+      { collapseInactive: true },
+    );
     expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t1", "t2", "t4"]);
     expect(layout.groups[0].collapsedInactiveCount).toBe(1);
 
     // A group with no active tab collapses whole, and the pinned tab still shows.
-    const idle = computeTabLayout(grouped(), [], undefined, [], { enabled: false }, { collapseInactive: true });
+    const idle = computeTabLayout(
+      grouped(),
+      [],
+      undefined,
+      [],
+      { enabled: false },
+      { collapseInactive: true },
+    );
     expect(idle.groups[0].isCollapsed).toBe(true);
     expect(idle.groups[0].collapsedInactiveCount).toBe(2);
     expect(idle.visibleTabs.map((t) => t.id)).toEqual(["t2", "t4"]);

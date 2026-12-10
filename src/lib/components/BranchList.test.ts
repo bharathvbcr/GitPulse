@@ -12,7 +12,7 @@ import BranchList from "./BranchList.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
-  "utf8"
+  "utf8",
 );
 
 /** Header action: the visible title, the label it was shortened from, and the click handler. */
@@ -41,7 +41,10 @@ function sourceButton(header: string, aria: string): string {
 
 /** Text a reader sees. Attributes, icon markup, and `{...}` expressions are not the title. */
 function visibleLabel(buttonHtml: string): string {
-  const withoutIcons = dropElements(stripMarkupComments(buttonHtml), "svg").replace(/\{[\s\S]*?\}/g, "");
+  const withoutIcons = dropElements(stripMarkupComments(buttonHtml), "svg").replace(
+    /\{[\s\S]*?\}/g,
+    "",
+  );
   return stripMarkupTags(withoutIcons, " ").replace(/\s+/g, " ").trim();
 }
 
@@ -63,7 +66,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/,
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -119,7 +122,9 @@ describe("BranchList header", () => {
     const foldClose = header.indexOf("</button>", foldAt);
     const fold = header.slice(foldOpen, foldClose);
     expect(fold).toContain('title={offerExpand ? "Expand all folders" : "Collapse all folders"}');
-    expect(fold).toContain('aria-label={offerExpand ? "Expand all folders" : "Collapse all folders"}');
+    expect(fold).toContain(
+      'aria-label={offerExpand ? "Expand all folders" : "Collapse all folders"}',
+    );
     expect(fold).toContain("disabled={!folderToggle.enabled}");
     expect(visibleLabel(fold)).toBe("");
     expect(fold).not.toContain('aria-haspopup="menu"');
@@ -167,8 +172,9 @@ describe("BranchList header", () => {
   });
 
   it("offers Expand while a folder is closed and Collapse only when every folder is open", () => {
-    const lookup = (record: Record<string, boolean>) => (id: string, kind: BranchSection["kind"]) =>
-      id in record ? record[id] : kind === "remote" || kind === "tags";
+    const lookup =
+      (record: Record<string, boolean>) => (id: string, kind: BranchSection["kind"]) =>
+        id in record ? record[id] : kind === "remote" || kind === "tags";
     const ref = (partial: Partial<BranchInfo> & Pick<BranchInfo, "name">): BranchInfo => ({
       is_current: false,
       is_remote: false,
@@ -255,7 +261,10 @@ describe("BranchList", () => {
  */
 describe("BranchList create-form safety", () => {
   it("bails out of suggestName when the repo changed mid-flight (race)", () => {
-    const fn = source.slice(source.indexOf("async function suggestName"), source.indexOf("function openBranchMenu"));
+    const fn = source.slice(
+      source.indexOf("async function suggestName"),
+      source.indexOf("function openBranchMenu"),
+    );
     expect(fn).toContain("const repo = $repoStore.currentPath");
     // The guard counts switches rather than comparing the endpoints: a path
     // comparison lets A -> B -> A through, and BranchList outlives the switch.
@@ -293,7 +302,7 @@ describe("BranchList pin persistence via branches/pins", () => {
     // yielding an empty set that overwrites stale state.
     const fn = source.slice(
       source.indexOf("function loadPinned"),
-      source.indexOf("function savePinned")
+      source.indexOf("function savePinned"),
     );
     expect(fn).toContain("const names = parsePinned(raw);");
     expect(fn).not.toContain("if (raw)");
@@ -339,7 +348,9 @@ describe("BranchList virtual window tail guarantee", () => {
     expect(source).toContain("let rowOffsets = $derived(buildRowOffsets(rowHeights));");
     expect(source).toContain("totalRowHeight(rowOffsets)");
     expect(source).toContain("rowTop(rowOffsets, win.start)");
-    expect(source).toContain("scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)");
+    expect(source).toContain(
+      "scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)",
+    );
     expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, viewportHeight)");
     // No surviving uniform-height arithmetic.
     expect(source).not.toMatch(/idx \* [A-Z_]*HEIGHT/);
@@ -439,14 +450,20 @@ describe("BranchList two-line branch rows", () => {
   it("clips line two instead of letting counts escape the row", () => {
     // Every item on line two is shrink-0, so without this the numbers paint
     // through the row's edge and under the hover actions on a narrow sidebar.
-    const line2 = source.slice(source.indexOf("{@render branchNumbers(branch, statsMissing)}") - 900);
+    const line2 = source.slice(
+      source.indexOf("{@render branchNumbers(branch, statsMissing)}") - 900,
+    );
     expect(line2).toContain("overflow-hidden");
     // The fade covers exactly the line's right padding (pr-2.5 = 10px), so it
     // only ever touches content that has already overflowed: the author's
     // ellipsis ends before it and stays crisp, a clipped number still fades.
     expect(line2).toContain("overflow-hidden pr-2.5");
-    expect(source).toContain("mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)");
-    expect(source).toContain("-webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)");
+    expect(source).toContain(
+      "mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)",
+    );
+    expect(source).toContain(
+      "-webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)",
+    );
   });
 
   it("reserves the hover actions' width on line one only, so line two gets the full row", () => {
@@ -454,7 +471,9 @@ describe("BranchList two-line branch rows", () => {
     // one is the space it sits in. Measured: 16px copy + 16px menu + 2px gap
     // + 4px inset = 38px < 44px (the copy button is p-0.5 in the rail, 16px,
     // so the rail ends above line two). Line two runs under nothing.
-    expect(source).toContain('<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">');
+    expect(source).toContain(
+      '<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">',
+    );
     expect(source).toContain('"flex-1 min-w-0 flex items-center gap-1.5 text-left pr-1"');
     expect(source).toContain('class="absolute right-1 top-[4px] h-4 flex items-center"');
     // At rest the status dots hold the row's right edge; they yield to the
@@ -483,7 +502,7 @@ describe("BranchList two-line branch rows", () => {
   });
 
   it("offers the denser layouts rather than forcing three lines on everyone", () => {
-    expect(source).toContain('$interfaceStore.branchRowLayout');
+    expect(source).toContain("$interfaceStore.branchRowLayout");
     expect(source).toContain("branchRowLines(rowLayout)");
     expect(source).not.toContain('rowLayout === "two-line"');
   });
@@ -542,7 +561,7 @@ describe("BranchList menu keyboard accessibility", () => {
   it("implements the WAI-ARIA key set on the menu container", () => {
     const handler = source.slice(
       source.indexOf("function handleMenuKeydown"),
-      source.indexOf("// A background refresh")
+      source.indexOf("// A background refresh"),
     );
     for (const key of ['"Escape"', '"Tab"', '"ArrowDown"', '"ArrowUp"', '"Home"', '"End"']) {
       expect(handler).toContain(key);
@@ -616,9 +635,9 @@ describe("BranchList density-aware rows", () => {
   });
 
   it("varies chrome spacing by density without dynamic class fragments", () => {
-    expect(source).toContain('{gapBand}');
-    expect(source).toContain('{gapChips}');
-    expect(source).toContain('{scrollerAir}');
+    expect(source).toContain("{gapBand}");
+    expect(source).toContain("{gapChips}");
+    expect(source).toContain("{scrollerAir}");
     // Tailwind scans literal class strings; interpolated fragments would be purged.
     for (const cls of ["mb-1.5", "mb-2", "pb-1"]) {
       expect(source).toContain(`"${cls}"`);
@@ -668,7 +687,10 @@ describe("BranchList freshness badges", () => {
 });
 
 describe("BranchList mutation contract", () => {
-  const firstPrompt = (body: string) => Math.min(...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0));
+  const firstPrompt = (body: string) =>
+    Math.min(
+      ...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0),
+    );
 
   it.each([
     ["runCreateTag", "repoStore.createTag(trimmed, at?.commitId, undefined, target)"],
@@ -684,14 +706,16 @@ describe("BranchList mutation contract", () => {
   });
 
   it("force-deletes against the same repository", () => {
-    expect(functionBody(source, "runDelete")).toContain("repoStore.deleteBranch(branch.name, true, target)");
+    expect(functionBody(source, "runDelete")).toContain(
+      "repoStore.deleteBranch(branch.name, true, target)",
+    );
   });
 
   it("offers Undo through the one owner, bound to the repository it deleted from", () => {
     const body = functionBody(source, "runDelete");
     expect(body.match(/offerBranchUndo\(/g)).toHaveLength(2);
     expect(body).not.toContain("repoStore.createBranch(");
-    expect(body).not.toContain('toastStore.success(`Restored');
+    expect(body).not.toContain("toastStore.success(`Restored");
   });
 });
 

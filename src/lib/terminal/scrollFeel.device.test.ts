@@ -62,7 +62,14 @@ describe("the gesture classifier", () => {
 
   it("reports what the event carried, for the diagnostic", () => {
     const sample = createGestureClassifier()({ ...notch, deltaMode: 0 }, 5);
-    expect(sample).toEqual({ at: 5, deltaY: -100, wheelDeltaY: 120, deltaMode: 0, notch: true, gestureNotch: true });
+    expect(sample).toEqual({
+      at: 5,
+      deltaY: -100,
+      wheelDeltaY: 120,
+      deltaMode: 0,
+      notch: true,
+      gestureNotch: true,
+    });
     expect(createGestureClassifier()({ deltaY: -100 }, 0).wheelDeltaY).toBeNull();
   });
 });
@@ -71,7 +78,8 @@ describe("the wheel log", () => {
   it("keeps the last WHEEL_LOG_LIMIT samples", () => {
     const log = createWheelLog();
     const classify = createGestureClassifier();
-    for (let i = 0; i < WHEEL_LOG_LIMIT + 7; i += 1) log.push(classify({ deltaY: -100, wheelDeltaY: 120 }, i));
+    for (let i = 0; i < WHEEL_LOG_LIMIT + 7; i += 1)
+      log.push(classify({ deltaY: -100, wheelDeltaY: 120 }, i));
     expect(log.samples()).toHaveLength(WHEEL_LOG_LIMIT);
     expect(log.samples()[0].at).toBe(7);
   });
@@ -86,7 +94,14 @@ describe("reduced motion and the setting", () => {
       addEventListener: (_type: string, fn: () => void) => listeners.add(fn),
       removeEventListener: (_type: string, fn: () => void) => listeners.delete(fn),
     };
-    return { list, listeners, flip(next: boolean) { list.matches = next; for (const fn of [...listeners]) fn(); } };
+    return {
+      list,
+      listeners,
+      flip(next: boolean) {
+        list.matches = next;
+        for (const fn of [...listeners]) fn();
+      },
+    };
   };
 
   it("sets the glide to 0 when motion is reduced or the setting is off", () => {
@@ -102,16 +117,24 @@ describe("reduced motion and the setting", () => {
     const listeners: Array<(event: WheelEvent) => void> = [];
     const element = {
       addEventListener: (_t: string, fn: (event: WheelEvent) => void) => listeners.push(fn),
-      removeEventListener: (_t: string, fn: (event: WheelEvent) => void) => { listeners.splice(listeners.indexOf(fn), 1); },
+      removeEventListener: (_t: string, fn: (event: WheelEvent) => void) => {
+        listeners.splice(listeners.indexOf(fn), 1);
+      },
     } as unknown as HTMLElement;
     const moved: number[] = [];
     const terminal: ScrollGuardTerminal = {
-      element, options, modes: { mouseTrackingMode: "none" }, buffer: { active: { viewportY: 50, baseY: 50, type: "normal" } },
+      element,
+      options,
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: { viewportY: 50, baseY: 50, type: "normal" } },
       scrollLines: (n) => moved.push(n),
     };
     const samples: WheelSample[] = [];
     const feel = createScrollFeel(terminal, { enabled, onSample: (s) => samples.push(s) });
-    const send = (event: { deltaY: number; deltaMode?: number; wheelDeltaY?: number }, at: number) => listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent));
+    const send = (
+      event: { deltaY: number; deltaMode?: number; wheelDeltaY?: number },
+      at: number,
+    ) => listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent));
     return { feel, send, moved, samples, listeners };
   }
 
@@ -152,13 +175,41 @@ describe("the glide follows the device, and the guard follows the glide", () => 
   function rig() {
     const writes: number[] = [];
     let duration: number | undefined = SMOOTH_SCROLL_MS;
-    const options = { get smoothScrollDuration() { return duration; }, set smoothScrollDuration(value: number | undefined) { writes.push(value ?? -1); duration = value; } };
+    const options = {
+      get smoothScrollDuration() {
+        return duration;
+      },
+      set smoothScrollDuration(value: number | undefined) {
+        writes.push(value ?? -1);
+        duration = value;
+      },
+    };
     const listeners: Array<(event: WheelEvent) => void> = [];
-    const element = { addEventListener: (_t: string, fn: (event: WheelEvent) => void) => listeners.push(fn), removeEventListener: () => {} } as unknown as HTMLElement;
+    const element = {
+      addEventListener: (_t: string, fn: (event: WheelEvent) => void) => listeners.push(fn),
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
     const moved: number[] = [];
     const buffer = { viewportY: 50, baseY: 50, type: "normal" as const };
-    createScrollFeel({ element, options, modes: { mouseTrackingMode: "none" }, buffer: { active: buffer }, scrollLines: (n) => { moved.push(n); buffer.viewportY += n; } });
-    return { writes, moved, send: (event: object, at: number) => listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent)), get duration() { return duration; } };
+    createScrollFeel({
+      element,
+      options,
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: buffer },
+      scrollLines: (n) => {
+        moved.push(n);
+        buffer.viewportY += n;
+      },
+    });
+    return {
+      writes,
+      moved,
+      send: (event: object, at: number) =>
+        listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent)),
+      get duration() {
+        return duration;
+      },
+    };
   }
 
   it("never touches the duration or the view for a trackpad beyond switching the glide off once", () => {
@@ -196,21 +247,40 @@ describe("the opt-in wheel diagnostic", () => {
   });
 
   it("is off when storage is unreadable", () => {
-    expect(wheelDiagnostic({ storage: { getItem: () => { throw new Error("denied"); } } })).toBeUndefined();
+    expect(
+      wheelDiagnostic({
+        storage: {
+          getItem: () => {
+            throw new Error("denied");
+          },
+        },
+      }),
+    ).toBeUndefined();
   });
 
   it("logs each sample to the debug channel and keeps the last ones for the console", () => {
     const target: Record<string, unknown> = {};
     const lines: unknown[][] = [];
     const reads: string[] = [];
-    const sink = wheelDiagnostic({ storage: { getItem: (key) => { reads.push(key); return "1"; } }, target, debug: (...args) => lines.push(args) });
+    const sink = wheelDiagnostic({
+      storage: {
+        getItem: (key) => {
+          reads.push(key);
+          return "1";
+        },
+      },
+      target,
+      debug: (...args) => lines.push(args),
+    });
     expect(sink).toBeDefined();
     expect(reads).toEqual([WHEEL_DEBUG_KEY]);
     const classify = createGestureClassifier();
     sink?.(classify({ deltaY: -100, deltaMode: 0, wheelDeltaY: 120 }, 0));
     sink?.(classify({ deltaY: -12.5, deltaMode: 0, wheelDeltaY: 37.5 }, 10));
     expect(lines[0][0]).toBe("[gitpulse-terminal]");
-    expect(lines[0][2]).toBe("deltaY=-100 wheelDeltaY=120 deltaMode=0 notch=true gesture=notch (glide)");
+    expect(lines[0][2]).toBe(
+      "deltaY=-100 wheelDeltaY=120 deltaMode=0 notch=true gesture=notch (glide)",
+    );
     expect(lines[1][2]).toContain("gesture=direct");
     const read = target[WHEEL_LOG_GLOBAL] as () => WheelSample[];
     expect(read().map((s) => s.deltaY)).toEqual([-100, -12.5]);

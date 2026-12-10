@@ -101,8 +101,15 @@ export function hostTabFor<T extends HostCandidate>(
   const own = tabs.find((tab) => identityKey(tab.path, options) === key);
   if (own) return own;
   if (!request.family) return undefined;
-  const kin = tabs.filter((tab) => tab.family === request.family && !tab.trustRequired && !tab.missing);
-  return kin.find((tab) => !!tab.familyRoot && identityKey(tab.path, options) === identityKey(tab.familyRoot, options)) ?? kin[0];
+  const kin = tabs.filter(
+    (tab) => tab.family === request.family && !tab.trustRequired && !tab.missing,
+  );
+  return (
+    kin.find(
+      (tab) =>
+        !!tab.familyRoot && identityKey(tab.path, options) === identityKey(tab.familyRoot, options),
+    ) ?? kin[0]
+  );
 }
 const pending = writable<TaskTerminalRequest[]>([]);
 export const taskTerminalRequests = { subscribe: pending.subscribe };
@@ -118,8 +125,14 @@ function requestKey(request: TaskTerminalRequest): string {
 }
 
 export function enqueueTaskTerminal(request: TaskTerminalRequest): void {
-  if (request.resume && ((request.provider !== "claude" && request.provider !== "agy") || !isResumableSessionRef(request.resume.sessionId, request.provider))) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+  if (
+    request.resume &&
+    ((request.provider !== "claude" && request.provider !== "agy") ||
+      !isResumableSessionRef(request.resume.sessionId, request.provider))
+  ) {
+    throw new Error(
+      "Only a Claude Code or Antigravity conversation with a valid session id can be resumed.",
+    );
   }
   if (request.attach && (request.resume || !/^[\w-]{1,128}$/.test(request.attach.sessionId))) {
     throw new Error("That terminal session cannot be shown.");
@@ -130,11 +143,16 @@ export function enqueueTaskTerminal(request: TaskTerminalRequest): void {
     // A repeat of a request is the same request, and is absorbed. A repeat that
     // carries a prompt is not: the prompt is a person's message, and dropping it
     // into a conversation that is already queued would report it sent.
-    if (request.resume?.prompt !== undefined) throw new Error("This conversation is already waiting to open, so the message was not added to it.");
+    if (request.resume?.prompt !== undefined)
+      throw new Error(
+        "This conversation is already waiting to open, so the message was not added to it.",
+      );
     return;
   }
   if (current.length >= MAX_LIVE_RUNS) {
-    throw new Error(`${MAX_LIVE_RUNS} task terminals are already waiting to open. Open or cancel one of those runs first.`);
+    throw new Error(
+      `${MAX_LIVE_RUNS} task terminals are already waiting to open. Open or cancel one of those runs first.`,
+    );
   }
   pending.set([...current, request]);
 }
@@ -152,7 +170,11 @@ const holds = writable<ReadonlyMap<string, symbol>>(new Map());
 export const taskTerminalHolds = { subscribe: holds.subscribe };
 
 /** Whether another panel than `holder` holds `request`. */
-export function heldElsewhere(request: TaskTerminalRequest, holder: symbol, held: ReadonlyMap<string, symbol> = get(holds)): boolean {
+export function heldElsewhere(
+  request: TaskTerminalRequest,
+  holder: symbol,
+  held: ReadonlyMap<string, symbol> = get(holds),
+): boolean {
   const by = held.get(requestKey(request));
   return by !== undefined && by !== holder;
 }
@@ -187,7 +209,9 @@ function forgetHolds(keep: (key: string) => boolean): void {
 
 /** Withdraws an attempt's own terminal request (not a resumed conversation). */
 export function consumeTaskTerminal(runId: string): void {
-  pending.update((items) => items.filter((item) => item.resume || item.attach || item.runId !== runId));
+  pending.update((items) =>
+    items.filter((item) => item.resume || item.attach || item.runId !== runId),
+  );
   forgetHolds((key) => key !== `run:${runId}`);
 }
 /** Whether an attempt's own terminal request is still waiting for a tab. */
@@ -221,15 +245,20 @@ function requestServable(run: { state: string; expires_at: number }, clock: numb
  * conversations and reattachments are keyed apart and belong to ended runs by
  * design, so they are never pruned here. Returns the run ids withdrawn.
  */
-export function pruneTaskTerminals(runs: readonly { id: string; state: string; expires_at: number }[], clock: number): string[] {
+export function pruneTaskTerminals(
+  runs: readonly { id: string; state: string; expires_at: number }[],
+  clock: number,
+): string[] {
   const dead = new Set(runs.filter((run) => !requestServable(run, clock)).map((run) => run.id));
   if (!dead.size) return [];
   const dropped: string[] = [];
-  pending.update((items) => items.filter((item) => {
-    if (item.resume || item.attach || !dead.has(item.runId)) return true;
-    dropped.push(item.runId);
-    return false;
-  }));
+  pending.update((items) =>
+    items.filter((item) => {
+      if (item.resume || item.attach || !dead.has(item.runId)) return true;
+      dropped.push(item.runId);
+      return false;
+    }),
+  );
   if (dropped.length) forgetHolds((key) => !dropped.some((runId) => key === `run:${runId}`));
   // A notice that described a start in progress describes nothing now. A
   // failure stays: it is the only record of why the attempt never ran.
@@ -277,11 +306,19 @@ const notices = writable<ReadonlyMap<string, AttemptNotice>>(new Map());
 export const attemptNotices = { subscribe: notices.subscribe };
 
 const TONES: Record<AttemptNotice["phase"], AttemptNotice["tone"]> = {
-  starting: "progress", waiting: "progress", running: "ok", failed: "error",
+  starting: "progress",
+  waiting: "progress",
+  running: "ok",
+  failed: "error",
 };
 
 /** Records the latest fact about one run's start, replacing the previous one. */
-export function noteAttempt(runId: string, phase: AttemptNotice["phase"], text: string, at: number = Date.now()): void {
+export function noteAttempt(
+  runId: string,
+  phase: AttemptNotice["phase"],
+  text: string,
+  at: number = Date.now(),
+): void {
   if (!runId) return;
   const bounded = text.length > 400 ? `${text.slice(0, 399)}…` : text;
   notices.update((map) => {
@@ -343,7 +380,11 @@ export function requestFor(
 ): TaskTerminalRequest | undefined {
   const key = repoPath ? identityKey(repoPath, options) : "";
   if (!key) return undefined;
-  return requests.find((request) => !request.trustPending && identityKey(hostTabFor(request, tabs, options)?.path ?? request.repoPath, options) === key);
+  return requests.find(
+    (request) =>
+      !request.trustPending &&
+      identityKey(hostTabFor(request, tabs, options)?.path ?? request.repoPath, options) === key,
+  );
 }
 
 /**
@@ -355,7 +396,8 @@ export function clearTrustPending(repoPath: string, options: PathIdentityOptions
   const key = identityKey(repoPath, options);
   if (!key) return;
   pending.update((items) => {
-    if (!items.some((item) => item.trustPending && identityKey(item.repoPath, options) === key)) return items;
+    if (!items.some((item) => item.trustPending && identityKey(item.repoPath, options) === key))
+      return items;
     return items.map((item) => {
       if (!item.trustPending || identityKey(item.repoPath, options) !== key) return item;
       const { trustPending: _lifted, ...rest } = item;

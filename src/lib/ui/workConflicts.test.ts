@@ -98,14 +98,18 @@ describe("the conflict editor's door", () => {
     }
     // The native tray, status popover and its `3` key reach Overview through
     // App's setTab, which asks for the editor while a merge is stopped.
-    expect(read("../App.svelte")).toMatch(/section === "overview" &&[\s\S]{0,200}requestConflictsFocus\(\);/);
+    expect(read("../App.svelte")).toMatch(
+      /section === "overview" &&[\s\S]{0,200}requestConflictsFocus\(\);/,
+    );
   });
 
   it("is consumed by the pane that renders the editor, which takes it even when nothing is parked", () => {
     const pane = read("components/WorkOverviewPane.svelte");
     const effect = pane.slice(pane.indexOf("if (!$conflictsFocusRequest) return;"));
     expect(effect.indexOf("takeConflictsFocus();")).toBeGreaterThan(-1);
-    expect(effect.indexOf("takeConflictsFocus();")).toBeLessThan(effect.indexOf("if (!showEditor) return;"));
+    expect(effect.indexOf("takeConflictsFocus();")).toBeLessThan(
+      effect.indexOf("if (!showEditor) return;"),
+    );
     expect(pane).toMatch(/<section id=\{WORK_CONFLICTS_ID\} tabindex="-1"/);
   });
 });

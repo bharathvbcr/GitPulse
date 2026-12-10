@@ -43,21 +43,55 @@
    * the accent: the roles have no fifth hue), and every cohort also carries
    * its range as text, so colour is never the only carrier.
    */
-  const cohorts = $derived([
-    { key: "fresh", name: "Fresh (< 30d)", range: "< 30 days", lines: dist?.fresh_lines ?? 0, swatch: "bg-ok" },
-    { key: "recent", name: "Recent (30-90d)", range: "30–90 days", lines: dist?.recent_lines ?? 0, swatch: "bg-info" },
-    { key: "maturing", name: "Maturing (90-365d)", range: "90–365 days", lines: dist?.maturing_lines ?? 0, swatch: "bg-accent" },
-    { key: "legacy", name: "Legacy (1-2y)", range: "1–2 years", lines: dist?.legacy_lines ?? 0, swatch: "bg-warn" },
-    { key: "ancient", name: "Ancient (> 2y)", range: "> 2 years", lines: dist?.ancient_lines ?? 0, swatch: "bg-danger" },
-  ].map((c) => ({ ...c, pct: pct(c.lines) })));
+  const cohorts = $derived(
+    [
+      {
+        key: "fresh",
+        name: "Fresh (< 30d)",
+        range: "< 30 days",
+        lines: dist?.fresh_lines ?? 0,
+        swatch: "bg-ok",
+      },
+      {
+        key: "recent",
+        name: "Recent (30-90d)",
+        range: "30–90 days",
+        lines: dist?.recent_lines ?? 0,
+        swatch: "bg-info",
+      },
+      {
+        key: "maturing",
+        name: "Maturing (90-365d)",
+        range: "90–365 days",
+        lines: dist?.maturing_lines ?? 0,
+        swatch: "bg-accent",
+      },
+      {
+        key: "legacy",
+        name: "Legacy (1-2y)",
+        range: "1–2 years",
+        lines: dist?.legacy_lines ?? 0,
+        swatch: "bg-warn",
+      },
+      {
+        key: "ancient",
+        name: "Ancient (> 2y)",
+        range: "> 2 years",
+        lines: dist?.ancient_lines ?? 0,
+        swatch: "bg-danger",
+      },
+    ].map((c) => ({ ...c, pct: pct(c.lines) })),
+  );
 
   const ninetyDayTotalPct = $derived(
     total > 0
       ? Math.round((((dist?.fresh_lines ?? 0) + (dist?.recent_lines ?? 0)) / total) * 100)
-      : 0
+      : 0,
   );
 
-  const failure = $derived(error ? describeFailure({ verb: "read", object: "blame data" }, error) : null);
+  const failure = $derived(
+    error ? describeFailure({ verb: "read", object: "blame data" }, error) : null,
+  );
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-4">
@@ -93,11 +127,15 @@
       <div class="min-w-0 flex-1">
         <p class="m-0 font-medium">{failure?.headline} No age distribution was measured.</p>
         {#if failure?.detail}
-          <p class="m-0 mt-0.5 font-mono text-meta text-textMuted wrap-break-word">{failure.detail}</p>
+          <p class="m-0 mt-0.5 font-mono text-meta text-textMuted wrap-break-word">
+            {failure.detail}
+          </p>
         {/if}
       </div>
       {#if onRefresh}
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRefresh?.()}>Rescan</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRefresh?.()}>
+          Rescan
+        </button>
       {/if}
     </div>
   {:else if !knowledge || total === 0}
@@ -108,7 +146,9 @@
         <p class="m-0 mt-0.5 text-textMuted">The blame scan did not date any lines.</p>
       </div>
       {#if onRefresh}
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRefresh?.()}>Rescan</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onRefresh?.()}>
+          Rescan
+        </button>
       {/if}
     </div>
   {:else}
@@ -116,11 +156,15 @@
       <PulseStaleNotice {error} {measuredAt} />
     {/if}
     <!-- Headline half-life card -->
-    <div class="flex flex-col @xl:flex-row @xl:items-center justify-between gap-4 p-3 rounded-lg bg-surfaceHover/40">
+    <div
+      class="flex flex-col @xl:flex-row @xl:items-center justify-between gap-4 p-3 rounded-lg bg-surfaceHover/40"
+    >
       <div>
         <span class="gp-label">Repository code half-life</span>
         <div class="flex items-baseline gap-2 mt-1">
-          <span class="text-display font-semibold text-textPrimary">{knowledge.half_life_days}</span>
+          <span class="text-display font-semibold text-textPrimary">
+            {knowledge.half_life_days}
+          </span>
           <span class="text-sm text-textMuted font-medium">days</span>
         </div>
         <p class="text-meta text-textMuted mt-0.5">
@@ -140,7 +184,11 @@
       <div class="w-full h-3 rounded-full overflow-hidden flex bg-surfaceHover">
         {#each cohorts as cohort (cohort.key)}
           {#if cohort.pct > 0}
-            <div style="width: {cohort.pct}%;" class={cohort.swatch} title="{cohort.name}: {cohort.pct}%"></div>
+            <div
+              style="width: {cohort.pct}%;"
+              class={cohort.swatch}
+              title="{cohort.name}: {cohort.pct}%"
+            ></div>
           {/if}
         {/each}
       </div>
@@ -154,7 +202,9 @@
               <span>{cohort.range}</span>
             </div>
             <div class="text-sm font-semibold text-textPrimary mt-1">{cohort.pct}%</div>
-            <div class="text-micro text-textMuted truncate">{cohort.lines.toLocaleString()} lines</div>
+            <div class="text-micro text-textMuted truncate">
+              {cohort.lines.toLocaleString()} lines
+            </div>
           </div>
         {/each}
       </div>

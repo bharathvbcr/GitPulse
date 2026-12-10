@@ -13,7 +13,8 @@ export function filterReflogEntries(entries: ReflogEntry[], query: string): Refl
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return entries;
   return entries.filter((entry) => {
-    const haystack = `${entry.selector}\n${entry.commit_id}\n${entry.action}\n${entry.message}`.toLowerCase();
+    const haystack =
+      `${entry.selector}\n${entry.commit_id}\n${entry.action}\n${entry.message}`.toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }

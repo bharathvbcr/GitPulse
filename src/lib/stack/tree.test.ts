@@ -85,11 +85,7 @@ describe("stackTreeRows", () => {
   it("emits every node exactly once even when parent pointers form a cycle", () => {
     // The backend guards its own breadcrumb walk against this; the renderer
     // must not be the place a malformed payload turns into a hang.
-    const cyclic = [
-      node("a", "b", ["b"]),
-      node("b", "a", ["a"]),
-      node("main", null),
-    ];
+    const cyclic = [node("a", "b", ["b"]), node("b", "a", ["a"]), node("main", null)];
     const rows = stackTreeRows(cyclic);
     expect(rows.map((r) => r.node.branch_name).sort()).toEqual(["a", "b", "main"]);
   });

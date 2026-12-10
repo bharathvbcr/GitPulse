@@ -46,15 +46,15 @@ describe("HealthPanel rendering", () => {
     // It follows the store's subscription, not an `$effect`: a reset written
     // inside an effect lands in a later update than the switch, the likeliest
     // way the report's children rendered against a null report on CI.
-    expect(source).toContain("currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))");
+    expect(source).toContain(
+      "currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))",
+    );
     expect(source).not.toContain("$effect(() => {\n    const path = $currentRepoPath;");
     expect(source).toContain("onclick={() => scan()}");
   });
 
   it("labels outdated results as npm-only, through the catalog heading", () => {
-    expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
-      "Outdated npm packages",
-    );
+    expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe("Outdated npm packages");
   });
 });
 
@@ -102,8 +102,13 @@ describe("HealthPanel source contracts", () => {
     const teardownStart = source.indexOf("return () => {");
     const teardown = source.slice(teardownStart, source.indexOf("};", teardownStart));
     const required = [
-      "inflight?.cancel();", "dependabotInflight?.cancel();", "fixInflight?.cancel();", "stepsInflight?.cancel();",
-      "copyFlash.dispose();", "planCopyFlash.dispose();", "agentCopyFlash.dispose();",
+      "inflight?.cancel();",
+      "dependabotInflight?.cancel();",
+      "fixInflight?.cancel();",
+      "stepsInflight?.cancel();",
+      "copyFlash.dispose();",
+      "planCopyFlash.dispose();",
+      "agentCopyFlash.dispose();",
     ];
     expect(required.filter((line) => !teardown.includes(line))).toEqual([]);
   });
@@ -112,23 +117,31 @@ describe("HealthPanel source contracts", () => {
 describe("HealthPanel scan-failure banner", () => {
   it("strips a trailing full stop from the error before adding its own", () => {
     // errorMsg often ends in "." already; appending another read "..".
-    expect(source).toContain("{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? \"\")}");
+    expect(source).toContain('{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}');
   });
 });
 
 describe("HealthPanel missing-code-map notice", () => {
   it("offers Set up / Build index on both cards when the graph is missing", () => {
-    const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
+    const graphCard = source.slice(
+      source.indexOf('<HealthSection id="code-graph">'),
+      source.indexOf('id="dead-code"'),
+    );
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = source.slice(
+      source.indexOf('id="dead-code"'),
+      source.indexOf("<TerminalIncidentsSection"),
+    );
     expect(deadCard).toContain("<MissingToolNotice");
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
   });
 
   it("does not offer install when the status read itself failed", () => {
-    expect(source).toContain("codegraphReadError = graph.status === \"fulfilled\" ? null : formatError(graph.reason);");
+    expect(source).toContain(
+      'codegraphReadError = graph.status === "fulfilled" ? null : formatError(graph.reason);',
+    );
     expect(source).toContain("{#if codegraphReadError}");
     expect(source).toContain("codegraph && !codegraph.available && !codegraphReadError");
     expect(source).toContain("That is not the same as");

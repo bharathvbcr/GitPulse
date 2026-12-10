@@ -89,8 +89,8 @@
 <div data-setting="agent-defaults">
   <h3 class="gp-label mb-1.5">Agent launch defaults</h3>
   <p class="text-textMuted text-micro leading-snug mb-2">
-    How much a coding agent may do when you start it from a terminal tab. Applies to new
-    sessions; a task handed to an agent keeps the permission mode chosen for that task.
+    How much a coding agent may do when you start it from a terminal tab. Applies to new sessions; a
+    task handed to an agent keeps the permission mode chosen for that task.
   </p>
 
   {#if error}
@@ -108,7 +108,8 @@
         </label>
         <select
           id="gp-agent-default-{launcher}"
-          class="gp-select text-meta flex-1 min-w-0" data-size="sm"
+          class="gp-select text-meta flex-1 min-w-0"
+          data-size="sm"
           data-testid="agent-default-{launcher}"
           disabled={busy}
           value={chosen(launcher)}
@@ -139,8 +140,8 @@
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span>
         {bypassing.map(launcherLabel).join(" and ")}
-        {bypassing.length > 1 ? "start" : "starts"} with no permission checks and no sandbox.
-        Waylode asks you to confirm each of those sessions before it opens.
+        {bypassing.length > 1 ? "start" : "starts"} with no permission checks and no sandbox. Waylode
+        asks you to confirm each of those sessions before it opens.
       </span>
     </div>
   {/if}

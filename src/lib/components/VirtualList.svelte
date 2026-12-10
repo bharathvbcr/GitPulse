@@ -1,10 +1,6 @@
 <script lang="ts" generics="T">
   import type { Snippet } from "svelte";
-  import {
-    clampScrollTop,
-    computeWindow,
-    ensureNonEmptyWindow,
-  } from "../dom/virtualWindow";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
 
@@ -95,14 +91,14 @@
       computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
       total,
       rowHeight,
-      viewportHeight
-    )
+      viewportHeight,
+    ),
   );
 
   let keyedRows = $derived(
     key && items
       ? items.slice(win.start, win.end).map((item, i) => ({ item, index: win.start + i }))
-      : null
+      : null,
   );
 
   function handleScroll(event: Event) {
@@ -169,7 +165,11 @@
     <ScrollCue target={scroller} axis="y" />
   </div>
 {:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+  <div
+    bind:this={scroller}
+    onscroll={handleScroll}
+    class="overflow-auto gp-scroll relative {className}"
+  >
     {@render body()}
   </div>
 {/if}

@@ -29,7 +29,9 @@ function fakeHost() {
     advance(ms: number) {
       const end = now + ms;
       for (;;) {
-        const due = [...timers.entries()].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= end)
+          .sort((a, b) => a[1].at - b[1].at)[0];
         if (!due) break;
         timers.delete(due[0]);
         now = due[1].at;
@@ -92,7 +94,10 @@ describe("pollHostLoad", () => {
 });
 
 describe("HostLoadInputSetting", () => {
-  const source = readFileSync(new URL("../components/HostLoadInputSetting.svelte", import.meta.url), "utf8");
+  const source = readFileSync(
+    new URL("../components/HostLoadInputSetting.svelte", import.meta.url),
+    "utf8",
+  );
 
   it("polls through pollHostLoad, never a bare interval", () => {
     expect(source).toContain("return pollHostLoad();");
