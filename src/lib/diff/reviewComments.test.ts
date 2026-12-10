@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   dispatchReviewCommentsToAgent,
   formatReviewCommentsForAgent,
+  resolveMaviThreadKeyForRepo,
   reviewCommentsStore,
 } from "./reviewComments";
 
@@ -83,5 +84,45 @@ describe("reviewCommentsStore and agent dispatch", () => {
     );
     expect(resMavi.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:7"));
+  });
+
+  it("resolves activeThreadKey or matching local worktree thread and awaits async sendToMavi", async () => {
+    const records = [
+      { key: "t-ssh", target: { kind: "ssh" as const, host: "box", dir: "/repo" } },
+      { key: "t-a", target: { kind: "local" as const, root: "/worktrees/feat-a/" } },
+      { key: "t-b", target: { kind: "local" as const, root: "/worktrees/feat-a" } },
+    ];
+
+    expect(resolveMaviThreadKeyForRepo("/worktrees/feat-a", "explicit-key", records, "t-b")).toBe(
+      "explicit-key",
+    );
+    expect(resolveMaviThreadKeyForRepo("/worktrees/feat-a", null, records, "t-b")).toBe("t-b");
+    expect(resolveMaviThreadKeyForRepo("/worktrees/feat-a/", null, records, null)).toBe("t-a");
+    expect(resolveMaviThreadKeyForRepo("/worktrees/other", null, records, "t-b")).toBeNull();
+
+    let resolved = false;
+    const sendToMavi = vi.fn(async () => {
+      await Promise.resolve();
+      resolved = true;
+    });
+    const res = await dispatchReviewCommentsToAgent(
+      [
+        {
+          id: "2",
+          scopeKey: "mavi:t-b",
+          filePath: "src/x.ts",
+          startLine: 3,
+          endLine: 3,
+          side: "new",
+          snippet: "+ foo()",
+          note: "Rename foo",
+          createdAt: 2,
+        },
+      ],
+      { target: "mavi" },
+      { sendToTerminal: vi.fn(async () => true), sendToMavi },
+    );
+    expect(res.sent).toBe(true);
+    expect(resolved).toBe(true);
   });
 });

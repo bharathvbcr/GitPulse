@@ -56,6 +56,7 @@
 
   let railOpen = $state(readFlag(RAIL_KEY, true));
   let changesOpen = $state(readFlag(CHANGES_KEY, true));
+  let reviewExpanded = $state(false);
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
@@ -257,11 +258,13 @@
     changesFor = key;
     focusPath = null;
     focusTurn = null;
+    reviewExpanded = false;
   });
 
   function hideChanges() {
     hiddenByReader = true;
     changesOpen = false;
+    reviewExpanded = false;
   }
 
   function toggleChanges() {
@@ -384,37 +387,47 @@
   {/snippet}
 
   {#if changesOpen && record && thread && !focusedComposing}
-    <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
-      <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize changes panel"
-        tabindex="0"
-        aria-valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
-        aria-valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
-        aria-valuenow={maviPrefs.changesWidth}
-        style:z-index={LAYERS.STICKY}
-        class="absolute top-0 left-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
-        title="Drag to resize · double-click to reset · ←/→ to nudge"
-        onpointerdown={startChangesResize}
-        onpointermove={moveChangesResize}
-        onpointerup={endChangesResize}
-        onpointercancel={endChangesResize}
-        onkeydown={changesResizeKeydown}
-        ondblclick={() => {
-          if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
-        }}
-      ></div>
+    {@const isExpanded = reviewExpanded && Boolean(root)}
+    <div
+      class="mavi-changes-col relative shrink-0"
+      class:mavi-changes-col-expanded={isExpanded}
+      style:width={isExpanded ? undefined : `${maviPrefs.changesWidth}px`}
+      data-review-expanded={isExpanded ? "true" : "false"}
+    >
+      {#if !isExpanded}
+        <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize changes panel"
+          tabindex="0"
+          aria-valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
+          aria-valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
+          aria-valuenow={maviPrefs.changesWidth}
+          style:z-index={LAYERS.STICKY}
+          class="absolute top-0 left-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+          title="Drag to resize · double-click to reset · ←/→ to nudge"
+          onpointerdown={startChangesResize}
+          onpointermove={moveChangesResize}
+          onpointerup={endChangesResize}
+          onpointercancel={endChangesResize}
+          onkeydown={changesResizeKeydown}
+          ondblclick={() => {
+            if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
+          }}
+        ></div>
+      {/if}
       {#key record.key}
         <MaviChanges
           {thread}
+          threadKey={record.key}
           {root}
           sessionId={record.sessionId}
           bind:focus={focusPath}
           bind:turn={focusTurn}
+          bind:expanded={reviewExpanded}
           onHide={hideChanges}
         />
       {/key}
@@ -450,5 +463,9 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-changes-col-expanded {
+    width: clamp(640px, 65cqi, 1180px);
+    max-width: 78cqi;
   }
 </style>

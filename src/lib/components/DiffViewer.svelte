@@ -241,6 +241,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
   import type { FileBlob } from "../files/types";
+  import type { FileStatus } from "../repos/storeTypes";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { themeStore } from "../stores/themeStore";
   import { currentHeadTip } from "../stores/headTip";
@@ -387,9 +388,11 @@
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import { composeMaviThread } from "../mavi/navigate";
+  import { maviStore } from "../mavi/store.svelte";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     dispatchReviewCommentsToAgent,
+    resolveMaviThreadKeyForRepo,
     reviewCommentsStore,
     type AddReviewCommentInput,
     type ReviewCommentSide,
@@ -399,6 +402,42 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+
+  let {
+    repoPath: propRepoPath = null,
+    activeThreadKey = null,
+    embedded = false,
+    readOnly = false,
+    selectedFilePath: propFilePath = null,
+    selectedIsStaged: propIsStaged = false,
+    diffText: propDiffText = null,
+    diffTruncated: propDiffTruncated = false,
+    diffTruncationReason: propDiffTruncationReason = null,
+    diffPending: propDiffPending = false,
+    diffError: propDiffError = null,
+    statuses: propStatuses = null,
+    ignoreWhitespace: propIgnoreWhitespace = false,
+    onIgnoreWhitespaceChange,
+    onMutate,
+    onRetryDiff,
+  }: {
+    repoPath?: string | null;
+    activeThreadKey?: string | null;
+    embedded?: boolean;
+    readOnly?: boolean;
+    selectedFilePath?: string | null;
+    selectedIsStaged?: boolean;
+    diffText?: string | null;
+    diffTruncated?: boolean;
+    diffTruncationReason?: string | null;
+    diffPending?: boolean;
+    diffError?: string | null;
+    statuses?: FileStatus[] | null;
+    ignoreWhitespace?: boolean;
+    onIgnoreWhitespaceChange?: (next: boolean) => void;
+    onMutate?: () => void | Promise<void>;
+    onRetryDiff?: () => void;
+  } = $props();
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -448,13 +487,13 @@
    * file list behind in the Graph view that owned it — reading a second file
    * meant going back, finding the commit again, and clicking the next row.
    */
-  let railOpen = $state(true);
+  let railOpen = $state(!untrack(() => embedded));
   // Reads primitives (`pending`, `currentCommitId`, both declared below), not
   // `$repoStore.x`: that would re-run on every keystroke and status poll and
   // reopen a rail the reader had just closed while a read was in flight. It
   // runs when a working-tree read starts, which is what it is for.
   $effect(() => {
-    if (pending && !currentCommitId) railOpen = true;
+    if (!embedded && pending && !currentCommitId) railOpen = true;
   });
   let railWidth = $state(248);
   /** Owned here so the rail's tab survives a file switch and ⌥H can flip it. */
@@ -583,11 +622,12 @@
    * shared `$currentRepoPath`) re-runs only when the repository, the file or
    * the commit actually changed — not on every poll.
    */
-  const currentFilePath = $derived($repoStore.selectedFilePath);
-  const currentCommitId = $derived($repoStore.selectedCommitId);
+  const effectiveRepoPath = $derived(embedded ? propRepoPath : (propRepoPath ?? $currentRepoPath));
+  const currentFilePath = $derived(embedded ? propFilePath : $repoStore.selectedFilePath);
+  const currentCommitId = $derived(embedded ? null : $repoStore.selectedCommitId);
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
-    $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
+    embedded ? null : ($repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null),
   );
 
   /**
@@ -601,11 +641,11 @@
    */
   const indexSnapshots = liveIndex.snapshots;
   const indexRevision = $derived(
-    $currentRepoPath ? ($indexSnapshots[$currentRepoPath]?.revision ?? 0) : 0,
+    effectiveRepoPath ? ($indexSnapshots[effectiveRepoPath]?.revision ?? 0) : 0,
   );
 
   $effect(() => {
-    const repoPath = $currentRepoPath;
+    const repoPath = effectiveRepoPath;
     const filePath = currentFilePath;
     const rung = rungParam(minRung);
     // Re-ask when HEAD moves or the index publishes a new generation.
@@ -653,15 +693,16 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const effectiveDiffText = $derived(embedded ? (propDiffText ?? "") : $repoStore.selectedDiff);
+  let allLines = $derived(parseCache.parse(effectiveDiffText));
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
   // lockout — follows from that fact rather than from which cut caused it.
-  let cutByBackend = $derived($repoStore.selectedDiffTruncated);
+  let cutByBackend = $derived(embedded ? propDiffTruncated : $repoStore.selectedDiffTruncated);
   /** Falls back to the cause-neutral phrasing rather than inventing one. */
   let backendCutReason = $derived(
-    $repoStore.selectedDiffTruncationReason ?? "is incomplete",
+    (embedded ? propDiffTruncationReason : $repoStore.selectedDiffTruncationReason) ?? "is incomplete",
   );
   let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
@@ -673,7 +714,7 @@
    * the file's real change. The rows are fine to read; they are not a base to
    * stage from.
    */
-  let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
+  let whitespaceView = $derived(embedded ? propIgnoreWhitespace : $repoStore.selectedIgnoreWhitespace);
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
   let stagingBlocked = $derived(truncatedSource || whitespaceView);
   let stagingBlockedReason = $derived(
@@ -723,7 +764,7 @@
    * a body showing something else entirely.
    */
   const outline = $derived(buildOutline(lines));
-  const languagePath = $derived(outlineLanguagePath(outline, $repoStore.selectedFilePath));
+  const languagePath = $derived(outlineLanguagePath(outline, currentFilePath));
 
   /**
    * The language of the file THIS line came from, not the diff's one language.
@@ -733,7 +774,7 @@
    */
   const languageByPath = new Map<string, SupportedLanguage>();
   function languageForLine(index: number): SupportedLanguage {
-    const path = languagePathForLine(outline, index, $repoStore.selectedFilePath) ?? "";
+    const path = languagePathForLine(outline, index, currentFilePath) ?? "";
     let language = languageByPath.get(path);
     if (language === undefined) {
       language = detectLanguageFromPath(path);
@@ -744,11 +785,11 @@
   const title = $derived(
     outlineTitle(
       outline,
-      $repoStore.selectedFilePath ||
-        (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
+      currentFilePath ||
+        (compareBase && currentCommitId
+          ? `compare ${compareLabel(compareBase, currentCommitId)}`
+          : currentCommitId
+            ? `commit ${currentCommitId.slice(0, 8)}`
             : "Diff"),
     ),
   );
@@ -1004,7 +1045,7 @@
   let hunkSymbolsGuard: AsyncGuard | null = null;
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const section = singleSection;
     const commitId = currentCommitId;
     // A working-tree diff is labelled from HEAD, so a moved HEAD re-asks; a
@@ -1098,13 +1139,20 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
-      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
+    embedded
+      ? Boolean(
+          !readOnly &&
+            effectiveRepoPath &&
+            currentFilePath &&
+            (propStatuses ? propStatuses.some((s) => s.path === currentFilePath) : true),
+        )
+      : $repoStore.selectedCommitId === null &&
+          $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath),
   );
-  let isStaged = $derived($repoStore.selectedIsStaged);
+  let isStaged = $derived(embedded ? propIsStaged : $repoStore.selectedIsStaged);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${effectiveRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1114,7 +1162,9 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    embedded && activeThreadKey
+      ? `mavi:${activeThreadKey}\u0000${effectiveRepoPath ?? ""}`
+      : `diff:${effectiveRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1215,33 +1265,55 @@
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
+    const count = reviewComments.length;
+    const matchedThreadKey = resolveMaviThreadKeyForRepo(
+      effectiveRepoPath,
+      activeThreadKey,
+      maviStore.records,
+      maviStore.openKey,
+    );
+    const directToThread = target === "mavi" && Boolean(matchedThreadKey);
     try {
       const res = await dispatchReviewCommentsToAgent(
         reviewComments,
         {
           target,
-          checkout: $currentRepoPath ?? undefined,
-          label: changeLabel,
+          checkout: effectiveRepoPath ?? undefined,
+          label: embedded && currentFilePath ? currentFilePath : changeLabel,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: async (text) => {
+            if (matchedThreadKey) {
+              await maviStore.send(matchedThreadKey, text);
+            } else {
+              composeMaviThread(text);
+            }
+          },
         },
       );
       if (res.sent) {
+        if (directToThread) {
+          reviewCommentsStore.clearScope(reviewScopeKey);
+          commentsDrawerOpen = false;
+        }
         toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
+          directToThread
+            ? `Sent ${count} review comment${count === 1 ? "" : "s"} to thread.`
+            : target === "mavi"
+              ? `Opened Mavi composer with ${count} review comment${count === 1 ? "" : "s"}.`
+              : `Sent ${count} review comment${count === 1 ? "" : "s"} to agent.`,
         );
       }
+    } catch (err) {
+      toastStore.error(`Couldn't send review comments: ${formatError(err)}`);
     } finally {
       sendingReviewComments = false;
     }
   }
 
   async function openActiveInPreferredEditor(): Promise<void> {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const path = activeViewedPath ?? currentSection?.path ?? currentFilePath;
     if (!repo || !path) return;
     let line: number | undefined;
@@ -1278,12 +1350,12 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean(effectiveRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
-    const repoPath = $currentRepoPath;
+    const repoPath = effectiveRepoPath;
     if (!repoPath) return;
     expandingHunkKey = meta.key;
     try {
@@ -1337,13 +1409,13 @@
   let filesGuard: AsyncGuard | null = null;
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const commitId = currentCommitId;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
     // details already cover this one, or when a comparison is on screen (its
     // files are the comparison's, read below, not the target commit's own).
-    if (!repo || !commitId || compareBase !== null || details?.id === commitId) return;
+    if (embedded || !repo || !commitId || compareBase !== null || details?.id === commitId) return;
     if (fetchedFor === commitId) return;
     fetchedFor = commitId;
     filesGuard?.cancel();
@@ -1386,12 +1458,12 @@
   );
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const key = compareKey;
     const base = compareBase;
     const target = currentCommitId;
     void filesRetry;
-    if (!repo || !key || !base || !target || compareFetchedFor === key) return;
+    if (embedded || !repo || !key || !base || !target || compareFetchedFor === key) return;
     compareFetchedFor = key;
     compareGuard?.cancel();
     const guard = createAsyncGuard();
@@ -1502,7 +1574,7 @@
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
 
-  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
+  const hasRail = $derived(!embedded && (rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null));
 
   // A3: layered blast over the files in this change set (no min_rung).
   let changeSetPathsKey = $derived(
@@ -1516,10 +1588,10 @@
     // Both dependencies are strings compared by value, so a repoStore publish
     // that changed neither the repository nor the change-set's paths does not
     // re-issue the layered walk.
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     void changeSetPathsKey;
     untrack(() => {
-      const paths = rail.entries.map((e) => e.path);
+      const paths = embedded ? [] : rail.entries.map((e) => e.path);
       changeSetBlastGuard?.cancel();
       if (!repo || paths.length === 0) {
         changeSetBlast = null;
@@ -1580,7 +1652,7 @@
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
@@ -1703,11 +1775,12 @@
     // another surface's key — a dialog's confirm button, a popover.
     const nothingFocused = target === document.body;
     const inPane = target instanceof Node && rootEl?.contains(target) === true;
+    const paneScope = embedded ? inPane : (nothingFocused || inPane);
     const onControl =
       target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
 
     // As a page's pane, ⌘F is the view bar field's (App routes it there).
-    if (!searchScope && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+    if (!searchScope && (!embedded || inPane) && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
       if (showingImage) {
         if (!isTextSvgDiff) return;
         svgDiffView = "code";
@@ -1716,7 +1789,7 @@
       openSearch();
       return;
     }
-    if (event.key === "Escape" && searchOpen && !searchScope && (nothingFocused || inPane)) {
+    if (event.key === "Escape" && searchOpen && !searchScope && paneScope) {
       event.preventDefault();
       closeSearch();
       return;
@@ -1728,8 +1801,9 @@
       searchOpen &&
       event.key === "Enter" &&
       !onControl &&
-      (nothingFocused || (target instanceof Node && bodyEl?.contains(target) === true));
+      ((!embedded && nothingFocused) || (target instanceof Node && bodyEl?.contains(target) === true));
     if (event.key === "F3" || enterInDiff) {
+      if (embedded && !inPane) return;
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
@@ -1738,7 +1812,7 @@
       !typing &&
       !onControl &&
       isSurfaceShortcutEligible(rootEl, target) &&
-      (nothingFocused || inPane)
+      paneScope
     ) {
       if (!event.metaKey && !event.ctrlKey && !event.altKey) {
         if (pendingDiffGdPrefix) {
@@ -1794,7 +1868,7 @@
         }
       }
     }
-    if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && (nothingFocused || inPane)) {
+    if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && paneScope) {
       const ident = activeDiffIdentifier();
       if (ident) {
         event.preventDefault();
@@ -1809,7 +1883,7 @@
       !typing &&
       !onControl &&
       isSurfaceShortcutEligible(rootEl, target) &&
-      (nothingFocused || inPane)
+      paneScope
     ) {
       const lower = event.key.toLowerCase();
       if (lower === "g" && !event.shiftKey && !pendingDiffGdPrefix) {
@@ -1868,15 +1942,16 @@
       bracketPrefix = null;
     }
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
+    if (embedded && !inPane) return;
     // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
     // types "˙", so `event.key` never reads "h".
-    if (event.code === "KeyH" && !event.shiftKey) {
+    if (event.code === "KeyH" && !event.shiftKey && !embedded) {
       if (typing) return;
       event.preventDefault();
       toggleHistory();
       return;
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
+    if (event.code === "KeyT" && !event.shiftKey && !embedded && $repoStore.currentPath !== null) {
       if (typing) return;
       event.preventDefault();
       toggleTurns();
@@ -2039,6 +2114,19 @@
   }
 
   async function toggleSelectedFileStaged() {
+    if (embedded) {
+      if (!effectiveRepoPath || !currentFilePath) return;
+      try {
+        await invoke(isStaged ? "cmd_unstage_file" : "cmd_stage_file", {
+          repoPath: effectiveRepoPath,
+          filePath: currentFilePath,
+        });
+        await onMutate?.();
+      } catch (err) {
+        toastStore.error(`${isStaged ? "Couldn't unstage the file" : "Couldn't stage the file"}: ${formatError(err)}`);
+      }
+      return;
+    }
     const path = $repoStore.selectedFilePath;
     if (!path) return;
     const outcome = await (isStaged ? repoStore.unstageFile(path) : repoStore.stageFile(path));
@@ -2046,6 +2134,22 @@
   }
 
   async function stageHunk(hunkIndex: number) {
+    if (embedded) {
+      if (stagingBlocked || !effectiveRepoPath || !currentFilePath) return;
+      const patch = buildFilePatchForHunk(lines, currentFilePath, hunkIndex);
+      if (!patch) return;
+      try {
+        await invoke(!isStaged ? "cmd_stage_selective_patch" : "cmd_unstage_selective_patch", {
+          repoPath: effectiveRepoPath,
+          filePatch: patch,
+        });
+        selectedLines = new Set();
+        await onMutate?.();
+      } catch (err) {
+        toastStore.error(`${!isStaged ? "Couldn't stage hunk" : "Couldn't unstage hunk"}: ${formatError(err)}`);
+      }
+      return;
+    }
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
@@ -2079,6 +2183,22 @@
   }
 
   async function stageSelected(isStaging: boolean) {
+    if (embedded) {
+      if (stagingBlocked || !effectiveRepoPath || !currentFilePath || selectedLines.size === 0) return;
+      const patch = buildFilePatchFromLines(lines, currentFilePath, selectedLines);
+      if (!patch) return;
+      try {
+        await invoke(isStaging ? "cmd_stage_selective_patch" : "cmd_unstage_selective_patch", {
+          repoPath: effectiveRepoPath,
+          filePatch: patch,
+        });
+        selectedLines = new Set();
+        await onMutate?.();
+      } catch (err) {
+        toastStore.error(`${isStaging ? "Couldn't stage lines" : "Couldn't unstage lines"}: ${formatError(err)}`);
+      }
+      return;
+    }
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
@@ -2088,7 +2208,7 @@
   }
 
   async function copyPatch(): Promise<void> {
-    const text = $repoStore.selectedDiff;
+    const text = effectiveDiffText;
     if (!text) return;
     if (!(await copyText(text))) {
       toastStore.error("Couldn't copy the patch to the clipboard");
@@ -2181,7 +2301,7 @@
   /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
   const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
-  const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
+  const activeImagePath = $derived(singleSection?.path ?? currentFilePath);
   const isSingleImageCandidate = $derived(
     isImagePath(activeImagePath) &&
       (singleSection?.binary === true || lines.length === 0 || outline.files.length <= 1),
@@ -2212,14 +2332,14 @@
    */
   const viewSelectionKey = $derived(
     [
-      $repoStore.selectedFilePath,
-      $repoStore.selectedCommitId,
+      currentFilePath,
+      currentCommitId,
       compareBase ?? "",
-      $repoStore.selectedIsStaged,
-      $repoStore.selectedIgnoreWhitespace,
+      isStaged,
+      whitespaceView,
     ].join("\u0000"),
   );
-  const selectedDiffText = $derived($repoStore.selectedDiff);
+  const selectedDiffText = $derived(effectiveDiffText);
 
   $effect(() => {
     void viewSelectionKey;
@@ -2270,7 +2390,7 @@
 
   $effect(() => {
     const path = singleSection?.path ?? currentFilePath;
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const commitId = currentCommitId;
     const baseId = compareBase;
     const key =
@@ -2349,14 +2469,18 @@
     if (imageRequest) void loadImageBlobs(imageRequest);
   }
 
-  const pending = $derived($repoStore.selectedDiffPending);
+  const pending = $derived(embedded ? propDiffPending : $repoStore.selectedDiffPending);
   /** Why the selected diff could not be read; per selection, not the repository's `error`. */
-  const diffError = $derived($repoStore.selectedDiffError);
+  const diffError = $derived(embedded ? propDiffError : $repoStore.selectedDiffError);
   const diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
   const showEmpty = $derived(!pending && !diffError && lines.length === 0);
 
   /** Asks again for the selection whose read failed, through the same store call that failed. */
   function retryDiff(): void {
+    if (embedded) {
+      onRetryDiff?.();
+      return;
+    }
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
@@ -2454,7 +2578,7 @@
            without leaving the diff. Disabled rather than wrapping at the
            edges: silently jumping back to the first file reads as a broken
            button, not as the end of a list. -->
-      {#if rail.entries.length > 1}
+      {#if !embedded && rail.entries.length > 1}
         <div class="flex items-center gap-1">
           <button
             type="button"
@@ -2496,7 +2620,7 @@
         </button>
       {/if}
 
-      {#if $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
+      {#if !embedded && $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
         <AgentCommitMenu align="right" />
       {/if}
     </div>
@@ -2525,7 +2649,7 @@
     <!-- The commit graph's way in from the toolbar. The rail's own History
          tab is only reachable while the rail is open, and ⌥H is invisible
          until someone tells you about it; this is on screen either way. -->
-    {#if historyRows.length > 0}
+    {#if !embedded && historyRows.length > 0}
       <button
         type="button"
         class="gp-btn {historyShowing ? PRESSED : 'text-textMuted'}"
@@ -2541,7 +2665,7 @@
       </button>
     {/if}
 
-    {#if $repoStore.currentPath !== null}
+    {#if !embedded && $repoStore.currentPath !== null}
       <button
         type="button"
         class="gp-btn {turnsShowing ? PRESSED : 'text-textMuted'}"
@@ -2636,7 +2760,7 @@
           class="gp-btn text-textMuted"
           data-size="sm"
           onclick={copyPatch}
-          disabled={!$repoStore.selectedDiff}
+          disabled={!effectiveDiffText}
           title={cutByBackend
             ? `Copy the first part of this patch — this diff ${backendCutReason}`
             : "Copy the whole patch as unified diff text"}
@@ -2654,7 +2778,7 @@
         <button
           type="button"
           onclick={() => void openActiveInPreferredEditor()}
-          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+          disabled={!effectiveRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
           title="Open in preferred editor (O)"
           class="gp-btn text-textMuted"
           data-size="sm"
@@ -2680,16 +2804,24 @@
           </button>
           <button
             type="button"
-            onclick={() => void sendReviewComments("terminal")}
+            onclick={() => void sendReviewComments(embedded ? "mavi" : "terminal")}
             disabled={sendingReviewComments}
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
             data-testid="diff-send-review-comments"
-            title="Format anchored review comments and send to the active agent"
+            title={embedded
+              ? "Format anchored review comments and send directly into the active thread"
+              : "Format anchored review comments and send to the active agent"}
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if embedded}
+                Send to thread ({reviewComments.length})
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
         {/if}
 
@@ -2735,8 +2867,8 @@
 
         <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
           <Checkbox
-            checked={$repoStore.selectedIgnoreWhitespace}
-            onchange={(next) => repoStore.setIgnoreWhitespace(next)}
+            checked={whitespaceView}
+            onchange={(next) => (embedded ? onIgnoreWhitespaceChange?.(next) : repoStore.setIgnoreWhitespace(next))}
             ariaLabel="Ignore whitespace-only changes"
           />
           <span class="hidden lg:inline">Ignore whitespace</span>
@@ -2774,17 +2906,19 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if !embedded}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() => void openPopoutWindow("diff", effectiveRepoPath)}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -2837,7 +2971,7 @@
     </div>
   {/if}
 
-  {#if rail.entries.length > 0}
+  {#if !embedded && rail.entries.length > 0}
     <div class="mx-3 mt-2 shrink-0">
       <!-- Named by its scope, because the header chip answers the same
            question for the open file alone. The count is the whole changed
@@ -2984,7 +3118,7 @@
             load={loadImageDiffViewer}
             name="The image comparison view"
             props={{
-              filePath: singleSection?.path ?? $repoStore.selectedFilePath ?? "image",
+              filePath: singleSection?.path ?? currentFilePath ?? "image",
               oldSrc,
               newSrc,
               status: imageStatus,
@@ -3147,27 +3281,42 @@
           Anchored review comments ({reviewComments.length})
         </span>
         <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
+          {#if embedded}
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              data-testid="diff-send-review-comments-mavi"
+              onclick={() => void sendReviewComments("mavi")}
+            >
+              <Send size={12} />
+              <span>Send to thread ({reviewComments.length})</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              onclick={() => void sendReviewComments("terminal")}
+            >
+              <Send size={12} />
+              <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              data-testid="diff-send-review-comments-mavi"
+              onclick={() => void sendReviewComments("mavi")}
+            >
+              Send to Mavi
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn"
