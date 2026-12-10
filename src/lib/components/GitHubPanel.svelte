@@ -1383,7 +1383,7 @@
               </label>
             {/if}
           </div>
-          <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
+          <IssueTaskActions issues={ctx.issues} repoSlug={ctx.owner && ctx.repo ? `${ctx.owner}/${ctx.repo}` : ""} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
             <div class="gp-notice" data-tone="unknown" role="status">

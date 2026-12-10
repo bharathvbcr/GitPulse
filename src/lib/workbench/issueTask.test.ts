@@ -189,6 +189,18 @@ describe("formatAgentDescription", () => {
     expect(bytes).toBeLessThanOrEqual(MAX_ISSUE_TASK_DESCRIPTION_BYTES);
     expect(desc).toContain("Description truncated");
   });
+
+  it("renders the GitHub issue body above Additional Instructions and enforces the 64 KB cap", () => {
+    const issue = sampleIssue({ body: "Repro:\n1. Start watcher\n2. Observe race\u0007" });
+    const desc = formatAgentDescription(issue, "Focus on lock ordering.");
+    expect(desc).toContain("### Issue Description\nRepro:\n1. Start watcher\n2. Observe race");
+    expect(desc).toContain("### Additional Instructions\nFocus on lock ordering.");
+    expect(desc.indexOf("### Issue Description")).toBeLessThan(desc.indexOf("### Additional Instructions"));
+
+    const hugeBodyDesc = formatAgentDescription(sampleIssue({ body: "é".repeat(50_000) }));
+    expect(new TextEncoder().encode(hugeBodyDesc).length).toBeLessThanOrEqual(MAX_ISSUE_TASK_DESCRIPTION_BYTES);
+    expect(hugeBodyDesc).toContain("Description truncated");
+  });
 });
 
 describe("formatAcceptanceCriteria", () => {

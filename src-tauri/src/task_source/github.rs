@@ -170,6 +170,7 @@ impl IssueTransport for GhCliIssueTransport {
             .map(|r| IssueInfo {
                 number: r.number,
                 title: r.title,
+                body: String::new(),
                 state: r.state,
                 url: r.url,
                 labels: r.labels.into_iter().map(|l| l.name).collect(),
@@ -414,6 +415,7 @@ mod tests {
                 IssueInfo {
                     number: 101,
                     title: format!("Sync \u{202E}settings safely {fake_gh_token}"),
+                    body: String::new(),
                     state: "OPEN".into(),
                     url: "https://github.com/acme/widgets/issues/101".into(),
                     labels: vec!["sync".into(), "security".into()],
@@ -423,6 +425,7 @@ mod tests {
                 IssueInfo {
                     number: 102,
                     title: "Other label".into(),
+                    body: String::new(),
                     state: "OPEN".into(),
                     url: "https://github.com/acme/widgets/issues/102".into(),
                     labels: vec!["docs".into()],

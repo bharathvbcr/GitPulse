@@ -362,4 +362,148 @@ describe("filing several tasks", () => {
       .toEqual({ ok: false, message: "Skipped 1 task: “Linked” (already linked to #4)." });
     expect(summarizeTaskIssues([], [], false)).toEqual({ ok: false, message: "No task was filed." });
   });
+
+  it("previews, confirms, enqueues, and delivers through the durable outbox", async () => {
+    const targetWithSlug: TaskIssueTarget = { ...gp, repoSlug: "acme/gitpulse" };
+    const preview = vi.fn(async (input: { task_id: string; op: "create_issue" | "update_issue"; repo_slug?: string }) => ({
+      sync_id: null,
+      op: input.op,
+      repo_slug: input.repo_slug ?? "acme/gitpulse",
+      issue_number: null,
+      outbound_opt_in: true,
+      can_enqueue: true,
+      payload_digest: "abcdef0123456789abcdef0123456789",
+      conflicts: {},
+      payload: {
+        op: input.op,
+        task_id: input.task_id,
+        repo_slug: input.repo_slug ?? "acme/gitpulse",
+        issue_number: null,
+        fields: ["title", "body", "state", "labels"] as ("title" | "body" | "state" | "labels")[],
+        title: "Alpha",
+        body: "The watcher drops events.",
+        state: "open" as const,
+        labels: ["p1"],
+      },
+    }));
+    const { ready, skipped } = await prepareTaskIssues([asCard(fixtures[0])], {
+      resolve: () => targetWithSlug,
+      read,
+      preview,
+    });
+    expect(skipped).toEqual([]);
+    expect(ready).toHaveLength(1);
+    expect(ready[0].preview?.payload_digest).toBe("abcdef0123456789abcdef0123456789");
+
+    const confirmText = taskIssuesConfirmation(ready, []);
+    expect(confirmText).toContain("acme/gitpulse");
+    expect(confirmText).toContain("abcdef012345");
+
+    const enqueue = vi.fn(async (input) => ({
+      id: "ob-1",
+      revision: 1,
+      sync_id: null,
+      task_id: input.task_id,
+      op: input.op,
+      repo_slug: input.repo_slug ?? "acme/gitpulse",
+      issue_number: null,
+      state: "pending" as const,
+      confirmed: true,
+      outbound_opt_in: true,
+      idempotency_key: input.idempotency_key,
+      payload_digest: input.confirm_payload_digest,
+      payload: ready[0].preview!.payload,
+      attempts: 0,
+      max_attempts: 5,
+      next_attempt_at: 1,
+      last_preflight_at: null,
+      delivered_at: null,
+      last_error: null,
+      conflict: null,
+      created_at: 1,
+      updated_at: 1,
+    }));
+    const deliver = vi.fn(async () => ({
+      ...(await enqueue.mock.results[0].value),
+      revision: 2,
+      sync_id: "ghsync-ob-1",
+      issue_number: 88,
+      state: "delivered" as const,
+      delivered_at: 2,
+    }));
+
+    const results = await runTaskIssues(ready, { enqueue, deliver, link: linkOk });
+    expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      task_id: "a",
+      op: "create_issue",
+      repo_slug: "acme/gitpulse",
+      outbound_opt_in: true,
+      confirmed: true,
+      confirm_payload_digest: "abcdef0123456789abcdef0123456789",
+    }));
+    expect(deliver).toHaveBeenCalledWith({ id: "ob-1", repo_path: "/w/gp" });
+    expect(results).toEqual([
+      expect.objectContaining({
+        state: "linked",
+        number: 88,
+        url: "https://github.com/acme/gitpulse/issues/88",
+      }),
+    ]);
+  });
+
+  it("surfaces outcome_unknown from outbox delivery without retrying", async () => {
+    const targetWithSlug: TaskIssueTarget = { ...gp, repoSlug: "acme/gitpulse" };
+    const { ready } = await prepareTaskIssues([asCard(fixtures[0]), asCard(fixtures[2])], {
+      resolve: () => targetWithSlug,
+      read,
+      preview: async (input) => ({
+        sync_id: null,
+        op: input.op,
+        repo_slug: "acme/gitpulse",
+        issue_number: null,
+        outbound_opt_in: true,
+        can_enqueue: true,
+        payload_digest: "11223344556677889900aabbccddeeff",
+        conflicts: {},
+        payload: {
+          op: input.op,
+          task_id: input.task_id,
+          repo_slug: "acme/gitpulse",
+          issue_number: null,
+          fields: ["title", "body", "state", "labels"],
+          title: "Alpha",
+          body: "Body",
+          state: "open",
+          labels: [],
+        },
+      }),
+    });
+    const deliver = vi.fn(async () => ({
+      id: "ob-2",
+      revision: 2,
+      sync_id: null,
+      task_id: "a",
+      op: "create_issue" as const,
+      repo_slug: "acme/gitpulse",
+      issue_number: null,
+      state: "outcome_unknown" as const,
+      confirmed: true,
+      outbound_opt_in: true,
+      idempotency_key: "create_issue:a:11223344",
+      payload_digest: "11223344556677889900aabbccddeeff",
+      payload: ready[0].preview!.payload,
+      attempts: 1,
+      max_attempts: 5,
+      next_attempt_at: 1,
+      last_preflight_at: null,
+      delivered_at: null,
+      last_error: "gh timed out",
+      conflict: null,
+      created_at: 1,
+      updated_at: 1,
+    }));
+    const enqueue = vi.fn(async () => ({ ...(await deliver()), state: "pending" as const }));
+    const results = await runTaskIssues(ready, { enqueue, deliver, link: linkOk });
+    expect(results.map((r) => r.state)).toEqual(["unknown", "not_attempted"]);
+  });
 });
