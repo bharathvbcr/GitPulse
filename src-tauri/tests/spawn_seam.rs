@@ -655,9 +655,8 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         ".spawn_command(",
         1,
         Outside::Pty,
-        "the terminal session's shell: `portable-pty` builds the process and its attribute \
-         list, so no job is attached; console clients end with the pseudoconsole, and a \
-         descendant that left that console survives a crash of the owner",
+        "the Unix terminal session's shell via `portable-pty` (Windows uses native \
+         `terminal::win_conpty` with `CREATE_SUSPENDED` and a kill-on-close Job Object)",
     ),
 ];
 

@@ -11,7 +11,9 @@ use crate::engine::process::{
 };
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use portable_pty::{native_pty_system, MasterPty};
+use portable_pty::{Child, CommandBuilder, PtySize};
 pub mod console_context;
 mod cursor_query;
 pub mod events;
@@ -26,6 +28,8 @@ mod input;
 mod ipc;
 #[cfg(unix)]
 mod jobs;
+#[cfg(windows)]
+mod jobs_win;
 pub mod lifecycle;
 pub mod orchestrate;
 pub mod port_probe;
@@ -41,6 +45,8 @@ mod sink;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
+#[cfg(windows)]
+pub mod win_conpty;
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
@@ -608,7 +614,10 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
 /// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
 /// resize or a size read then answers that the terminal has closed. On Unix it
 /// is always `Some`.
+#[cfg(unix)]
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+#[cfg(windows)]
+type SharedMaster = Arc<Mutex<Option<win_conpty::ConPtyMaster>>>;
 
 /// What a resize or size read of a closed terminal answers.
 const MASTER_CLOSED: &str = "the terminal has closed";
@@ -5278,15 +5287,22 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         return Err(format!("Terminal session '{session_id}' already exists").into());
     }
     let reservation = reserve_session(engine)?;
-    let pty_system = native_pty_system();
     let size = bounded_pty_size(rows, cols);
-    // `openpty` sets `FD_CLOEXEC` on the master and slave in two `fcntl` calls
-    // after the descriptors exist, and `spawn_command` below forks. Both halves
-    // of `procguard`'s inheritance race live in this function, and the shell
-    // this starts is the longest-lived thief the app has: a stolen `git` pipe
-    // end is held for the whole session rather than the next millisecond.
-    let pair = crate::procguard::with_inheritance_lock(|| pty_system.openpty(size))
-        .map_err(|e| format!("Failed to open PTY: {e}"))?;
+    // On Unix, `openpty` sets `FD_CLOEXEC` on the master and slave in two
+    // `fcntl` calls after the descriptors exist, and `spawn_command` below
+    // forks. Both halves of `procguard`'s inheritance race live in this
+    // function, and the shell this starts is the longest-lived thief the app
+    // has: a stolen `git` pipe end is held for the whole session rather than
+    // the next millisecond. On Windows, `win_conpty::open` creates
+    // non-inheritable anonymous pipes and a native ConPTY pseudoconsole.
+    #[cfg(unix)]
+    let pair = {
+        let pty_system = native_pty_system();
+        crate::procguard::with_inheritance_lock(|| pty_system.openpty(size))
+            .map_err(|e| format!("Failed to open PTY: {e}"))?
+    };
+    #[cfg(windows)]
+    let pair = win_conpty::open(size).map_err(|e| format!("Failed to open PTY: {e}"))?;
 
     let requested = program.filter(|p| !p.trim().is_empty());
     // A caller-supplied program is an agent CLI (`claude`, `codex`, …); no
@@ -5675,7 +5691,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // set in two non-atomic `fcntl` calls.
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd))
+            #[cfg(unix)]
+            let spawned = crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd));
+            #[cfg(windows)]
+            let spawned = pair.slave.spawn(cmd, &format!("terminal shell {shell}"));
+            spawned
                 .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
                 .map_err(CommandError::from)
         });
@@ -5740,7 +5760,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     #[cfg(windows)]
     {
         let (writer, wait) = (writer_arc.clone(), console_wait.clone());
-        close_console_when_the_shell_exits(&session_id, &child, &master, move || {
+        close_console_when_the_shell_exits(&session_id, &child, &master, &closing, move || {
             answer_before_close(&wait, &writer);
         });
     }
@@ -7418,11 +7438,13 @@ fn close_console_when_the_shell_exits(
     session_id: &str,
     child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: &SharedMaster,
+    closing: &Arc<AtomicUsize>,
     before_close: impl FnOnce() + Send + 'static,
 ) {
     let mut before_close = Some(before_close);
     let child = Arc::clone(child);
     let master = Arc::downgrade(master);
+    let closing = Arc::clone(closing);
     let session = session_id.to_owned();
     let spawned = crate::supervisor::spawn_one_of_many(
         format!("terminal-console-{session_id}"),
@@ -7432,10 +7454,16 @@ fn close_console_when_the_shell_exits(
             let Some(held) = master.upgrade() else {
                 return;
             };
-            let exited = child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .try_wait();
+            let (exited, pty_job) = {
+                let mut guard = child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let job = guard
+                    .as_any()
+                    .downcast_ref::<win_conpty::WinConPtyChild>()
+                    .map(|c| c.pty_job().clone());
+                (guard.try_wait(), job)
+            };
             match exited {
                 Ok(None) => {
                     drop(held);
@@ -7455,7 +7483,7 @@ fn close_console_when_the_shell_exits(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
-                    let closing = Instant::now();
+                    let close_started = Instant::now();
                     // Outside the lock: closing waits for the reader to drain
                     // what the console still holds.
                     let had_console = console.is_some();
@@ -7463,9 +7491,18 @@ fn close_console_when_the_shell_exits(
                     log::info!(
                         target: "terminal",
                         "terminal console closed in {} ms (it was {}): session={session}",
-                        closing.elapsed().as_millis(),
+                        close_started.elapsed().as_millis(),
                         if had_console { "open" } else { "already closed" },
                     );
+                    // On normal shell exit (when no `terminate_pty_child_within`
+                    // call is honoring `HANGUP_GRACE`), terminate any remaining
+                    // Job Object members (such as detached descendants) after
+                    // the pseudoconsole has closed and drained.
+                    if closing.load(Ordering::SeqCst) == 0 {
+                        if let Some(ref job) = pty_job {
+                            jobs_win::terminate_remaining(job);
+                        }
+                    }
                     return;
                 }
                 Err(error) => {
@@ -7506,7 +7543,17 @@ fn terminate_pty_child_within(
     };
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut shell = lock();
+    #[cfg(windows)]
+    let pty_job = shell
+        .as_any()
+        .downcast_ref::<win_conpty::WinConPtyChild>()
+        .map(|c| c.pty_job().clone());
     if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
+        drop(shell);
+        #[cfg(windows)]
+        if let Some(ref job) = pty_job {
+            jobs_win::terminate_remaining(job);
+        }
         return Ok(());
     }
     #[cfg(unix)]
@@ -7532,18 +7579,40 @@ fn terminate_pty_child_within(
         }
     }
     let _ = master;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = grace;
     // The shell may have gone with its jobs; there is nothing left to signal.
     if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
+        drop(shell);
+        #[cfg(windows)]
+        if let Some(ref job) = pty_job {
+            jobs_win::terminate_remaining(job);
+        }
         return Ok(());
     }
     #[cfg(unix)]
     {
         stop_leader(&mut shell)
     }
-    // The shell itself: `kill` hangs it up before it kills it.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Terminate the shell first so `close_console_when_the_shell_exits`
+        // answers any pending DSR 6 query and closes ConPTY on its dedicated
+        // thread without deadlocking the reader, then honor `grace` for
+        // remaining Job Object members before calling `TerminateJobObject`.
+        let kill_result = shell.kill().map_err(|e| {
+            log::warn!(target: "terminal", "could not signal terminal child: {e}");
+            format!("Could not stop terminal process: {e}")
+        });
+        drop(shell);
+        if let Some(ref job) = pty_job {
+            if !jobs_win::wait_for_exit(job, grace) {
+                jobs_win::terminate_remaining(job);
+            }
+        }
+        kill_result
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         shell.kill().map_err(|e| {
             log::warn!(target: "terminal", "could not signal terminal child: {e}");
