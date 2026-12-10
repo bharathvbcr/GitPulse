@@ -72,7 +72,9 @@
     const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
-      check("first launch opens", () => body());
+      check("first launch does not auto-open", () => !body());
+      await click("Walkthrough");
+      check("manual walkthrough opens", () => body());
       check("accessible welcome modal", () => body().getAttribute("aria-modal") === "true");
       check("initial heading focus", () => document.activeElement.id === "product-tour-title");
       check("progress visible for 9 steps", () => text().includes("1 of 9"));

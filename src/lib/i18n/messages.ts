@@ -9,15 +9,11 @@
 export const EN = {
   "setup.dialogLabel": "Optional tools setup",
   "setup.title": "Set up optional tools",
-  "setup.subtitle": "Map and policy are optional",
+  "setup.subtitle": "Code map and policy are optional",
   "setup.close": "Close",
-  "setup.step.explain": "Why",
-  "setup.step.source": "Source",
-  "setup.step.preflight": "Check",
-  "setup.step.install": "Install",
-  "setup.step.verify": "Verify",
+  "setup.step.explain": "Choose capabilities",
+  "setup.step.install": "Install & verify",
   "setup.step.connect": "Connect agent",
-  "setup.step.done": "Done",
   "setup.checking": "Checking prerequisites…",
   "setup.complete": "Setup complete for this session.",
 } as const;
