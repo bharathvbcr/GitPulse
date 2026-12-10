@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { FreshnessBanner } from "@/components/FreshnessBanner";
 import {
+  derivePairingSafetyCode,
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
@@ -17,13 +18,26 @@ import { colors, radii, spacing } from "@/theme/tokens";
 import { Button, MONO_FONT_FAMILY, MonoText, ScreenLayout } from "@/ui";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, revokeDevice, submitPairingEnrollment } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revokeErrors, setRevokeErrors] = useState<Record<string, string>>({});
+
+  const derivedSafetyCode = useMemo(() => {
+    if (!pendingPair || !deviceKeys?.x25519_pub_b64) {
+      return null;
+    }
+    try {
+      return derivePairingSafetyCode(pendingPair.host_x25519_pub_b64, deviceKeys.x25519_pub_b64);
+    } catch {
+      return null;
+    }
+  }, [pendingPair, deviceKeys?.x25519_pub_b64]);
 
   const nowMs = useNowTick(Boolean(pendingPair), 1000);
   const isReadOnly = state.connectionState !== "connected";
@@ -39,12 +53,69 @@ export default function PairAndDevicesScreen() {
 
   const handleParsedQr = (raw: string) => {
     setError(null);
+    setStatusMessage(null);
     try {
       const parsed = parsePairingQrPayload(raw);
       setPendingPair(parsed);
       setScannerOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCompletePairing = async () => {
+    if (!pendingPair) return;
+    if (!deviceKeys?.x25519_pub_b64 || !derivedSafetyCode) {
+      setError(
+        "Hardware device keys are not initialized yet. Cannot derive local safety code or enroll.",
+      );
+      return;
+    }
+    setEnrolling(true);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const result = await submitPairingEnrollment({
+        host_id: pendingPair.host_id,
+        relay_url: pendingPair.relay_url,
+        host_x25519_pub_b64: pendingPair.host_x25519_pub_b64,
+        pairing_token: pendingPair.pairing_token,
+        device_x25519_pub_b64: deviceKeys.x25519_pub_b64,
+        derived_safety_code: derivedSafetyCode,
+      });
+      if (result.status === "approved" && (result.certificate || result.certificate_b64)) {
+        setStatusMessage(
+          `Relay confirmed DeviceCertificate v2 issuance for host ${pendingPair.host_id} (verified safety code ${derivedSafetyCode}).`,
+        );
+        setPendingPair(null);
+      } else if (result.status === "pending") {
+        setStatusMessage(
+          result.reason ??
+            `Enrollment submitted to relay for host ${pendingPair.host_id}. Approve on Desktop to issue DeviceCertificate v2.`,
+        );
+      } else {
+        setError(result.reason ?? "Relay rejected DeviceCertificate v2 enrollment.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEnrolling(false);
+    }
+  };
+
+  const handleRevoke = async (deviceId: string) => {
+    setRevokeErrors((prev) => {
+      const next = { ...prev };
+      delete next[deviceId];
+      return next;
+    });
+    try {
+      await revokeDevice(deviceId);
+    } catch (e) {
+      setRevokeErrors((prev) => ({
+        ...prev,
+        [deviceId]: e instanceof Error ? e.message : String(e),
+      }));
     }
   };
 
@@ -131,8 +202,14 @@ export default function PairAndDevicesScreen() {
 
         {pendingPair && pairExpiry && (
           <View style={[styles.safetyBox, pairExpiry.expired && styles.safetyBoxExpired]}>
-            <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
-            <MonoText style={styles.safetyCode}>{pendingPair.safety_code}</MonoText>
+            <Text style={styles.safetyTitle}>Confirm Locally Derived Safety Code Matches Desktop</Text>
+            <MonoText style={styles.safetyCode}>
+              {derivedSafetyCode ?? "Awaiting local device keys…"}
+            </MonoText>
+            <Text style={styles.hint}>
+              Derived locally from the scanned host X25519 key and this device's hardware X25519
+              key. Pairing completes only after the relay confirms DeviceCertificate v2 issuance.
+            </Text>
             <MonoText style={styles.mono}>Host: {pendingPair.host_id}</MonoText>
             <MonoText style={styles.mono}>Relay: {pendingPair.relay_url}</MonoText>
             <MonoText style={[styles.mono, pairExpiry.expired && styles.error]}>
@@ -147,18 +224,18 @@ export default function PairAndDevicesScreen() {
               label={
                 pairExpiry.expired
                   ? "Pairing QR Expired — Scan Again"
-                  : "Safety Code Matches — Complete Pairing"
+                  : enrolling
+                    ? "Submitting Enrollment to Relay..."
+                    : "Safety Code Matches — Submit Enrollment"
               }
-              disabled={pairExpiry.expired}
+              disabled={pairExpiry.expired || enrolling || !derivedSafetyCode}
+              loading={enrolling}
               onPress={() => {
                 if (getPairExpiryState(pendingPair.expires_at_ms, Date.now()).expired) {
                   setError("Pairing QR code has expired; generate a fresh code on Desktop.");
                   return;
                 }
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
+                void handleCompletePairing();
               }}
             />
           </View>
@@ -183,34 +260,59 @@ export default function PairAndDevicesScreen() {
         {state.pairedDevices.length === 0 ? (
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
-          state.pairedDevices.map((device) => (
-            <View key={device.device_id} style={styles.deviceRow}>
-              <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName} numberOfLines={1}>
-                  {device.name} ({device.kind})
-                </Text>
-                <MonoText style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
-                  {device.device_id}
-                </MonoText>
-                <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
-                </Text>
+          state.pairedDevices.map((device) => {
+            const revokeMutation = state.pendingMutations[`revoke:${device.device_id}`];
+            const isRevoking = revokeMutation?.status === "pending_host";
+            const relayConfirmedAwaitingList =
+              !device.revoked && revokeMutation?.status === "host_confirmed";
+            const deviceErr =
+              revokeErrors[device.device_id] ??
+              (revokeMutation?.status === "rejected" ||
+              revokeMutation?.status === "failed_disconnected" ||
+              revokeMutation?.status === "failed_timeout"
+                ? revokeMutation.reason
+                : undefined);
+
+            return (
+              <View key={device.device_id} style={styles.deviceBlock}>
+                <View style={styles.deviceRow}>
+                  <View style={styles.deviceInfo}>
+                    <Text style={styles.deviceName} numberOfLines={1}>
+                      {device.name} ({device.kind})
+                    </Text>
+                    <MonoText style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
+                      {device.device_id}
+                    </MonoText>
+                    <Text style={styles.hint}>
+                      {device.revoked
+                        ? "REVOKED"
+                        : isRevoking
+                          ? "REVOKING (Awaiting Relay Confirmation)…"
+                          : relayConfirmedAwaitingList
+                            ? "RELAY CONFIRMED (Awaiting SignedRevocationList Sync)"
+                            : device.hardware_backed
+                              ? "Hardware P-256"
+                              : "Software/TEE"}
+                    </Text>
+                  </View>
+                  {!device.revoked && !relayConfirmedAwaitingList && (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      label={isRevoking ? "Revoking..." : "Revoke"}
+                      disabled={isRevoking || !revokeGate.allowed}
+                      onPress={() => {
+                        if (revokeGate.allowed) {
+                          void handleRevoke(device.device_id);
+                        }
+                      }}
+                    />
+                  )}
+                </View>
+                {deviceErr && <Text style={styles.error}>{deviceErr}</Text>}
               </View>
-              {!device.revoked && (
-                <Button
-                  size="sm"
-                  variant="danger"
-                  label="Revoke"
-                  disabled={!revokeGate.allowed}
-                  onPress={() => {
-                    if (revokeGate.allowed) {
-                      void revokeDevice(device.device_id);
-                    }
-                  }}
-                />
-              )}
-            </View>
-          ))
+            );
+          })
         )}
       </View>
     </ScreenLayout>
@@ -276,14 +378,16 @@ const styles = StyleSheet.create({
   },
   success: { color: colors.success, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   error: { color: colors.dangerText, fontSize: 12, marginTop: spacing.sm },
+  deviceBlock: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingVertical: spacing.sm,
+  },
   deviceRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     gap: spacing.sm,
-    paddingVertical: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
   },
   deviceInfo: { flex: 1, flexShrink: 1 },
   deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },

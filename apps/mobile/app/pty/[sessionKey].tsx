@@ -8,7 +8,7 @@ import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { getPtyActionGate } from "@/state/freshness";
 import { useNowTick } from "@/state/useNowTick";
-import { colors, spacing } from "@/theme/tokens";
+import { colors, radii, spacing } from "@/theme/tokens";
 import { Button, ScreenLayout } from "@/ui";
 
 /**
@@ -75,6 +75,7 @@ export default function PtyDrawerScreen() {
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const nowMs = useNowTick(true, 1000);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
@@ -91,6 +92,7 @@ export default function PtyDrawerScreen() {
     nowMs,
   });
   const inputUnlocked = ptyGate.inputUnlocked;
+  const canSendInput = inputUnlocked && isConnected;
 
   // Auto-relock immediately on unmount
   useEffect(() => {
@@ -144,9 +146,11 @@ export default function PtyDrawerScreen() {
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
-          {inputUnlocked
-            ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
-            : "READ-ONLY PTY STREAM (Opus P0-7)"}
+          {!isConnected
+            ? `TUNNEL ${state.connectionState.toUpperCase()} • PTY INPUT DISABLED`
+            : inputUnlocked
+              ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
+              : "READ-ONLY PTY STREAM (Opus P0-7)"}
         </Text>
         <Text style={styles.bannerBody}>
           {ptyGate.reason
@@ -175,6 +179,11 @@ export default function PtyDrawerScreen() {
           />
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
+        {inputError && (
+          <View style={styles.inputErrorBanner}>
+            <Text style={styles.error}>{inputError}</Text>
+          </View>
+        )}
       </View>
 
       {/* Quarantined WebView (CSP-locked, zero external scripts) */}
@@ -190,10 +199,15 @@ export default function PtyDrawerScreen() {
 
       {/* Native Accessory Bar — strictly disabled when read-only, disconnected, or session inactive */}
       <PtyAccessoryBar
-        enabled={inputUnlocked}
+        enabled={canSendInput}
         onSendSequence={(seq) => {
-          if (!inputUnlocked) return;
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          if (!canSendInput) return;
+          try {
+            sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+            setInputError(null);
+          } catch (err) {
+            setInputError(err instanceof Error ? err.message : String(err));
+          }
         }}
       />
     </ScreenLayout>
@@ -211,5 +225,14 @@ const styles = StyleSheet.create({
   bannerBody: { color: colors.textMuted, fontSize: 12, marginTop: 4, lineHeight: 17 },
   actionBtn: { marginTop: spacing.sm },
   error: { color: colors.dangerText, fontSize: 12, marginTop: spacing.xs },
+  inputErrorBanner: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
   webview: { flex: 1, backgroundColor: "#020617" },
 });

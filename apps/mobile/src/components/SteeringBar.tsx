@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, StyleSheet, Text, TextInput, View } from "react-native";
 import type {
   SessionSnapshot,
   SteeringConfirmResp,
@@ -21,8 +21,10 @@ function makeRequestId(): string {
  * Two-step `preview` -> `confirm` steering bar (Opus Section 4).
  * Carries `expect_route` and idempotent `request_id`, displays honest
  * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions,
- * disables actions when offline/resyncing, and invalidates cached previews
- * whenever the underlying session state updates.
+ * disables actions when offline/resyncing, invalidates cached previews
+ * whenever the underlying session state updates, shows a pending host confirmation
+ * state after biometric signing, and never clears the draft until the host confirms
+ * `delivered` or `queued` via `steering_confirm_resp`.
  */
 export function SteeringBar({ session }: { session: SessionSnapshot }) {
   const { state, previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
@@ -66,6 +68,11 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
     busy,
     hasDraft: Boolean(draft.trim()),
   });
+  const isConnected = state.connectionState === "connected";
+  const activeConfirmMutation = preview
+    ? state.pendingMutations[`confirm:${preview.request_id}`]
+    : undefined;
+  const awaitingHostConfirmation = activeConfirmMutation?.status === "pending_host";
 
   const handlePreview = async () => {
     const trimmed = draft.trim();
@@ -92,6 +99,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
     if (!preview || !gate.canConfirm) return;
     setBusy(true);
     setError(null);
+    setReceipt(null);
     try {
       const { sheet, receipt: confirmReceipt } = await launchNativeSteeringConfirmSheet(
         session,
@@ -109,6 +117,11 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         if (confirmReceipt.status === "delivered" || confirmReceipt.status === "queued") {
           setDraft("");
           setPreview(null);
+        } else {
+          setError(
+            confirmReceipt.reason ??
+              `Host did not deliver steering (${confirmReceipt.status}). Draft preserved for retry.`,
+          );
         }
       }
     } catch (e) {
@@ -121,7 +134,16 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   return (
     <View style={[styles.container, gate.reason && styles.containerMuted]}>
       <Text style={styles.label}>2-Step Confirmed Steering</Text>
-      {gate.reason && <Text style={styles.offlineNotice}>{gate.reason}</Text>}
+      {!isConnected ? (
+        <View style={styles.offlineBanner}>
+          <Text style={styles.offlineText}>
+            Tunnel is {state.connectionState.toUpperCase()}. Steering requires a connected host
+            tunnel and cannot be sent offline.
+          </Text>
+        </View>
+      ) : (
+        gate.reason && <Text style={styles.offlineNotice}>{gate.reason}</Text>
+      )}
       <TextInput
         style={styles.input}
         value={draft}
@@ -132,7 +154,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         }}
         placeholder={`Steer ${session.harness} session...`}
         placeholderTextColor={colors.textMuted}
-        editable={!gate.reason}
+        editable={!gate.reason && !awaitingHostConfirmation}
         multiline
       />
 
@@ -142,7 +164,9 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           fullWidth
           style={styles.primaryBtn}
           label={
-            busy ? "Checking route..." : gate.reason ?? "Step 1: Preview Delivery Route"
+            busy
+              ? "Requesting Live Route Preview..."
+              : gate.reason ?? "Step 1: Preview Delivery Route"
           }
           onPress={handlePreview}
           disabled={!gate.canPreview}
@@ -165,36 +189,68 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             Idempotent ID: {preview.request_id}
           </MonoText>
 
-          <View style={styles.confirmRow}>
-            <Button
-              variant="secondary"
-              style={styles.cancelBtn}
-              label="Edit"
-              onPress={() => setPreview(null)}
-              disabled={busy}
-            />
-            <Button
-              variant="success"
-              style={styles.confirmBtn}
-              label={busy ? "Signing..." : gate.reason ?? "Step 2: Biometric Sign & Send"}
-              onPress={handleConfirm}
-              disabled={!gate.canConfirm}
-              loading={busy}
-            />
-          </View>
+          {awaitingHostConfirmation ? (
+            <View style={styles.pendingCard}>
+              <View style={styles.pendingHeader}>
+                <ActivityIndicator size="small" color={colors.warning} />
+                <Text style={styles.pendingTitle}>Awaiting Host Confirmation</Text>
+              </View>
+              <Text style={styles.pendingBody}>
+                Signed with hardware P-256 and sent over Noise IK tunnel. Draft will clear only
+                after the host confirms delivery or queueing.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.confirmRow}>
+              <Button
+                variant="secondary"
+                style={styles.cancelBtn}
+                label="Edit"
+                onPress={() => setPreview(null)}
+                disabled={busy}
+              />
+              <Button
+                variant="success"
+                style={styles.confirmBtn}
+                label={
+                  busy
+                    ? "Signing & Awaiting Host..."
+                    : gate.reason ??
+                      (error ? "Retry Sign & Send" : "Step 2: Biometric Sign & Send")
+                }
+                onPress={handleConfirm}
+                disabled={!gate.canConfirm}
+                loading={busy}
+              />
+            </View>
+          )}
         </View>
       )}
 
       {staleNotice && <Text style={styles.warning}>{staleNotice}</Text>}
 
-      {receipt && (
+      {receipt && (receipt.status === "delivered" || receipt.status === "queued") && (
         <View style={styles.receipt}>
           <Text style={styles.receiptText}>
-            [{receipt.status.toUpperCase()}] {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
+            [HOST CONFIRMED: {receipt.status.toUpperCase()}]{" "}
+            {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
           </Text>
         </View>
       )}
-      {error && <Text style={styles.error}>{error}</Text>}
+      {error && (
+        <View style={styles.errorBox}>
+          <Text style={styles.error}>{error}</Text>
+          {preview && gate.canConfirm && (
+            <Button
+              size="sm"
+              variant="secondary"
+              style={styles.retryBtn}
+              label="Retry"
+              onPress={handleConfirm}
+            />
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -224,6 +280,19 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: colors.warning,
     marginBottom: spacing.xs,
+  },
+  offlineBanner: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderRadius: radii.sm,
+    padding: spacing.sm,
+    marginBottom: spacing.sm,
+  },
+  offlineText: {
+    color: colors.warning,
+    fontSize: 12,
+    fontWeight: "600",
   },
   input: {
     backgroundColor: colors.bg,
@@ -262,6 +331,31 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textMuted,
   },
+  pendingCard: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderLeftWidth: 4,
+    borderRadius: radii.sm,
+    padding: spacing.sm,
+  },
+  pendingHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  pendingTitle: {
+    color: colors.text,
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  pendingBody: {
+    color: colors.textMuted,
+    fontSize: 12,
+    marginTop: spacing.xs,
+    lineHeight: 17,
+  },
   confirmRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -278,16 +372,29 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm,
     padding: spacing.sm,
     borderRadius: radii.sm,
-    backgroundColor: colors.infoBg,
+    backgroundColor: colors.successBg,
+    borderWidth: 1,
+    borderColor: colors.success,
   },
   receiptText: {
-    color: colors.info,
+    color: colors.success,
     fontSize: 12,
     fontWeight: "600",
   },
+  errorBox: {
+    marginTop: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radii.sm,
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+  },
   error: {
-    marginTop: spacing.xs,
     color: colors.dangerText,
     fontSize: 12,
+  },
+  retryBtn: {
+    marginTop: spacing.xs,
+    alignSelf: "flex-start",
   },
 });
