@@ -303,7 +303,7 @@ describe("turnCheckpoints rewind helpers", () => {
         effective_enabled: true,
         repos: { "/repo/.git": true },
       }),
-    ).toBe("Checkpoints: On (This repo)");
+    ).toBe("Checkpoints: On (This repository)");
     expect(
       formatCheckpointScopeLabel({
         default_enabled: true,
@@ -312,7 +312,7 @@ describe("turnCheckpoints rewind helpers", () => {
         effective_enabled: false,
         repos: { "/repo/.git": false },
       }),
-    ).toBe("Checkpoints: Off (This repo)");
+    ).toBe("Checkpoints: Off (This repository)");
     expect(
       formatCheckpointScopeLabel({
         default_enabled: true,

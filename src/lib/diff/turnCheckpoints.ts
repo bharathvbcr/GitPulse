@@ -5,7 +5,7 @@ import { invoke } from "../ipc/invoke";
 import { shortHash } from "../format";
 import { formatError } from "../ui/formatError";
 import type { ConfirmPromptOptions } from "../stores/modalStore";
-import type { Guarded } from "../ipc/policy";
+import type { Guarded } from "../stores/harnessStore";
 import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
 
 export interface TurnCheckpointSettings {
@@ -333,7 +333,7 @@ export async function undoTurnCheckpointRestore(
 export function formatCheckpointScopeLabel(view: TurnCheckpointPolicyView | null): string {
   if (!view) return "Checkpoints: Off (Global)";
   const state = view.effective_enabled ? "On" : "Off";
-  const scope = view.repo_override !== null ? "This repo" : "Global";
+  const scope = view.repo_override !== null ? "This repository" : "Global";
   return `Checkpoints: ${state} (${scope})`;
 }
 

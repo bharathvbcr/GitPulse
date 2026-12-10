@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { RotateCcwClock, RefreshCw, RotateCcw, Search, ShieldAlert, X } from "@lucide/svelte";
+  import { RotateCcwClock, RefreshCw, RotateCcw, Search, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     diffTurnCheckpoint,
@@ -26,6 +26,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import Toggle from "./Toggle.svelte";
 
   export interface LastRestoreNotice {
@@ -421,70 +422,53 @@
 </script>
 
 {#if open}
-  <div
-    class="fixed inset-0 flex justify-end bg-black/55"
-    style="z-index: {LAYERS.MODAL};"
-    data-testid="checkpoint-timeline-backdrop"
-    role="presentation"
-    onclick={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}
+  <!-- The shared sheet shell owns the scrim, focus trap, close button and transitions. -->
+  <Dialog
+    open={true}
+    size="sheet"
+    onclose={onClose}
+    testid="checkpoint-timeline-drawer"
+    cardClass="w-[min(86vw,1180px)]! max-w-none! min-w-[min(100vw,740px)] bg-surface"
+    bodyClass="flex min-h-0 flex-1 flex-col p-0!"
   >
-    <div
-      class="flex h-full w-[min(86vw,1180px)] min-w-[min(100vw,740px)] flex-col bg-surface shadow-2xl"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Checkpoint Timeline"
-      data-testid="checkpoint-timeline-drawer"
-    >
-      <!-- Top Header Bar -->
-      <header class="flex h-12 shrink-0 items-center justify-between gap-4 bg-surfaceElevated px-4">
-        <div class="flex min-w-0 items-center gap-3">
-          <div class="flex items-center gap-2">
-            <RotateCcwClock size={16} class="text-accent shrink-0" />
-            <h1 class="text-sm font-semibold tracking-tight text-textPrimary">Checkpoint Timeline</h1>
-          </div>
-          <span
-            class="gp-chip font-mono text-micro truncate"
-            data-tone="neutral"
-            data-testid="checkpoint-drawer-repo-badge"
-          >
-            {repoBadgeLabel}
-          </span>
+    {#snippet title()}
+      <span class="flex min-w-0 items-center gap-3">
+        <span class="flex items-center gap-2">
+          <RotateCcwClock size={16} class="text-accent shrink-0" />
+          <span class="text-sm font-semibold tracking-tight text-textPrimary">Checkpoint Timeline</span>
+        </span>
+        <span
+          class="gp-chip font-mono text-micro truncate"
+          data-tone="neutral"
+          data-testid="checkpoint-drawer-repo-badge"
+        >
+          {repoBadgeLabel}
+        </span>
+      </span>
+    {/snippet}
+    {#snippet headerActions()}
+      <div class="flex shrink-0 items-center gap-3">
+        <div class="flex items-center gap-2" data-testid="checkpoint-drawer-repo-policy">
+          <span class="text-micro font-medium text-textPrimary">Capture in this repository</span>
+          <Toggle
+            ariaLabel="Capture turn checkpoints in this repository"
+            checked={effectivePolicy?.effective_enabled ?? false}
+            disabled={!repoPath || policySaving}
+            onchange={(next) => void toggleRepoCapture(next)}
+          />
         </div>
-
-        <div class="flex shrink-0 items-center gap-3">
-          <div class="flex items-center gap-2" data-testid="checkpoint-drawer-repo-policy">
-            <span class="text-micro font-medium text-textPrimary">Capture in this repository</span>
-            <Toggle
-              ariaLabel="Capture turn checkpoints in this repository"
-              checked={effectivePolicy?.effective_enabled ?? false}
-              disabled={!repoPath || policySaving}
-              onchange={(next) => void toggleRepoCapture(next)}
-            />
-          </div>
-          <span class="h-3.5 w-px bg-border" aria-hidden="true"></span>
-          <span
-            class="text-micro text-textMuted"
-            data-testid="checkpoint-drawer-global-default"
-            title={effectivePolicy?.repo_override !== null && effectivePolicy?.repo_override !== undefined
-              ? "Overridden for this repository"
-              : "Inheriting host-wide default"}
-          >
-            Global default: {effectivePolicy?.default_enabled ? "On" : "Off"}
-          </span>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted"
-            data-size="sm"
-            aria-label="Close checkpoint timeline"
-            data-testid="checkpoint-drawer-close"
-            onclick={onClose}
-          >
-            <X size={16} />
-          </button>
-        </div>
-      </header>
+        <span class="h-3.5 w-px bg-border" aria-hidden="true"></span>
+        <span
+          class="text-micro text-textMuted"
+          data-testid="checkpoint-drawer-global-default"
+          title={effectivePolicy?.repo_override !== null && effectivePolicy?.repo_override !== undefined
+            ? "Overridden for this repository"
+            : "Inheriting host-wide default"}
+        >
+          Global default: {effectivePolicy?.default_enabled ? "On" : "Off"}
+        </span>
+      </div>
+    {/snippet}
 
       {#if policyError}
         <div class="gp-notice mx-4 mt-2 shrink-0" data-tone="danger" role="alert">
@@ -865,6 +849,5 @@
           {/if}
         </footer>
       {/if}
-    </div>
-  </div>
+  </Dialog>
 {/if}

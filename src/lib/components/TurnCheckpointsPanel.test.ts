@@ -61,7 +61,7 @@ describe("TurnCheckpointsPanel", () => {
       error: null,
     });
     const { body } = render(TurnCheckpointsPanel, { props: { repoPath: "/tmp/repo" } });
-    expect(body).toContain("Checkpoints: On (This repo)");
+    expect(body).toContain("Checkpoints: On (This repository)");
     expect(body).toContain('data-testid="turn-checkpoints-status-pill"');
     expect(body).toContain('data-testid="turn-checkpoints-scope-btn"');
   });
@@ -70,7 +70,7 @@ describe("TurnCheckpointsPanel", () => {
     expect(source).toContain("previewTurnCheckpointRestore");
     expect(source).toContain("restoreTurnCheckpoint");
     expect(source).toContain("Overwrite uncommitted changes");
-    expect(source).toContain('data-testid="rewind-overwrite-checkbox"');
+    expect(source).toContain('testId="rewind-overwrite-checkbox"');
     expect(source).toContain('data-testid="rewind-apply-btn"');
     expect(source).toContain("disabled={!applyAllowed}");
     expect(source).toContain("flex-wrap items-center justify-end");

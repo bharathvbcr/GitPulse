@@ -20,6 +20,8 @@
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import Checkbox from "./Checkbox.svelte";
+  import { LAYERS } from "../ui/layers";
   import {
     canApplyTurnCheckpointRewind,
     diffTurnCheckpoint,
@@ -395,11 +397,11 @@
 
 {#snippet rewindPreviewDrawer(entry: TurnCheckpointSummary)}
   <div
-    class="border-t border-border/70 bg-background/80 p-2 space-y-2 text-micro"
+    class="bg-background/80 p-2 space-y-2 text-micro"
     data-testid="rewind-preview-drawer"
   >
     <div class="flex items-center justify-between gap-1.5">
-      <span class="font-semibold uppercase tracking-wider text-text">Rewind preview</span>
+      <span class="gp-label">Rewind preview</span>
       <span class="font-mono text-textMuted shrink-0">#{shortHash(entry.commit)}</span>
     </div>
 
@@ -420,7 +422,7 @@
     {:else if previewData}
       {@const previewOmitted = totalOmittedFiles(previewData.omissions)}
       {@const omissionNotes = formatOmissionSummary(previewData.omissions)}
-      <div class="rounded border border-border/80 bg-surface/60 divide-y divide-border/50 overflow-hidden">
+      <div class="rounded border border-border/65 bg-surface/60 space-y-0.5 overflow-hidden">
         <div class="px-2 py-1.5 flex items-start gap-1.5">
           <RotateCcwClock size={12} class="text-accent shrink-0 mt-0.5" />
           <div class="min-w-0">
@@ -489,16 +491,13 @@
 
       <div class="pt-0.5 space-y-2">
         {#if previewData.dirty}
-          <label class="flex items-start gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              class="mt-0.5 shrink-0 accent-accent"
-              bind:checked={overwriteConfirmed}
-              disabled={rewindApplying}
-              data-testid="rewind-overwrite-checkbox"
-            />
-            <span class="text-text leading-snug">Overwrite uncommitted changes</span>
-          </label>
+          <Checkbox
+            label="Overwrite uncommitted changes"
+            checked={overwriteConfirmed}
+            disabled={rewindApplying}
+            testId="rewind-overwrite-checkbox"
+            onchange={(next) => (overwriteConfirmed = next)}
+          />
         {/if}
         <div class="flex flex-wrap items-center justify-end gap-1.5">
           <button
@@ -534,7 +533,7 @@
   {:else}
     <!-- Compact per-repo Checkpoints status bar & quick-toggle popover -->
     <div
-      class="relative shrink-0 flex items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-border/60 bg-background/40"
+      class="relative shrink-0 flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-background/40"
       data-testid="turn-checkpoints-status-bar"
     >
       <button
@@ -565,7 +564,8 @@
 
       {#if popoverOpen}
         <div
-          class="absolute right-1.5 left-1.5 top-full mt-1 z-30 rounded-md border border-border bg-surface p-1.5 shadow-lg space-y-1 text-micro"
+          class="absolute right-1.5 left-1.5 top-full mt-1 rounded-md border border-border bg-surface p-1.5 shadow-lg space-y-1 text-micro"
+          style:z-index={LAYERS.MENU}
           role="menu"
           aria-label="Turn checkpoint scope"
           data-testid="turn-checkpoints-popover"
@@ -580,7 +580,7 @@
             onclick={() => void saveRepoOverride(true)}
             data-testid="turn-checkpoints-repo-on"
           >
-            <span>On (This repo)</span>
+            <span>On (This repository)</span>
             {#if settingsView?.repo_override === true}
               <Check size={12} class="text-accent shrink-0" />
             {/if}
@@ -594,7 +594,7 @@
             onclick={() => void saveRepoOverride(false)}
             data-testid="turn-checkpoints-repo-off"
           >
-            <span>Off (This repo)</span>
+            <span>Off (This repository)</span>
             {#if settingsView?.repo_override === false}
               <Check size={12} class="text-accent shrink-0" />
             {/if}
@@ -613,7 +613,7 @@
               <Check size={12} class="text-accent shrink-0" />
             {/if}
           </button>
-          <div class="border-t border-border/60 pt-1">
+          <div class="pt-1">
             <button
               type="button"
               role="menuitemcheckbox"
@@ -707,7 +707,7 @@
         </div>
 
         {#if previewTarget?.id === selected.id}
-          <div class="rounded border border-accent/45 overflow-hidden">
+          <div class="rounded border border-accent/35 overflow-hidden">
             {@render rewindPreviewDrawer(selected)}
           </div>
         {/if}
@@ -867,10 +867,10 @@
             {@const isPreviewing = previewTarget?.id === entry.id}
             <div
               class="rounded border overflow-hidden transition-colors {isPreviewing
-                ? 'border-accent/60 bg-surface/80'
+                ? 'border-accent/65 bg-surface/80'
                 : 'border-border/65 bg-background/60 hover:border-accent/65'}"
             >
-              <div class="px-2 py-1.5 space-y-1 {isPreviewing ? 'border-l-2 border-l-accent' : ''}">
+              <div class="px-2 py-1.5 space-y-1 {isPreviewing ? 'bg-accent/10' : ''}">
                 <div class="flex items-start justify-between gap-1.5">
                   <button
                     type="button"
