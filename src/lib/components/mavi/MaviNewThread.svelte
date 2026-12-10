@@ -56,16 +56,14 @@
   import { createDispatchController, type DispatchMode } from "../../mavi/dispatchController.svelte";
   import { toastStore } from "../../stores/toastStore";
   import { displayName } from "../../repos/paths";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
+  import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviPopoverDialog from "./MaviPopoverDialog.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -212,21 +210,6 @@
   let agentTriggerEl: HTMLButtonElement | undefined = $state();
   let targetTriggerEl: HTMLButtonElement | undefined = $state();
 
-  function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
-    return {
-      anchor: { kind: "element", element: anchorEl, gap: 6, align: "start" },
-      inset: 8,
-      dismiss: {
-        inside: `[data-mavi-start-pop="${uid}-${kind}"]`,
-        escape: "capture",
-        resize: true,
-      },
-      onDismiss: () => {
-        if (openPopover === kind) openPopover = null;
-      },
-    };
-  }
-
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
     if (openPopover === "agent") ensureAgentCatalogs();
@@ -344,6 +327,15 @@
           : 0,
   );
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
+  const comboboxIds = createTriggerComboboxIds(uid);
+  let comboboxAttrs = $derived(
+    triggerComboboxAttrs({
+      uid,
+      open: activeTrigger !== null,
+      itemCount: menuCount,
+      activeIndex: activeMenuIndex,
+    }),
+  );
 
   let pickerModelsForActiveAgent = $derived(
     allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
@@ -831,6 +823,8 @@
     <MaviTriggerMenu
       trigger={activeTrigger}
       placement="below"
+      listboxId={comboboxIds.listboxId}
+      optionId={comboboxIds.optionId}
       commands={slashCommands}
       files={matchedFiles}
       filesLoading={repoFilesLoading}
@@ -873,6 +867,7 @@
       class="mavi-hero-input text-sm text-textPrimary leading-relaxed"
       placeholder="Ask for a change…  / commands · @ files · & agents"
       aria-label="First message"
+      {...comboboxAttrs}
       oninput={() => {
         fit();
         syncCaret();
@@ -905,19 +900,19 @@
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
-          {#if openPopover === "agent"}
-            <div
-              use:portal={"body"}
-              use:popover={popoverConfig("agent", agentTriggerEl)}
-              in:popupEnter
-              out:popoverExit
-              data-mavi-start-pop={`${uid}-agent`}
-              class="mavi-start-popover fixed gp-menu w-72"
-              style:z-index={LAYERS.MENU}
-              role="dialog"
-              aria-label="Agent and model"
-            >
-              <div class="p-2.5 flex flex-col gap-2.5">
+          <MaviPopoverDialog
+            open={openPopover === "agent"}
+            anchor={agentTriggerEl}
+            align="start"
+            inside={`[data-mavi-start-pop="${uid}-agent"]`}
+            label="Agent and model"
+            widthClass="w-72"
+            maxHeight="min(72vh, 26rem)"
+            onDismiss={() => {
+              if (openPopover === "agent") openPopover = null;
+            }}
+          >
+            <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
                   {#each agentChoices as choice (choice.value)}
                     <button
@@ -1030,9 +1025,8 @@
                     </button>
                   {/if}
                 </div>
-              </div>
             </div>
-          {/if}
+          </MaviPopoverDialog>
         </div>
 
         <!-- Target pill -->
@@ -1064,19 +1058,19 @@
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
-          {#if openPopover === "target"}
-            <div
-              use:portal={"body"}
-              use:popover={popoverConfig("target", targetTriggerEl)}
-              in:popupEnter
-              out:popoverExit
-              data-mavi-start-pop={`${uid}-target`}
-              class="mavi-start-popover fixed gp-menu w-80"
-              style:z-index={LAYERS.MENU}
-              role="dialog"
-              aria-label="Where the agent runs"
-            >
-              <div class="p-2.5 flex flex-col gap-2.5">
+          <MaviPopoverDialog
+            open={openPopover === "target"}
+            anchor={targetTriggerEl}
+            align="start"
+            inside={`[data-mavi-start-pop="${uid}-target"]`}
+            label="Where the agent runs"
+            widthClass="w-80"
+            maxHeight="min(72vh, 26rem)"
+            onDismiss={() => {
+              if (openPopover === "target") openPopover = null;
+            }}
+          >
+            <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
                     type="button"
@@ -1214,9 +1208,8 @@
                 {:else}
                   <p class="text-meta text-textMuted">Configure host, directory, and connection check below the composer.</p>
                 {/if}
-              </div>
             </div>
-          {/if}
+          </MaviPopoverDialog>
         </div>
 
         <!-- Mode pill (structured Mavi backends: Claude Code, Codex, ACP) -->
@@ -1442,10 +1435,6 @@
   .mavi-hero-input::placeholder {
     color: rgb(var(--c-text-faint));
     -webkit-text-fill-color: rgb(var(--c-text-faint));
-  }
-  .mavi-start-popover {
-    max-height: min(72vh, 26rem);
-    overflow-y: auto;
   }
   .mavi-ssh {
     container-type: inline-size;

@@ -101,4 +101,40 @@ describe("every popover the action places leaves with the shared exit", () => {
     expect(bar.match(/in:popupEnter\s+out:popoverExit/g)).toHaveLength(2);
     expect(readFileSync(join(SRC, "lib/ui/headerMotion.ts"), "utf8")).not.toMatch(/export const popupExit\b/);
   });
+
+  it("routes every Mavi role=\"dialog\" popover through MaviPopoverDialog", () => {
+    const maviDir = join(SRC, "lib/components/mavi");
+    const maviFiles = svelteFiles(maviDir);
+    const directDialogPopovers = maviFiles
+      .map((file) => ({
+        rel: relative(SRC, file).replaceAll("\\", "/"),
+        source: readFileSync(file, "utf8"),
+      }))
+      .filter(
+        ({ rel, source }) =>
+          rel !== "lib/components/mavi/MaviPopoverDialog.svelte" &&
+          (/\buse:popover\b/.test(source) || /\brole="dialog"/.test(source)),
+      )
+      .map(({ rel }) => rel);
+
+    expect(directDialogPopovers).toEqual([]);
+
+    const shell = readFileSync(join(maviDir, "MaviPopoverDialog.svelte"), "utf8");
+    expect(shell).toContain('use:portal={"body"}');
+    expect(shell).toContain("use:popover={popoverOptions}");
+    expect(shell).toContain("out:popoverExit");
+    expect(shell).toContain('role="dialog"');
+    expect(shell).toContain('tabindex="-1"');
+
+    const callers = [
+      { file: "MaviCustomizePopover.svelte", count: 1 },
+      { file: "MaviModePicker.svelte", count: 1 },
+      { file: "MaviShareContext.svelte", count: 1 },
+      { file: "MaviNewThread.svelte", count: 2 },
+    ];
+    for (const { file, count } of callers) {
+      const source = readFileSync(join(maviDir, file), "utf8");
+      expect(source.match(/<MaviPopoverDialog\b/g)?.length, file).toBe(count);
+    }
+  });
 });

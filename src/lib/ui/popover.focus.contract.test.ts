@@ -57,7 +57,8 @@ describe("every portaled non-modal dialog popover manages keyboard focus", () =>
   });
 
   it("finds all portaled dialog popovers it is meant to police", () => {
-    expect(portaledDialogPopovers.length).toBeGreaterThanOrEqual(12);
+    // Mavi's five anchored popovers share one `role="dialog"` tag in MaviPopoverDialog.svelte.
+    expect(portaledDialogPopovers.length).toBeGreaterThanOrEqual(8);
   });
 
   it("attaches use:popover on every portaled non-modal role='dialog' element", () => {

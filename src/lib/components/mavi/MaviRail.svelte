@@ -11,7 +11,7 @@
   import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
-  import { stepRailThreadKey } from "../../mavi/triageJump";
+  import { classifyRailKeyAction } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, backendLabel, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatRateLimitCountdown } from "../../mavi/rateLimit";
   import { formatAge } from "../../storage/format";
@@ -85,36 +85,36 @@
   }
 
   function handleRailKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || renaming !== null) return;
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target as HTMLElement | null;
     const isInput =
       target?.tagName === "INPUT" ||
       target?.tagName === "TEXTAREA" ||
       target?.tagName === "SELECT" ||
       target?.isContentEditable === true;
+    const targetThreadKey =
+      (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ?? null;
 
-    const lower = event.key.toLowerCase();
-    const isDown = event.key === "ArrowDown" || (!isInput && lower === "j");
-    const isUp = event.key === "ArrowUp" || (!isInput && lower === "k");
+    const action = classifyRailKeyAction({
+      key: event.key,
+      defaultPrevented: event.defaultPrevented,
+      isComposing: event.isComposing,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      altKey: event.altKey,
+      renaming: renaming !== null,
+      isInput,
+      targetThreadKey,
+      flatKeys,
+      focusedKey,
+      openKey: maviStore.openKey,
+    });
 
-    if (isDown || isUp) {
-      if (flatKeys.length === 0) return;
+    if (action.kind === "focus") {
       event.preventDefault();
-      const nextKey = stepRailThreadKey(flatKeys, focusedKey ?? maviStore.openKey, isDown ? 1 : -1);
-      focusThreadButton(nextKey);
-      return;
-    }
-
-    if (event.key === "Enter" && !isInput) {
-      const activeKey =
-        (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ??
-        focusedKey ??
-        maviStore.openKey;
-      if (activeKey && flatKeys.includes(activeKey)) {
-        event.preventDefault();
-        onOpen(activeKey);
-      }
+      focusThreadButton(action.key);
+    } else if (action.kind === "open") {
+      event.preventDefault();
+      onOpen(action.key);
     }
   }
 
