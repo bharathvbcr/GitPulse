@@ -963,6 +963,21 @@ pub(super) fn collect_worktree_deltas(
     Ok((sorted, truncated))
 }
 
+#[cfg(test)]
+thread_local! {
+    static CSR_DIGEST_LOOKUP_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csr_digest_lookup_build_count() {
+    CSR_DIGEST_LOOKUP_BUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn csr_digest_lookup_build_count() -> usize {
+    CSR_DIGEST_LOOKUP_BUILD_COUNT.with(std::cell::Cell::get)
+}
+
 struct CsrDigestLookup {
     by_name_hash: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
@@ -970,6 +985,9 @@ struct CsrDigestLookup {
 
 impl CsrDigestLookup {
     fn from_reader(reader: &devmap_store::CsrGraphReader) -> Self {
+        #[cfg(test)]
+        CSR_DIGEST_LOOKUP_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let mut by_name_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         for idx in 0..reader.node_count() {
@@ -1008,6 +1026,241 @@ impl CsrDigestLookup {
             }
         }
         ids
+    }
+}
+
+fn canonicalize_store_path(path: &Path) -> PathBuf {
+    crate::engine::process::canonicalize_plain(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_anchor_csr_identity(anchor_repo: &Path) -> (PathBuf, Option<PathBuf>) {
+    let prefer_stacked =
+        is_sparse_worktree(anchor_repo) && has_stack_lease_or_legacy_ref(anchor_repo);
+    let local_db = devmap_query::paths::store_path(anchor_repo);
+    if !prefer_stacked && local_db.is_file() {
+        return (
+            canonicalize_store_path(&local_db),
+            Some(Store::csr_sidecar_path(&local_db)),
+        );
+    }
+    if let Ok(Some((_, meta, _))) = open_verified_stacked_store(anchor_repo) {
+        let donor_db = devmap_query::paths::store_path(&meta.anchor_repo_root);
+        let store_id = if donor_db.is_file() {
+            canonicalize_store_path(&donor_db)
+        } else {
+            canonicalize_store_path(Path::new(&meta.base_db_path))
+        };
+        return (store_id, meta.base_csr_path);
+    }
+    if local_db.is_file() {
+        return (
+            canonicalize_store_path(&local_db),
+            Some(Store::csr_sidecar_path(&local_db)),
+        );
+    }
+    (canonicalize_store_path(anchor_repo), None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CsrCacheKey {
+    canonical_store_path: PathBuf,
+    generation: u64,
+    content_sha256: Option<String>,
+}
+
+struct CachedCsrEntry {
+    reader: devmap_store::CsrGraphReader,
+    csr_path: Option<PathBuf>,
+    csr_sha256: Option<String>,
+    lookup: Option<CsrDigestLookup>,
+}
+
+impl CachedCsrEntry {
+    fn reader_and_lookup(&mut self) -> (&devmap_store::CsrGraphReader, &CsrDigestLookup) {
+        let reader = &self.reader;
+        let lookup = self
+            .lookup
+            .get_or_insert_with(|| CsrDigestLookup::from_reader(reader));
+        (reader, lookup)
+    }
+
+    fn matches_sha256(&mut self, expected_sha256: &str) -> bool {
+        if self.csr_sha256.is_none() {
+            if let Some(ref path) = self.csr_path {
+                self.csr_sha256 = devmap_query::stacked::sha256_file_hex(path).ok();
+            }
+        }
+        self.csr_sha256.as_deref() == Some(expected_sha256)
+    }
+}
+
+/// Request-scoped cache of opened [`devmap_store::CsrGraphReader`] handles and
+/// lazily constructed [`CsrDigestLookup`] hash maps shared across one radar scan.
+///
+/// Entries are keyed by canonical store identity and CSR generation so multiple
+/// worktrees sharing the same CSR generation build `CsrDigestLookup` at most once,
+/// clean worktrees build it zero times, and distinct stores or generations stay
+/// isolated. Dropped at the end of the radar scan so no lookup tables persist in
+/// global process memory.
+#[derive(Default)]
+pub(crate) struct RadarCsrContext {
+    entries: HashMap<CsrCacheKey, CachedCsrEntry>,
+    anchor_key: Option<CsrCacheKey>,
+}
+
+impl RadarCsrContext {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seeds the context with the anchor's already-opened [`devmap_store::CsrGraphReader`]
+    /// and generation without constructing [`CsrDigestLookup`] eagerly.
+    pub(crate) fn seed_anchor(
+        &mut self,
+        anchor_repo: &Path,
+        reader: devmap_store::CsrGraphReader,
+        generation: u64,
+    ) {
+        let (canonical_store_path, csr_path) = resolve_anchor_csr_identity(anchor_repo);
+        let key = CsrCacheKey {
+            canonical_store_path,
+            generation,
+            content_sha256: None,
+        };
+        self.entries.insert(
+            key.clone(),
+            CachedCsrEntry {
+                reader,
+                csr_path,
+                csr_sha256: None,
+                lookup: None,
+            },
+        );
+        self.anchor_key = Some(key);
+    }
+
+    /// Returns the seeded anchor [`devmap_store::CsrGraphReader`], if present.
+    pub(crate) fn anchor_reader(&self) -> Option<&devmap_store::CsrGraphReader> {
+        self.anchor_key
+            .as_ref()
+            .and_then(|key| self.entries.get(key))
+            .map(|entry| &entry.reader)
+    }
+
+    fn get_or_open_for_store(
+        &mut self,
+        store: &Store,
+    ) -> Option<(&devmap_store::CsrGraphReader, &CsrDigestLookup)> {
+        let db_path = store.path()?;
+        let canonical_store_path = canonicalize_store_path(db_path);
+        let generation = u64::from(store.latest_generation_id().ok().flatten()?);
+        let key = CsrCacheKey {
+            canonical_store_path,
+            generation,
+            content_sha256: None,
+        };
+        if !self.entries.contains_key(&key) {
+            let reader = store.open_latest_csr_sidecar().ok().flatten()?;
+            let actual_key = CsrCacheKey {
+                canonical_store_path: key.canonical_store_path.clone(),
+                generation: reader.generation(),
+                content_sha256: None,
+            };
+            self.entries
+                .entry(actual_key.clone())
+                .or_insert_with(|| CachedCsrEntry {
+                    reader,
+                    csr_path: Some(Store::csr_sidecar_path(db_path)),
+                    csr_sha256: None,
+                    lookup: None,
+                });
+            return self
+                .entries
+                .get_mut(&actual_key)
+                .map(CachedCsrEntry::reader_and_lookup);
+        }
+        self.entries
+            .get_mut(&key)
+            .map(CachedCsrEntry::reader_and_lookup)
+    }
+
+    fn get_or_open_for_stacked(
+        &mut self,
+        base_store: &Store,
+        meta: &StackedBaseMeta,
+        stacked: &devmap_query::StackedStore,
+    ) -> Option<(&devmap_store::CsrGraphReader, &CsrDigestLookup)> {
+        // Always verify stacked `base.sqlite.csr` against the lease SHA-256 before
+        // reusing or mapping it; a tampered sidecar must fail closed and never fall
+        // back to an unverified `Store::open_latest_csr_sidecar` mmap.
+        if let (Some(record), Some(csr_path)) =
+            (stacked.lease().csr.as_ref(), meta.base_csr_path.as_ref())
+        {
+            let actual = devmap_query::stacked::sha256_file_hex(csr_path).ok()?;
+            if actual != record.sha256 {
+                return None;
+            }
+
+            let donor_db = devmap_query::paths::store_path(&meta.anchor_repo_root);
+            let canonical_store_path = if donor_db.is_file() {
+                canonicalize_store_path(&donor_db)
+            } else {
+                canonicalize_store_path(Path::new(&meta.base_db_path))
+            };
+            let generation = u64::from(meta.generation_id);
+            let primary_key = CsrCacheKey {
+                canonical_store_path: canonical_store_path.clone(),
+                generation,
+                content_sha256: None,
+            };
+
+            let reuse_primary = self
+                .entries
+                .get_mut(&primary_key)
+                .is_some_and(|entry| entry.matches_sha256(&record.sha256));
+            if reuse_primary {
+                return self
+                    .entries
+                    .get_mut(&primary_key)
+                    .map(CachedCsrEntry::reader_and_lookup);
+            }
+
+            let cache_key = if self.entries.contains_key(&primary_key) {
+                CsrCacheKey {
+                    canonical_store_path,
+                    generation,
+                    content_sha256: Some(record.sha256.clone()),
+                }
+            } else {
+                primary_key
+            };
+
+            if !self.entries.contains_key(&cache_key) {
+                let reader = devmap_store::CsrGraphReader::open_mmap(csr_path).ok()?;
+                let actual_key = CsrCacheKey {
+                    generation: reader.generation(),
+                    ..cache_key
+                };
+                self.entries
+                    .entry(actual_key.clone())
+                    .or_insert_with(|| CachedCsrEntry {
+                        reader,
+                        csr_path: Some(csr_path.clone()),
+                        csr_sha256: Some(record.sha256.clone()),
+                        lookup: None,
+                    });
+                return self
+                    .entries
+                    .get_mut(&actual_key)
+                    .map(CachedCsrEntry::reader_and_lookup);
+            }
+            return self
+                .entries
+                .get_mut(&cache_key)
+                .map(CachedCsrEntry::reader_and_lookup);
+        }
+
+        self.get_or_open_for_store(base_store)
     }
 }
 
@@ -1194,15 +1447,31 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
 /// Replaces `StackedStore::overlay().dirty_nodes` (which carries ordinal delta file
 /// indices) with true CSR node IDs from `csr_reader`, and ensures file-scoped
 /// symbol tombstones are populated from `base_store.latest_symbols_for_file`.
+///
+/// When `shared_lookup` is provided by a request-scoped [`RadarCsrContext`], it is
+/// reused directly (subject to generation match) instead of rebuilding
+/// [`CsrDigestLookup::from_reader`].
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
+    shared_lookup: Option<&CsrDigestLookup>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
-    let csr_lookup = csr_reader
-        .filter(|r| r.generation() == overlay.generation)
-        .map(CsrDigestLookup::from_reader);
+    let generation_matches = csr_reader.is_none_or(|r| r.generation() == overlay.generation);
+    let owned_lookup = if shared_lookup.is_some()
+        || !generation_matches
+        || (overlay.modified_files.is_empty() && overlay.tombstoned_files.is_empty())
+    {
+        None
+    } else {
+        csr_reader.map(CsrDigestLookup::from_reader)
+    };
+    let csr_lookup = if generation_matches {
+        shared_lookup.or(owned_lookup.as_ref())
+    } else {
+        None
+    };
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1236,7 +1505,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1281,7 +1550,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1798,7 +2067,12 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
             .ok_or_else(|| CommandError::from("stacked store missing after sync"))?;
         let mut ov = reopened_stacked.overlay().clone();
         let csr_opt = open_worktree_or_anchor_csr(&repo);
-        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, csr_opt.as_ref().map(|(r, _)| r));
+        enrich_stacked_overlay_with_csr(
+            &mut ov,
+            &reopened_base,
+            csr_opt.as_ref().map(|(r, _)| r),
+            None,
+        );
 
         return Ok(WorktreeOverlayReport {
             overlay_path: delta_path.to_string_lossy().into_owned(),
@@ -1923,7 +2197,7 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
     }
     let mut ov = stacked.overlay().clone();
     let csr_opt = open_worktree_or_anchor_csr(&repo);
-    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r));
+    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r), None);
     Ok(Some(ov))
 }
 
@@ -1939,9 +2213,22 @@ pub(crate) struct DirtyNodeScan {
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
 /// without modifying `.git/info/exclude`, creating `.devmap`/`.devcouncil` directories,
 /// or touching `delta.sqlite` (`Owner Stop #1`, `readOnlyHint: true`).
+#[allow(dead_code)]
 pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
+) -> Result<DirtyNodeScan, CommandError> {
+    let mut csr_ctx = RadarCsrContext::new();
+    compute_worktree_dirty_nodes_readonly_with_context(repo_path, fallback_anchor, &mut csr_ctx)
+}
+
+/// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` using a
+/// request-scoped [`RadarCsrContext`] so multiple worktrees sharing a CSR store
+/// and generation reuse one lazily constructed [`CsrDigestLookup`].
+pub(crate) fn compute_worktree_dirty_nodes_readonly_with_context(
+    repo_path: &str,
+    fallback_anchor: Option<&Path>,
+    csr_ctx: &mut RadarCsrContext,
 ) -> Result<DirtyNodeScan, CommandError> {
     let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
@@ -1977,24 +2264,10 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
     };
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(DirtyNodeScan::default());
-    };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    if let Some((ref base_store, _, ref stacked)) = stacked_open {
-        if stacked.delta_present() {
-            let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
-            }
-        }
-    }
-
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let has_stacked_delta = stacked_open
+        .as_ref()
+        .is_some_and(|(_, _, stacked)| stacked.delta_present());
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2004,8 +2277,41 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
                 .as_ref()
                 .and_then(|(_, m, _)| m.base_head_sha.clone())
         });
-
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+    if !has_stacked_delta && deltas.is_empty() {
+        return Ok(DirtyNodeScan {
+            dirty_nodes: devmap_query::RoaringBitmap::new(),
+            truncated,
+        });
+    }
+
+    let resolved_csr = if let Some((ref base_store, ref meta, ref stacked)) = stacked_open {
+        csr_ctx.get_or_open_for_stacked(base_store, meta, stacked)
+    } else {
+        csr_ctx.get_or_open_for_store(store)
+    };
+    let Some((csr_reader, csr_lookup)) = resolved_csr else {
+        return Ok(DirtyNodeScan::default());
+    };
+
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    if let Some((ref base_store, _, ref stacked)) = stacked_open {
+        if stacked.delta_present() {
+            let mut ov = stacked.overlay().clone();
+            enrich_stacked_overlay_with_csr(
+                &mut ov,
+                base_store,
+                Some(csr_reader),
+                Some(csr_lookup),
+            );
+            if ov.generation == csr_reader.generation() {
+                for nid in ov.dirty_nodes.to_vec() {
+                    dirty.insert(nid);
+                }
+            }
+        }
+    }
+
     for (rel_path, _kind) in deltas {
         let indexed_symbols: Vec<String> = store
             .latest_symbols_for_file(&rel_path)
@@ -3709,6 +4015,22 @@ mod tests {
             open_worktree_or_anchor_csr(&wt).is_none(),
             "tampered base.sqlite.csr must NOT fall back to unverified Store::open_latest_csr_sidecar"
         );
+        // Also verify `compute_worktree_dirty_nodes_readonly_with_context` fails closed
+        // even when `RadarCsrContext` is seeded with the untampered anchor CSR!
+        let mut seeded_ctx = RadarCsrContext::new();
+        if let Some((anchor_reader, anchor_gen)) = open_worktree_or_anchor_csr(anchor) {
+            seeded_ctx.seed_anchor(anchor, anchor_reader, anchor_gen);
+        }
+        if let Ok(tampered_scan) = compute_worktree_dirty_nodes_readonly_with_context(
+            wt_str,
+            Some(anchor),
+            &mut seeded_ctx,
+        ) {
+            assert!(
+                tampered_scan.dirty_nodes.is_empty(),
+                "tampered stacked base.sqlite.csr must fail closed and never reuse anchor CSR or fall back to unverified mmap"
+            );
+        }
         let csr_err = crate::codeintel::open_repo_csr_graph(wt_str)
             .err()
             .expect("open_repo_csr_graph must refuse tampered stacked base.sqlite.csr");
@@ -3716,5 +4038,118 @@ mod tests {
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
         );
+    }
+
+    #[test]
+    fn radar_csr_context_skips_clean_reuses_stacked_and_refuses_tampered_csr() {
+        let (dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("stacked-tamper-wt");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/stacked-tamper",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt);
+        provision_worktree_devmap_zero_copy(anchor, &wt).unwrap();
+        let wt_str = wt.to_str().unwrap();
+
+        let mut ctx = RadarCsrContext::new();
+        let (anchor_reader, anchor_gen) =
+            open_worktree_or_anchor_csr(anchor).expect("anchor CSR mmap");
+        ctx.seed_anchor(anchor, anchor_reader, anchor_gen);
+
+        // 1. Clean stacked worktree -> 0 lookup builds.
+        reset_csr_digest_lookup_build_count();
+        let clean =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+                .unwrap();
+        assert!(clean.dirty_nodes.is_empty());
+        assert_eq!(csr_digest_lookup_build_count(), 0);
+
+        // 2. Materialized `delta.sqlite` + live dirty file -> exactly 1 lookup build
+        //    (shared between `enrich_stacked_overlay_with_csr` and the delta loop).
+        fs::write(
+            wt.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(); /* dirty */ }\n",
+        )
+        .unwrap();
+        let delta_path = devmap_extract::paths::stack_delta_path(&wt);
+        let delta = devmap_store::DeltaStore::open(&delta_path).unwrap();
+        delta
+            .tombstone_file("src/caller.rs", "test-delta", 1)
+            .unwrap();
+        drop(delta);
+
+        reset_csr_digest_lookup_build_count();
+        let dirty =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+                .unwrap();
+        assert!(
+            !dirty.dirty_nodes.is_empty(),
+            "expected dirty nodes for stacked worktree"
+        );
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            1,
+            "stacked delta enrichment + live delta loop must share one CsrDigestLookup"
+        );
+
+        // 3. Tamper with `base.sqlite.csr` -> MUST fail closed even though `ctx` is
+        //    already seeded with the valid anchor CSR and its built lookup!
+        let lease = devmap_query::stacked::StackLease::read_from(
+            &devmap_extract::paths::stack_lease_path(&wt),
+        )
+        .unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&lease.base_sqlite_path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        let mut csr_bytes = fs::read(&csr_path).unwrap();
+        let last = csr_bytes.len() - 1;
+        csr_bytes[last] ^= 0xFF;
+        fs::write(&csr_path, &csr_bytes).unwrap();
+        // Re-seal read-only so `StackedStore::open` passes its mode check and
+        // `RadarCsrContext::get_or_open_for_stacked` must reject the SHA-256 mismatch.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+
+        if let Ok(tampered) =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+        {
+            assert!(
+                tampered.dirty_nodes.is_empty(),
+                "tampered base.sqlite.csr must fail closed and never reuse anchor CSR or fall back to unverified mmap"
+            );
+        }
     }
 }
