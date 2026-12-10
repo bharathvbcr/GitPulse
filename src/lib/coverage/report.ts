@@ -722,15 +722,37 @@ const PROJECT_BUILD_FAILED = [
 ];
 
 const TEST_SUITE_RAN_FAILURE = [
+  // JS / TS (Vitest, Jest)
   /Test Files\s+\d+\s+failed/i,
   /Failed Tests/i,
   /\bFAIL\s+\S+\.(t|j)sx?\b/i,
   /Tests:\s+\d+\s+failed/i,
-  /not wrapped in act\s*\(/i,
-  /React does not recognize the `[A-Za-z0-9$_]+` prop on a DOM element/i,
+  // Python (pytest)
   /^FAILED\s+\S+/m,
+  // Go (`go test`)
   /^--- FAIL:/m,
+  // Rust (`cargo test`, `cargo llvm-cov`, `cargo nextest`)
+  /^test result: FAILED\./m,
+  /^\s*FAIL\s+\[\s*[\d.]+s\]\s+\S+/m,
+  // PHPUnit
+  /^FAILURES!\s*$/m,
+  /^Tests:\s+\d+,\s+Assertions:\s+\d+,\s+(?:Failures|Errors):\s+[1-9]\d*/m,
+  // Ruby (RSpec)
+  /^\d+\s+examples?,\s+[1-9]\d*\s+failures?/m,
+  // .NET (`dotnet test`)
+  /^Failed!\s+-\s+Failed:\s+[1-9]\d*/m,
+  /^\s*Failed\s+\S+\s+\[\d+\s*(?:ms|s)\]/m,
+  // Swift (XCTest, Swift Testing)
+  /Test Case '.*' failed \(/i,
+  /✘ Test ".*" failed after /,
+  /Test run with \d+ tests? failed/i,
+  // Dart / Flutter
+  /Some tests failed\./,
+  /^\d{2}:\d{2}\s+\+\d+\s+-[1-9]\d*:/m,
 ];
+
+const GENERATOR_RAN_COMMAND =
+  /\b(?:vitest|jest|c8|nyc)\b|\b(?:npm|pnpm|yarn|bun)\s+run\b|\bcargo\s+(?:llvm-cov|tarpaulin)\b|\bcoverage\s+run\b|--cov(?:erage)?(?:[=\s]|$)|-coverprofile\b|--enable-code-coverage\b|XPlat Code Coverage/i;
 
 /**
  * What went wrong, as a fact rather than as a sentence.
@@ -746,6 +768,7 @@ export type CoverageFailureCause =
   | { kind: "not_allowlisted" }
   | { kind: "npx_refused_install" }
   | { kind: "vitest_provider_missing" }
+  | { kind: "pytest_cov_missing" }
   | { kind: "no_gradle_wrapper" }
   /** `module` is `<path>:<line>` of the importing frame, or null if unreadable. */
   | { kind: "pytest_collection_abort"; module: string | null }
@@ -789,10 +812,15 @@ export function classifyCoverageFailure(
     return { kind: "npx_refused_install" };
   }
   if (
-    /Cannot find dependency '@vitest\/coverage-v8'/i.test(output) ||
-    /MISSING DEPENDENCY/i.test(output)
+    /(?:Cannot find (?:dependency|package|module)|MISSING DEPENDENCY|Failed to load)[^\n]*@vitest\/coverage-(?:v8|istanbul)/i.test(
+      output,
+    ) ||
+    /@vitest\/coverage-(?:v8|istanbul)[^\n]*(?:not found|missing|not installed)/i.test(output)
   ) {
     return { kind: "vitest_provider_missing" };
+  }
+  if (/unrecognized arguments:[^\n]*--cov(?:[=\s-]|$)/i.test(output)) {
+    return { kind: "pytest_cov_missing" };
   }
   if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {
     return { kind: "no_gradle_wrapper" };
@@ -805,7 +833,7 @@ export function classifyCoverageFailure(
   }
   if (TEST_SUITE_RAN_FAILURE.some((pattern) => pattern.test(output))) {
     const cmd = typeof command === "string" ? command : "";
-    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|npm run/.test(cmd) };
+    return { kind: "tests_failed", generatorRan: GENERATOR_RAN_COMMAND.test(cmd) };
   }
   return null;
 }
@@ -827,7 +855,9 @@ export function coverageFailureHint(
     case "npx_refused_install":
       return "npx --no-install will not download a missing runner. Declare a coverage script or install the package locally.";
     case "vitest_provider_missing":
-      return "Vitest ran without a coverage provider. Add @vitest/coverage-v8 or use the package.json coverage script.";
+      return "Vitest ran without a coverage provider. Add @vitest/coverage-v8 or @vitest/coverage-istanbul, or use the package.json coverage script.";
+    case "pytest_cov_missing":
+      return "pytest ran without the pytest-cov plugin, so `--cov` was not recognized. Install `pytest-cov` in the repository virtualenv (or run coverage via `coverage run -m pytest`).";
     case "no_gradle_wrapper":
       return "No Gradle wrapper in this repository. Waylode will not invent ./gradlew.";
     case "pytest_collection_abort": {

@@ -451,7 +451,7 @@
      * so every surface that shows the outcome must show this too. A bare
      * "passed" here would be a percentage over a quietly reduced denominator.
      */
-    recovery?: { note: string; limitation: CoverageLimitation };
+    recovery?: { note: string; limitation?: CoverageLimitation | null };
   }
 
   let aiOpen = $state(false);
@@ -470,6 +470,7 @@
       summary?: string;
       duration_ms?: number;
       runId?: number;
+      recovery?: { note: string; limitation?: CoverageLimitation | null };
     }
   > = $state({});
   /** Issued per command invocation; see `ScriptStatus.runId`. */
@@ -484,11 +485,16 @@
    * Derived from the run statuses rather than tracked separately, so the
    * report and the panel cannot disagree about what was left out.
    */
-  let coverageExclusions = $derived(
-    Object.values(scriptStatuses)
-      .filter((status) => status.status === "passed" && status.recovery)
-      .map((status) => ({ command: status.label, limitation: status.recovery!.limitation })),
-  );
+  let coverageExclusions = $derived([
+    ...Object.values(scriptStatuses)
+      .filter((status) => status.status === "passed" && status.recovery?.limitation)
+      .map((status) => ({ command: status.label, limitation: status.recovery!.limitation! })),
+    ...aiSteps.flatMap((step) => {
+      const res = stepResults[step.id];
+      if (res?.status !== "passed" || !res.recovery?.limitation) return [];
+      return [{ command: step.command ?? step.text, limitation: res.recovery.limitation }];
+    }),
+  ]);
   let runningMissing = $state(false);
   const aiFlash = createCopyFlash((value) => (generationCopied = value));
   let copiedScriptKey = $state<string | null>(null);
@@ -861,21 +867,56 @@
       passed = runPassed(res);
       if (!guard.isLive()) return false;
 
-      const detail = formatRunDetail(res);
-      const summary = formatRunSummary(res);
+      let detail = formatRunDetail(res);
+      let summary = formatRunSummary(res);
+      let exitCode = res.exit_code;
+      let durationMs = res.duration_ms;
+      let recovery: CoverageRecovery | null = null;
+
+      if (!passed) {
+        // Strictly non-mutating recovery under the read-only `coverage`
+        // action kind: bounded to one retry and never writes to the repo.
+        const plan = planCoverageRecovery(argv, detail, {
+          repoPath,
+          goModules: report?.go_modules,
+          goModulesPartial: report?.go_modules_partial,
+        });
+        if (plan) {
+          stepResults[step.id] = { running: true, detail: plan.note, runId };
+          const outcome = await runRecoverySteps(plan, repoPath, guard, {
+            actionKind: "coverage",
+            journalKind: "coverage-step",
+          });
+          if (outcome === null) return false;
+          if (outcome.passed) {
+            passed = true;
+            recovery = plan;
+            detail = outcome.detail;
+            summary = outcome.summary;
+            exitCode = outcome.exitCode;
+            durationMs = outcome.durationMs;
+          } else {
+            detail = `${detail}\n\nAutomatic retry (${outcome.failedCommand}) also failed:\n${outcome.detail}`;
+          }
+        }
+      }
+
       stepResults[step.id] = {
         running: false,
         status: passed ? "passed" : "failed",
         detail,
         summary,
-        duration_ms: res.duration_ms,
+        duration_ms: durationMs,
         runId,
+        ...(recovery
+          ? { recovery: { note: recovery.note, limitation: recovery.limitation } }
+          : {}),
       };
 
       if (!passed) {
         diagnostics.error(
           "coverage",
-          failureLogEntry(actionLabel, res.exit_code, detail),
+          failureLogEntry(actionLabel, exitCode, detail),
         );
       }
     } catch (err: unknown) {
@@ -971,20 +1012,35 @@
     plan: CoverageRecovery,
     repoPath: string,
     guard: AsyncGuard,
+    options: {
+      actionKind?: "coverage" | "coverage_generator";
+      journalKind?: "coverage-step" | "coverage-script";
+    } = {},
   ): Promise<{
     passed: boolean;
     detail: string;
     summary: string;
     exitCode: number | null;
+    durationMs: number;
     failedCommand: string;
   } | null> {
     const details: string[] = [];
     const label = (step: CoverageRecoveryStep, body: string) =>
       plan.steps.length > 1 ? `${step.command}:\n${body}` : body;
     let last: { res: TerminalRunResult; step: CoverageRecoveryStep } | null = null;
+    let totalDurationMs = 0;
+    const actionKind = options.actionKind ?? "coverage_generator";
+    const journalKind = options.journalKind ?? "coverage-script";
     for (const step of plan.steps) {
-      const res = await invokeCoverageCommand(step.argv, repoPath, step.command);
+      const res = await runManviAction({
+        repoPath,
+        argv: step.argv,
+        actionKind,
+        journalKind,
+        label: step.command,
+      });
       if (!guard.isLive()) return null;
+      totalDurationMs += res.duration_ms;
       details.push(label(step, formatRunDetail(res)));
       last = { res, step };
       if (!runPassed(res)) {
@@ -993,6 +1049,7 @@
           detail: details.join("\n\n"),
           summary: formatRunSummary(res),
           exitCode: res.exit_code,
+          durationMs: totalDurationMs,
           failedCommand: step.command,
         };
       }
@@ -1004,6 +1061,7 @@
       detail: details.join("\n\n"),
       summary: formatRunSummary(last.res),
       exitCode: last.res.exit_code,
+      durationMs: totalDurationMs,
       failedCommand: last.step.command,
     };
   }
@@ -2554,6 +2612,27 @@
 
                     {#if step.error}
                       <div class="text-micro text-warn">{step.error}</div>
+                    {/if}
+
+                    {#if res?.status === "passed" && res.recovery?.note}
+                      <div
+                        class="px-2 py-1.5 rounded bg-warn/10 border border-warn/35 text-micro text-warn leading-relaxed"
+                        data-step-recovery-note
+                      >
+                        {res.recovery.note}
+                      </div>
+                    {/if}
+
+                    {#if res?.status === "failed"}
+                      {@const stepHint = coverageFailureHint(step.command ?? step.text, res.detail)}
+                      {#if stepHint}
+                        <div
+                          class="px-2 py-1.5 rounded bg-warn/10 border border-warn/35 text-micro text-warn leading-relaxed"
+                          data-step-failure-hint
+                        >
+                          {stepHint}
+                        </div>
+                      {/if}
                     {/if}
 
                     {#if res?.detail}

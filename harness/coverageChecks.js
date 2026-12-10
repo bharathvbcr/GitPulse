@@ -208,6 +208,44 @@ export async function runCoverageChecks(ctx) {
     byText("Run all").click();
     await until(() => argvs().length === 2 && idle());
     ok("run all runs every step in order when they pass", () => argvs().join("|") === "npm run cov-one|npm run cov-two", argvs);
+
+    // AI plan step failure hint + non-mutating recovery under read-only `coverage` kind.
+    runs.length = 0;
+    knobs.aiHandler = () => aiResult("1. Run pytest: `pytest --cov --cov-report=xml`");
+    knobs.runHandler = (argv) => done({
+      command: argv.join(" "),
+      exit_code: 1,
+      stderr_tail: "pytest: error: unrecognized arguments: --cov --cov-report=xml",
+    });
+    byText("Generate AI report").click();
+    await until(() => region().textContent.includes("pytest --cov --cov-report=xml"));
+    button("Execute this command step directly").click();
+    await until(() => !!document.querySelector("[data-step-failure-hint]") && idle());
+    ok("a failed AI step renders coverageFailureHint above the raw output",
+      () => flat(document.querySelector("[data-step-failure-hint]")).includes("pytest-cov"));
+
+    runs.length = 0;
+    const abortOut = [
+      "INTERNALERROR> Traceback (most recent call last):",
+      `INTERNALERROR>   File "${REPO}/bench/stress_test.py", line 10, in <module>`,
+      "INTERNALERROR>     sys.exit(0)",
+      "INTERNALERROR> SystemExit: 0",
+    ].join("\n");
+    knobs.runHandler = (argv) => done({
+      command: argv.join(" "),
+      ...(argv.includes("--ignore=bench/stress_test.py")
+        ? { exit_code: 0, stdout_tail: "1 passed" }
+        : { exit_code: 3, stdout_tail: abortOut }),
+    });
+    button("Execute this command step directly").click();
+    await until(() => !!document.querySelector("[data-step-recovery-note]") && idle());
+    ok("a failed AI step runs non-mutating recovery under read-only coverage kind",
+      () => argvs().join("|") === "pytest --cov --cov-report=xml|pytest --cov --cov-report=xml --ignore=bench/stress_test.py"
+        && runs.every(run => run.actionKind === "coverage"),
+      argvs);
+    ok("a recovered AI step renders its recovery note",
+      () => flat(document.querySelector("[data-step-recovery-note]")).includes("bench/stress_test.py"));
+
     // A step that settles after the user left is still journaled.
     setRunDelay(400);
     runs.length = 0;

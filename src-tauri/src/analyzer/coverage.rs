@@ -9,7 +9,8 @@ use crate::analyzer::language::LanguageDetector;
 use crate::coverage_toolchain::{
     gcovr_install_arguments, managed_venv_python, pytest_install_arguments,
     DEFAULT_JS_COVERAGE_PROVIDER, GCOVR_MODULE, JS_COVERAGE_PROVIDERS, MANAGED_VENV_DIR,
-    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, VENV_PYTHON_RELPATHS,
+    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, PYTEST_COV_PACKAGE,
+    VENV_PYTHON_RELPATHS,
 };
 use crate::deadline::ScanDeadline;
 use crate::engine::git_cli::{
@@ -1507,11 +1508,82 @@ fn javascript_has_vitest_coverage_provider(pkg: &serde_json::Value) -> bool {
         .any(|provider| package_has_dep(pkg, provider))
 }
 
-fn javascript_coverage_commands(repo: &Path) -> Vec<String> {
+fn javascript_package_manager(repo: &Path, pkg: &serde_json::Value) -> &'static str {
+    if let Some(declared) = pkg.get("packageManager").and_then(|v| v.as_str()) {
+        let name = declared
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "pnpm" => return "pnpm",
+            "yarn" => return "yarn",
+            "bun" => return "bun",
+            "npm" => return "npm",
+            _ => {}
+        }
+    }
+    if manifest_is_file(repo, "pnpm-lock.yaml") {
+        return "pnpm";
+    }
+    if manifest_is_file(repo, "yarn.lock") {
+        return "yarn";
+    }
+    if manifest_is_file(repo, "bun.lock") || manifest_is_file(repo, "bun.lockb") {
+        return "bun";
+    }
+    "npm"
+}
+
+fn javascript_package_manager_for_repo(repo: &Path) -> &'static str {
+    match read_root_package_json(repo) {
+        Some(pkg) => javascript_package_manager(repo, &pkg),
+        None => "npm",
+    }
+}
+
+fn javascript_provider_install_command(pm: &str) -> String {
+    match pm {
+        "pnpm" | "yarn" | "bun" => format!("{pm} add -D {DEFAULT_JS_COVERAGE_PROVIDER}"),
+        _ => format!("npm install --save-dev {DEFAULT_JS_COVERAGE_PROVIDER}"),
+    }
+}
+
+fn script_uses_vitest(script: &str) -> bool {
+    script
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
+        .any(|token| {
+            let trimmed = token.trim_matches(|c| matches!(c, '"' | '\''));
+            if trimmed.contains('=') {
+                return false;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            lower == "vitest" || lower.ends_with("/vitest") || lower.ends_with("\\vitest")
+        })
+}
+
+struct JavascriptCoverageCommands {
+    package_manager: &'static str,
+    generate: Vec<String>,
+    setup: Vec<String>,
+    tool_detail: Option<String>,
+}
+
+fn javascript_coverage_commands(repo: &Path) -> JavascriptCoverageCommands {
     let mut commands = Vec::new();
+    let mut setup = Vec::new();
+    let mut tool_detail = None;
     let Some(pkg) = read_root_package_json(repo) else {
-        return commands;
+        return JavascriptCoverageCommands {
+            package_manager: "npm",
+            generate: commands,
+            setup,
+            tool_detail,
+        };
     };
+    let pm = javascript_package_manager(repo, &pkg);
+    let has_provider = javascript_has_vitest_coverage_provider(&pkg);
     // Prefer a declared coverage script over a generic vitest/jest argv.
     // `coverage` is the historical name; `test:coverage` is the npm
     // convention ScholarLM and others actually ship. Do not pick every
@@ -1519,19 +1591,36 @@ fn javascript_coverage_commands(repo: &Path) -> Vec<String> {
     // a JavaScript generator). Never invent `npx --no-install vitest|jest`
     // when the checkout has no local runner — npx then fails with
     // "missing packages and no YES option" or a missing coverage provider.
-    if package_script(&pkg, "coverage").is_some() {
-        commands.push("npm run coverage".into());
-    } else if package_script(&pkg, "test:coverage").is_some() {
-        commands.push("npm run test:coverage".into());
+    if let Some(script) = package_script(&pkg, "coverage") {
+        commands.push(format!("{pm} run coverage"));
+        if script_uses_vitest(script) && !has_provider {
+            setup.push(javascript_provider_install_command(pm));
+            tool_detail = Some(format!(
+                "The coverage script runs Vitest, but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+            ));
+        }
+    } else if let Some(script) = package_script(&pkg, "test:coverage") {
+        commands.push(format!("{pm} run test:coverage"));
+        if script_uses_vitest(script) && !has_provider {
+            setup.push(javascript_provider_install_command(pm));
+            tool_detail = Some(format!(
+                "The test:coverage script runs Vitest, but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+            ));
+        }
     } else {
-        if package_has_dep(&pkg, "vitest") && javascript_has_vitest_coverage_provider(&pkg) {
+        if package_has_dep(&pkg, "vitest") && has_provider {
             commands.push("npx --no-install vitest run --coverage".into());
         }
         if package_has_dep(&pkg, "jest") || package_has_dep(&pkg, "@jest/core") {
             commands.push("npx --no-install jest --coverage".into());
         }
     }
-    commands
+    JavascriptCoverageCommands {
+        package_manager: pm,
+        generate: commands,
+        setup,
+        tool_detail,
+    }
 }
 
 fn javascript_unready_detail(repo: &Path) -> String {
@@ -1909,6 +1998,72 @@ fn interpreter_has_pytest(repo: &Path, python_rel: &str) -> bool {
     interpreter_has_console_script(repo, python_rel, "pytest")
 }
 
+/// True when the virtualenv has `pytest-cov` installed, decided purely from
+/// `site-packages` on disk without ever spawning the Python interpreter.
+///
+/// Inherits the Finder hang-safety invariant from [`interpreter_has_pytest`]:
+/// inspects POSIX (`lib/python*/site-packages`, `lib64/python*/site-packages`)
+/// and Windows (`Lib/site-packages`) layouts for `pytest_cov` package or
+/// distribution metadata.
+fn interpreter_has_pytest_cov(repo: &Path, python_rel: &str) -> bool {
+    let Some((bin_dir, _)) = python_rel.rsplit_once('/') else {
+        return false;
+    };
+    let Some((venv_dir, _)) = bin_dir.rsplit_once('/') else {
+        return false;
+    };
+    if venv_dir.is_empty() {
+        return false;
+    }
+    let Ok(venv_root) = sandbox_join(repo, venv_dir) else {
+        return false;
+    };
+
+    let mut site_packages_dirs = Vec::new();
+    let win_site = venv_root.join("Lib").join("site-packages");
+    if win_site.is_dir() {
+        site_packages_dirs.push(win_site);
+    }
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = venv_root.join(lib_name);
+        let Ok(entries) = std::fs::read_dir(&lib_dir) else {
+            continue;
+        };
+        for entry in entries.take(64).flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.to_ascii_lowercase().starts_with("python") {
+                continue;
+            }
+            let sp = entry.path().join("site-packages");
+            if sp.is_dir() {
+                site_packages_dirs.push(sp);
+            }
+        }
+    }
+
+    site_packages_dirs.iter().any(|sp| {
+        if sp.join("pytest_cov").is_dir() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(sp) else {
+            return false;
+        };
+        entries.take(4096).flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return false;
+            };
+            let lower = name_str.to_ascii_lowercase();
+            lower == "pytest_cov"
+                || ((lower.starts_with("pytest_cov-") || lower.starts_with("pytest-cov-"))
+                    && (lower.ends_with(".dist-info") || lower.ends_with(".egg-info")))
+        })
+    })
+}
+
 /// True when `pip install <tool>` has already run for this interpreter.
 ///
 /// Generalized from the pytest probe so the C/C++ planner asks the same
@@ -2230,13 +2385,15 @@ fn rust_coverage_plan(
 /// Deliberately narrow: a checkout with no test runner at all is not a missing
 /// package, it is a missing test suite, and `npm install vitest` would leave
 /// the user with a runner and nothing to run.
-fn javascript_provider_setup(repo: &Path) -> Option<(String, String)> {
+fn javascript_provider_setup(repo: &Path) -> Option<(&'static str, String, String)> {
     let pkg = read_root_package_json(repo)?;
     if !package_has_dep(&pkg, "vitest") || javascript_has_vitest_coverage_provider(&pkg) {
         return None;
     }
+    let pm = javascript_package_manager(repo, &pkg);
     Some((
-        format!("npm install --save-dev {DEFAULT_JS_COVERAGE_PROVIDER}"),
+        pm,
+        javascript_provider_install_command(pm),
         format!(
             "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
         ),
@@ -2244,26 +2401,42 @@ fn javascript_provider_setup(repo: &Path) -> Option<(String, String)> {
 }
 
 fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePlan {
-    let generate = javascript_coverage_commands(repo);
-    if !generate.is_empty() {
+    let cmds = javascript_coverage_commands(repo);
+    if !cmds.generate.is_empty() {
         if !npm_ready {
-            // Every command this planner emits is `npm run …` or `npx …`.
-            // Publishing them without npm on PATH is a Run button that fails
-            // at spawn.
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage script cannot run. Install Node.js, then rescan.",
-            );
+            // Every command this planner emits uses the detected package manager
+            // or `npx`. Publishing them without the runtime on PATH is a Run
+            // button that fails at spawn.
+            return LanguageCoveragePlan::unavailable(&format!(
+                "{} is not installed, so the coverage script cannot run. Install Node.js, then rescan.",
+                cmds.package_manager
+            ));
+        }
+        if !cmds.setup.is_empty() {
+            return LanguageCoveragePlan {
+                generate: cmds.generate,
+                setup: cmds.setup,
+                tool_ready: false,
+                tool_detail: cmds.tool_detail.unwrap_or_else(|| {
+                    format!(
+                        "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+                    )
+                }),
+                duration_hint:
+                    "Installing the coverage provider and running the suite usually takes a minute or two."
+                        .into(),
+            };
         }
         return LanguageCoveragePlan::ready(
-            generate,
+            cmds.generate,
             "Frontend coverage usually finishes in about a minute.",
         );
     }
-    if let Some((setup, detail)) = javascript_provider_setup(repo) {
+    if let Some((pm, setup, detail)) = javascript_provider_setup(repo) {
         if !npm_ready {
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage provider cannot be installed. Install Node.js, then rescan.",
-            );
+            return LanguageCoveragePlan::unavailable(&format!(
+                "{pm} is not installed, so the coverage provider cannot be installed. Install Node.js, then rescan."
+            ));
         }
         return LanguageCoveragePlan {
             generate: vec!["npx --no-install vitest run --coverage".into()],
@@ -2312,22 +2485,33 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
     }
     if let Some(python) = venv {
         let generate = vec![pytest_generate_command(Some(python))];
-        if interpreter_has_pytest(repo, python) {
+        let has_pytest = interpreter_has_pytest(repo, python);
+        let has_pytest_cov = interpreter_has_pytest_cov(repo, python);
+        if has_pytest && has_pytest_cov {
             return LanguageCoveragePlan::ready(
                 generate,
                 "Python coverage can take a few minutes.",
             );
         }
+        let (setup_args, tool_detail, duration_hint) = if has_pytest {
+            (
+                PYTEST_COV_PACKAGE.to_string(),
+                format!("pytest-cov is not installed in the project virtualenv ({python})."),
+                "Installing pytest-cov and generating Python coverage can take a few minutes.",
+            )
+        } else {
+            (
+                pytest_install_arguments(),
+                format!("pytest is not installed in the project virtualenv ({python})."),
+                "Installing pytest and generating Python coverage can take a few minutes.",
+            )
+        };
         return LanguageCoveragePlan {
             generate,
-            setup: vec![format!(
-                "{python} -m pip install {}",
-                pytest_install_arguments()
-            )],
+            setup: vec![format!("{python} -m pip install {setup_args}")],
             tool_ready: false,
-            tool_detail: format!("pytest is not installed in the project virtualenv ({python})."),
-            duration_hint:
-                "Installing pytest and generating Python coverage can take a few minutes.".into(),
+            tool_detail,
+            duration_hint: duration_hint.into(),
         };
     }
 
@@ -2788,7 +2972,8 @@ fn fill_suggested_commands(
     // Go in it must not pay for a `go version` spawn.
     let javascript = javascript_coverage_plan(
         repo,
-        !family_present(families, "javascript") || program_on_path("npm"),
+        !family_present(families, "javascript")
+            || program_on_path(javascript_package_manager_for_repo(repo)),
     );
     let rust = rust_coverage_plan(repo, layout.cargo_dirs, llvm_cov_ready);
     let python = if family_present(families, "python") {
@@ -5970,7 +6155,108 @@ src/main.go:4.1,4.8 1 0
             "a/b/c/d/e/python",
         ] {
             let _ = interpreter_has_pytest(repo.path(), rel);
+            let _ = interpreter_has_pytest_cov(repo.path(), rel);
         }
+    }
+
+    #[test]
+    fn pytest_cov_readiness_detects_posix_and_windows_layouts_without_spawning() {
+        // POSIX layout: .venv/lib/python3.12/site-packages/pytest_cov-*.dist-info
+        let posix_dist = git_repo();
+        std::fs::create_dir_all(posix_dist.path().join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(
+            posix_dist
+                .path()
+                .join(".venv/lib/python3.12/site-packages/pytest_cov-6.0.0.dist-info"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(posix_dist.path(), ".venv/bin/python"),
+            "POSIX dist-info metadata must mark pytest-cov present"
+        );
+
+        // POSIX layout: package directory only
+        let posix_pkg = git_repo();
+        std::fs::create_dir_all(
+            posix_pkg
+                .path()
+                .join(".venv/lib/python3.11/site-packages/pytest_cov"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(posix_pkg.path(), ".venv/bin/python"),
+            "POSIX pytest_cov package dir must mark pytest-cov present"
+        );
+
+        // Windows layout: .venv/Lib/site-packages/pytest_cov-*.dist-info
+        let win_repo = git_repo();
+        std::fs::create_dir_all(
+            win_repo
+                .path()
+                .join(".venv/Lib/site-packages/pytest_cov-5.0.0.dist-info"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(win_repo.path(), ".venv/Scripts/python.exe"),
+            "Windows Lib/site-packages metadata must mark pytest-cov present"
+        );
+
+        // Empty site-packages -> false
+        let empty = git_repo();
+        std::fs::create_dir_all(empty.path().join(".venv/lib/python3.12/site-packages")).unwrap();
+        assert!(
+            !interpreter_has_pytest_cov(empty.path(), ".venv/bin/python"),
+            "an empty site-packages must not report pytest-cov installed"
+        );
+    }
+
+    #[test]
+    fn python_plan_installs_only_pytest_cov_when_venv_already_has_pytest() {
+        let repo = git_repo();
+        write(repo.path(), "app/main.py", "print(1)\n");
+        let built = std::process::Command::new("python3")
+            .args(["-m", "venv", ".venv"])
+            .current_dir(repo.path())
+            .status_locked();
+        match built {
+            Ok(status) if status.success() => {}
+            _ => return,
+        }
+
+        let rel = managed_venv_python();
+        // Simulate pytest installed without pytest-cov.
+        let bin_dir = rel.rsplit_once('/').unwrap().0;
+        let pytest_script = if cfg!(windows) {
+            format!("{bin_dir}/pytest.exe")
+        } else {
+            format!("{bin_dir}/pytest")
+        };
+        write(repo.path(), &pytest_script, "#!/bin/sh\n");
+
+        let plan = python_coverage_plan(repo.path(), true);
+        assert!(
+            !plan.tool_ready,
+            "venv with pytest but no pytest-cov must not be ready"
+        );
+        assert_eq!(
+            plan.setup,
+            vec![format!("{rel} -m pip install pytest-cov")],
+            "setup must install pytest-cov into the repo venv"
+        );
+        assert!(plan.tool_detail.contains("pytest-cov"));
+
+        // Now add pytest_cov metadata and verify it flips to tool_ready: true.
+        std::fs::create_dir_all(
+            repo.path()
+                .join(".venv/Lib/site-packages/pytest_cov-6.0.0.dist-info"),
+        )
+        .unwrap();
+        let ready = python_coverage_plan(repo.path(), true);
+        assert!(
+            ready.tool_ready,
+            "venv with both pytest and pytest-cov must be ready"
+        );
+        assert!(ready.setup.is_empty());
     }
 
     #[test]
@@ -6471,6 +6757,93 @@ src/main.go:4.1,4.8 1 0
             .find(|f| f.family == "javascript")
             .expect("javascript family");
         assert_eq!(js.suggested_commands, vec!["npm run coverage".to_string()]);
+    }
+
+    #[test]
+    fn javascript_vitest_script_without_provider_emits_setup_step() {
+        for (script_name, lockfile, expected_run, expected_install) in [
+            (
+                "coverage",
+                None,
+                "npm run coverage",
+                "npm install --save-dev @vitest/coverage-v8",
+            ),
+            (
+                "test:coverage",
+                Some("pnpm-lock.yaml"),
+                "pnpm run test:coverage",
+                "pnpm add -D @vitest/coverage-v8",
+            ),
+            (
+                "coverage",
+                Some("yarn.lock"),
+                "yarn run coverage",
+                "yarn add -D @vitest/coverage-v8",
+            ),
+            (
+                "test:coverage",
+                Some("bun.lock"),
+                "bun run test:coverage",
+                "bun add -D @vitest/coverage-v8",
+            ),
+        ] {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "package.json",
+                &format!(
+                    r#"{{"name":"app","scripts":{{"{script_name}":"vitest run --coverage"}},"devDependencies":{{"vitest":"2.0.0"}}}}"#
+                ),
+            );
+            if let Some(lock) = lockfile {
+                write(repo.path(), lock, "");
+            }
+
+            let plan = javascript_coverage_plan(repo.path(), true);
+            assert!(
+                !plan.tool_ready,
+                "vitest script {script_name} without provider must not be ready"
+            );
+            assert_eq!(plan.generate, vec![expected_run.to_string()]);
+            assert_eq!(plan.setup, vec![expected_install.to_string()]);
+            assert!(plan.tool_detail.contains("@vitest/coverage-v8"));
+
+            // Every emitted setup and generate command must pass the MANVI gate.
+            let setup_argv: Vec<String> = plan.setup[0]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            crate::terminal::validate_manvi_action(
+                &setup_argv,
+                crate::terminal::ManviActionKind::CoverageGenerator,
+            )
+            .expect("vitest provider setup command must be allowlisted");
+        }
+    }
+
+    #[test]
+    fn javascript_vitest_script_with_istanbul_or_non_vitest_script_is_ready() {
+        let istanbul = git_repo();
+        write(
+            istanbul.path(),
+            "package.json",
+            r#"{"scripts":{"test:coverage":"vitest run --coverage"},"devDependencies":{"vitest":"2.0.0","@vitest/coverage-istanbul":"2.0.0"}}"#,
+        );
+        let plan = javascript_coverage_plan(istanbul.path(), true);
+        assert!(plan.tool_ready);
+        assert!(plan.setup.is_empty());
+        assert_eq!(plan.generate, vec!["npm run test:coverage".to_string()]);
+
+        let jest_script = git_repo();
+        write(
+            jest_script.path(),
+            "package.json",
+            r#"{"scripts":{"coverage":"jest --coverage"}}"#,
+        );
+        let plan = javascript_coverage_plan(jest_script.path(), true);
+        assert!(plan.tool_ready);
+        assert!(plan.setup.is_empty());
+        assert_eq!(plan.generate, vec!["npm run coverage".to_string()]);
     }
 
     #[test]
@@ -7672,7 +8045,7 @@ src/main.go:4.1,4.8 1 0
             write(
                 repo.path(),
                 "package.json",
-                r#"{"scripts":{"coverage":"vitest run --coverage"}}"#,
+                r#"{"scripts":{"coverage":"vitest run --coverage"},"devDependencies":{"@vitest/coverage-v8":"2.0.0"}}"#,
             );
 
             let ready = javascript_coverage_plan(repo.path(), true);
@@ -8097,6 +8470,21 @@ src/main.go:4.1,4.8 1 0
                 ManviActionKind::CoverageGenerator,
             )
             .expect("and its exclusion path must validate");
+
+            // Python: non-mutating `coverage run -m pytest` fallback when pytest-cov is missing.
+            for cmd in [
+                vec!["coverage", "run", "-m", "pytest"],
+                vec!["coverage", "xml"],
+                vec![".venv/bin/python", "-m", "coverage", "run", "-m", "pytest"],
+                vec![".venv/bin/python", "-m", "coverage", "xml"],
+            ] {
+                let argv: Vec<String> = cmd.into_iter().map(str::to_string).collect();
+                validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
+                    .expect("coverage run -m pytest fallback must be allowed for generator");
+                validate_manvi_action(&argv, ManviActionKind::Coverage).expect(
+                    "coverage run -m pytest fallback must be allowed for read-only coverage",
+                );
+            }
         }
 
         #[test]
