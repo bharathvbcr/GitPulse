@@ -283,6 +283,7 @@
   $effect(() => { const repository = selected; untrack(() => { void loadHolding(repository); }); });
 
   export function launchState(): HandoffGate { return gate; }
+  export function currentCheckout(): string { return normalizeCheckout(checkout); }
 
   onDestroy(() => {
     disposed = true;

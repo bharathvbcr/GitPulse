@@ -235,6 +235,22 @@ function newKey(): string {
   }
 }
 
+export interface MaviComposeOptions {
+  newWorktree?: boolean;
+  repoPath?: string;
+  baseBranch?: string;
+  branchName?: string;
+}
+
+export interface MaviComposeRequest {
+  id: number;
+  message: string;
+  newWorktree: boolean;
+  repoPath?: string;
+  baseBranch?: string;
+  branchName?: string;
+}
+
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
   backend?: MaviBackend;
@@ -302,7 +318,7 @@ class MaviStore {
    */
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
-  composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
+  composeRequest = $state<MaviComposeRequest | null>(null);
   hostStatus = $state<MaviHostStatus>("idle");
   hostError = $state<MaviError | null>(null);
   /** 1-based index of the currently scheduled automatic host retry, or 0 when none is pending. */
@@ -1697,11 +1713,17 @@ class MaviStore {
     if (changed) this.#persist();
   }
 
-  requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {
+  requestCompose(message: string, options: MaviComposeOptions = {}): void {
+    const repoPath = options.repoPath?.trim();
+    const baseBranch = options.baseBranch?.trim();
+    const branchName = options.branchName?.trim();
     this.composeRequest = {
       id: (this.composeRequest?.id ?? 0) + 1,
       message,
       newWorktree: options.newWorktree === true,
+      ...(repoPath ? { repoPath } : {}),
+      ...(baseBranch ? { baseBranch } : {}),
+      ...(branchName ? { branchName } : {}),
     };
   }
 

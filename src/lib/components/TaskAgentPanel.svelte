@@ -20,7 +20,7 @@
    */
   import { onDestroy, untrack } from "svelte";
   import { ChevronDown, ChevronRight, MessageSquare, RotateCw, SquareTerminal } from "@lucide/svelte";
-  import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import { showMaviThread } from "../mavi/navigate";
   import AttemptReview from "./AttemptReview.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { describeFailureText } from "../ui/copy/describeFailure";
@@ -72,6 +72,7 @@
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
+  import { handoffTaskToMavi } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, tabActive = active, onCount, onAttention }: {
@@ -109,9 +110,32 @@
   let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)));
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
+  let sendingToMavi = $state(false);
   let preparePending = $state(false);
   let waiting = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  let form = $state<{ launch: () => Promise<void>; currentCheckout: () => string }>();
+
+  /**
+   * Opens Mavi's composer with the saved task brief, the checkout the handoff
+   * form resolved, and a suggested worktree branch, so the prompt can be edited
+   * before launch.
+   */
+  async function composeInMavi() {
+    if (disabled || dirty || sendingToMavi) return;
+    sendingToMavi = true;
+    try {
+      await handoffTaskToMavi({
+        taskId: task.id,
+        revision: task.revision,
+        title: task.title,
+        description: task.description,
+        acceptanceCriteria: task.acceptance_criteria,
+        repoPath: form?.currentCheckout() || undefined,
+      });
+    } finally {
+      sendingToMavi = false;
+    }
+  }
 
   let detail = $state<TaskRun | null>(null);
   /**
@@ -550,10 +574,6 @@
     if (!run.mavi_thread_key) return;
     void showMaviThread(run.mavi_thread_key);
   }
-  function composeInMavi() {
-    const body = [task.title, task.description].filter((part) => Boolean(part?.trim())).join("\n\n");
-    composeMaviThread(body);
-  }
 </script>
 
 {#snippet runCard(run: TaskRun)}
@@ -789,10 +809,11 @@
         data-size="md"
         type="button"
         data-testid="task-compose-mavi"
-        title="Open Mavi composer prefilled with this task so you can edit the prompt before launch"
-        onclick={composeInMavi}
+        disabled={disabled || dirty || sendingToMavi}
+        title={dirty ? "Save changes before composing in Mavi" : "Open Mavi composer prefilled with this task's brief, checkout and a suggested worktree branch so you can edit the prompt before launch"}
+        onclick={() => void composeInMavi()}
       >
-        <MessageSquare size={12} /> Compose in Mavi
+        <MessageSquare size={12} /> {sendingToMavi ? "Opening Mavi…" : "Compose in Mavi"}
       </button>
       {#if waiting}<span class="meta gate">Waiting for host load to clear…</span>{:else if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>

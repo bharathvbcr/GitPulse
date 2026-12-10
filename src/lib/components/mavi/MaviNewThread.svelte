@@ -81,6 +81,9 @@
     onOpenCustomize,
     prefill = "",
     preferWorktree = false,
+    initialRepoPath,
+    initialBaseBranch,
+    initialBranchName,
     initialAgent,
     initialModel,
     initialAttachments,
@@ -92,6 +95,10 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
+    /** Dispatch hints from a compose request (e.g. a task handoff): target repo, base branch and new branch name. */
+    initialRepoPath?: string;
+    initialBaseBranch?: string;
+    initialBranchName?: string;
     initialAgent?: MaviDefaultAgent;
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
@@ -246,8 +253,13 @@
   let loadedRepoKey = "";
   let repoFileQuerySeq = 0;
 
+  /** The repository the @-file suggestions come from: the dispatch target, else the active tab. */
+  function fileSuggestionRepo(): string {
+    return dispatch.selectedRepoPath || $currentRepoPath;
+  }
+
   function ensureRepoFiles(query = "") {
-    const repo = $currentRepoPath;
+    const repo = fileSuggestionRepo();
     if (!repo) return;
     const key = `${repo}\0${query}`;
     if (loadedRepoKey === key && (repoFiles.length > 0 || repoFilesLoading)) return;
@@ -256,13 +268,13 @@
     repoFilesLoading = true;
     void queryWorkspaceFiles(repo, query, 80)
       .then((res) => {
-        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFiles = res.files;
+        if (seq === repoFileQuerySeq && fileSuggestionRepo() === repo) repoFiles = res.files;
       })
       .catch(() => {
-        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFiles = [];
+        if (seq === repoFileQuerySeq && fileSuggestionRepo() === repo) repoFiles = [];
       })
       .finally(() => {
-        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFilesLoading = false;
+        if (seq === repoFileQuerySeq && fileSuggestionRepo() === repo) repoFilesLoading = false;
       });
   }
 
@@ -374,8 +386,15 @@
   );
 
   const dispatch = createDispatchController({
-    preferWorktree: untrack(() => preferWorktree),
+    initialRepoPath: untrack(() => initialRepoPath?.trim() || null),
+    preferWorktree: untrack(
+      () => preferWorktree || Boolean(initialBranchName?.trim()) || Boolean(initialBaseBranch?.trim()),
+    ),
     slugSource: () => message || fallbackTitleForAttachments(attachments),
+  });
+  untrack(() => {
+    if (initialBaseBranch?.trim()) dispatch.setStartPoint(initialBaseBranch);
+    if (initialBranchName?.trim()) dispatch.setCustomBranch(initialBranchName.trim());
   });
 
   /** Unified occupancy check on the active checkout (Mavi threads, terminal agents, persisted workbench runs). */

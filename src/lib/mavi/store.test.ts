@@ -418,6 +418,35 @@ describe("maviStore", () => {
     expect(store.composeRequest).toEqual({ id: first + 1, message: "And the docs", newWorktree: true });
   });
 
+  it("carries optional dispatch hints on requestCompose and omits blank fields", async () => {
+    const store = await freshStore();
+    store.requestCompose("Implement task", {
+      repoPath: "  /work/secondary-repo  ",
+      newWorktree: true,
+      baseBranch: " origin/main ",
+      branchName: " feat/task-handoff ",
+    });
+    expect(store.composeRequest).toEqual({
+      id: 1,
+      message: "Implement task",
+      newWorktree: true,
+      repoPath: "/work/secondary-repo",
+      baseBranch: "origin/main",
+      branchName: "feat/task-handoff",
+    });
+
+    store.requestCompose("Plain prompt", {
+      repoPath: "   ",
+      baseBranch: "",
+      branchName: "  ",
+    });
+    expect(store.composeRequest).toEqual({
+      id: 2,
+      message: "Plain prompt",
+      newWorktree: false,
+    });
+  });
+
   it("keeps sessions as they were when the host cannot be asked, and can try again", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     storage.setItem(
