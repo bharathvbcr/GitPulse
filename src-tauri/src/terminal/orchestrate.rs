@@ -996,6 +996,7 @@ pub struct OrchestrationRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     changed: Arc<Condvar>,
     feed: Arc<ScreenFeed>,
+    governor: Arc<super::memory_governor::MemoryGovernor>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Where `mavi-child-state` goes; set once the app exists.
     child_emitter: Arc<ChildEmitterSlot>,
@@ -1025,10 +1026,28 @@ impl Drop for OrchestrationRegistry {
     }
 }
 
+/// Drops evicted cold `vt100::Parser` instances while marking them for
+/// on-demand re-hydration from `waylode-ptyd` transcripts if read later.
+fn evict_parsers_locked(inner: &mut RegistryInner, victims: &[String]) {
+    for victim in victims {
+        if let Some(rec) = inner.sessions.get_mut(victim) {
+            if rec.parser.take().is_some() {
+                rec.needs_transcript_refresh = true;
+                rec.observed_bytes = 0;
+            }
+        }
+    }
+}
+
 /// Applies one batch of a session's output to its screen, block recorder and
 /// (for a host session) telemetry scanner. Holds the registry lock for that
 /// one batch only (`BATCH_BYTES`), so a reader waits behind at most one.
-fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &Batch) {
+fn apply_screen_batch(
+    inner: &Mutex<RegistryInner>,
+    feed: &ScreenFeed,
+    governor: &super::memory_governor::MemoryGovernor,
+    batch: &Batch,
+) {
     let mut guard = inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1039,7 +1058,8 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
     }
     if let Some(record) = guard.sessions.get_mut(&batch.session) {
         let (rows, cols) = (record.rows, record.cols);
-        if record.parser.is_some() {
+        let has_parser = record.parser.is_some();
+        if has_parser {
             if batch.resync {
                 // Bytes were dropped (or a parse failed) ahead of this batch:
                 // the old screen may be inside an escape sequence they opened,
@@ -1059,13 +1079,23 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
             if let Some(parser) = record.parser.as_mut() {
                 parser.process(&batch.bytes);
             }
-            if let Some(blocks) = record.blocks.as_mut() {
-                blocks.feed(&batch.bytes, cols);
-            }
+            governor.touch(&batch.session);
             record.observed_bytes = record
                 .observed_bytes
                 .saturating_add(batch.dropped_before)
                 .saturating_add(batch.bytes.len() as u64);
+        } else if batch.resync {
+            if let Some(blocks) = record.blocks.as_mut() {
+                blocks.resync();
+            }
+            if record.host_scanner.is_some() {
+                record.host_scanner = Some(host_scanner());
+            }
+        }
+        if has_parser || record.blocks.is_some() || record.host_scanner.is_some() {
+            if let Some(blocks) = record.blocks.as_mut() {
+                blocks.feed(&batch.bytes, cols);
+            }
             if !batch.bytes.is_empty() {
                 if let Ok(mut tel) = record.telemetry.0.lock() {
                     tel.last_output_ms = clock_ms();
@@ -1084,10 +1114,15 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
     feed.applied(batch);
 }
 
-fn run_screen_worker(inner: &Mutex<RegistryInner>, changed: &Condvar, feed: &ScreenFeed) {
+fn run_screen_worker(
+    inner: &Mutex<RegistryInner>,
+    changed: &Condvar,
+    feed: &ScreenFeed,
+    governor: &super::memory_governor::MemoryGovernor,
+) {
     while let Some(batch) = feed.take() {
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            apply_screen_batch(inner, feed, &batch);
+            apply_screen_batch(inner, feed, governor, &batch);
         }));
         if let Err(panic) = applied {
             // The batch is lost and the screen it was part of cannot be
@@ -1113,6 +1148,81 @@ impl OrchestrationRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Returns the centralized terminal memory governor.
+    #[allow(dead_code)]
+    pub(crate) fn governor(&self) -> &Arc<super::memory_governor::MemoryGovernor> {
+        &self.governor
+    }
+
+    /// Pins `session_id`'s `vt100::Parser` while a `Read` or `Wait` is active so
+    /// the LRU governor will never evict it mid-operation.
+    pub(crate) fn pin_parser(&self, session_id: &str) -> super::memory_governor::ParserPinGuard {
+        self.governor.pin(session_id)
+    }
+
+    /// Updates the buffer tier (`Focused` or `Background`) for `session_id` in
+    /// both the memory governor and `ScreenFeed`.
+    pub(crate) fn set_session_tier(
+        &self,
+        session_id: &str,
+        tier: super::memory_governor::BufferTier,
+    ) {
+        self.governor.set_tier(session_id, tier);
+        self.feed.set_session_tier(session_id, tier);
+    }
+
+    /// Reconciles all tracked sessions against the current set of hidden
+    /// background session IDs, downgrading hidden sessions to `Background` and
+    /// promoting visible sessions back to `Focused`.
+    pub(crate) fn set_background_sessions(&self, hidden: &std::collections::HashSet<&str>) {
+        let session_ids: Vec<String> = {
+            let inner = self.lock();
+            inner.sessions.keys().cloned().collect()
+        };
+        for id in &session_ids {
+            let tier = if hidden.contains(id.as_str()) {
+                super::memory_governor::BufferTier::Background
+            } else {
+                super::memory_governor::BufferTier::Focused
+            };
+            self.set_session_tier(id, tier);
+        }
+        for &id in hidden {
+            self.set_session_tier(id, super::memory_governor::BufferTier::Background);
+        }
+    }
+
+    /// Lazily instantiates a `vt100::Parser` for a deferred plain shell or an
+    /// evicted cold session, enforcing the governor's global LRU cap.
+    pub(crate) fn ensure_parser_live(&self, session_id: &str) {
+        let mut inner = self.lock();
+        let Some(rec) = inner.sessions.get_mut(session_id) else {
+            return;
+        };
+        let track_screen = rec.parent_session_id.is_some() || rec.launcher == "shell";
+        if !track_screen {
+            return;
+        }
+        if rec.parser.is_some() {
+            self.governor.touch(session_id);
+            return;
+        }
+        let size = bounded_pty_size(rec.rows, rec.cols);
+        rec.parser = Some(vt100::Parser::new(
+            nz_u16(size.rows),
+            nz_u16(size.cols),
+            PARSER_SCROLLBACK_ROWS,
+        ));
+        rec.needs_transcript_refresh = true;
+        let est = super::memory_governor::estimate_parser_bytes(
+            size.rows,
+            size.cols,
+            PARSER_SCROLLBACK_ROWS,
+        );
+        let victims = self.governor.register_live_parser(session_id, est);
+        evict_parsers_locked(&mut inner, &victims);
+    }
+
     /// Starts the screen worker the first time a session has a screen. A
     /// registry that never tracks one (most unit tests) never starts a thread.
     fn ensure_worker(&self) {
@@ -1123,9 +1233,14 @@ impl OrchestrationRegistry {
         if worker.is_some() {
             return;
         }
-        let (inner, changed, feed) = (self.inner.clone(), self.changed.clone(), self.feed.clone());
+        let (inner, changed, feed, governor) = (
+            self.inner.clone(),
+            self.changed.clone(),
+            self.feed.clone(),
+            self.governor.clone(),
+        );
         match crate::supervisor::spawn_service("terminal-screen-parse", move || {
-            run_screen_worker(&inner, &changed, &feed);
+            run_screen_worker(&inner, &changed, &feed, &governor);
         }) {
             Ok(handle) => *worker = Some(handle),
             Err(error) => log::error!(
@@ -1233,8 +1348,13 @@ impl OrchestrationRegistry {
                 None,
             ),
         };
-        let track_screen = parent_session_id.is_some() || effective_launcher == "shell";
-        let parser = track_screen.then(|| {
+        let is_child = parent_session_id.is_some();
+        let track_screen = is_child || effective_launcher == "shell";
+        // Defer vt100::Parser allocation for plain interactive shells until a
+        // headless Read/Wait actually inspects them; orchestrated children keep
+        // a live parser governed by the global LRU cap.
+        let eager_parser = is_child;
+        let parser = eager_parser.then(|| {
             vt100::Parser::new(nz_u16(size.rows), nz_u16(size.cols), PARSER_SCROLLBACK_ROWS)
         });
         let host_scanner = track_screen.then(host_scanner);
@@ -1258,7 +1378,7 @@ impl OrchestrationRegistry {
                 last_human_input_ms: None,
                 human_dirty_prompt: false,
                 last_agent_input_ms: None,
-                needs_transcript_refresh: false,
+                needs_transcript_refresh: track_screen && !eager_parser,
                 rows: size.rows,
                 cols: size.cols,
                 split_child_grids: Vec::new(),
@@ -1277,6 +1397,15 @@ impl OrchestrationRegistry {
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
         );
+        if eager_parser {
+            let est = super::memory_governor::estimate_parser_bytes(
+                size.rows,
+                size.cols,
+                PARSER_SCROLLBACK_ROWS,
+            );
+            let victims = self.governor.register_live_parser(session_id, est);
+            evict_parsers_locked(&mut inner, &victims);
+        }
         if track_screen {
             self.feed.register(session_id);
         } else {
@@ -1411,6 +1540,7 @@ impl OrchestrationRegistry {
                 .unwrap_or_else(|| snap.launcher.clone());
             let is_child = snap.parent_session_id.is_some();
             let track_screen = is_child || effective_launcher == "shell";
+            let eager_parser = is_child;
             if track_screen {
                 self.feed.register(&snap.session_id);
                 tracked = true;
@@ -1439,7 +1569,7 @@ impl OrchestrationRegistry {
                     last_human_input_ms: None,
                     human_dirty_prompt: false,
                     last_agent_input_ms: None,
-                    needs_transcript_refresh: false,
+                    needs_transcript_refresh: track_screen && !eager_parser,
                     rows: size.rows,
                     cols: size.cols,
                     split_child_grids: Vec::new(),
@@ -1449,7 +1579,7 @@ impl OrchestrationRegistry {
                     exit_code: snap.telemetry.last_exit_code,
                     observed_bytes: 0,
                     baseline_event_seq: snap.telemetry.event_seq,
-                    parser: track_screen.then(|| {
+                    parser: eager_parser.then(|| {
                         vt100::Parser::new(
                             nz_u16(size.rows),
                             nz_u16(size.cols),
@@ -1464,6 +1594,15 @@ impl OrchestrationRegistry {
                     isolation_posture: snap.isolation_posture,
                 },
             );
+            if eager_parser {
+                let est = super::memory_governor::estimate_parser_bytes(
+                    size.rows,
+                    size.cols,
+                    PARSER_SCROLLBACK_ROWS,
+                );
+                let victims = self.governor.register_live_parser(&snap.session_id, est);
+                evict_parsers_locked(&mut inner, &victims);
+            }
         }
         drop(inner);
         if tracked {
@@ -2021,6 +2160,13 @@ impl OrchestrationRegistry {
                 rec.blocks = Some(CommandBlockRecorder::default());
                 rec.needs_transcript_refresh = true;
                 self.feed.register(session_id);
+                let est = super::memory_governor::estimate_parser_bytes(
+                    size.rows,
+                    size.cols,
+                    PARSER_SCROLLBACK_ROWS,
+                );
+                let victims = self.governor.register_live_parser(session_id, est);
+                evict_parsers_locked(&mut inner, &victims);
                 track_screen = true;
             }
         }
@@ -3377,6 +3523,7 @@ fn build_agent_child_args(
 /// `budget` for the screen worker) and, for a detached host session, refreshes
 /// it from the host's transcript. Every reader calls this before it looks.
 fn settle_screen(state: &TerminalSessions, session_id: &str, budget: Duration) -> ScreenSync {
+    state.orchestration.ensure_parser_live(session_id);
     let sync = state.orchestration.sync_screen(session_id, budget);
     // A refresh applies transcript bytes on top of the screen (or rebuilds it
     // and drops what is queued): done while bytes are still queued it would
@@ -3398,7 +3545,8 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
         let Some(rec) = inner.sessions.get(child_session_id) else {
             return;
         };
-        if rec.parser.is_none() {
+        let track_screen = rec.parent_session_id.is_some() || rec.launcher == "shell";
+        if !track_screen {
             return;
         }
         ((rec.rows, rec.cols), rec.observed_bytes)
@@ -3466,6 +3614,7 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
         }
         if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&tail.data_b64) {
             let mut inner = state.orchestration.lock();
+            let mut victims_to_evict: Vec<String> = Vec::new();
             if let Some(rec) = inner.sessions.get_mut(child_session_id) {
                 rec.needs_transcript_refresh = false;
                 let current_seen = rec.observed_bytes;
@@ -3489,7 +3638,8 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
                                 apply_scanner_telemetry(scanner, &rec.telemetry, suffix);
                             }
                         }
-                    } else if current_seen == 0 || delta > raw.len() as u64 {
+                    } else if current_seen == 0 || delta > raw.len() as u64 || rec.parser.is_none()
+                    {
                         // The screen is rebuilt whole from the transcript, which
                         // covers whatever was still queued for the old one.
                         state.orchestration.feed.reset(child_session_id);
@@ -3508,12 +3658,24 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
                             apply_scanner_telemetry(&mut scanner, &rec.telemetry, &raw);
                             rec.host_scanner = Some(scanner);
                         }
+                        let est = super::memory_governor::estimate_parser_bytes(
+                            dims.0,
+                            dims.1,
+                            PARSER_SCROLLBACK_ROWS,
+                        );
+                        victims_to_evict = state
+                            .orchestration
+                            .governor
+                            .register_live_parser(child_session_id, est);
                     }
                     rec.observed_bytes = stream_pos.max(raw.len() as u64);
                 }
                 if !tail.live {
                     rec.ended = true;
                 }
+            }
+            if !victims_to_evict.is_empty() {
+                evict_parsers_locked(&mut inner, &victims_to_evict);
             }
         }
     }
@@ -4561,6 +4723,7 @@ fn wait_child_internal_with_ready(
         since_seq.unwrap_or(rec.baseline_event_seq)
     };
 
+    let _parser_pin = state.orchestration.pin_parser(child_session_id);
     let mut last_port_probe: Option<Instant> = None;
     loop {
         check_read_cancelled()?;
@@ -4656,6 +4819,10 @@ fn wait_children_fanin(
         }
     }
 
+    let _parser_pins: Vec<super::memory_governor::ParserPinGuard> = child_ids
+        .iter()
+        .map(|cid| state.orchestration.pin_parser(cid))
+        .collect();
     let mut settled_map: Vec<Option<WaitOutcome>> = (0..child_ids.len()).map(|_| None).collect();
     let mut last_probes: Vec<Option<Instant>> = vec![None; child_ids.len()];
     let mut last_snapshots: Vec<(
@@ -5591,6 +5758,7 @@ pub(crate) fn execute_with_shell_reads(
                 )?
             };
 
+            let _parser_pin = state.orchestration.pin_parser(&resolved_id);
             let _ = settle_screen(state, &resolved_id, SCREEN_SYNC_BUDGET);
 
             let inner = state.orchestration.lock();
@@ -10349,5 +10517,118 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn memory_governor_defers_plain_shells_evicts_cold_lru_parsers_and_protects_pinned_sessions() {
+        let reg = OrchestrationRegistry::default();
+        // Configure a tight cap of 16 live parsers to verify 64/128-pane scaling.
+        let _ = reg.governor().set_limits(
+            16,
+            crate::terminal::memory_governor::DEFAULT_MAX_PARSER_MEMORY_BYTES,
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 64 plain shells allocate ZERO vt100::Parser instances until read.
+        for i in 0..64 {
+            let sid = format!("plain-shell-{i}");
+            let tok = mint_session_token().unwrap();
+            reg.register_session(
+                &sid,
+                &tok,
+                dir.path(),
+                dir.path(),
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reg.governor().stats().live_parsers,
+            0,
+            "plain shells must defer vt100::Parser creation"
+        );
+
+        // Inspecting one plain shell lazily instantiates its parser on demand.
+        reg.ensure_parser_live("plain-shell-0");
+        assert_eq!(reg.governor().stats().live_parsers, 1);
+
+        // 2. Pin plain-shell-0 (simulating an active Read/Wait) and spawn 128 orchestrated children.
+        let pin = reg.pin_parser("plain-shell-0");
+        for i in 0..128 {
+            let cid = format!("orch-child-{i}");
+            let tok = mint_session_token().unwrap();
+            reg.register_session(
+                &cid,
+                &tok,
+                dir.path(),
+                dir.path(),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: "plain-shell-0".into(),
+                    launcher: "claude".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        }
+        let stats = reg.governor().stats();
+        assert!(
+            stats.live_parsers <= 16,
+            "128 panes must stay bounded at <= 16 live parsers, got {}",
+            stats.live_parsers
+        );
+        assert!(
+            stats.evictions_total >= 112,
+            "cold parsers must be evicted in LRU order, got {} evictions",
+            stats.evictions_total
+        );
+        {
+            let inner = reg.lock();
+            assert!(
+                inner
+                    .sessions
+                    .get("plain-shell-0")
+                    .unwrap()
+                    .parser
+                    .is_some(),
+                "pinned session must NEVER be evicted during active Read/Wait"
+            );
+            assert!(
+                inner.sessions.get("orch-child-0").unwrap().parser.is_none(),
+                "oldest cold unpinned child should have been evicted"
+            );
+            assert!(
+                inner
+                    .sessions
+                    .get("orch-child-0")
+                    .unwrap()
+                    .needs_transcript_refresh,
+                "evicted session must be marked for on-demand transcript re-hydration"
+            );
+        }
+
+        // 3. Re-hydrating an evicted session works on demand and evicts the next coldest unpinned session.
+        drop(pin);
+        reg.ensure_parser_live("orch-child-0");
+        {
+            let inner = reg.lock();
+            assert!(
+                inner.sessions.get("orch-child-0").unwrap().parser.is_some(),
+                "evicted session re-instantiates its parser on demand"
+            );
+        }
+        assert!(reg.governor().stats().live_parsers <= 16);
     }
 }

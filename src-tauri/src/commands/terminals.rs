@@ -646,6 +646,18 @@ pub async fn cmd_terminal_ack(
     }
 }
 
+/// Drains queued raw binary terminal channel frames for the calling webview.
+///
+/// Returns a packed `ArrayBuffer` (`[u32_le callback_id][u32_le index][u32_le len][payload...]`)
+/// without JSON serialization, paired with [`crate::terminal::binary_channel_interceptor`].
+#[tauri::command]
+pub fn cmd_terminal_fetch_channel_frame(
+    webview: tauri::Webview,
+    queue: State<'_, crate::terminal::BinaryChannelQueue>,
+) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(queue.drain_packed(webview.label()))
+}
+
 /// Runs one argv to completion with a hard timeout and capped tails.
 ///
 /// Blocking by definition (up to MAX_RUN_TIMEOUT), so this belongs on the

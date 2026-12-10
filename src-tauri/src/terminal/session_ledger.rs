@@ -18,15 +18,20 @@
 
 use super::lifecycle::{self, KillOrigin, RotatingJsonl};
 use crate::workbench::{conversation, terminal_command};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `reason` of a `running` row whose session an older-protocol terminal host holds.
 pub const OLDER_HOST_REASON: &str =
@@ -51,10 +56,104 @@ pub const REOPEN_SURVIVAL_MS: u64 = 20_000;
 /// that its first attempt could not complete.
 pub const MAX_RECONCILE_RETRIES: u32 = 6;
 
-/// Durable JSONL filename inside GitPulse's config directory.
+/// Durable JSONL filename inside GitPulse's config directory (legacy path;
+/// migrated on first open into the sibling SQLite WAL store).
 pub const SESSION_LEDGER_FILE: &str = "terminal-sessions.v1.jsonl";
+/// Suffix appended when a legacy JSONL ledger is migrated into SQLite WAL.
+pub const SESSION_LEDGER_BACKUP_SUFFIX: &str = ".migrated.bak";
+/// How long non-lifecycle title updates (`set_title`, `resolved_title_for_terminal`)
+/// are coalesced before committing in a single SQLite WAL transaction.
+const TITLE_BATCH_INTERVAL: Duration = Duration::from_millis(250);
 /// Tauri event emitted whenever the visible recovery offers change.
 pub const SESSION_LEDGER_EVENT: &str = "terminal-session-ledger";
+
+/// Derives the SQLite WAL database path corresponding to a ledger path.
+pub fn sqlite_path_for(path: &Path) -> PathBuf {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("sqlite") => path.to_path_buf(),
+        Some("jsonl") => path.with_extension("sqlite"),
+        _ => {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".sqlite");
+            PathBuf::from(os)
+        }
+    }
+}
+
+/// Returns whether any non-shell session row is currently `running` in `dir`'s
+/// durable session ledger (checking the SQLite WAL store first and falling back
+/// to the legacy JSONL file if not yet migrated).
+pub fn has_running_agent_in_dir(dir: &Path) -> bool {
+    let legacy_path = dir.join(SESSION_LEDGER_FILE);
+    let db_path = sqlite_path_for(&legacy_path);
+    if db_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(Duration::from_millis(250));
+            if let Ok(mut stmt) = conn
+                .prepare("SELECT payload FROM ledger_entries WHERE kind = 'valid' ORDER BY seq ASC")
+            {
+                let mut rows_ok = false;
+                if let Ok(iter) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                    for payload in iter.flatten() {
+                        rows_ok = true;
+                        if let Ok(stored) = serde_json::from_str::<StoredRow>(&payload) {
+                            if stored.end_state == SessionEndState::Running
+                                && !stored.withdrawn
+                                && stored.launcher != "shell"
+                                && !stored.launcher.is_empty()
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if rows_ok {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+    // Fallback for pre-migration legacy JSONL files.
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(&legacy_path) else {
+        return false;
+    };
+    let mut text = String::new();
+    if file.take(512 * 1024).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    let mut latest: HashMap<String, (String, String)> = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let end_state = val
+            .get("end_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let launcher = val
+            .get("launcher")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        latest.insert(row_id.to_string(), (end_state, launcher));
+    }
+    latest
+        .values()
+        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -201,6 +300,199 @@ enum Entry {
     },
 }
 
+impl Entry {
+    fn row_id(&self) -> &str {
+        match self {
+            Entry::Valid(row) => &row.row_id,
+            Entry::UnsupportedVersion { row_id, .. } | Entry::Corrupt { row_id, .. } => row_id,
+        }
+    }
+}
+
+/// Operations sent to the dedicated single SQLite WAL writer thread.
+enum WriterOp {
+    /// Non-lifecycle title update coalesced into periodic single-transaction commits.
+    QueueTitle { seq: i64, entry: Entry },
+    /// Synchronous lifecycle mutation (upserts + deletes), optionally followed by
+    /// a WAL checkpoint (`mark_app_quit`), acknowledged on `ack`.
+    SyncMutation {
+        upserts: Vec<(i64, Entry)>,
+        deletes: Vec<String>,
+        checkpoint: bool,
+        ack: mpsc::SyncSender<()>,
+    },
+    /// Flush pending titles, checkpoint WAL, and stop the writer thread.
+    Shutdown { ack: mpsc::SyncSender<()> },
+}
+
+/// Dedicated single-thread SQLite WAL writer decoupled from `SessionLedger::state`.
+struct LedgerWriter {
+    tx: Mutex<Option<mpsc::Sender<WriterOp>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl LedgerWriter {
+    fn spawn(conn: Connection, db_path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<WriterOp>();
+        let handle = std::thread::Builder::new()
+            .name("session-ledger-wal".into())
+            .spawn(move || run_writer_loop(conn, &db_path, rx))
+            .ok();
+        Self {
+            tx: Mutex::new(Some(tx)),
+            handle: Mutex::new(handle),
+        }
+    }
+
+    fn queue_title(&self, seq: i64, entry: Entry) {
+        if let Some(tx) = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = tx.send(WriterOp::QueueTitle { seq, entry });
+        }
+    }
+
+    fn sync_mutation(&self, upserts: Vec<(i64, Entry)>, deletes: Vec<String>, checkpoint: bool) {
+        if upserts.is_empty() && deletes.is_empty() && !checkpoint {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let sent = {
+            let guard = self
+                .tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().is_some_and(|tx| {
+                tx.send(WriterOp::SyncMutation {
+                    upserts,
+                    deletes,
+                    checkpoint,
+                    ack: ack_tx,
+                })
+                .is_ok()
+            })
+        };
+        if sent {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    fn shutdown(&self) {
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(WriterOp::Shutdown { ack: ack_tx }).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_writer_loop(mut conn: Connection, db_path: &Path, rx: mpsc::Receiver<WriterOp>) {
+    let mut pending_titles: HashMap<String, (i64, Entry)> = HashMap::new();
+    loop {
+        let next = if pending_titles.is_empty() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(TITLE_BATCH_INTERVAL)
+        };
+        match next {
+            Ok(WriterOp::QueueTitle { seq, entry }) => {
+                pending_titles.insert(entry.row_id().to_owned(), (seq, entry));
+            }
+            Ok(WriterOp::SyncMutation {
+                mut upserts,
+                deletes,
+                checkpoint,
+                ack,
+            }) => {
+                // Merge any pending batched titles for rows not superseded by this sync write.
+                let mut merged: Vec<(i64, Entry)> =
+                    Vec::with_capacity(pending_titles.len() + upserts.len());
+                let deleted_set: HashSet<&str> = deletes.iter().map(String::as_str).collect();
+                let sync_ids: HashSet<String> =
+                    upserts.iter().map(|(_, e)| e.row_id().to_owned()).collect();
+                for (id, pair) in pending_titles.drain() {
+                    if !deleted_set.contains(id.as_str()) && !sync_ids.contains(&id) {
+                        merged.push(pair);
+                    }
+                }
+                merged.append(&mut upserts);
+                if let Err(error) = apply_sqlite_mutation(&mut conn, &merged, &deletes) {
+                    log::warn!(
+                        target: "terminal",
+                        "could not persist session ledger mutation to {}: {error}",
+                        db_path.display()
+                    );
+                }
+                if checkpoint {
+                    if let Err(error) = checkpoint_wal(&conn) {
+                        log::warn!(
+                            target: "terminal",
+                            "could not checkpoint session ledger WAL at {}: {error}",
+                            db_path.display()
+                        );
+                    }
+                }
+                enforce_sqlite_permissions(db_path);
+                let _ = ack.send(());
+            }
+            Ok(WriterOp::Shutdown { ack }) => {
+                if !pending_titles.is_empty() {
+                    let batch: Vec<(i64, Entry)> = pending_titles.drain().map(|(_, v)| v).collect();
+                    if let Err(error) = apply_sqlite_mutation(&mut conn, &batch, &[]) {
+                        log::warn!(
+                            target: "terminal",
+                            "could not flush pending titles to {}: {error}",
+                            db_path.display()
+                        );
+                    }
+                }
+                let _ = checkpoint_wal(&conn);
+                enforce_sqlite_permissions(db_path);
+                let _ = ack.send(());
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !pending_titles.is_empty() {
+                    let batch: Vec<(i64, Entry)> = pending_titles.drain().map(|(_, v)| v).collect();
+                    if let Err(error) = apply_sqlite_mutation(&mut conn, &batch, &[]) {
+                        log::warn!(
+                            target: "terminal",
+                            "could not commit batched title updates to {}: {error}",
+                            db_path.display()
+                        );
+                    }
+                    enforce_sqlite_permissions(db_path);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !pending_titles.is_empty() {
+                    let batch: Vec<(i64, Entry)> = pending_titles.drain().map(|(_, v)| v).collect();
+                    let _ = apply_sqlite_mutation(&mut conn, &batch, &[]);
+                }
+                let _ = checkpoint_wal(&conn);
+                break;
+            }
+        }
+    }
+}
+
 /// Most exits held for sessions whose row is not written yet.
 const MAX_EARLY_EXITS: usize = 64;
 
@@ -318,15 +610,69 @@ pub struct SpawnHints {
 
 struct LedgerState {
     entries: Vec<Entry>,
+    /// Monotonic sequence number per `row_id` so SQLite restores exact insertion order.
+    entry_seqs: HashMap<String, i64>,
+    next_seq: i64,
     load_error: Option<String>,
     /// Exits for sessions with no row yet, oldest first, at most
     /// [`MAX_EARLY_EXITS`]. In memory only: a restart reconciles instead.
     early_exits: std::collections::VecDeque<EarlyExit>,
 }
 
+impl LedgerState {
+    fn from_entries(entries: Vec<(i64, Entry)>, load_error: Option<String>) -> Self {
+        let mut max_seq = 0i64;
+        let mut entry_seqs = HashMap::with_capacity(entries.len());
+        let mut list = Vec::with_capacity(entries.len());
+        for (seq, entry) in entries {
+            if seq > max_seq {
+                max_seq = seq;
+            }
+            entry_seqs.insert(entry.row_id().to_owned(), seq);
+            list.push(entry);
+        }
+        Self {
+            entries: list,
+            entry_seqs,
+            next_seq: max_seq + 1,
+            load_error,
+            early_exits: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self, row_id: &str) -> i64 {
+        if let Some(&existing) = self.entry_seqs.get(row_id) {
+            return existing;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entry_seqs.insert(row_id.to_owned(), seq);
+        seq
+    }
+
+    fn seq_of(&self, row_id: &str) -> i64 {
+        self.entry_seqs.get(row_id).copied().unwrap_or(0)
+    }
+
+    fn remove_seq(&mut self, row_id: &str) {
+        self.entry_seqs.remove(row_id);
+    }
+
+    fn snapshot_rows(&self, ids: &[String]) -> Vec<(i64, Entry)> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.entries
+            .iter()
+            .filter(|e| wanted.contains(e.row_id()))
+            .map(|e| (self.seq_of(e.row_id()), e.clone()))
+            .collect()
+    }
+}
+
 /// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
 pub struct SessionLedger {
     path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    writer: Option<LedgerWriter>,
     state: Mutex<LedgerState>,
     /// Append-only record of every spawn, attach, detach, close request and
     /// exit, beside the ledger. `None` for an in-memory ledger.
@@ -349,6 +695,14 @@ pub struct SessionLedger {
     elsewhere: Mutex<HashMap<String, &'static str>>,
 }
 
+impl Drop for SessionLedger {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.shutdown();
+        }
+    }
+}
+
 /// What a close needs to know about a session, from its ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionBrief {
@@ -363,11 +717,9 @@ impl SessionLedger {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            state: Mutex::new(LedgerState {
-                entries: Vec::new(),
-                load_error: None,
-                early_exits: std::collections::VecDeque::new(),
-            }),
+            db_path: None,
+            writer: None,
+            state: Mutex::new(LedgerState::from_entries(Vec::new(), None)),
             lifecycle: None,
             archive: None,
             repaired_on_open: AtomicUsize::new(0),
@@ -387,38 +739,41 @@ impl SessionLedger {
         }
     }
 
-    /// Opens (or initializes) a durable ledger backed by `path`.
+    /// Opens (or initializes) a durable WAL-mode SQLite ledger backed by `path`
+    /// (migrating any legacy `terminal-sessions.v1.jsonl` rows on first open and
+    /// preserving a read-only backup of the legacy file).
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        let db_path = sqlite_path_for(&path);
         let lifecycle = path
             .parent()
             .map(|dir| RotatingJsonl::standard(dir.join(lifecycle::LIFECYCLE_FILE)));
         let archive = path
             .parent()
             .map(|dir| RotatingJsonl::standard(dir.join(lifecycle::ARCHIVE_FILE)));
-        let mut trimmed_on_load = false;
-        let (entries, load_error) = match load_entries(&path) {
-            Ok((entries, evicted)) => {
-                archive_evicted(archive.as_ref(), &evicted);
-                trimmed_on_load = !evicted.is_empty();
-                (entries, None)
-            }
-            Err(error) => {
-                log::warn!(
-                    target: "terminal",
-                    "session ledger at {} could not be read: {error}",
-                    path.display()
-                );
-                (Vec::new(), Some(error))
-            }
-        };
+
+        let mut writer: Option<LedgerWriter> = None;
+        let (seq_entries, load_error) =
+            match open_or_migrate_sqlite(&path, &db_path, archive.as_ref()) {
+                Ok((conn, entries)) => {
+                    writer = Some(LedgerWriter::spawn(conn, db_path.clone()));
+                    (entries, None)
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "terminal",
+                        "session ledger at {} could not be opened: {error}",
+                        path.display()
+                    );
+                    (Vec::new(), Some(error))
+                }
+            };
+
         let ledger = Self {
             path: Some(path),
-            state: Mutex::new(LedgerState {
-                entries,
-                load_error,
-                early_exits: std::collections::VecDeque::new(),
-            }),
+            db_path: Some(db_path),
+            writer,
+            state: Mutex::new(LedgerState::from_entries(seq_entries, load_error)),
             lifecycle,
             archive,
             repaired_on_open: AtomicUsize::new(0),
@@ -431,15 +786,6 @@ impl SessionLedger {
         // as clean for sessions whose outcome it never saw become offers.
         let repaired = ledger.repair_unobserved_exits();
         ledger.repaired_on_open.store(repaired, Ordering::Relaxed);
-        if trimmed_on_load {
-            // The evicted rows are archived now; rewriting the file keeps the
-            // next open from archiving them a second time.
-            let guard = ledger
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledger.persist_locked(&guard.entries);
-        }
         ledger
     }
 
@@ -518,22 +864,31 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for entry in guard.entries.iter_mut().rev() {
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
+        let mut changed_row: Option<(i64, Entry)> = None;
+        for entry in entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
                 continue;
             }
             if row.protected != protected {
                 row.protected = protected;
-                changed = true;
+                let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                changed_row = Some((seq, Entry::Valid(row.clone())));
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        drop(guard);
+        if let Some(pair) = changed_row {
+            self.sync_rows(vec![pair], Vec::new(), false);
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// Notes which route asked for each of `terminal_ids` to be closed, in one
@@ -543,7 +898,7 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = 0;
+        let mut changed_ids: Vec<String> = Vec::new();
         for id in terminal_ids {
             let newest = guard
                 .entries
@@ -558,12 +913,19 @@ impl SessionLedger {
             if let Some(row) = newest {
                 if row.closed_by != Some(origin) {
                     row.closed_by = Some(origin);
-                    changed += 1;
+                    changed_ids.push(row.row_id.clone());
                 }
             }
         }
-        if changed > 0 {
-            self.persist_locked(&guard.entries);
+        let changed = changed_ids.len();
+        let upserts = if changed > 0 {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         changed
     }
@@ -575,22 +937,31 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for entry in guard.entries.iter_mut().rev() {
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
+        let mut changed_row: Option<(i64, Entry)> = None;
+        for entry in entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
                 continue;
             }
             if row.closed_by != Some(origin) {
                 row.closed_by = Some(origin);
-                changed = true;
+                let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                changed_row = Some((seq, Entry::Valid(row.clone())));
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        drop(guard);
+        if let Some(pair) = changed_row {
+            self.sync_rows(vec![pair], Vec::new(), false);
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// The newest row recorded for the tab `terminal_id`.
@@ -673,14 +1044,22 @@ impl SessionLedger {
         let spawned_launcher = row.launcher.clone();
         let spawned_repo = row.repo_path.clone();
         let spawned_terminal = row.terminal_id.clone();
-        guard.entries.push(Entry::Valid(Box::new(row)));
+        let seq = guard.alloc_seq(&row_id);
+        let inserted_entry = Entry::Valid(Box::new(row));
+        guard.entries.push(inserted_entry.clone());
         let evicted = enforce_bound(&mut guard.entries);
-        self.persist_locked(&guard.entries);
+        let mut evicted_ids = Vec::with_capacity(evicted.len());
+        for ev in &evicted {
+            let id = ev.row_id().to_owned();
+            guard.remove_seq(&id);
+            evicted_ids.push(id);
+        }
         let early = spawned_terminal.as_deref().and_then(|id| {
             let at = guard.early_exits.iter().position(|e| e.terminal_id == id)?;
             guard.early_exits.remove(at)
         });
         drop(guard);
+        self.sync_rows(vec![(seq, inserted_entry)], evicted_ids, false);
         if let (Some(early), Some(id)) = (early, spawned_terminal.as_deref()) {
             // The session already ended: record it now, as if in order.
             self.record_exit(id, early.facts());
@@ -714,9 +1093,14 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
+        let mut changed_row: Option<(i64, Entry)> = None;
         let mut offer_changed = false;
-        for entry in guard.entries.iter_mut().rev() {
+        for entry in entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
                 continue;
@@ -728,15 +1112,19 @@ impl SessionLedger {
             if row.title != normalized || row.title_pinned != next_pinned {
                 row.title = normalized;
                 row.title_pinned = next_pinned;
-                changed = true;
                 offer_changed = !row.withdrawn && is_offer_end_state(row.end_state);
+                let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                changed_row = Some((seq, Entry::Valid(row.clone())));
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        drop(guard);
+        if let Some((seq, entry)) = changed_row {
+            self.queue_title(seq, entry);
+            (true, offer_changed)
+        } else {
+            (false, false)
         }
-        (changed, offer_changed)
     }
 
     /// Resolves the best known session title for `terminal_id` by combining a
@@ -754,9 +1142,14 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut persist = false;
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
+        let mut changed_row: Option<(i64, Entry)> = None;
         let mut resolved: Option<String> = None;
-        for entry in guard.entries.iter_mut().rev() {
+        for entry in entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
                 continue;
@@ -766,7 +1159,8 @@ impl SessionLedger {
             } else if let Some(ref fresh) = live_clean {
                 if row.title.as_deref() != Some(fresh.as_str()) {
                     row.title = Some(fresh.clone());
-                    persist = true;
+                    let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                    changed_row = Some((seq, Entry::Valid(row.clone())));
                 }
                 resolved = Some(fresh.clone());
             } else {
@@ -774,8 +1168,9 @@ impl SessionLedger {
             }
             break;
         }
-        if persist {
-            self.persist_locked(&guard.entries);
+        drop(guard);
+        if let Some((seq, entry)) = changed_row {
+            self.queue_title(seq, entry);
         }
         resolved.or(live_clean)
     }
@@ -791,19 +1186,24 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
+        let mut changed_ids: Vec<String> = Vec::new();
         let mut confirmed: Option<String> = None;
         for entry in guard.entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
                 continue;
             }
+            let mut row_dirty = false;
             if row.launcher == "shell" {
                 row.launcher = normalize_launcher(agent);
+                row_dirty = true;
             }
             if row.native_id.as_deref() != Some(normalized_id.as_str()) {
                 row.native_id = Some(normalized_id);
-                changed = true;
+                row_dirty = true;
+            }
+            if row_dirty {
+                changed_ids.push(row.row_id.clone());
             }
             // SessionStart fired: the agent is alive, whether or not the id moved.
             if row.resume_unconfirmed {
@@ -812,10 +1212,17 @@ impl SessionLedger {
             break;
         }
         if let Some(id) = confirmed {
-            changed |= confirm_reopen(&mut guard.entries, &id);
+            changed_ids.extend(confirm_reopen(&mut guard.entries, &id));
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        let changed = !changed_ids.is_empty();
+        let upserts = if changed {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         changed
     }
@@ -828,7 +1235,7 @@ impl SessionLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut changed = false;
+        let mut changed_ids: Vec<String> = Vec::new();
         let mut confirmed: Option<String> = None;
         for entry in guard.entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
@@ -841,7 +1248,7 @@ impl SessionLedger {
                 if row.ended_at.is_none() {
                     row.ended_at = Some(now);
                 }
-                changed = true;
+                changed_ids.push(row.row_id.clone());
             }
             if row.resume_unconfirmed {
                 confirmed = Some(row.row_id.clone());
@@ -849,10 +1256,17 @@ impl SessionLedger {
             break;
         }
         if let Some(id) = confirmed {
-            changed |= confirm_reopen(&mut guard.entries, &id);
+            changed_ids.extend(confirm_reopen(&mut guard.entries, &id));
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        let changed = !changed_ids.is_empty();
+        let upserts = if changed {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         changed
     }
@@ -869,7 +1283,7 @@ impl SessionLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut changed = false;
+        let mut changed_ids: Vec<String> = Vec::new();
         let mut confirmed: Option<String> = None;
         for entry in guard.entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
@@ -880,23 +1294,30 @@ impl SessionLedger {
             row.withdrawn = false;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
-            changed = true;
+            changed_ids.push(row.row_id.clone());
             if row.resume_unconfirmed {
                 confirmed = Some(row.row_id.clone());
             }
             break;
         }
         if let Some(id) = confirmed {
-            confirm_reopen(&mut guard.entries, &id);
+            changed_ids.extend(confirm_reopen(&mut guard.entries, &id));
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        let changed = !changed_ids.is_empty();
+        let upserts = if changed {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         changed
     }
 
     /// Marks every non-withdrawn `Running` row as [`SessionEndState::AppQuit`]
-    /// synchronously and flushes to disk before teardown sends `SIGHUP`.
+    /// synchronously and checkpoints the SQLite WAL before teardown sends `SIGHUP`.
     pub fn mark_app_quit(&self) -> usize {
         let mut guard = self
             .state
@@ -904,6 +1325,7 @@ impl SessionLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
         let mut count = 0;
+        let mut changed_ids: Vec<String> = Vec::new();
         // A reopened session still running at quit is alive: it becomes the
         // one offer for its conversation and the row it reopened goes.
         let alive: Vec<String> = guard
@@ -920,11 +1342,10 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        let mut settled = false;
         for id in alive {
-            settled |= confirm_reopen(&mut guard.entries, &id);
+            changed_ids.extend(confirm_reopen(&mut guard.entries, &id));
         }
-        settled |= settle_reopens(&mut guard.entries, now);
+        changed_ids.extend(settle_reopens(&mut guard.entries, now));
         for entry in &mut guard.entries {
             let Entry::Valid(row) = entry else { continue };
             if row.withdrawn || row.end_state != SessionEndState::Running {
@@ -933,11 +1354,18 @@ impl SessionLedger {
             row.end_state = SessionEndState::AppQuit;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
+            changed_ids.push(row.row_id.clone());
             count += 1;
         }
-        if count > 0 || settled {
-            self.persist_locked(&guard.entries);
-        }
+        let upserts = if !changed_ids.is_empty() {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        // Always flush pending batched titles and execute a synchronous WAL
+        // checkpoint before SIGHUP so quit-and-reopen never loses a row.
+        self.sync_rows(upserts, Vec::new(), true);
         count
     }
 
@@ -972,9 +1400,16 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = settle_reopens(&mut guard.entries, now);
-        if changed {
-            self.persist_locked(&guard.entries);
+        let changed_ids = settle_reopens(&mut guard.entries, now);
+        let changed = !changed_ids.is_empty();
+        let upserts = if changed {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         changed
     }
@@ -993,7 +1428,7 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut repaired = 0;
+        let mut changed_ids = Vec::new();
         for entry in &mut guard.entries {
             let Entry::Valid(row) = entry else { continue };
             if row.end_state == SessionEndState::ExitedClean
@@ -1005,11 +1440,18 @@ impl SessionLedger {
                 row.last_error = Some(REPAIRED_UNOBSERVED_EXIT.to_owned());
                 row.ended_at.get_or_insert_with(now_ms);
                 ensure_agy_fallback(row);
-                repaired += 1;
+                changed_ids.push(row.row_id.clone());
             }
         }
-        if repaired > 0 {
-            self.persist_locked(&guard.entries);
+        let repaired = changed_ids.len();
+        let upserts = if repaired > 0 {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         repaired
     }
@@ -1037,12 +1479,13 @@ impl SessionLedger {
         let now = now_ms();
         let signal = facts.signal.map(str::trim).filter(|s| !s.is_empty());
         let error = facts.error.map(str::trim).filter(|e| !e.is_empty());
-        let mut changed = false;
+        let mut changed_ids: Vec<String> = Vec::new();
         // A reopened session that lived long enough is confirmed before the
         // exit is classified, so only an early exit can fail the reopen.
-        settle_reopens(&mut guard.entries, now);
+        changed_ids.extend(settle_reopens(&mut guard.entries, now));
         let mut reopen: Option<(String, bool, String)> = None;
         let mut matched = false;
+        let mut exit_changed = false;
         for entry in guard.entries.iter_mut().rev() {
             let Entry::Valid(row) = entry else { continue };
             if row.terminal_id.as_deref() != Some(terminal_id) {
@@ -1070,11 +1513,23 @@ impl SessionLedger {
             if row.end_state == SessionEndState::Lost {
                 if row.last_error.is_none() && !row.withdrawn {
                     row.last_error = error.map(str::to_owned);
-                    changed = row.last_error.is_some();
+                    if row.last_error.is_some() {
+                        exit_changed = true;
+                        changed_ids.push(row.row_id.clone());
+                    }
                 }
                 break;
             }
             if row.end_state == SessionEndState::AppQuit || row.withdrawn {
+                let upserts = if !changed_ids.is_empty() {
+                    guard.snapshot_rows(&changed_ids)
+                } else {
+                    Vec::new()
+                };
+                drop(guard);
+                if !upserts.is_empty() {
+                    self.sync_rows(upserts, Vec::new(), false);
+                }
                 return false;
             }
             let deliberate = row.closed_by.is_some_and(is_deliberate_close);
@@ -1097,7 +1552,8 @@ impl SessionLedger {
             }
             row.ended_at = Some(now);
             row.exit_code = facts.exit_code;
-            changed = true;
+            exit_changed = true;
+            changed_ids.push(row.row_id.clone());
             break;
         }
         if !matched {
@@ -1118,16 +1574,26 @@ impl SessionLedger {
             });
         }
         if let Some((id, deliberate, why)) = reopen {
-            changed |= if deliberate {
+            let reopen_ids = if deliberate {
                 confirm_reopen(&mut guard.entries, &id)
             } else {
                 fail_reopen(&mut guard.entries, &id, &why)
             };
+            if !reopen_ids.is_empty() {
+                exit_changed = true;
+                changed_ids.extend(reopen_ids);
+            }
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        let upserts = if !changed_ids.is_empty() {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
-        changed
+        exit_changed
     }
 
     /// Startup reconciliation: any non-withdrawn `Running` row whose
@@ -1152,11 +1618,14 @@ impl SessionLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
         let mut count = 0;
+        let mut changed_ids: Vec<String> = Vec::new();
         // A reopen that outlived the window before the crash is confirmed; one
         // that did not, and is no longer live, fails below and the old offer
         // stands, so exactly one row offers the conversation either way.
-        if settle_reopens(&mut guard.entries, now) {
+        let settled_before = settle_reopens(&mut guard.entries, now);
+        if !settled_before.is_empty() {
             count += 1;
+            changed_ids.extend(settled_before);
         }
         let mut elsewhere: HashMap<String, &'static str> = HashMap::new();
         for entry in &mut guard.entries {
@@ -1184,13 +1653,22 @@ impl SessionLedger {
             row.end_state = SessionEndState::Lost;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
+            changed_ids.push(row.row_id.clone());
             count += 1;
         }
-        if settle_reopens(&mut guard.entries, now) {
+        let settled_after = settle_reopens(&mut guard.entries, now);
+        if !settled_after.is_empty() {
             count += 1;
+            changed_ids.extend(settled_after);
         }
-        if count > 0 {
-            self.persist_locked(&guard.entries);
+        let upserts = if !changed_ids.is_empty() {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !upserts.is_empty() {
+            self.sync_rows(upserts, Vec::new(), false);
         }
         *self
             .elsewhere
@@ -1210,12 +1688,12 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.entries.len();
-        let mut changed = false;
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut changed_ids: Vec<String> = Vec::new();
         guard.entries.retain(|entry| match entry {
             Entry::Corrupt { row_id: id, .. } | Entry::UnsupportedVersion { row_id: id, .. } => {
                 if id == row_id {
-                    changed = true;
+                    deleted_ids.push(id.clone());
                     false
                 } else {
                     true
@@ -1223,20 +1701,27 @@ impl SessionLedger {
             }
             Entry::Valid(_) => true,
         });
-        if guard.entries.len() != before {
-            changed = true;
+        for id in &deleted_ids {
+            guard.remove_seq(id);
         }
         for entry in &mut guard.entries {
             if let Entry::Valid(row) = entry {
                 if row.row_id == row_id && !row.withdrawn {
                     row.withdrawn = true;
                     row.last_error = None;
-                    changed = true;
+                    changed_ids.push(row.row_id.clone());
                 }
             }
         }
+        let changed = !deleted_ids.is_empty() || !changed_ids.is_empty();
+        let upserts = if !changed_ids.is_empty() {
+            guard.snapshot_rows(&changed_ids)
+        } else {
+            Vec::new()
+        };
+        drop(guard);
         if changed {
-            self.persist_locked(&guard.entries);
+            self.sync_rows(upserts, deleted_ids, false);
         }
         changed
     }
@@ -1248,17 +1733,28 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut updated: Option<StoredRow> = None;
-        for entry in &mut guard.entries {
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
+        let mut updated: Option<(i64, StoredRow)> = None;
+        for entry in entries.iter_mut() {
             let Entry::Valid(row) = entry else { continue };
             if row.row_id == row_id && !row.withdrawn {
                 row.last_error = Some(error.clone());
-                updated = Some(row.as_ref().clone());
+                let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                updated = Some((seq, row.as_ref().clone()));
                 break;
             }
         }
-        let row = updated?;
-        self.persist_locked(&guard.entries);
+        drop(guard);
+        let (seq, row) = updated?;
+        self.sync_rows(
+            vec![(seq, Entry::Valid(Box::new(row.clone())))],
+            Vec::new(),
+            false,
+        );
         Some(project_valid_row(&row, |prov, sid| {
             conversation::check_session_resumability(prov, Some(sid), Path::new(&row.cwd))
         }))
@@ -1278,9 +1774,14 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let LedgerState {
+            entries,
+            entry_seqs,
+            ..
+        } = &mut *guard;
         let mut found: Option<SessionLedgerOffer> = None;
-        let mut dirty = false;
-        for entry in &mut guard.entries {
+        let mut dirty_row: Option<(i64, Entry)> = None;
+        for entry in entries.iter_mut() {
             match entry {
                 Entry::Corrupt {
                     row_id: id, detail, ..
@@ -1298,6 +1799,7 @@ impl SessionLedger {
                         Path::new(&row.cwd),
                         |prov, sid| probe(prov, sid),
                     );
+                    let mut dirty = false;
                     if !check.resumable {
                         if row.last_error != check.reason {
                             row.last_error = check.reason.clone();
@@ -1306,14 +1808,19 @@ impl SessionLedger {
                     } else if row.last_error.take().is_some() {
                         dirty = true;
                     }
+                    if dirty {
+                        let seq = entry_seqs.get(&row.row_id).copied().unwrap_or(0);
+                        dirty_row = Some((seq, Entry::Valid(row.clone())));
+                    }
                     found = Some(project_valid_row_with_status(row, check));
                     break;
                 }
                 _ => {}
             }
         }
-        if dirty {
-            self.persist_locked(&guard.entries);
+        drop(guard);
+        if let Some(pair) = dirty_row {
+            self.sync_rows(vec![pair], Vec::new(), false);
         }
         found
             .map(|offer| SessionReopenCheck { offer })
@@ -1335,13 +1842,25 @@ impl SessionLedger {
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
-        let mut guard = self
+        let settled_upserts = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let settled_ids = settle_reopens(&mut guard.entries, now_ms());
+            if settled_ids.is_empty() {
+                Vec::new()
+            } else {
+                guard.snapshot_rows(&settled_ids)
+            }
+        };
+        if !settled_upserts.is_empty() {
+            self.sync_rows(settled_upserts, Vec::new(), false);
+        }
+        let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if settle_reopens(&mut guard.entries, now_ms()) {
-            self.persist_locked(&guard.entries);
-        }
         // Rows an unconfirmed reopen is standing in for: hidden while it runs
         // even when they name no conversation (agy's continue sentinel).
         let reopening: HashSet<&str> = guard
@@ -1486,17 +2005,39 @@ impl SessionLedger {
             .collect()
     }
 
-    fn persist_locked(&self, entries: &[Entry]) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        if let Err(error) = write_entries_atomically(path, entries) {
-            log::warn!(
-                target: "terminal",
-                "could not persist session ledger to {}: {error}",
-                path.display()
-            );
+    fn queue_title(&self, seq: i64, entry: Entry) {
+        if let Some(writer) = &self.writer {
+            writer.queue_title(seq, entry);
         }
+    }
+
+    fn sync_rows(&self, upserts: Vec<(i64, Entry)>, deletes: Vec<String>, checkpoint: bool) {
+        if let Some(writer) = &self.writer {
+            writer.sync_mutation(upserts, deletes, checkpoint);
+        }
+    }
+
+    /// Path of the durable SQLite WAL database, or `None` when in-memory.
+    pub fn sqlite_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// Counts rows currently persisted in the SQLite WAL database (for tests).
+    pub fn persisted_row_count(&self) -> usize {
+        let Some(db_path) = &self.db_path else {
+            return 0;
+        };
+        let Ok(conn) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM ledger_entries", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
     }
 }
 
@@ -1523,9 +2064,8 @@ fn probe_with_dirs(
 
 /// The reopened session `new_row_id` is alive: clear its flag and withdraw
 /// the row it reopened plus every other non-running row for the same
-/// conversation, so nothing offers it a second time. Returns whether it
-/// changed anything.
-fn confirm_reopen(entries: &mut [Entry], new_row_id: &str) -> bool {
+/// conversation, so nothing offers it a second time. Returns modified `row_id`s.
+fn confirm_reopen(entries: &mut [Entry], new_row_id: &str) -> Vec<String> {
     let mut old_id = None;
     let mut key = None;
     for entry in entries.iter_mut() {
@@ -1537,7 +2077,10 @@ fn confirm_reopen(entries: &mut [Entry], new_row_id: &str) -> bool {
             break;
         }
     }
-    let Some(old_id) = old_id else { return false };
+    let Some(old_id) = old_id else {
+        return Vec::new();
+    };
+    let mut changed = vec![new_row_id.to_owned()];
     for entry in entries.iter_mut() {
         let Entry::Valid(other) = entry else { continue };
         let sibling = other.end_state != SessionEndState::Running
@@ -1546,15 +2089,16 @@ fn confirm_reopen(entries: &mut [Entry], new_row_id: &str) -> bool {
         if !other.withdrawn && (other.row_id == old_id || sibling) && other.row_id != new_row_id {
             other.withdrawn = true;
             other.last_error = None;
+            changed.push(other.row_id.clone());
         }
     }
-    true
+    changed
 }
 
 /// The reopened session `new_row_id` ended before proving itself: withdraw it
 /// (it is not a second offer), keep it marked as a failed reopen so it does
 /// not hide the conversation, and put `why` on the row that is still offered.
-fn fail_reopen(entries: &mut [Entry], new_row_id: &str, why: &str) -> bool {
+fn fail_reopen(entries: &mut [Entry], new_row_id: &str, why: &str) -> Vec<String> {
     let mut old_id = None;
     for entry in entries.iter_mut() {
         let Entry::Valid(row) = entry else { continue };
@@ -1566,14 +2110,18 @@ fn fail_reopen(entries: &mut [Entry], new_row_id: &str, why: &str) -> bool {
             break;
         }
     }
-    let Some(old_id) = old_id else { return false };
+    let Some(old_id) = old_id else {
+        return Vec::new();
+    };
+    let mut changed = vec![new_row_id.to_owned()];
     for entry in entries.iter_mut() {
         let Entry::Valid(old) = entry else { continue };
         if old.row_id == old_id && !old.withdrawn {
             old.last_error = Some(why.to_owned());
+            changed.push(old.row_id.clone());
         }
     }
-    true
+    changed
 }
 
 /// A row that reopened another and was withdrawn without being confirmed.
@@ -1585,7 +2133,7 @@ fn is_failed_reopen(row: &StoredRow) -> bool {
 /// a running one alive for [`REOPEN_SURVIVAL_MS`] is confirmed, one someone
 /// already withdrew is confirmed (a person finished with it), and one that is
 /// no longer running (a reboot's `Lost`, a stray exit) failed.
-fn settle_reopens(entries: &mut [Entry], now: u64) -> bool {
+fn settle_reopens(entries: &mut [Entry], now: u64) -> Vec<String> {
     let pending: Vec<(String, bool, bool, u64)> = entries
         .iter()
         .filter_map(|entry| match entry {
@@ -1598,16 +2146,16 @@ fn settle_reopens(entries: &mut [Entry], now: u64) -> bool {
             _ => None,
         })
         .collect();
-    let mut changed = false;
+    let mut changed = Vec::new();
     for (id, withdrawn, running, started) in pending {
         if withdrawn || (running && now.saturating_sub(started) >= REOPEN_SURVIVAL_MS) {
-            changed |= confirm_reopen(entries, &id);
+            changed.extend(confirm_reopen(entries, &id));
         } else if !running {
-            changed |= fail_reopen(
+            changed.extend(fail_reopen(
                 entries,
                 &id,
                 "Reopen failed: the resumed session was no longer running when the app checked.",
-            );
+            ));
         }
     }
     changed
@@ -2079,6 +2627,306 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     crate::fs_entry::ensure_private_dir(dir)
 }
 
+fn enforce_sqlite_permissions(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        let _ = fs::set_permissions(db_path, perms.clone());
+        let mut wal = db_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let _ = fs::set_permissions(Path::new(&wal), perms.clone());
+        let mut shm = db_path.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = fs::set_permissions(Path::new(&shm), perms);
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+}
+
+fn backup_legacy_jsonl(legacy_path: &Path) -> Result<PathBuf, String> {
+    let mut base_name = legacy_path.as_os_str().to_os_string();
+    base_name.push(SESSION_LEDGER_BACKUP_SUFFIX);
+    let mut backup = PathBuf::from(base_name);
+    if backup.exists() {
+        for n in 1..1000u32 {
+            let mut candidate = legacy_path.as_os_str().to_os_string();
+            candidate.push(format!("{SESSION_LEDGER_BACKUP_SUFFIX}.{n}"));
+            let p = PathBuf::from(candidate);
+            if !p.exists() {
+                backup = p;
+                break;
+            }
+        }
+    }
+    fs::rename(legacy_path, &backup).map_err(|e| {
+        format!(
+            "could not rename migrated legacy ledger {} to {}: {e}",
+            legacy_path.display(),
+            backup.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o400));
+    }
+    Ok(backup)
+}
+
+fn open_sqlite_connection(db_path: &Path) -> Result<Connection, String> {
+    let Some(parent) = db_path.parent() else {
+        return Err("session ledger path has no parent directory".into());
+    };
+    ensure_private_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(db_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked session ledger database {}",
+                db_path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "session ledger database path {} is not a regular file",
+                db_path.display()
+            ));
+        }
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("could not open SQLite ledger {}: {e}", db_path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         CREATE TABLE IF NOT EXISTS ledger_entries (
+             seq INTEGER PRIMARY KEY,
+             row_id TEXT NOT NULL UNIQUE,
+             kind TEXT NOT NULL,
+             version INTEGER NOT NULL,
+             payload TEXT NOT NULL,
+             detail TEXT NOT NULL DEFAULT ''
+         );",
+    )
+    .map_err(|e| {
+        format!(
+            "could not initialize SQLite ledger {}: {e}",
+            db_path.display()
+        )
+    })?;
+    enforce_sqlite_permissions(db_path);
+    Ok(conn)
+}
+
+fn serialize_entry_columns(entry: &Entry) -> Result<(&'static str, i64, String, String), String> {
+    match entry {
+        Entry::Valid(row) => {
+            let payload =
+                serde_json::to_string(row).map_err(|e| format!("serialize error: {e}"))?;
+            Ok(("valid", i64::from(row.v), payload, String::new()))
+        }
+        Entry::UnsupportedVersion {
+            version,
+            raw_line,
+            detail,
+            ..
+        } => Ok((
+            "unsupported_version",
+            i64::from(*version),
+            raw_line.clone(),
+            detail.clone(),
+        )),
+        Entry::Corrupt {
+            raw_line, detail, ..
+        } => Ok(("corrupt", 0, raw_line.clone(), detail.clone())),
+    }
+}
+
+fn apply_sqlite_mutation(
+    conn: &mut Connection,
+    upserts: &[(i64, Entry)],
+    deletes: &[String],
+) -> Result<(), String> {
+    if upserts.is_empty() && deletes.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin SQLite transaction: {e}"))?;
+    if !deletes.is_empty() {
+        let mut del = tx
+            .prepare_cached("DELETE FROM ledger_entries WHERE row_id = ?1")
+            .map_err(|e| format!("prepare delete: {e}"))?;
+        for id in deletes {
+            del.execute(params![id])
+                .map_err(|e| format!("delete row {id}: {e}"))?;
+        }
+    }
+    if !upserts.is_empty() {
+        let mut up = tx
+            .prepare_cached(
+                "INSERT INTO ledger_entries (seq, row_id, kind, version, payload, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(row_id) DO UPDATE SET
+                     kind = excluded.kind,
+                     version = excluded.version,
+                     payload = excluded.payload,
+                     detail = excluded.detail",
+            )
+            .map_err(|e| format!("prepare upsert: {e}"))?;
+        for (seq, entry) in upserts {
+            let (kind, version, payload, detail) = serialize_entry_columns(entry)?;
+            up.execute(params![seq, entry.row_id(), kind, version, payload, detail])
+                .map_err(|e| format!("upsert row {}: {e}", entry.row_id()))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("commit SQLite transaction: {e}"))
+}
+
+fn checkpoint_wal(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| format!("WAL checkpoint failed: {e}"))
+}
+
+fn load_sqlite_entries(conn: &Connection) -> Result<Vec<(i64, Entry)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT seq, row_id, kind, version, payload, detail FROM ledger_entries ORDER BY seq ASC")
+        .map_err(|e| format!("prepare select: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|e| format!("query ledger_entries: {e}"))?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (seq, row_id, kind, version, payload, detail) =
+            item.map_err(|e| format!("read ledger row: {e}"))?;
+        let entry = match kind.as_str() {
+            "valid" => match serde_json::from_str::<StoredRow>(&payload) {
+                Ok(stored) => Entry::Valid(Box::new(stored)),
+                Err(error) => Entry::Corrupt {
+                    row_id,
+                    raw_line: sanitize_raw_line(&payload),
+                    detail: format!("corrupt JSON in SQLite row: {error}"),
+                },
+            },
+            "unsupported_version" => Entry::UnsupportedVersion {
+                row_id,
+                version: u32::try_from(version).unwrap_or(u32::MAX),
+                raw_line: payload,
+                detail,
+            },
+            _ => Entry::Corrupt {
+                row_id,
+                raw_line: payload,
+                detail,
+            },
+        };
+        out.push((seq, entry));
+    }
+    Ok(out)
+}
+
+/// Opens the SQLite WAL ledger at `db_path` and performs a one-time migration
+/// of any legacy JSONL file at `legacy_path` (including corrupt and future-version
+/// rows), renaming the legacy file to a read-only backup.
+fn open_or_migrate_sqlite(
+    legacy_path: &Path,
+    db_path: &Path,
+    archive: Option<&RotatingJsonl>,
+) -> Result<(Connection, Vec<(i64, Entry)>), String> {
+    if let Some(parent) = legacy_path.parent() {
+        check_not_symlink(parent)?;
+    }
+    let has_legacy_jsonl = if legacy_path != db_path {
+        match fs::symlink_metadata(legacy_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlinked session ledger file {}",
+                        legacy_path.display()
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "session ledger path {} is not a regular file",
+                        legacy_path.display()
+                    ));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!("could not stat {}: {error}", legacy_path.display()));
+            }
+        }
+    } else {
+        false
+    };
+
+    let mut conn = open_sqlite_connection(db_path)?;
+    let mut existing = load_sqlite_entries(&conn)?;
+
+    if has_legacy_jsonl {
+        let (imported, mut evicted) = load_entries(legacy_path)?;
+        let mut seen_ids: HashSet<String> = existing
+            .iter()
+            .map(|(_, e)| e.row_id().to_owned())
+            .collect();
+        let mut next_seq = existing.iter().map(|(s, _)| *s).max().unwrap_or(0) + 1;
+        let mut new_upserts: Vec<(i64, Entry)> = Vec::new();
+        for entry in imported {
+            if seen_ids.insert(entry.row_id().to_owned()) {
+                let seq = next_seq;
+                next_seq += 1;
+                new_upserts.push((seq, entry.clone()));
+                existing.push((seq, entry));
+            }
+        }
+        // Enforce MAX_LEDGER_ROWS across the merged set.
+        let mut flat: Vec<Entry> = existing.iter().map(|(_, e)| e.clone()).collect();
+        let merged_evicted = enforce_bound(&mut flat);
+        let mut deletes: Vec<String> = Vec::new();
+        if !merged_evicted.is_empty() {
+            let ev_set: HashSet<String> = merged_evicted
+                .iter()
+                .map(|e| e.row_id().to_owned())
+                .collect();
+            existing.retain(|(_, e)| !ev_set.contains(e.row_id()));
+            new_upserts.retain(|(_, e)| !ev_set.contains(e.row_id()));
+            deletes.extend(ev_set);
+            evicted.extend(merged_evicted);
+        }
+        apply_sqlite_mutation(&mut conn, &new_upserts, &deletes)?;
+        checkpoint_wal(&conn)?;
+        archive_evicted(archive, &evicted);
+        if let Err(error) = backup_legacy_jsonl(legacy_path) {
+            log::warn!(target: "terminal", "{error}");
+        }
+    } else if existing.len() > MAX_LEDGER_ROWS {
+        let mut flat: Vec<Entry> = existing.iter().map(|(_, e)| e.clone()).collect();
+        let evicted = enforce_bound(&mut flat);
+        if !evicted.is_empty() {
+            let ev_set: HashSet<String> = evicted.iter().map(|e| e.row_id().to_owned()).collect();
+            existing.retain(|(_, e)| !ev_set.contains(e.row_id()));
+            let deletes: Vec<String> = ev_set.into_iter().collect();
+            apply_sqlite_mutation(&mut conn, &[], &deletes)?;
+            archive_evicted(archive, &evicted);
+        }
+    }
+
+    Ok((conn, existing))
+}
+
+#[cfg(test)]
 fn write_entries_atomically(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err("session ledger path has no parent directory".into());
@@ -2335,8 +3183,8 @@ mod tests {
             reloaded.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), &repo, None));
             exit_facts(&reloaded, &id, false, Some(0), None, None, true);
         }
-        let line_count = fs::read_to_string(&ledger_path).unwrap().lines().count();
-        assert_eq!(line_count, MAX_LEDGER_ROWS);
+        let row_count = reloaded.persisted_row_count();
+        assert_eq!(row_count, MAX_LEDGER_ROWS);
     }
 
     #[test]
@@ -2467,10 +3315,7 @@ mod tests {
             ledger.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), dir.path(), None));
             exit_facts(&ledger, &id, false, Some(0), None, None, true);
         }
-        assert_eq!(
-            fs::read_to_string(&ledger_path).unwrap().lines().count(),
-            MAX_LEDGER_ROWS
-        );
+        assert_eq!(ledger.persisted_row_count(), MAX_LEDGER_ROWS);
         let archived = ledger.archived_lines();
         assert_eq!(archived.len(), extra, "{archived:?}");
         for i in 0..extra {
@@ -2505,8 +3350,18 @@ mod tests {
             reopened.is_protected("term-old"),
             "protection survives a reload"
         );
-        let text = fs::read_to_string(&ledger_path).unwrap();
-        assert!(text.contains("\"closed_by\":\"batch_close\""), "{text}");
+        let db = open_sqlite_connection(reopened.sqlite_path().unwrap()).unwrap();
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM ledger_entries WHERE row_id = ?1",
+                rusqlite::params!["row-old"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            payload.contains("\"closed_by\":\"batch_close\""),
+            "{payload}"
+        );
         assert_eq!(reopened.view().unreadable_count, 0);
     }
 
@@ -3566,5 +4421,148 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn sqlite_wal_migration_imports_valid_corrupt_and_v2_rows_and_backs_up_legacy_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join(SESSION_LEDGER_FILE);
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let valid_row = format!(
+            r#"{{"v":1,"row_id":"row-mig-valid","terminal_id":"term-mig-valid","launcher":"claude","native_id":"{UUID_1}","repo_path":"{}","start_dir":null,"cwd":"{}","mode":null,"started_at":10,"ended_at":null,"end_state":"running","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#,
+            repo.display(),
+            repo.display()
+        );
+        let future_row = r#"{"v":2,"row_id":"row-mig-v2","launcher":"claude","repo_path":"/repo","cwd":"/repo","started_at":20,"end_state":"app_quit","future_field":true}"#;
+        let corrupt_row = "{truncated-json-line";
+        fs::write(
+            &ledger_path,
+            format!("{valid_row}\n{corrupt_row}\n{future_row}\n"),
+        )
+        .unwrap();
+
+        let ledger = SessionLedger::open(&ledger_path);
+        let db_path = ledger
+            .sqlite_path()
+            .expect("SQLite path should be set")
+            .to_path_buf();
+        assert!(db_path.exists(), "SQLite database should exist");
+        assert!(
+            !ledger_path.exists(),
+            "legacy JSONL should be renamed after migration"
+        );
+        let backup_path = PathBuf::from(format!(
+            "{}{}",
+            ledger_path.display(),
+            SESSION_LEDGER_BACKUP_SUFFIX
+        ));
+        assert!(
+            backup_path.exists(),
+            "legacy JSONL backup should exist at {}",
+            backup_path.display()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(db_mode, 0o600, "SQLite DB must be 0o600, got {db_mode:o}");
+            let bak_mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                bak_mode, 0o400,
+                "legacy backup must be read-only 0o400, got {bak_mode:o}"
+            );
+        }
+
+        // Verify WAL journal mode is active.
+        let conn = open_sqlite_connection(&db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        // Verify valid, corrupt, and v2 rows were all preserved (both corrupt and v2 surface as unreadable).
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert_eq!(view.unreadable_count, 2);
+        assert!(ledger.brief("term-mig-valid").is_some());
+        assert_eq!(ledger.persisted_row_count(), 3);
+
+        // Verify mark_app_quit checkpoints WAL synchronously and survives reopen.
+        assert_eq!(ledger.mark_app_quit(), 1);
+        drop(ledger);
+
+        let reopened = SessionLedger::open(&ledger_path);
+        let reopened_view = reopened.view_with(|_, _| Transcript::Found);
+        assert_eq!(reopened_view.unreadable_count, 2);
+        let valid_offer = reopened_view
+            .offers
+            .iter()
+            .find(|o| o.terminal_id.as_deref() == Some("term-mig-valid"))
+            .expect("migrated running row should become AppQuit offer");
+        assert_eq!(valid_offer.end_state, SessionEndState::AppQuit);
+        assert_eq!(reopened.persisted_row_count(), 3);
+    }
+
+    #[test]
+    fn concurrent_title_storm_batches_writes_without_blocking_mutex_or_losing_final_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join(SESSION_LEDGER_FILE);
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let ledger = std::sync::Arc::new(SessionLedger::open(&ledger_path));
+        const PANES: usize = 16;
+        for p in 0..PANES {
+            let uuid = format!("00000000-0000-4000-8000-{p:012}");
+            ledger.record_spawn(spawn_spec(
+                &format!("term-storm-{p}"),
+                "claude",
+                Some(&uuid),
+                &repo,
+                None,
+            ));
+        }
+
+        let start = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for p in 0..PANES {
+            let l = std::sync::Arc::clone(&ledger);
+            handles.push(std::thread::spawn(move || {
+                let tid = format!("term-storm-{p}");
+                for i in 0..200 {
+                    l.set_title(&tid, Some(&format!("pane-{p} step-{i}")), false);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let storm_elapsed = start.elapsed();
+        assert!(
+            storm_elapsed < std::time::Duration::from_secs(5),
+            "3,200 concurrent title updates should finish quickly without synchronous disk stalls (took {storm_elapsed:?})"
+        );
+
+        // mark_app_quit flushes pending batched titles + checkpoints WAL synchronously.
+        assert_eq!(ledger.mark_app_quit(), PANES);
+        drop(ledger);
+
+        let reopened = SessionLedger::open(&ledger_path);
+        let view = reopened.view_with(|_, _| Transcript::Found);
+        for p in 0..PANES {
+            let tid = format!("term-storm-{p}");
+            let offer = view
+                .offers
+                .iter()
+                .find(|o| o.terminal_id.as_deref() == Some(tid.as_str()))
+                .expect("pane should survive reload");
+            assert_eq!(
+                offer.title.as_deref(),
+                Some(format!("pane-{p} step-199").as_str()),
+                "final title for {tid} must be persisted"
+            );
+        }
     }
 }
