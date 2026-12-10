@@ -32,6 +32,11 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
+    "routines.list",
+    "routines.put",
+    "routines.delete",
+    "routines.run_now",
+    "routines.status",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -344,4 +349,178 @@ pub fn clamp_timeout_ms(timeout_ms: Option<u64>) -> std::time::Duration {
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
     std::time::Duration::from_millis(ms)
+}
+
+/// Optional GitHub PR/event trigger filter matching Conductor v0.87.0 filters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubTriggerFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+}
+
+/// Stored routine definition returned by `routines.list` and `routines.put`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutineRecord {
+    pub id: String,
+    pub name: String,
+    pub repo_path: String,
+    pub schedule_kind: String,
+    pub cron_expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_filter: Option<GitHubTriggerFilter>,
+    pub prompt: String,
+    pub provider: String,
+    pub worktree: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub revision: i64,
+}
+
+/// Synced run log record for a routine execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutineRunRecord {
+    pub id: String,
+    pub routine_id: String,
+    pub routine_name: String,
+    pub repo_path: String,
+    pub trigger_source: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+}
+
+/// OS background service health for `launchd` (macOS) or `systemd --user` (Linux).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutineServiceStatus {
+    pub platform: String,
+    pub manager: String,
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_path: Option<String>,
+    pub lock_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Parameters for `routines.list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutinesListParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub include_runs: bool,
+    #[serde(default)]
+    pub run_limit: Option<usize>,
+}
+
+/// Reply returned by `routines.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutinesListResult {
+    pub repo_path: String,
+    pub routines: Vec<RoutineRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RoutineRunRecord>,
+}
+
+/// Parameters for `routines.put`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutinesPutParams {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default = "default_schedule_kind")]
+    pub schedule_kind: String,
+    #[serde(default = "default_cron_expr")]
+    pub cron_expr: String,
+    #[serde(default)]
+    pub github_filter: Option<GitHubTriggerFilter>,
+    pub prompt: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default = "default_true")]
+    pub worktree: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_schedule_kind() -> String {
+    "cron".to_string()
+}
+
+fn default_cron_expr() -> String {
+    "@daily".to_string()
+}
+
+fn default_provider() -> String {
+    "claude".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Parameters for `routines.delete`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutinesDeleteParams {
+    pub id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
+/// Parameters for `routines.run_now`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutinesRunNowParams {
+    pub id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
+/// Parameters for `routines.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutinesStatusParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub run_limit: Option<usize>,
+}
+
+/// Reply returned by `routines.status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutinesStatusResult {
+    pub repo_path: String,
+    pub service: RoutineServiceStatus,
+    pub routine_count: usize,
+    pub enabled_count: usize,
+    pub active_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_at: Option<i64>,
+    pub recent_runs: Vec<RoutineRunRecord>,
 }

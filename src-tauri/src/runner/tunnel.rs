@@ -771,6 +771,63 @@ impl RemoteWorkspaceClient {
             .map_err(|e| TunnelError::Protocol(format!("invalid worktrees reply: {e}")))
     }
 
+    pub fn routines_list(
+        &self,
+        repo_path: &str,
+        include_runs: bool,
+    ) -> Result<crate::daemon::RoutinesListResult, TunnelError> {
+        let val = self.call(
+            "routines.list",
+            json!({ "repo_path": repo_path, "include_runs": include_runs }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid routines.list reply: {e}")))
+    }
+
+    pub fn routines_put(
+        &self,
+        params: &crate::daemon::RoutinesPutParams,
+    ) -> Result<crate::daemon::RoutineRecord, TunnelError> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| TunnelError::Protocol(format!("encode routines.put params: {e}")))?;
+        let val = self.call("routines.put", payload, None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid routines.put reply: {e}")))
+    }
+
+    pub fn routines_delete(&self, repo_path: &str, id: &str) -> Result<bool, TunnelError> {
+        let val = self.call(
+            "routines.delete",
+            json!({ "repo_path": repo_path, "id": id }),
+            None,
+        )?;
+        Ok(val.get("deleted").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    pub fn routines_run_now(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<crate::daemon::RoutineRunRecord, TunnelError> {
+        let val = self.call(
+            "routines.run_now",
+            json!({ "repo_path": repo_path, "id": id }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid routines.run_now reply: {e}")))
+    }
+
+    pub fn routines_status(
+        &self,
+        repo_path: &str,
+    ) -> Result<crate::daemon::RoutinesStatusResult, TunnelError> {
+        let val = self.call("routines.status", json!({ "repo_path": repo_path }), None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid routines.status reply: {e}")))
+    }
+
     pub fn codeintel_search(
         &self,
         repo_path: &str,

@@ -152,6 +152,7 @@ fn round_trip_handshake_capabilities_and_all_rpc_methods() {
     let cfg = DaemonConfig {
         default_repo: Some(PathBuf::from(&repo)),
         ptyd_dir: Some(ptyd_dir),
+        profile_dir: Some(tmp.path().join("profile")),
         max_frame_bytes: MAX_FRAME_BYTES,
     };
 
@@ -237,6 +238,7 @@ fn rejects_malformed_oversized_unknown_method_and_protocol_mismatch_without_cras
     let cfg = DaemonConfig {
         default_repo: None,
         ptyd_dir: None,
+        profile_dir: None,
         max_frame_bytes: 256,
     };
 
@@ -324,5 +326,209 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
     assert_eq!(
         responses[3].error.as_ref().unwrap().kind,
         "path_traversal_refused"
+    );
+}
+
+#[test]
+fn routines_rpc_round_trip_and_strict_trust_enforcement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trusted_dir = tmp.path().join("trusted");
+    let untrusted_dir = tmp.path().join("untrusted");
+    let profile_dir = tmp.path().join("profile");
+    std::fs::create_dir_all(&trusted_dir).unwrap();
+    std::fs::create_dir_all(&untrusted_dir).unwrap();
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    init_git_repo(&trusted_dir);
+    init_git_repo(&untrusted_dir);
+    let trusted = trust_repo(&trusted_dir);
+    let untrusted = untrusted_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let traversal = format!("{trusted}/../untrusted");
+
+    let cfg = DaemonConfig {
+        default_repo: Some(PathBuf::from(&trusted)),
+        ptyd_dir: None,
+        profile_dir: Some(profile_dir.clone()),
+        max_frame_bytes: MAX_FRAME_BYTES,
+    };
+
+    // 1. Every routines.* RPC refuses relative paths, traversal segments, and untrusted repos.
+    let bad_reqs = vec![
+        serde_json::json!({ "id": 1, "method": "routines.list", "params": { "repo_path": "../rel" } }).to_string(),
+        serde_json::json!({ "id": 2, "method": "routines.put", "params": { "id": "r1", "name": "Bad", "repo_path": traversal, "cron_expr": "@daily", "prompt": "p" } }).to_string(),
+        serde_json::json!({ "id": 3, "method": "routines.delete", "params": { "id": "r1", "repo_path": untrusted } }).to_string(),
+        serde_json::json!({ "id": 4, "method": "routines.run_now", "params": { "id": "r1", "repo_path": untrusted } }).to_string(),
+        serde_json::json!({ "id": 5, "method": "routines.status", "params": { "repo_path": "../rel" } }).to_string(),
+    ];
+    let bad_resps = round_trip_lines(&bad_reqs, &cfg);
+    assert_eq!(bad_resps.len(), 5);
+    assert_eq!(
+        bad_resps[0].error.as_ref().unwrap().kind,
+        "path_traversal_refused"
+    );
+    assert_eq!(
+        bad_resps[1].error.as_ref().unwrap().kind,
+        "path_traversal_refused"
+    );
+    assert_eq!(
+        bad_resps[2].error.as_ref().unwrap().kind,
+        "repository_trust_required"
+    );
+    assert_eq!(
+        bad_resps[3].error.as_ref().unwrap().kind,
+        "repository_trust_required"
+    );
+    assert_eq!(
+        bad_resps[4].error.as_ref().unwrap().kind,
+        "path_traversal_refused"
+    );
+
+    // 2. Full CRUD + run_now + status round-trip on trusted repository.
+    let good_reqs = vec![
+        serde_json::json!({
+            "id": 10,
+            "method": "routines.put",
+            "params": {
+                "id": "nightly-triage",
+                "name": "Nightly Test Triage",
+                "repo_path": trusted,
+                "schedule_kind": "cron",
+                "cron_expr": "0 2 * * *",
+                "prompt": "Triage failing tests and summarize regressions.",
+                "provider": "claude",
+                "worktree": true,
+                "enabled": true
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 11,
+            "method": "routines.list",
+            "params": { "repo_path": trusted, "include_runs": true }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 12,
+            "method": "routines.run_now",
+            "params": { "id": "nightly-triage", "repo_path": trusted }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 13,
+            "method": "routines.status",
+            "params": { "repo_path": trusted }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 14,
+            "method": "routines.delete",
+            "params": { "id": "nightly-triage", "repo_path": trusted }
+        })
+        .to_string(),
+    ];
+    let resps = round_trip_lines(&good_reqs, &cfg);
+    assert_eq!(resps.len(), 5, "{resps:?}");
+    for (i, resp) in resps.iter().enumerate() {
+        assert!(resp.error.is_none(), "request {i} failed: {:?}", resp.error);
+    }
+
+    let saved: RoutineRecord = serde_json::from_value(resps[0].result.clone().unwrap()).unwrap();
+    assert_eq!(saved.id, "nightly-triage");
+    assert!(saved.next_run_at.is_some());
+
+    let listed: RoutinesListResult =
+        serde_json::from_value(resps[1].result.clone().unwrap()).unwrap();
+    assert_eq!(listed.routines.len(), 1);
+
+    let run: RoutineRunRecord = serde_json::from_value(resps[2].result.clone().unwrap()).unwrap();
+    assert_eq!(run.status, "succeeded", "run failed: {run:?}");
+    assert!(run.workbench_task_id.is_some());
+    assert!(run.workbench_run_id.is_some());
+
+    let status: RoutinesStatusResult =
+        serde_json::from_value(resps[3].result.clone().unwrap()).unwrap();
+    assert_eq!(status.routine_count, 1);
+    assert_eq!(status.enabled_count, 1);
+    assert_eq!(status.recent_runs.len(), 1);
+
+    assert_eq!(resps[4].result.as_ref().unwrap()["deleted"], true);
+}
+
+#[test]
+fn headless_scheduler_tick_records_attempt_and_attention_inbox_notice_and_enforces_locks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let profile_dir = tmp.path().join("profile");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let repo = trust_repo(&repo_dir);
+
+    let store = routines_store::RoutinesStore::open_in_profile(&profile_dir).unwrap();
+    let saved = store
+        .put_routine(
+            &routines_store::RoutineUpsert {
+                id: "overnight-sweep".into(),
+                name: "Overnight Health Sweep".into(),
+                repo_path: repo.clone(),
+                schedule_kind: "cron".into(),
+                cron_expr: "* * * * *".into(),
+                github_filter: None,
+                prompt: "Check overnight test health.".into(),
+                provider: "claude".into(),
+                worktree: true,
+                enabled: true,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+    let due_at = saved.next_run_at.unwrap();
+
+    // 1. Critical host pressure defers the tick cleanly without running.
+    let mut crit_cfg = SchedulerConfig::new(profile_dir.clone(), Some(PathBuf::from(&repo)));
+    crit_cfg.tick_once = true;
+    crit_cfg.pressure_override = Some(crate::sysload::Level::Critical);
+    let crit_report = run_tick_once(&crit_cfg, due_at).unwrap();
+    assert_eq!(crit_report.deferred, 1);
+    assert_eq!(crit_report.executed, 0);
+
+    // 2. Normal host pressure executes the due routine headless and writes to workbench.sqlite.
+    let mut ok_cfg = SchedulerConfig::new(profile_dir.clone(), Some(PathBuf::from(&repo)));
+    ok_cfg.tick_once = true;
+    ok_cfg.pressure_override = Some(crate::sysload::Level::Normal);
+    let report = run_tick_once(&ok_cfg, due_at).unwrap();
+    assert_eq!(report.claimed, 1);
+    assert_eq!(report.executed, 1);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].status, "succeeded");
+
+    // 3. Reopening workbench.sqlite as the desktop app immediately sees the run & AttentionInbox notice.
+    let wb = dc_store::Store::open_existing(&profile_dir.join("workbench.sqlite")).unwrap();
+    let attn_raw = wb
+        .workbench_request("attention.list", r#"{"filter":"unread","limit":20}"#)
+        .unwrap();
+    let attn: serde_json::Value = serde_json::from_str(&attn_raw).unwrap();
+    let items = attn["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["kind"] == "run_exited"),
+        "expected run_exited notice in AttentionInbox, got: {items:?}"
+    );
+
+    // 4. Exclusive daemon_lock prevents a second scheduler instance from running concurrently.
+    let _held = match crate::daemon_lock::acquire_named(
+        &profile_dir,
+        scheduler::ROUTINE_DAEMON_LOCK_FILE,
+        env!("CARGO_PKG_VERSION"),
+    ) {
+        crate::daemon_lock::Acquire::Held(lock) => lock,
+        other => panic!("expected lock to be acquired, got {other:?}"),
+    };
+    let lock_err = serve_scheduler(ok_cfg).unwrap_err();
+    assert!(
+        lock_err.contains("already running"),
+        "expected occupied lock refusal, got: {lock_err}"
     );
 }

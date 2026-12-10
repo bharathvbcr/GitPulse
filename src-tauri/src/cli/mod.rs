@@ -27,6 +27,10 @@ pub enum CliCommand {
     },
     Daemon {
         serve_stdio: bool,
+        scheduler: bool,
+        tick_once: bool,
+        poll_secs: Option<u64>,
+        profile: Option<String>,
         repo: Option<String>,
     },
     Help(&'static str),
@@ -68,15 +72,20 @@ OPTIONS:
 ";
 
 const DAEMON_USAGE: &str = "\
-waylode daemon — Run Waylode as a headless workspace daemon over stdio NDJSON
+waylode daemon — Run Waylode as a headless workspace daemon or background routine scheduler
 
 USAGE:
-    waylode daemon --serve-stdio [--repo <path>]
+    waylode daemon --serve-stdio [--repo <path>] [--profile <dir>]
+    waylode daemon --scheduler [--tick-once] [--poll-secs <n>] [--repo <path>] [--profile <dir>]
 
 OPTIONS:
-    --serve-stdio    Serve waylode-daemon/v1 NDJSON JSON-RPC over stdin/stdout
-    --repo <path>    Default repository path (must be trusted)
-    -h, --help       Print this help message
+    --serve-stdio      Serve waylode-daemon/v1 NDJSON JSON-RPC over stdin/stdout
+    --scheduler        Run the persistent headless routine scheduler with OS wake timers
+    --tick-once        Evaluate due routines once and exit (requires --scheduler)
+    --poll-secs <n>    Wake poll interval in seconds for --scheduler (default: 15)
+    --profile <dir>    Override Waylode profile directory holding routines.sqlite/workbench.sqlite
+    --repo <path>      Default repository path (must be trusted)
+    -h, --help         Print this help message
 ";
 
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
@@ -178,6 +187,10 @@ fn parse_open(args: &[OsString]) -> Result<CliCommand, String> {
 
 fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     let mut serve_stdio = false;
+    let mut scheduler = false;
+    let mut tick_once = false;
+    let mut poll_secs: Option<u64> = None;
+    let mut profile: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -187,6 +200,39 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help(DAEMON_USAGE)),
             "--serve-stdio" => serve_stdio = true,
+            "--scheduler" => scheduler = true,
+            "--tick-once" => tick_once = true,
+            "--poll-secs" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--poll-secs` requires a positive integer".to_string())?;
+                let parsed: u64 = val
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "`--poll-secs` must be a positive integer".to_string())?;
+                poll_secs = Some(parsed);
+                i += 1;
+            }
+            "--profile" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--profile` requires a directory path".to_string())?;
+                if val.is_empty() {
+                    return Err("`--profile` requires a non-empty path".to_string());
+                }
+                profile = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--profile=") => {
+                let val = &arg["--profile=".len()..];
+                if val.is_empty() {
+                    return Err("`--profile=` requires a non-empty path".to_string());
+                }
+                profile = Some(val.to_string());
+            }
             "--repo" => {
                 let val = args
                     .get(i + 1)
@@ -209,13 +255,23 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
         }
         i += 1;
     }
-    if !serve_stdio {
+    if serve_stdio == scheduler {
         return Err(
-            "`waylode daemon` requires `--serve-stdio` (run `waylode daemon --help` for usage)"
+            "`waylode daemon` requires exactly one of `--serve-stdio` or `--scheduler` (run `waylode daemon --help` for usage)"
                 .to_string(),
         );
     }
-    Ok(CliCommand::Daemon { serve_stdio, repo })
+    if tick_once && !scheduler {
+        return Err("`--tick-once` is only valid with `--scheduler`".to_string());
+    }
+    Ok(CliCommand::Daemon {
+        serve_stdio,
+        scheduler,
+        tick_once,
+        poll_secs,
+        profile,
+        repo,
+    })
 }
 
 /// Executes a parsed CLI command and returns the process exit code.
@@ -230,7 +286,21 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Doctor { fix, json } => doctor::run(fix, json),
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
-        CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Daemon {
+            serve_stdio,
+            scheduler,
+            tick_once,
+            poll_secs,
+            profile,
+            repo,
+        } => daemon::run(
+            serve_stdio,
+            scheduler,
+            tick_once,
+            poll_secs,
+            profile.as_deref(),
+            repo.as_deref(),
+        ),
     }
 }
 
@@ -323,6 +393,10 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                scheduler: false,
+                tick_once: false,
+                poll_secs: None,
+                profile: None,
                 repo: None,
             }))
         );
@@ -330,6 +404,10 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio", "--repo", "/srv/app"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                scheduler: false,
+                tick_once: false,
+                poll_secs: None,
+                profile: None,
                 repo: Some("/srv/app".into()),
             }))
         );
@@ -337,7 +415,32 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio", "--repo=/srv/app2"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                scheduler: false,
+                tick_once: false,
+                poll_secs: None,
+                profile: None,
                 repo: Some("/srv/app2".into()),
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "daemon",
+                "--scheduler",
+                "--tick-once",
+                "--poll-secs",
+                "30",
+                "--profile",
+                "/tmp/waylode-prof",
+                "--repo",
+                "/srv/app3",
+            ])),
+            Some(Ok(CliCommand::Daemon {
+                serve_stdio: false,
+                scheduler: true,
+                tick_once: true,
+                poll_secs: Some(30),
+                profile: Some("/tmp/waylode-prof".into()),
+                repo: Some("/srv/app3".into()),
             }))
         );
         assert!(matches!(
@@ -345,6 +448,14 @@ mod tests {
             Some(Ok(CliCommand::Help(_)))
         ));
         assert!(matches!(parse_args(&os(&["daemon"])), Some(Err(_))));
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--scheduler"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--tick-once"])),
+            Some(Err(_))
+        ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--repo"])),
             Some(Err(_))

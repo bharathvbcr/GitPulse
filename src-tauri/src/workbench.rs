@@ -39,12 +39,13 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
-mod queue_driver;
+pub(crate) mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
 pub(crate) mod retention;
 pub mod review;
+mod routines;
 mod send_to_agent;
 pub(crate) mod store_probe;
 mod suggest;
@@ -568,6 +569,7 @@ impl WorkbenchState {
             let path = self.profile_path()?;
             let store = Store::open(&path)
                 .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            let _ = store.connection().busy_timeout(Duration::from_secs(5));
             // The desktop app owns the profile: it alone moves the schema
             // forward, once, with the store's own backup first, and before the
             // first read (a read never upgrades). A handle is cached only
@@ -672,6 +674,19 @@ impl WorkbenchState {
         }
         if method.starts_with("notifications.native.") {
             return notifications::native_request(self, method, input);
+        }
+        if matches!(
+            method,
+            "routines.list"
+                | "routines.put"
+                | "routines.delete"
+                | "routines.run_now"
+                | "routines.status"
+                | "routines.service.install"
+                | "routines.service.start"
+                | "routines.service.stop"
+        ) {
+            return routines::dispatch(self, method, input);
         }
         if matches!(
             method,
