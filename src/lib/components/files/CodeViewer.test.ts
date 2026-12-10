@@ -233,4 +233,22 @@ describe("CodeViewer", () => {
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
   });
+
+  it("supports whole-word matching and inline replace guarded by editBlockedReason", () => {
+    expect(source).toContain("isWholeWord");
+    expect(source).toContain("isReplaceOpen");
+    expect(source).toContain("replaceQuery");
+    expect(source).toContain("wholeWord: isWholeWord");
+    expect(source).toContain("handleReplaceOne");
+    expect(source).toContain("handleReplaceAll");
+    expect(source).toContain("replaceDisabledReason={replaceDisabledReason}");
+    expect(source).toContain('e.code === "KeyF"');
+    expect(source).toContain('e.key.toLowerCase() === "h"');
+    const replaceOne = source.slice(
+      source.indexOf("function handleReplaceOne()"),
+      source.indexOf("function handleReplaceAll()"),
+    );
+    expect(replaceOne).toContain("if (readOnly || editBlockedReason) return;");
+    expect(replaceOne).toContain("replaceMatchInText");
+  });
 });

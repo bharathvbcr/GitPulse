@@ -1075,6 +1075,7 @@ pub fn run() {
             cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,
+            cmd_replace_content,
             cmd_get_language_stats,
             cmd_get_pulse_report,
             cmd_get_knowledge_report,

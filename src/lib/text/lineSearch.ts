@@ -33,6 +33,7 @@ export interface LineMatchRange {
 export interface SearchOptions {
   caseSensitive?: boolean;
   regex?: boolean;
+  wholeWord?: boolean;
   /** Hard ceiling on collected matches; the result says when it was hit. */
   maxMatches?: number;
   /**
@@ -310,8 +311,10 @@ export function buildMatcher(query: string, options: SearchOptions = {}): RegExp
   // A literal query is escaped, so nesting is impossible by construction and
   // only a user-written pattern is ever refused.
   if (options.regex && hasUnboundedNesting(query)) return null;
+  const core = options.regex ? query : escapeRegExp(query);
+  const source = options.wholeWord ? `(?<![A-Za-z0-9_])(?:${core})(?![A-Za-z0-9_])` : core;
   try {
-    return new RegExp(options.regex ? query : escapeRegExp(query), flags);
+    return new RegExp(source, flags);
   } catch {
     return null;
   }
@@ -560,4 +563,96 @@ export function sliceTokensWithMatches<T extends { text: string }>(
     }
   }
   return out;
+}
+
+export interface ReplaceAllResult {
+  text: string;
+  count: number;
+  invalid: boolean;
+  reason?: "syntax" | "unbounded";
+}
+
+/**
+ * Replaces a single located match inside an LF-normalized text buffer.
+ * Literal mode inserts `replacement` verbatim (never interpreting `$1`/`$&`),
+ * while regex mode expands standard JS replacement patterns against the matched slice.
+ */
+export function replaceMatchInText(
+  text: string,
+  match: LineMatch,
+  replacement: string,
+  options: { query?: string; regex?: boolean; caseSensitive?: boolean; wholeWord?: boolean } = {},
+): string {
+  const lines = text.split("\n");
+  const line = lines[match.lineIndex];
+  if (line === undefined) return text;
+  if (match.colStart < 0 || match.length < 0 || match.colStart + match.length > line.length) {
+    return text;
+  }
+  const start = match.colStart;
+  const end = start + match.length;
+  let inserted = replacement;
+  if (options.regex && options.query) {
+    const singleFlags = options.caseSensitive ? "" : "i";
+    if (!hasUnboundedNesting(options.query)) {
+      try {
+        const single = new RegExp(`^(?:${options.query})$`, singleFlags);
+        const slice = line.slice(start, end);
+        if (single.test(slice)) {
+          inserted = slice.replace(single, replacement);
+        }
+      } catch {
+        // Fall back to literal replacement if the regex cannot compile.
+      }
+    }
+  }
+  lines[match.lineIndex] = line.slice(0, start) + inserted + line.slice(end);
+  return lines.join("\n");
+}
+
+/**
+ * Replaces all matches of `query` across every line of an LF-normalized buffer.
+ * Runs line-by-line so `^`/`$` and whole-word boundaries match `findMatches`.
+ */
+export function replaceAllInText(
+  text: string,
+  query: string,
+  replacement: string,
+  options: SearchOptions = {},
+): ReplaceAllResult {
+  const matcher = buildMatcher(query, options);
+  if (!matcher) {
+    const asked = !!options.regex && query.trim().length > 0;
+    if (!asked) return { text, count: 0, invalid: false };
+    return {
+      text,
+      count: 0,
+      invalid: true,
+      reason: hasUnboundedNesting(query) ? "unbounded" : "syntax",
+    };
+  }
+  const lines = text.split("\n");
+  let count = 0;
+  const updated = lines.map((line) => {
+    const found: LineMatch[] = [];
+    matchesInLine(line, matcher, 0, found, line.length + 1);
+    if (found.length === 0) return line;
+    let out = "";
+    let lastEnd = 0;
+    for (const m of found) {
+      out += line.slice(lastEnd, m.colStart);
+      if (options.regex) {
+        const slice = line.slice(m.colStart, m.colStart + m.length);
+        const single = new RegExp(`^(?:${query})$`, options.caseSensitive ? "" : "i");
+        out += slice.replace(single, replacement);
+      } else {
+        out += replacement;
+      }
+      lastEnd = m.colStart + m.length;
+      count += 1;
+    }
+    out += line.slice(lastEnd);
+    return out;
+  });
+  return { text: updated.join("\n"), count, invalid: false };
 }

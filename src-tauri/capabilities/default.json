@@ -419,6 +419,7 @@
     "allow-cmd-update-env-entry",
     "allow-cmd-sync-missing-env-keys",
     "allow-cmd-search-content",
+    "allow-cmd-replace-content",
     "allow-cmd-session-alerts",
     "allow-cmd-session-alerts-save",
     "allow-cmd-session-alerts-visible",

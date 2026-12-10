@@ -702,6 +702,33 @@ pub async fn cmd_search_content(
     .await
 }
 
+/// Staged repository-wide find-and-replace over working-tree files.
+///
+/// Supports dry-run previews (`options.dry_run = true`), per-file/per-line
+/// target filtering, UTF-8 / mixed-EOL safety checks, policy gating, and
+/// atomic writes via [`sandbox_save_edited_text`].
+#[tauri::command(async)]
+pub async fn cmd_replace_content(
+    repo_path: String,
+    pattern: String,
+    replacement: String,
+    options: Option<crate::engine::content_search::ContentReplaceOptions>,
+    targets: Vec<crate::engine::content_search::ContentReplaceFileSpec>,
+) -> Result<crate::engine::content_search::ContentReplaceReport, IpcError> {
+    off_thread(move || {
+        let opts = options.unwrap_or_default();
+        crate::engine::content_search::replace_content(
+            &repo_path,
+            &pattern,
+            &replacement,
+            &opts,
+            &targets,
+            |file_path| guard_file(&repo_path, file_path, "modify").map(|_| ()),
+        )
+    })
+    .await
+}
+
 /// What resetting HEAD's branch to `target` would take off it. Read-only and
 /// ungated; the reset itself goes through the guarded [`cmd_reset`].
 #[tauri::command(async)]

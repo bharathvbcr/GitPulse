@@ -2,6 +2,8 @@ import type { HostOS } from "../platform";
 
 export type KeybindingActionId =
   | "palette.open"
+  | "palette.quick_open"
+  | "palette.symbols"
   | "shortcuts.open"
   | "settings.open"
   | "dock.toggle"
@@ -38,6 +40,8 @@ export interface KeybindingSpec {
 
 export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "palette.open", label: "Open Command Palette", category: "Navigation", defaultMac: "⌘K", defaultOther: "Ctrl+K", allowInInput: true },
+  { id: "palette.quick_open", label: "Quick Open File", category: "Navigation", defaultMac: "⌘P", defaultOther: "Ctrl+P", allowInInput: true },
+  { id: "palette.symbols", label: "Jump to Symbol", category: "Navigation", defaultMac: "⌘⇧S", defaultOther: "Ctrl+Shift+S", allowInInput: true },
   { id: "shortcuts.open", label: "Keyboard Shortcuts", category: "Navigation", defaultMac: "⌘/", defaultOther: "Ctrl+/", allowInInput: true },
   { id: "settings.open", label: "Open Settings", category: "Workspace", defaultMac: "⌘,", defaultOther: "Ctrl+,", allowInInput: true },
   { id: "dock.toggle", label: "Toggle Terminal Dock", category: "Workspace", defaultMac: "⌃`", defaultOther: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },

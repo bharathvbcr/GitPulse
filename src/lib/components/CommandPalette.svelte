@@ -27,6 +27,8 @@
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { requestReveal } from "../files/revealRequests";
+  import { setEditorLens } from "../files/explorerLens";
 
   /**
    * The view bar's search field shows this same palette inline, as a results
@@ -46,7 +48,7 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let { openSignal = 0, openQuery = "", onClone, onRebase, dropdown = null }: { openSignal?: number; openQuery?: string; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -181,28 +183,31 @@
     focusInput();
   }
 
-  function selectFile(path: string) {
+  function selectFile(path: string, line?: number | null) {
+    if (line != null && requestReveal(path, line)) {
+      setEditorLens("edit");
+    }
     repoStore.selectFilePath(path);
     repoStore.setActiveTab("code", "explorer");
   }
 
-  async function openWorkspaceHit(root: string, filePath: string) {
+  async function openWorkspaceHit(root: string, filePath: string, line?: number | null) {
     const opened = await repoStore.openRepo(root);
     const current = get(repoStore);
     if (!opened || !current.currentPath || !sameRepo(root, current.currentPath, { caseInsensitive: isCaseInsensitiveFs() })) {
       throw Error(current.error || "The target repository couldn't be opened. No file was selected.");
     }
-    selectFile(filePath);
+    selectFile(filePath, line);
   }
 
   let allAvailableItems = $derived.by<PaletteItem[]>(() => {
     if (mode === "help") return helpCommands(changeMode);
     if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
     if (mode === "files") return searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) }));
-    if (mode === "symbols") return searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path) }));
+    if (mode === "symbols") return searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path, hit.span_start_line) }));
     if (mode === "workspace") return searchResult.workspace.map(hit => {
       const root = workspaceRoot(hit.repo, searchResult.repos);
-      return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
+      return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path, hit.span_start_line); } };
     });
     if (mode === "branches") {
       const branches = remoteBranchHits.length > 0
@@ -301,13 +306,24 @@
     return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
   }
 
-  function requestOpen() {
+  function requestOpen(initialQuery = "") {
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    dialogQuery = initialQuery; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
-    inputEl?.focus();
+    void tick().then(() => {
+      if (!inputEl) return;
+      inputEl.focus();
+      const end = inputEl.value.length;
+      inputEl.setSelectionRange(end, end);
+    });
+  }
+
+  function handlePaletteEvent(event: Event) {
+    const detail = (event as CustomEvent<{ query?: unknown }>).detail;
+    const initialQuery = typeof detail?.query === "string" ? detail.query : "";
+    requestOpen(initialQuery);
   }
 
   function changePage(next: number) {
@@ -329,13 +345,37 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
-      // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
-      if (shellOwnsKey(event)) return;
-      if (modalOccupied()) return;
-      event.preventDefault(); event.stopImmediatePropagation();
-      if (isOpen) close(); else requestOpen();
-      return;
+    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey) {
+      const key = event.key.toLowerCase();
+      if (!event.shiftKey && key === "k") {
+        // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
+        if (shellOwnsKey(event)) return;
+        if (modalOccupied()) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (isOpen) close(); else requestOpen();
+        return;
+      }
+      if (!event.shiftKey && key === "p") {
+        // Ctrl+P typed into a terminal is previous history entry, not quick-open.
+        if (shellOwnsKey(event)) return;
+        if (modalOccupied()) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (isOpen && mode === "files") close();
+        else if (isOpen) changeMode("files");
+        else requestOpen("/");
+        return;
+      }
+      // ⌘⇧S / Ctrl+Shift+S, not ⌘⇧O: the native File menu binds
+      // CmdOrCtrl+Shift+O to Clone Repository and would take the chord first.
+      if (event.shiftKey && key === "s") {
+        if (shellOwnsKey(event)) return;
+        if (modalOccupied()) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (isOpen && mode === "symbols") close();
+        else if (isOpen) changeMode("symbols");
+        else requestOpen(":");
+        return;
+      }
     }
     if (!isOpen) return;
     if (event.key === "Escape") {
@@ -357,7 +397,8 @@
   $effect(() => {
     if (openSignal > servedSignal) {
       servedSignal = openSignal;
-      untrack(requestOpen);
+      const initialQuery = openQuery;
+      untrack(() => requestOpen(initialQuery));
     }
   });
   // Inline, each opening is a fresh session, as `requestOpen` is for the
@@ -377,10 +418,10 @@
   });
   onMount(() => {
     window.addEventListener("keydown", handleKeyDown, true);
-    if (!dropdown) window.addEventListener("gitpulse:palette", requestOpen);
+    if (!dropdown) window.addEventListener("gitpulse:palette", handlePaletteEvent);
     return () => {
       window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("gitpulse:palette", requestOpen);
+      window.removeEventListener("gitpulse:palette", handlePaletteEvent);
     };
   });
 
