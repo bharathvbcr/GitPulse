@@ -110,6 +110,22 @@ pub fn verify_approval_decision(
     )
 }
 
+/// Verifies a JSON-encoded [`SignedRevocationList`] against the Keychain-pinned
+/// 32-byte Account/Org `IdentityKey` Ed25519 public key, enforcing strictly
+/// monotonic `version >= min_revocation_version` and non-expiry at `now_sec`.
+pub fn verify_revocation_list(
+    revocations_json: &str,
+    identity_pub_ed25519: &[u8],
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<u64> {
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_revocation_list(&revocations, &identity_pub, min_revocation_version, now_sec)?;
+    Ok(revocations.version)
+}
+
 /// Computes lowercase hex `SHA-256(utf8(text))` for binding steering text in
 /// [`SignedSteeringConfirm`] (Opus review #23).
 pub fn hash_steering_text(text: &str) -> String {

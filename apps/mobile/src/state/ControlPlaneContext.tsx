@@ -11,8 +11,10 @@ import {
 } from "../client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
+  createMemoryRevocationFloorStore,
   createNoiseRelayTransport,
   type PairedRelayHost,
+  type RevocationVersionFloorStore,
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
@@ -62,10 +64,12 @@ const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null)
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
   pairedHost = null,
+  revocationFloorStore,
   children,
 }: {
   relayWsBaseUrl?: string;
   pairedHost?: PairedRelayHost | null;
+  revocationFloorStore?: RevocationVersionFloorStore;
   children: ReactNode;
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
@@ -74,6 +78,11 @@ export function ControlPlaneProvider({
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
+  const defaultFloorStoreRef = useRef<RevocationVersionFloorStore | null>(null);
+  if (!defaultFloorStoreRef.current) {
+    defaultFloorStoreRef.current = createMemoryRevocationFloorStore(0);
+  }
+  const activeFloorStore = revocationFloorStore ?? defaultFloorStoreRef.current;
 
   pairedHostRef.current = pairedHost;
 
@@ -84,8 +93,9 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        revocationFloorStore: activeFloorStore,
       }),
-    [relayWsBaseUrl],
+    [relayWsBaseUrl, activeFloorStore],
   );
 
   const client = useMemo(
@@ -94,8 +104,9 @@ export function ControlPlaneProvider({
         relayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
+        revocationFloorStore: activeFloorStore,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport, activeFloorStore],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());

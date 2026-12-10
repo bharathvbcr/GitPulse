@@ -11,6 +11,7 @@ import {
   assertSecureRelayUrl,
   base64ToUtf8,
   createNoiseRelayTransport,
+  createStorageRevocationFloorStore,
   utf8ToBase64,
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
@@ -574,5 +575,180 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+
+  it("persists monotonic SRL version floor, rejects rollbacks, and enforces short-lived cert expiry", async () => {
+    const kv = new Map<string, string>();
+    const floorStore = createStorageRevocationFloorStore({
+      getItem: (k) => kv.get(k) ?? null,
+      setItem: (k, v) => {
+        kv.set(k, v);
+      },
+    });
+
+    let currentNowMs = 1_750_000_000 * 1000;
+    let servedRevocations = {
+      version: 5,
+      issued_at: 1_749_999_900,
+      expires_at: 1_750_003_600,
+      revoked_device_ids: [] as string[],
+      identity_sig_b64: "ed25519SigV5==",
+    };
+    const seenMinVersions: number[] = [];
+    const closeEvents: Array<{ code: number; reason?: string }> = [];
+    let rawSocket: RawCarrierSocketLike | null = null;
+
+    const shortHostCert = JSON.stringify({
+      version: 2,
+      device_id: "mac-oidc-1",
+      created_at: 1_749_999_900,
+      expires_at: 1_750_000_900, // 1000s TTL (within 15-60 min)
+    });
+
+    const makeTransport = () =>
+      createNoiseRelayTransport({
+        relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+        getDeviceId: () => "ios-oidc-1",
+        getHostEpoch: () => 2,
+        now: () => currentNowMs,
+        maxCertTtlSec: 3600,
+        revocationFloorStore: floorStore,
+        getPairedHost: () => ({
+          hostId: "mac-oidc-1",
+          remoteCertJson: shortHostCert,
+        }),
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          async json() {
+            return servedRevocations;
+          },
+        }),
+        createRawSocket: () => {
+          const sock: RawCarrierSocketLike = {
+            send() {},
+            close() {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          rawSocket = sock;
+          return sock;
+        },
+        crypto: {
+          async signRelayRequest() {
+            return {
+              "X-GitPulse-Device": "ios-oidc-1",
+              "X-GitPulse-Timestamp": String(currentNowMs),
+              "X-GitPulse-Signature": "sig==",
+            };
+          },
+          async tunnelInitiatorNew(params) {
+            seenMinVersions.push(params.min_revocation_version);
+            return { session_id: "sess-1", handshake_init_b64: "init==" };
+          },
+          async tunnelHandshakeComplete(sessionId) {
+            return { session_id: sessionId, handshake_hash_b64: "hash==" };
+          },
+          async tunnelEncrypt(_s, pt) {
+            return `enc(${pt})`;
+          },
+          async tunnelDecrypt(_s, ct) {
+            return ct.replace(/^enc\(/, "").replace(/\)$/, "");
+          },
+          async tunnelClose() {},
+          async verifyRevocationList(json, minVer) {
+            const parsed = JSON.parse(json) as { version: number; identity_sig_b64: string };
+            if (parsed.identity_sig_b64 !== "valid-sig") {
+              throw new Error("bad signature");
+            }
+            if (parsed.version < minVer) {
+              throw new Error("rollback");
+            }
+          },
+        },
+      });
+
+    // 1. Initial handshake starts with floor 0 and ratchets persisted floor to 5.
+    const t1 = makeTransport();
+    const s1 = t1.connectEncrypted("/v1/tunnel/ws?role=client");
+    s1.onclose = (ev) => closeEvents.push(ev);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seenMinVersions).toEqual([0]);
+    expect(await floorStore.getMinVersion()).toBe(5);
+
+    // 2. Compromised relay rolls back SRL to version 4 -> rejected fail-closed!
+    servedRevocations = {
+      ...servedRevocations,
+      version: 4,
+    };
+    const t2 = makeTransport();
+    const s2 = t2.connectEncrypted("/v1/tunnel/ws?role=client");
+    s2.onclose = (ev) => closeEvents.push(ev);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeEvents[closeEvents.length - 1]?.reason).toBe("noise_ik_handshake_failed");
+
+    // 3. Expired short-lived host cert fails closed during handshake.
+    servedRevocations = { ...servedRevocations, version: 6 };
+    currentNowMs = 1_750_000_950 * 1000; // past shortHostCert.expires_at (1_750_000_900)
+    const t3 = makeTransport();
+    const s3 = t3.connectEncrypted("/v1/tunnel/ws?role=client");
+    s3.onclose = (ev) => closeEvents.push(ev);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeEvents[closeEvents.length - 1]?.reason).toBe("noise_ik_handshake_failed");
+
+    // 4. ControlPlaneClient rejects unsigned or rolled-back revocation_list_update and accepts verified ones.
+    currentNowMs = 1_750_000_100 * 1000;
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-oidc-1",
+      transport: makeTransport(),
+      revocationFloorStore: floorStore,
+      now: () => currentNowMs,
+    });
+
+    // Forged signature rejected
+    expect(
+      await client.applyRevocationListUpdate({
+        version: 6,
+        issued_at: 1_750_000_050,
+        expires_at: 1_750_003_600,
+        revoked_device_ids: ["ios-oidc-1"],
+        identity_sig_b64: "forged-sig",
+      }),
+    ).toBe(false);
+    expect(client.getState().connectionState).not.toBe("revoked");
+
+    // Rolled-back version (v4 < floor 5) rejected even with valid signature
+    expect(
+      await client.applyRevocationListUpdate({
+        version: 4,
+        issued_at: 1_750_000_050,
+        expires_at: 1_750_003_600,
+        revoked_device_ids: ["ios-oidc-1"],
+        identity_sig_b64: "valid-sig",
+      }),
+    ).toBe(false);
+    expect(client.getState().connectionState).not.toBe("revoked");
+
+    // Valid monotonic v6 revoking this device is accepted, advances floor, and disconnects!
+    expect(
+      await client.applyRevocationListUpdate({
+        version: 6,
+        issued_at: 1_750_000_050,
+        expires_at: 1_750_003_600,
+        revoked_device_ids: ["ios-oidc-1"],
+        identity_sig_b64: "valid-sig",
+      }),
+    ).toBe(true);
+    expect(await floorStore.getMinVersion()).toBe(6);
+    expect(client.getState().connectionState).toBe("revoked");
   });
 });

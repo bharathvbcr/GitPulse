@@ -326,6 +326,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    peer_cert_expires_at: HashMap<String, i64>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,6 +336,7 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            peer_cert_expires_at: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -357,6 +359,7 @@ impl HostNoiseManager {
     pub fn advance_epoch(&mut self) -> u64 {
         self.host_epoch += 1;
         self.sessions.clear();
+        self.peer_cert_expires_at.clear();
         self.msg1_guard =
             EpochHandshakeReplayGuard::new(self.host_epoch, MSG1_REPLAY_GUARD_CAPACITY);
         self.host_epoch
@@ -388,6 +391,8 @@ impl HostNoiseManager {
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
+        self.peer_cert_expires_at
+            .insert(cert.device_id.clone(), cert.expires_at);
         Ok(msg2)
     }
 
@@ -401,8 +406,28 @@ impl HostNoiseManager {
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.peer_cert_expires_at.remove(id);
         }
         revoked
+    }
+
+    /// Drops any session whose peer `DeviceCertificate` has expired at `now_secs`.
+    pub fn evict_expired(&mut self, now_secs: i64) -> Vec<String> {
+        let expired: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| {
+                self.peer_cert_expires_at
+                    .get(*id)
+                    .is_some_and(|expires_at| now_secs >= *expires_at)
+            })
+            .cloned()
+            .collect();
+        for id in &expired {
+            self.sessions.remove(id);
+            self.peer_cert_expires_at.remove(id);
+        }
+        expired
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -446,11 +471,25 @@ impl HostNoiseManager {
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
-    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
+    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD),
+    /// enforcing revocation cache freshness, revocation status, and peer certificate
+    /// expiry on every frame.
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
         revocations: &RevocationCache,
+    ) -> Result<ControlPlaneEvent, ProtocolError> {
+        self.open_from_mobile_at(frame, revocations, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::open_from_mobile`] that enforces
+    /// revocation cache staleness, revocation membership, and peer `DeviceCertificate`
+    /// expiry at `now_secs` on every frame.
+    pub fn open_from_mobile_at(
+        &mut self,
+        frame: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
@@ -458,9 +497,27 @@ impl HostNoiseManager {
                 frame.v
             )));
         }
+        if revocations.is_stale(now_secs) {
+            return Err(ProtocolError::Expired(
+                "revocation list missing or stale past TTL; failing closed".into(),
+            ));
+        }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
+            self.peer_cert_expires_at.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
+        }
+        if self
+            .peer_cert_expires_at
+            .get(&frame.from_device)
+            .is_some_and(|expires_at| now_secs >= *expires_at)
+        {
+            self.sessions.remove(&frame.from_device);
+            self.peer_cert_expires_at.remove(&frame.from_device);
+            return Err(ProtocolError::Expired(format!(
+                "peer device certificate expired for '{}'",
+                frame.from_device
+            )));
         }
         // A stream_id that carries no parseable epoch is refused, not skipped:
         // skipping would let a frame bypass the epoch binding by being malformed.
@@ -627,10 +684,40 @@ pub enum TunnelSessionEnd {
     KeychainLocked(String),
     /// Revocation cache is stale past TTL — remote holds released.
     RevocationStale,
+    /// Host short-lived `DeviceCertificate` expired or renewal was denied — remote holds released.
+    CertExpired(String),
     /// Graceful shutdown requested via watch channel.
     Shutdown,
     /// Transient transport/network error — caller may reconnect with jittered backoff.
     TransportError(String),
+}
+
+/// Default periodic interval for checking revocation staleness and certificate expiry
+/// inside an active host tunnel loop.
+pub const DEFAULT_TUNNEL_LIFECYCLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Lifecycle enforcement options for [`run_host_tunnel_once_with_lifecycle`].
+#[derive(Clone)]
+pub struct TunnelLifecycleOptions {
+    /// Optional unix-seconds expiry of this host's short-lived OIDC `DeviceCertificate`.
+    /// When `now_unix_secs() >= expires_at`, the tunnel closes and releases holds fail-closed.
+    pub host_cert_expires_at: Option<i64>,
+    /// Periodic interval inside the tunnel `select!` loop to re-check SRL staleness,
+    /// host cert expiry, and evict expired peer sessions.
+    pub check_interval: Duration,
+    /// Optional production [`TrustedApprovalKeyStore`] to keep synchronized with
+    /// pushed `RevocationListUpdate` frames.
+    pub approval_keys: Option<Arc<crate::alerts::approval_broker::TrustedApprovalKeyStore>>,
+}
+
+impl Default for TunnelLifecycleOptions {
+    fn default() -> Self {
+        Self {
+            host_cert_expires_at: None,
+            check_interval: DEFAULT_TUNNEL_LIFECYCLE_CHECK_INTERVAL,
+            approval_keys: None,
+        }
+    }
 }
 
 /// Configuration for running an outbound host WSS tunnel connection.
@@ -642,15 +729,7 @@ pub struct HostTunnelParams {
     pub after_seq: u64,
 }
 
-/// Runs one outbound WSS connection to `gitpulse-relay`:
-/// 1. Verifies Keychain is unlocked (non-blocking) and revocation cache is fresh.
-/// 2. Signs WS upgrade headers via `waylode_protocol::crypto::sign_relay_request`.
-/// 3. Connects outbound-only via `tokio-tungstenite`.
-/// 4. Writes `Active` to `remote-approval.state` and emits `inbox_snapshot` to
-///    all active paired Noise sessions (Opus R6).
-/// 5. Processes inbound frames, `cursor_gap` (re-emitting `inbox_snapshot`),
-///    and WS close `4003` (immediately flipping `remote-approval.state` to
-///    `ReleasedToNative`).
+/// Runs one outbound WSS connection to `gitpulse-relay` using default lifecycle checks.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_host_tunnel_once(
     params: &HostTunnelParams,
@@ -658,6 +737,42 @@ pub async fn run_host_tunnel_once(
     revocations: &Arc<Mutex<RevocationCache>>,
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_lifecycle(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        &TunnelLifecycleOptions::default(),
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection to `gitpulse-relay`:
+/// 1. Verifies Keychain is unlocked (non-blocking), host certificate is unexpired,
+///    and revocation cache is fresh.
+/// 2. Signs WS upgrade headers via `waylode_protocol::crypto::sign_relay_request`.
+/// 3. Connects outbound-only via `tokio-tungstenite`.
+/// 4. Writes `Active` to `remote-approval.state` and emits `inbox_snapshot` to
+///    all active paired Noise sessions (Opus R6).
+/// 5. Processes inbound frames, periodic SRL staleness + certificate expiry ticks,
+///    `cursor_gap` (re-emitting `inbox_snapshot`), `revocation_list_update`, and WS
+///    close `4003` (immediately flipping `remote-approval.state` to `ReleasedToNative`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_lifecycle(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    lifecycle: &TunnelLifecycleOptions,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
@@ -687,6 +802,18 @@ pub async fn run_host_tunnel_once(
     }
 
     let now_secs = now_unix_secs();
+    if let Some(cert_exp) = lifecycle.host_cert_expires_at {
+        if now_secs >= cert_exp {
+            let _ = write_remote_approval_state(
+                &params.state_dir,
+                &RemoteApprovalState::ReleasedToNative {
+                    reason: "device_cert_expired".into(),
+                    updated_at_ms: now_unix_ms(),
+                },
+            );
+            return TunnelSessionEnd::CertExpired("host device certificate expired".into());
+        }
+    }
     let rev_version = {
         let guard = revocations
             .lock()
@@ -798,8 +925,53 @@ pub async fn run_host_tunnel_once(
         return TunnelSessionEnd::TransportError(err);
     }
 
+    let mut lifecycle_ticker =
+        tokio::time::interval(lifecycle.check_interval.max(Duration::from_millis(50)));
+    lifecycle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume immediate first tick so checks begin after `check_interval`.
+    lifecycle_ticker.tick().await;
+
     loop {
         tokio::select! {
+            _ = lifecycle_ticker.tick() => {
+                let tick_now = now_unix_secs();
+                if let Some(cert_exp) = lifecycle.host_cert_expires_at {
+                    if tick_now >= cert_exp {
+                        let _ = ws_sink.send(Message::Close(None)).await;
+                        let _ = write_remote_approval_state(
+                            &params.state_dir,
+                            &RemoteApprovalState::ReleasedToNative {
+                                reason: "device_cert_expired".into(),
+                                updated_at_ms: now_unix_ms(),
+                            },
+                        );
+                        return TunnelSessionEnd::CertExpired(
+                            "host device certificate expired during active tunnel".into(),
+                        );
+                    }
+                }
+                let stale = {
+                    let guard = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.should_bypass_remote_holds(tick_now)
+                };
+                if stale {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = write_remote_approval_state(
+                        &params.state_dir,
+                        &RemoteApprovalState::ReleasedToNative {
+                            reason: "revocation_list_stale".into(),
+                            updated_at_ms: now_unix_ms(),
+                        },
+                    );
+                    return TunnelSessionEnd::RevocationStale;
+                }
+                let mut mgr = noise_mgr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = mgr.evict_expired(tick_now);
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
@@ -895,6 +1067,39 @@ pub async fn run_host_tunnel_once(
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
                                     if let Ok(event) = opened {
+                                        if let ControlPlaneEvent::RevocationListUpdate { ref list } = event {
+                                            let update_now = now_unix_secs();
+                                            let host_revoked = {
+                                                let mut rev = revocations
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                if rev.update(list.clone(), update_now).is_ok() {
+                                                    let mut mgr = noise_mgr
+                                                        .lock()
+                                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                    let _ = mgr.evict_revoked(&rev);
+                                                    if let Some(keys) = &lifecycle.approval_keys {
+                                                        let _ = keys.install_revocation_list(list.clone(), update_now);
+                                                    }
+                                                    rev.is_revoked(&params.host_device_id)
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if host_revoked {
+                                                let _ = ws_sink.send(Message::Close(None)).await;
+                                                let _ = write_remote_approval_state(
+                                                    &params.state_dir,
+                                                    &RemoteApprovalState::ReleasedToNative {
+                                                        reason: "host_device_revoked".into(),
+                                                        updated_at_ms: now_unix_ms(),
+                                                    },
+                                                );
+                                                return TunnelSessionEnd::RevokedOrDowngraded(
+                                                    "host_device_revoked".into(),
+                                                );
+                                            }
+                                        }
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
                                             let _ = emit_inbox_snapshot(

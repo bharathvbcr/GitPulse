@@ -194,6 +194,11 @@ export interface NativeWaylodeCryptoBinding {
   ): Promise<NativeSteeringSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
+  verifyRevocationList?(
+    revocationsJson: string,
+    minVersion: number,
+    nowSec: number,
+  ): Promise<void>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
 }
 

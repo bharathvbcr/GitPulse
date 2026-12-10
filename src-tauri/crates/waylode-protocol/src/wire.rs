@@ -24,6 +24,12 @@ pub const GPTF_VERSION: u8 = 1;
 /// Maximum `DeviceCertificate` lifetime: 30 days in seconds (Opus R3/M2).
 pub const MAX_CERT_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// Minimum enterprise OIDC short-lived `DeviceCertificate` lifetime: 15 minutes in seconds.
+pub const MIN_ENTERPRISE_CERT_TTL_SECS: i64 = 15 * 60;
+
+/// Maximum enterprise OIDC short-lived `DeviceCertificate` lifetime: 60 minutes in seconds.
+pub const MAX_ENTERPRISE_CERT_TTL_SECS: i64 = 60 * 60;
+
 /// Maximum clock skew tolerated when validating `created_at` / `issued_at` timestamps.
 pub const CLOCK_SKEW_SECS: i64 = 300;
 

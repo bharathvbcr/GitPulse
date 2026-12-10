@@ -35,7 +35,77 @@ export type NoiseRelayCryptoFacade = Pick<
   | "tunnelEncrypt"
   | "tunnelDecrypt"
   | "tunnelClose"
->;
+> & {
+  readonly verifyRevocationList?: typeof WaylodeCrypto.verifyRevocationList;
+};
+
+/**
+ * Persistent monotonic high-water mark store for `SignedRevocationList.version`.
+ * Prevents a compromised relay from rolling back revocation lists to an older version.
+ */
+export interface RevocationVersionFloorStore {
+  getMinVersion(): number | Promise<number>;
+  setMinVersion(version: number): void | Promise<void>;
+}
+
+/**
+ * Minimal async or sync key-value storage interface (compatible with SecureStore / AsyncStorage).
+ */
+export interface KeyValueFloorStorage {
+  getItem(key: string): string | null | Promise<string | null>;
+  setItem(key: string, value: string): void | Promise<void>;
+}
+
+export const DEFAULT_REVOCATION_FLOOR_STORAGE_KEY = "waylode.revocation_min_version.v1";
+
+/**
+ * Creates an in-memory monotonic `RevocationVersionFloorStore`.
+ */
+export function createMemoryRevocationFloorStore(initialFloor = 0): RevocationVersionFloorStore {
+  let floor = Number.isFinite(initialFloor) && initialFloor >= 0 ? Math.floor(initialFloor) : 0;
+  return {
+    getMinVersion() {
+      return floor;
+    },
+    setMinVersion(version: number) {
+      if (Number.isFinite(version) && version > floor) {
+        floor = Math.floor(version);
+      }
+    },
+  };
+}
+
+/**
+ * Creates a persistent monotonic `RevocationVersionFloorStore` backed by
+ * device storage (e.g. Keychain / SecureStore / AsyncStorage).
+ */
+export function createStorageRevocationFloorStore(
+  storage: KeyValueFloorStorage,
+  key = DEFAULT_REVOCATION_FLOOR_STORAGE_KEY,
+): RevocationVersionFloorStore {
+  let cachedFloor = 0;
+  return {
+    async getMinVersion() {
+      const raw = await storage.getItem(key);
+      if (raw !== null) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed) && parsed > cachedFloor) {
+          cachedFloor = parsed;
+        }
+      }
+      return cachedFloor;
+    },
+    async setMinVersion(version: number) {
+      if (!Number.isFinite(version) || version < 0) return;
+      const next = Math.floor(version);
+      const current = await this.getMinVersion();
+      if (next > current) {
+        cachedFloor = next;
+        await storage.setItem(key, String(next));
+      }
+    },
+  };
+}
 
 export type RelayFetchImpl = (
   url: string,
@@ -54,6 +124,10 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  /** Persistent monotonic SRL version floor store (defaults to an in-memory monotonic floor). */
+  readonly revocationFloorStore?: RevocationVersionFloorStore;
+  /** Optional enterprise short-lived OIDC certificate maximum TTL in seconds (e.g. 900..3600). */
+  readonly maxCertTtlSec?: number;
 }
 
 export class RelayHttpError extends Error {
@@ -215,12 +289,67 @@ function isValidSignedRevocationList(candidate: unknown): candidate is SignedRev
   const obj = candidate as Partial<SignedRevocationList>;
   return (
     typeof obj.version === "number" &&
+    Number.isFinite(obj.version) &&
+    obj.version >= 0 &&
     typeof obj.issued_at === "number" &&
+    Number.isFinite(obj.issued_at) &&
     typeof obj.expires_at === "number" &&
+    Number.isFinite(obj.expires_at) &&
     Array.isArray(obj.revoked_device_ids) &&
     typeof obj.identity_sig_b64 === "string" &&
     obj.identity_sig_b64.trim().length > 0
   );
+}
+
+/**
+ * Validates certificate expiry and optional enterprise short-lived TTL ceiling.
+ * Returns `expires_at` when present, or `null` when omitted in minimal test fixtures
+ * (unless `maxCertTtlSec` is set, in which case `created_at` and `expires_at` are mandatory).
+ */
+export function assertCertificateUnexpired(
+  certJson: string,
+  nowSec: number,
+  maxCertTtlSec: number | undefined,
+  label: string,
+): number | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(certJson);
+  } catch {
+    throw new Error(`Fail-closed: ${label} is not valid JSON.`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Fail-closed: ${label} must be a JSON object.`);
+  }
+  const rec = parsed as { created_at?: unknown; expires_at?: unknown };
+  if (rec.expires_at === undefined) {
+    if (maxCertTtlSec !== undefined) {
+      throw new Error(`Fail-closed: ${label} missing required expires_at for short-lived cert.`);
+    }
+    return null;
+  }
+  if (typeof rec.expires_at !== "number" || !Number.isFinite(rec.expires_at)) {
+    throw new Error(`Fail-closed: ${label} has invalid expires_at.`);
+  }
+  if (nowSec >= rec.expires_at) {
+    throw new Error(`Fail-closed: ${label} has expired.`);
+  }
+  if (rec.created_at !== undefined) {
+    if (typeof rec.created_at !== "number" || !Number.isFinite(rec.created_at)) {
+      throw new Error(`Fail-closed: ${label} has invalid created_at.`);
+    }
+    if (rec.expires_at <= rec.created_at) {
+      throw new Error(`Fail-closed: ${label} expires_at must be after created_at.`);
+    }
+    if (maxCertTtlSec !== undefined && rec.expires_at - rec.created_at > maxCertTtlSec) {
+      throw new Error(
+        `Fail-closed: ${label} TTL (${rec.expires_at - rec.created_at}s) exceeds maximum ${maxCertTtlSec}s.`,
+      );
+    }
+  } else if (maxCertTtlSec !== undefined) {
+    throw new Error(`Fail-closed: ${label} missing required created_at for short-lived cert.`);
+  }
+  return rec.expires_at;
 }
 
 function assertCryptoFacadeAvailable(crypto: NoiseRelayCryptoFacade): void {
@@ -268,6 +397,8 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const revocationFloorStore =
+    options.revocationFloorStore ?? createMemoryRevocationFloorStore(0);
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -326,6 +457,11 @@ export function createNoiseRelayTransport(
   return {
     protocol: "noise_ik_gptf_v1",
     fetchJson,
+    verifyRevocationList:
+      typeof crypto.verifyRevocationList === "function"
+        ? (revocationsJson: string, minVersion: number, nowSec: number) =>
+            crypto.verifyRevocationList!(revocationsJson, minVersion, nowSec)
+        : undefined,
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
@@ -338,10 +474,33 @@ export function createNoiseRelayTransport(
       let tunnelSessionId: string | null = null;
       let activeStreamId = "";
       let activeHostId = "";
+      let activeRemoteCertExpiresAt: number | null = null;
+      let activeDeviceCertExpiresAt: number | null = null;
       let tunnelReady = false;
       let flushing = false;
       let outSeq = 0;
       const pendingOutbound: string[] = [];
+
+      const checkActiveCertExpiry = (): boolean => {
+        const nowSec = Math.floor(now() / 1000);
+        if (activeRemoteCertExpiresAt !== null && nowSec >= activeRemoteCertExpiresAt) {
+          failClosedClose(
+            1008,
+            "device_cert_expired",
+            new Error("Fail-closed: Paired host DeviceCertificate expired."),
+          );
+          return false;
+        }
+        if (activeDeviceCertExpiresAt !== null && nowSec >= activeDeviceCertExpiresAt) {
+          failClosedClose(
+            1008,
+            "device_cert_expired",
+            new Error("Fail-closed: Local mobile DeviceCertificate expired."),
+          );
+          return false;
+        }
+        return true;
+      };
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -362,6 +521,7 @@ export function createNoiseRelayTransport(
 
       const flushOutbound = async (): Promise<void> => {
         if (flushing || !rawWs || closed || !tunnelSessionId || !tunnelReady) return;
+        if (!checkActiveCertExpiry()) return;
         const pairedHost = options.getPairedHost();
         if (!pairedHost) {
           throw new Error("SECURITY VIOLATION: Cannot flush outbound frames without paired host.");
@@ -462,6 +622,22 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const nowSec = Math.floor(now() / 1000);
+            const remoteCertExp = assertCertificateUnexpired(
+              activeHost.remoteCertJson,
+              nowSec,
+              options.maxCertTtlSec,
+              "remote host DeviceCertificate",
+            );
+            const localCertExp = activeHost.deviceCertJson
+              ? assertCertificateUnexpired(
+                  activeHost.deviceCertJson,
+                  nowSec,
+                  options.maxCertTtlSec,
+                  "local mobile DeviceCertificate",
+                )
+              : null;
+
             const revocations = await fetchJson<SignedRevocationList>(
               "GET",
               "/v1/identity/revocations",
@@ -471,22 +647,37 @@ export function createNoiseRelayTransport(
                 "Fail-closed: Relay returned invalid or unsigned SignedRevocationList.",
               );
             }
+            if (revocations.expires_at <= revocations.issued_at || nowSec >= revocations.expires_at) {
+              throw new Error("Fail-closed: Relay returned an expired SignedRevocationList.");
+            }
+
+            const persistedMinVersion = await revocationFloorStore.getMinVersion();
+            if (revocations.version < persistedMinVersion) {
+              throw new Error(
+                `Fail-closed: SignedRevocationList rollback detected (got v${revocations.version}, min v${persistedMinVersion}).`,
+              );
+            }
 
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
+              min_revocation_version: persistedMinVersion,
+              now_sec: nowSec,
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+            await revocationFloorStore.setMinVersion(
+              Math.max(persistedMinVersion, revocations.version),
+            );
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;
             activeHostId = activeHost.hostId;
+            activeRemoteCertExpiresAt = remoteCertExp;
+            activeDeviceCertExpiresAt = localCertExp;
             tunnelReady = false;
 
             const initPayload: Record<string, unknown> = {
@@ -558,6 +749,9 @@ export function createNoiseRelayTransport(
           }
 
           if (rec.v === 1 && typeof rec.ciphertext_b64 === "string") {
+            if (!checkActiveCertExpiry()) {
+              return;
+            }
             const frame = parsed as OuterFrame;
             if (!tunnelSessionId || !tunnelReady) {
               errorHandler?.(
