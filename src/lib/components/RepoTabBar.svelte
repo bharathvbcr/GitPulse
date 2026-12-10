@@ -1398,7 +1398,7 @@
           <!-- Below 1100px the label and pill give way to this badge on the
                icon: a count is never a bare number. -->
           <span
-            class="gp-attention-badge {surfaceCountTone === 'warn' ? 'bg-warn text-white' : surfaceCountTone === 'danger' ? 'bg-danger text-white' : 'bg-accent text-onAccent!'} @min-[1100px]:hidden"
+            class="gp-attention-badge {surfaceCountTone === 'warn' ? 'bg-warn text-onWarn!' : surfaceCountTone === 'danger' ? 'bg-danger text-onDanger!' : 'bg-accent text-onAccent!'} @min-[1100px]:hidden"
             aria-hidden="true"
             title={spec.countTitle}
           >{surfaceCount}</span>
