@@ -15,7 +15,9 @@
 use crate::ipc_error::CommandError;
 use std::path::Path;
 
-use markdev_html::{render_fragment, ExportOptions, FileAccess, Fragment, HTMLExportError};
+use markdev_html::{
+    render_fragment, Dialect, ExportOptions, FileAccess, Fragment, HTMLExportError,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{sandbox_join_entry, validate_repo};
@@ -149,6 +151,7 @@ fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HT
             // (`markdownLinks.ts`).
             remote_media: false,
             max_embedded_bytes: Some(MAX_EMBEDDED_IMAGE_BYTES),
+            dialect: Dialect::StrictGfm,
             ..Default::default()
         },
     )
@@ -498,6 +501,92 @@ mod tests {
         );
         // Traversal out of the registered folder is still refused.
         assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
+    }
+
+    #[test]
+    fn strict_gfm_preserves_obsidian_tokens_in_repo_markdown_and_commit_messages() {
+        let source = "\
+# Commit summary ^ref-1
+
+Keep %%percent comment%% and ^block-id intact.
+
+Explain ^[inline bracket] and #issue_tag and ==equals== and [[wikilink]].
+
+- [/] non-standard task stays literal
+- [x] done task
+- [ ] open task
+
+![caption|300](diagram.png)
+
+| Feature | Status |
+| ------- | ------ |
+| ~~old~~ | ref[^1] |
+
+> [!NOTE]
+> Informational note.
+
+> [!TIP]
+> Helpful tip.
+
+> [!IMPORTANT]
+> Key detail.
+
+> [!WARNING]
+> Watch out.
+
+> [!CAUTION]
+> Be careful.
+
+[^1]: Standard footnote.
+";
+
+        // Commit message (note = None)
+        let commit_rendered = render(source, None).unwrap();
+        let commit_html = &commit_rendered.html;
+
+        // Repository Markdown file (note = Some(...))
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), source).unwrap();
+        let repo_rendered = render(source, Some((repo.to_str().unwrap(), "README.md"))).unwrap();
+
+        assert_eq!(commit_rendered.html, repo_rendered.html);
+        assert_eq!(commit_rendered.headings, repo_rendered.headings);
+
+        // Obsidian-only tokens remain literal prose.
+        assert!(commit_html.contains("%%percent comment%%"), "{commit_html}");
+        assert!(commit_html.contains("^block-id"), "{commit_html}");
+        assert!(!commit_html.contains("class=\"block-id\""), "{commit_html}");
+        assert!(commit_html.contains("^[inline bracket]"), "{commit_html}");
+        assert!(commit_html.contains("#issue_tag"), "{commit_html}");
+        assert!(!commit_html.contains("class=\"tag\""), "{commit_html}");
+        assert!(commit_html.contains("==equals=="), "{commit_html}");
+        assert!(!commit_html.contains("<mark>"), "{commit_html}");
+        assert!(commit_html.contains("[[wikilink]]"), "{commit_html}");
+        assert!(
+            commit_html.contains("[/] non-standard task stays literal"),
+            "{commit_html}"
+        );
+        assert!(!commit_html.contains("data-task=\"/\""), "{commit_html}");
+        assert!(commit_html.contains("alt=\"caption|300\""), "{commit_html}");
+        assert!(!commit_html.contains("width=\"300\""), "{commit_html}");
+
+        // Standard GFM constructs and GitHub alerts still render.
+        assert!(commit_html.contains("<table>"), "{commit_html}");
+        assert!(commit_html.contains("<del>old</del>"), "{commit_html}");
+        assert!(
+            commit_html.contains("type=\"checkbox\" checked=\"\""),
+            "{commit_html}"
+        );
+        assert!(commit_html.contains("Standard footnote."), "{commit_html}");
+        for alert in ["note", "tip", "important", "warning", "caution"] {
+            assert!(
+                commit_html.contains(&format!("data-callout=\"{alert}\"")),
+                "missing GitHub alert {alert}: {commit_html}"
+            );
+        }
     }
 
     /// `harness/markdown.html` drives the viewer with this command's answer

@@ -42,7 +42,7 @@
 use std::ops::Range;
 
 use super::model::{ParseResult, MAX_DOCUMENT_BYTES};
-use super::parse::{parse_checked, ParseError};
+use super::parse::{parse_checked_with_dialect, Dialect, ParseError};
 
 /// What a [`Document::replace`] actually did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,27 +62,44 @@ pub enum Reparse {
 pub struct Document {
     text: String,
     result: ParseResult,
+    dialect: Dialect,
 }
 
 impl Document {
-    /// Creates a known-bounded document, parsing it in full.
+    /// Creates a known-bounded document, parsing it in full with
+    /// [`Dialect::ObsidianVault`].
     ///
     /// Untrusted input must use [`Document::try_from_str`]. This compatibility
     /// entry point panics on rejection rather than manufacturing an empty
     /// document that callers could mistake for a successful parse.
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
-        let result = parse_checked(&text).expect("Markdown source exceeds the parser contract");
-        Self { text, result }
+        let dialect = Dialect::ObsidianVault;
+        let result = parse_checked_with_dialect(&text, dialect)
+            .expect("Markdown source exceeds the parser contract");
+        Self {
+            text,
+            result,
+            dialect,
+        }
     }
 
-    /// Creates a document from untrusted text without allocating its owned
-    /// copy until the parser has accepted the complete input.
+    /// Creates a document from untrusted text using [`Dialect::ObsidianVault`]
+    /// without allocating its owned copy until the parser has accepted the
+    /// complete input.
     pub fn try_from_str(text: &str) -> Result<Self, ParseError> {
-        let result = parse_checked(text)?;
+        Self::try_from_str_with_dialect(text, Dialect::ObsidianVault)
+    }
+
+    /// Creates a document from untrusted text using the specified [`Dialect`]
+    /// without allocating its owned copy until the parser has accepted the
+    /// complete input.
+    pub fn try_from_str_with_dialect(text: &str, dialect: Dialect) -> Result<Self, ParseError> {
+        let result = parse_checked_with_dialect(text, dialect)?;
         Ok(Self {
             text: text.to_owned(),
             result,
+            dialect,
         })
     }
 
@@ -92,6 +109,10 @@ impl Document {
 
     pub fn result(&self) -> &ParseResult {
         &self.result
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
     }
 
     /// UTF-16 length of the text, so a caller mirroring this document (an
@@ -160,7 +181,7 @@ impl Document {
             // intact instead of committing text with a stale parse.
             let mut candidate = self.text.clone();
             candidate.replace_range(range, replacement);
-            let Ok(parsed) = parse_checked(&candidate) else {
+            let Ok(parsed) = parse_checked_with_dialect(&candidate, self.dialect) else {
                 return Reparse::Rejected;
             };
             self.text = candidate;
