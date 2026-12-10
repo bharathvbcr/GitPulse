@@ -89,7 +89,7 @@
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
 
-  const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
+  const isWindows = $derived($hostPlatform.os === "windows");
 
   const toolStatus = $derived(
     $status ? ($wizard.tool === "devmap" ? $status.devmap : $status.manvi) : null,

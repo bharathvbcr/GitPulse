@@ -24,26 +24,52 @@ describe("platform", () => {
     expect(isTauri()).toBe(false);
   });
 
-  it("detects macOS based on userAgent or platform", () => {
-    const origNav = globalThis.navigator;
-    try {
-      Object.defineProperty(globalThis, "navigator", {
-        value: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
-        configurable: true,
-      });
-      expect(isMacOS()).toBe(true);
+  it("detects macOS based on userAgent or userAgentData.platform", () => {
+    withNavigator(
+      { userAgentData: { platform: "macOS" }, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+      () => expect(isMacOS()).toBe(true),
+    );
+    withNavigator(
+      { userAgentData: { platform: "Windows" }, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+      () => expect(isMacOS()).toBe(false),
+    );
+  });
 
-      Object.defineProperty(globalThis, "navigator", {
-        value: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-        configurable: true,
-      });
-      expect(isMacOS()).toBe(false);
-    } finally {
-      Object.defineProperty(globalThis, "navigator", {
-        value: origNav,
-        configurable: true,
-      });
-    }
+  it("detects macOS from WebKit userAgent when userAgentData is absent", () => {
+    withNavigator(
+      { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", maxTouchPoints: 0 },
+      () => expect(isMacOS()).toBe(true),
+    );
+    withNavigator(
+      { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15", maxTouchPoints: 0 },
+      () => expect(isMacOS()).toBe(false),
+    );
+  });
+
+  it("detects macOS from Chromium userAgentData.platform case-insensitively", () => {
+    withNavigator({ userAgentData: { platform: "macOS" }, userAgent: "", maxTouchPoints: 0 }, () =>
+      expect(isMacOS()).toBe(true),
+    );
+    withNavigator({ userAgentData: { platform: "macos" }, userAgent: "", maxTouchPoints: 0 }, () =>
+      expect(isMacOS()).toBe(true),
+    );
+  });
+
+  it("excludes desktop-mode iPadOS via maxTouchPoints", () => {
+    withNavigator(
+      { userAgentData: { platform: "macOS" }, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 5 },
+      () => {
+        expect(isMacOS()).toBe(false);
+        expect(hostOSFromUserAgent()).toBe("unknown");
+      },
+    );
+    withNavigator(
+      { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 5 },
+      () => {
+        expect(isMacOS()).toBe(false);
+        expect(hostOSFromUserAgent()).toBe("unknown");
+      },
+    );
   });
 
   it("applies platform class to document element", async () => {
@@ -75,14 +101,46 @@ describe("platform", () => {
 describe("host OS identity", () => {
   it("names each desktop host GitPulse ships to", () => {
     withNavigator(
-      { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+      { userAgentData: { platform: "macOS" }, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
       () => expect(hostOSFromUserAgent()).toBe("macos"),
     );
-    withNavigator({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, () =>
+    withNavigator(
+      { userAgentData: { platform: "Windows" }, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+      () => expect(hostOSFromUserAgent()).toBe("windows"),
+    );
+    withNavigator(
+      { userAgentData: { platform: "Linux" }, userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+      () => expect(hostOSFromUserAgent()).toBe("linux"),
+    );
+  });
+
+  it("classifies WebKit userAgent-only hosts without userAgentData", () => {
+    withNavigator({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15" }, () =>
+      expect(hostOSFromUserAgent()).toBe("macos"),
+    );
+    withNavigator({ userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15" }, () =>
+      expect(hostOSFromUserAgent()).toBe("linux"),
+    );
+    withNavigator({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, () =>
       expect(hostOSFromUserAgent()).toBe("windows"),
     );
-    withNavigator({ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" }, () =>
+  });
+
+  it("classifies Chromium userAgentData.platform values directly", () => {
+    withNavigator({ userAgentData: { platform: "macOS" }, userAgent: "" }, () =>
+      expect(hostOSFromUserAgent()).toBe("macos"),
+    );
+    withNavigator({ userAgentData: { platform: "Windows" }, userAgent: "" }, () =>
+      expect(hostOSFromUserAgent()).toBe("windows"),
+    );
+    withNavigator({ userAgentData: { platform: "Linux" }, userAgent: "" }, () =>
       expect(hostOSFromUserAgent()).toBe("linux"),
+    );
+    withNavigator({ userAgentData: { platform: "Android" }, userAgent: "Mozilla/5.0 (Linux; Android 14)" }, () =>
+      expect(hostOSFromUserAgent()).toBe("unknown"),
+    );
+    withNavigator({ userAgentData: { platform: "Android" }, userAgent: "" }, () =>
+      expect(hostOSFromUserAgent()).toBe("unknown"),
     );
   });
 
@@ -95,12 +153,13 @@ describe("host OS identity", () => {
     expect(hostOSFromUserAgent("Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)")).toBe("linux");
   });
 
-  it("does not mistake an Android UA for desktop Linux", () => {
+  it("does not mistake an Android UA or platform for desktop Linux", () => {
     // Android's UA contains "Linux" but is not a host GitPulse ships to, so it
     // must stay unknown rather than inherit desktop Linux behaviour.
     expect(hostOSFromUserAgent("Linux armv8l", "Mozilla/5.0 (Linux; Android 14) Mobile")).toBe(
       "unknown",
     );
+    expect(hostOSFromUserAgent("Android", "Mozilla/5.0 (X11; Linux x86_64)")).toBe("unknown");
   });
 
   it("answers unknown rather than guessing when the webview says nothing", () => {
@@ -108,7 +167,7 @@ describe("host OS identity", () => {
   });
 
   it("claims no native capability before the backend answers", () => {
-    withNavigator({ platform: "MacIntel", userAgent: "Macintosh; Intel Mac OS X" }, () => {
+    withNavigator({ userAgentData: { platform: "macOS" }, userAgent: "Macintosh; Intel Mac OS X" }, () => {
       const fallback = fallbackHostPlatform();
       expect(fallback.os).toBe("macos");
       // Even on macOS: the webview cannot know whether the code compiled in.

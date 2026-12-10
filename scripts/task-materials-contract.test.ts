@@ -53,7 +53,7 @@ describe("Tasks material coverage", () => {
   });
 
   it("renders one decorative liquid scope selection with an accessible selected state", () => {
-    vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, maxTouchPoints: 0 });
     try {
       const body = render(TaskBoard).body;
       expect(body.match(/<span class="gp-liquid-selection gp-gpu(?: [^"]*)?" aria-hidden="true"/g)).toHaveLength(1);

@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   disambiguateLabels,
   displayName,
   identityKey,
+  isCaseInsensitiveFs,
   isPathAmong,
   normalizeRepoPath,
   sameRepo,
 } from "./paths";
+import { resetHostPlatformForTests } from "../stores/platformStore";
+import type { HostOS, HostProfile } from "../platform";
 
 describe("normalizeRepoPath", () => {
   it("rejects empty, control, and whitespace-only input", () => {
@@ -243,5 +246,73 @@ describe("dot segments", () => {
     expect(normalizeRepoPath("C:\\Users\\me\\repo\\")).toBe("C:/Users/me/repo");
     expect(normalizeRepoPath("  /Users/me/repo  ")).toBe("/Users/me/repo");
     expect(identityKey("/Users/Me/Repo/", { caseInsensitive: true })).toBe("/users/me/repo");
+  });
+});
+
+function profile(os: HostOS): HostProfile {
+  return {
+    os,
+    dock_hiding: false,
+    browser_sessions: false,
+    native_material: false,
+    liquid_glass: false,
+    high_refresh: false,
+  };
+}
+
+describe("isCaseInsensitiveFs", () => {
+  const originalProcessPlatform = process.platform;
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Object.defineProperty(process, "platform", {
+      value: originalProcessPlatform,
+      configurable: true,
+    });
+    resetHostPlatformForTests();
+  });
+
+  it("returns true for macos and windows and false for linux from hostPlatformNow", () => {
+    resetHostPlatformForTests(profile("macos"));
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    resetHostPlatformForTests(profile("windows"));
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    resetHostPlatformForTests(profile("linux"));
+    expect(isCaseInsensitiveFs()).toBe(false);
+  });
+
+  it("falls back to hostOSFromUserAgent when hostPlatformNow is unknown", () => {
+    resetHostPlatformForTests(profile("unknown"));
+
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, userAgent: "", maxTouchPoints: 0 });
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    vi.stubGlobal("navigator", { userAgentData: { platform: "Windows" }, userAgent: "", maxTouchPoints: 0 });
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    vi.stubGlobal("navigator", { userAgentData: { platform: "Linux" }, userAgent: "", maxTouchPoints: 0 });
+    expect(isCaseInsensitiveFs()).toBe(false);
+
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+      maxTouchPoints: 0,
+    });
+    expect(isCaseInsensitiveFs()).toBe(true);
+  });
+
+  it("falls back to process.platform when hostPlatformNow and navigator are unknown", () => {
+    resetHostPlatformForTests(profile("unknown"));
+    vi.stubGlobal("navigator", undefined);
+
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    expect(isCaseInsensitiveFs()).toBe(true);
+
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    expect(isCaseInsensitiveFs()).toBe(false);
   });
 });

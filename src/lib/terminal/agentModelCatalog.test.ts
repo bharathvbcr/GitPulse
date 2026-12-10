@@ -12,7 +12,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-vi.mock("../platform", () => ({ isTauri: () => true }));
+vi.mock("../platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platform")>()),
+  isTauri: () => true,
+}));
 
 const { MAX_CATALOG_MODELS, adoptCatalog, agentModelCatalogs, listedModel, loadAgentModels, resetAgentModelCatalogsForTests } = await import("./agentModelCatalog");
 
