@@ -1101,3 +1101,107 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("coverage gate summaries in reports, agent prompts, and issue drafts", () => {
+  const reportWithGates: CoverageReport = {
+    families: [],
+    languages: [
+      language({ language: "TypeScript", files: 1, lines_found: 1000, lines_hit: 882, percentage: 88.2 }),
+      language({ language: "Rust", files: 1, lines_found: 1000, lines_hit: 813, percentage: 81.3 }),
+    ],
+    artifacts: [],
+    files: [
+      file({ path: "src/app.ts", language: "TypeScript", lines_found: 1000, lines_hit: 882, percentage: 88.2 }),
+      file({ path: "src-tauri/src/lib.rs", language: "Rust", lines_found: 1000, lines_hit: 813, percentage: 81.3 }),
+    ],
+    overall: totals(1695, 2000, 84.8),
+    truncated: false,
+    gate_evaluation: {
+      source_kind: "policy",
+      sources: [".waylode/coverage-policy.json"],
+      notice: null,
+      overall_required: null,
+      overall_delta: null,
+      overall_passed: null,
+      passed: false,
+      failing_family_count: 1,
+      failing_file_count: 1,
+      rules: [
+        { scope: "family", target: "javascript", min_lines: 90, source: ".waylode/coverage-policy.json" },
+        { scope: "family", target: "rust", min_lines: 80, source: ".waylode/coverage-policy.json" },
+      ],
+      families: [
+        {
+          family: "javascript",
+          label: "TypeScript",
+          actual: 88.2,
+          required: 90,
+          delta: -1.8,
+          passed: false,
+          measured: true,
+          lines_found: 1000,
+          lines_hit: 882,
+          failing_files: 1,
+          source: ".waylode/coverage-policy.json",
+        },
+        {
+          family: "rust",
+          label: "Rust",
+          actual: 81.3,
+          required: 80,
+          delta: 1.3,
+          passed: true,
+          measured: true,
+          lines_found: 1000,
+          lines_hit: 813,
+          failing_files: 0,
+          source: ".waylode/coverage-policy.json",
+        },
+      ],
+      files: [
+        {
+          path: "src/app.ts",
+          family: "javascript",
+          actual: 88.2,
+          required: 90,
+          delta: -1.8,
+          passed: false,
+          rule_scope: "family",
+          rule_target: "javascript",
+        },
+      ],
+    },
+  };
+
+  it("renders per-family gate pass/fail summaries and failing files in formatCoverageReport", () => {
+    const text = formatCoverageReport(reportWithGates, "/Users/dev/secret-repo");
+    expect(text).toContain("COVERAGE GATES (FAIL · source: .waylode/coverage-policy.json)");
+    expect(text).toContain("- TypeScript: 88.2% / 90% (-1.8%) — FAIL (1 failing file)");
+    expect(text).toContain("- Rust: 81.3% / 80% (+1.3%) — PASS");
+    expect(text).toContain("FAILING GATE FILES (showing 1 of 1)");
+    expect(text).toContain("- src/app.ts: 88.2% / 90% (-1.8%, rule: family javascript)");
+  });
+
+  it("includes failing family gates and failing files in formatCoverageAgentPrompt", () => {
+    const prompt = formatCoverageAgentPrompt(reportWithGates, "/Users/dev/secret-repo");
+    expect(prompt).toContain("FAILING COVERAGE GATES TO CLOSE");
+    expect(prompt).toContain("- TypeScript: 88.2% / 90% required (-1.8%)");
+    expect(prompt).toContain("* src/app.ts: 88.2% / 90% (-1.8%)");
+  });
+
+  it("includes gate evaluations in buildCoverageIssueDraft without leaking local absolute paths", () => {
+    const withAbsSource: CoverageReport = {
+      ...reportWithGates,
+      gate_evaluation: {
+        ...reportWithGates.gate_evaluation!,
+        sources: ["/Users/dev/secret-repo/.waylode/coverage-policy.json"],
+        notice: "Check /Users/dev/secret-repo/.waylode/coverage-policy.json",
+      },
+    };
+    const draft = buildCoverageIssueDraft(withAbsSource, "/Users/dev/secret-repo");
+    expect(draft.body).toContain("COVERAGE GATES (FAIL");
+    expect(draft.body).toContain("TypeScript: 88.2% / 90% (-1.8%) — FAIL");
+    expect(draft.body).toContain("Rust: 81.3% / 80% (+1.3%) — PASS");
+    expect(draft.body).not.toContain("/Users/dev/secret-repo");
+  });
+});

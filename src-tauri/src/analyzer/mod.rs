@@ -1,6 +1,7 @@
 pub mod cargo_supply;
 pub mod conventional;
 pub mod coverage;
+pub mod coverage_policy;
 pub mod deps;
 pub mod filter;
 pub mod language;

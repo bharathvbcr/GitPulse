@@ -78,6 +78,53 @@ export interface CoverageScanLimit {
   total: number;
 }
 
+export interface CoveragePolicyRule {
+  scope: string;
+  target: string;
+  min_lines: number;
+  source: string;
+}
+
+export interface CoverageFamilyGate {
+  family: string;
+  label: string;
+  actual: number;
+  required: number;
+  delta: number;
+  passed: boolean;
+  measured: boolean;
+  lines_found: number;
+  lines_hit: number;
+  failing_files: number;
+  source: string;
+}
+
+export interface CoverageFileGate {
+  path: string;
+  family: string;
+  actual: number;
+  required: number;
+  delta: number;
+  passed: boolean;
+  rule_scope: string;
+  rule_target: string;
+}
+
+export interface CoverageGateEvaluation {
+  source_kind: string;
+  sources: string[];
+  notice: string | null;
+  overall_required: number | null;
+  overall_delta: number | null;
+  overall_passed: boolean | null;
+  passed: boolean;
+  failing_family_count: number;
+  failing_file_count: number;
+  rules: CoveragePolicyRule[];
+  families: CoverageFamilyGate[];
+  files: CoverageFileGate[];
+}
+
 export interface CoverageReport {
   families: CoverageFamilyStatus[];
   languages: CoverageLanguageSplit[];
@@ -98,4 +145,6 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Per-family and path-scoped coverage gate evaluation. Optional on older cached reports. */
+  gate_evaluation?: CoverageGateEvaluation | null;
 }

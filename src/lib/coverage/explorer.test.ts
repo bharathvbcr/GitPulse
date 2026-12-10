@@ -116,4 +116,40 @@ describe("coverage exploration", () => {
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
   });
+
+  it("filters to files failing their per-family or path-scoped coverage gate", () => {
+    const sample = [
+      file("src/app.ts", 88, 100, "TypeScript"), // 88% < 90% TS gate -> FAIL
+      file("src/security/auth.ts", 91, 100, "TypeScript"), // 91% < 95% path gate -> FAIL
+      file("src/good.ts", 95, 100, "TypeScript"), // 95% >= 90% -> PASS
+      file("src-tauri/src/lib.rs", 81, 100, "Rust"), // 81% >= 80% Rust gate -> PASS
+      file("src/empty.ts", 0, 0, "TypeScript"), // unmeasured -> excluded
+    ];
+    const evaluation = {
+      source_kind: "policy",
+      sources: [".waylode/coverage-policy.json"],
+      notice: null,
+      overall_required: null,
+      overall_delta: null,
+      overall_passed: null,
+      passed: false,
+      failing_family_count: 1,
+      failing_file_count: 2,
+      rules: [],
+      families: [],
+      files: [
+        { path: "src/app.ts", family: "javascript", actual: 88, required: 90, delta: -2, passed: false, rule_scope: "family", rule_target: "javascript" },
+        { path: "src/security/auth.ts", family: "javascript", actual: 91, required: 95, delta: -4, passed: false, rule_scope: "path", rule_target: "src/security/**" },
+        { path: "src/good.ts", family: "javascript", actual: 95, required: 90, delta: 5, passed: true, rule_scope: "family", rule_target: "javascript" },
+        { path: "src-tauri/src/lib.rs", family: "rust", actual: 81, required: 80, delta: 1, passed: true, rule_scope: "family", rule_target: "rust" },
+      ],
+    };
+    expect(
+      filterCoverageFiles(sample, "", "", "failing_gate", "coverage", evaluation).map((f) => f.path),
+    ).toEqual(["src/app.ts", "src/security/auth.ts"]);
+    // Without a gate evaluation, failing_gate uses the workspace fallback threshold.
+    expect(
+      filterCoverageFiles(sample, "", "", "failing_gate", "coverage", null, 85).map((f) => f.path),
+    ).toEqual(["src-tauri/src/lib.rs"]);
+  });
 });

@@ -37,6 +37,10 @@
     X,
     Bug,
     TriangleAlert,
+    ChevronDown,
+    ChevronRight,
+    ShieldCheck,
+    ShieldAlert,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
@@ -51,6 +55,14 @@
     coverageHitClass,
     formatCoveragePercent,
   } from "../coverage/format";
+  import {
+    describeGateSource,
+    familyGateForLanguage,
+    fileGateForPath,
+    formatCoverageDelta,
+    formatThresholdPercent,
+    resolveEffectiveGateEvaluation,
+  } from "../coverage/gates";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
@@ -127,6 +139,7 @@
   let selectedScope = $state(false);
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
+  let gatesExpanded = $state(true);
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
   let artifactsExpanded = $state(false);
   // A derived compares by value, so the reset runs on a repository switch and
@@ -136,13 +149,71 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
+  const effectiveGateEvaluation = $derived.by(() =>
+    resolveEffectiveGateEvaluation(report, $interfaceStore.coveragePassThreshold),
+  );
+  const usingWorkspaceFallback = $derived(
+    effectiveGateEvaluation?.source_kind === "default" ||
+      effectiveGateEvaluation?.source_kind === "none",
+  );
+  const overallColorThresholds = $derived.by(() => {
+    const pass =
+      effectiveGateEvaluation?.overall_required ??
+      $interfaceStore.coveragePassThreshold;
+    return usingWorkspaceFallback
+      ? { pass, warn: $interfaceStore.coverageWarnThreshold }
+      : { pass };
+  });
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(
+      report?.files ?? [],
+      fileQuery,
+      languageFilter,
+      coverageFilter,
+      fileSort,
+      effectiveGateEvaluation,
+      $interfaceStore.coveragePassThreshold,
+    ),
+  );
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+
+  function colorForLanguage(language: string, percentage: number): string {
+    const familyGate = familyGateForLanguage(effectiveGateEvaluation, language);
+    if (familyGate) {
+      return coverageBarColor(
+        percentage,
+        usingWorkspaceFallback
+          ? { pass: familyGate.required, warn: $interfaceStore.coverageWarnThreshold }
+          : { pass: familyGate.required },
+      );
+    }
+    return coverageBarColor(percentage, overallColorThresholds);
+  }
+
+  function colorForFile(file: FileCoverageSummary): string {
+    const fileGate = fileGateForPath(effectiveGateEvaluation, file.path);
+    if (fileGate) {
+      return coverageBarColor(
+        file.percentage,
+        usingWorkspaceFallback
+          ? { pass: fileGate.required, warn: $interfaceStore.coverageWarnThreshold }
+          : { pass: fileGate.required },
+      );
+    }
+    return colorForLanguage(file.language, file.percentage);
+  }
+
+  function showFailingFiles() {
+    fileQuery = "";
+    languageFilter = "";
+    coverageFilter = "failing_gate";
+    fileSort = "coverage";
+  }
 
   $effect(() => {
     void visibleFiles;
@@ -1487,7 +1558,7 @@
         <div class="flex items-baseline gap-2 shrink-0">
           <span
             class="text-sm font-semibold tabular-nums"
-            style="color: {coverageBarColor(report.overall.percentage)}"
+            style="color: {coverageBarColor(report.overall.percentage, overallColorThresholds)}"
           >{formatCoveragePercent(report.overall.percentage)}</span>
           <span class="text-textMuted tabular-nums">
             {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
@@ -1816,12 +1887,12 @@
               <span class="truncate text-textPrimary/80">{lang.language}</span>
               <span class="text-micro text-faint shrink-0">{lang.files}</span>
             </span>
-            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
+            <span class="tabular-nums shrink-0" style="color: {colorForLanguage(lang.language, lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
           </div>
           <div data-coverage-bar={lang.language} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
             <div
               class="h-full rounded-full"
-              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage)};"
+              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {colorForLanguage(lang.language, lang.percentage)};"
             ></div>
           </div>
         </div>
@@ -1829,6 +1900,115 @@
     </div>
     <ScrollCue target={languageStrip} axis="x" />
     </div>
+  {/if}
+
+  {#if report && effectiveGateEvaluation && (effectiveGateEvaluation.families.length > 0 || effectiveGateEvaluation.overall_required !== null || effectiveGateEvaluation.notice)}
+    <section
+      data-coverage-gates
+      aria-label="Coverage gates"
+      class="px-4 py-2 bg-surface/40 font-sans shrink-0"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="flex items-center gap-1.5 text-left hover:text-textPrimary transition-colors"
+          aria-expanded={gatesExpanded}
+          onclick={() => (gatesExpanded = !gatesExpanded)}
+        >
+          {#if gatesExpanded}
+            <ChevronDown size={12} class="text-textMuted shrink-0" />
+          {:else}
+            <ChevronRight size={12} class="text-textMuted shrink-0" />
+          {/if}
+          <span class="gp-label">Coverage gates</span>
+        </button>
+        <span
+          class="gp-chip shrink-0"
+          data-tone={effectiveGateEvaluation.passed ? "ok" : "danger"}
+          data-kind="label"
+        >
+          {#if effectiveGateEvaluation.passed}
+            <ShieldCheck size={11} class="shrink-0" />
+            <span>Passing</span>
+          {:else}
+            <ShieldAlert size={11} class="shrink-0" />
+            <span>
+              {effectiveGateEvaluation.failing_family_count > 0
+                ? `${effectiveGateEvaluation.failing_family_count} ${effectiveGateEvaluation.failing_family_count === 1 ? "gate" : "gates"} failing`
+                : `${effectiveGateEvaluation.failing_file_count} ${effectiveGateEvaluation.failing_file_count === 1 ? "file" : "files"} below gate`}
+            </span>
+          {/if}
+        </span>
+        <span class="text-micro text-textMuted truncate" title={describeGateSource(effectiveGateEvaluation, $interfaceStore.coveragePassThreshold)}>
+          Source: {describeGateSource(effectiveGateEvaluation, $interfaceStore.coveragePassThreshold)}
+        </span>
+        {#if effectiveGateEvaluation.failing_file_count > 0}
+          <button
+            type="button"
+            data-coverage-show-failing
+            class="gp-btn ml-auto shrink-0"
+            data-variant={coverageFilter === "failing_gate" ? "primary" : "ghost"}
+            data-size="sm"
+            onclick={() => (coverageFilter === "failing_gate" ? (coverageFilter = "all") : showFailingFiles())}
+          >
+            {coverageFilter === "failing_gate"
+              ? `Showing failing files (${effectiveGateEvaluation.failing_file_count})`
+              : `Show failing files (${effectiveGateEvaluation.failing_file_count})`}
+          </button>
+        {/if}
+      </div>
+
+      {#if gatesExpanded}
+        {#if effectiveGateEvaluation.notice}
+          <div data-coverage-policy-notice class="gp-notice mt-2" data-tone="warn" role="status">
+            <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="min-w-0 flex-1">{effectiveGateEvaluation.notice}</span>
+          </div>
+        {/if}
+
+        {#if effectiveGateEvaluation.families.length > 0 || effectiveGateEvaluation.overall_required !== null}
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            {#if effectiveGateEvaluation.overall_required !== null && report.overall.lines_found > 0}
+              <div
+                data-coverage-gate="overall"
+                class="px-2.5 py-1 rounded-md border border-border bg-surface flex items-center gap-2 text-meta"
+              >
+                <span class="font-medium text-textPrimary">Overall</span>
+                <span
+                  class="tabular-nums font-medium {effectiveGateEvaluation.overall_passed ? 'text-ok' : 'text-danger'}"
+                >
+                  {formatCoveragePercent(report.overall.percentage)} / {formatThresholdPercent(effectiveGateEvaluation.overall_required)}
+                  {#if effectiveGateEvaluation.overall_delta !== null}
+                    ({formatCoverageDelta(effectiveGateEvaluation.overall_delta)})
+                  {/if}
+                </span>
+              </div>
+            {/if}
+            {#each effectiveGateEvaluation.families as gate (gate.family)}
+              <div
+                data-coverage-gate={gate.family}
+                class="px-2.5 py-1 rounded-md border border-border bg-surface flex items-center gap-2 text-meta"
+                title="{gate.label}: {gate.lines_hit.toLocaleString()} / {gate.lines_found.toLocaleString()} lines · rule from {gate.source}"
+              >
+                <span class="font-medium text-textPrimary">{gate.label}</span>
+                <span class="tabular-nums font-medium {gate.passed ? 'text-ok' : 'text-danger'}">
+                  {#if gate.measured}
+                    {formatCoveragePercent(gate.actual)} / {formatThresholdPercent(gate.required)} ({formatCoverageDelta(gate.delta)})
+                  {:else}
+                    Unmeasured / {formatThresholdPercent(gate.required)}
+                  {/if}
+                </span>
+                {#if gate.failing_files > 0}
+                  <span class="text-micro text-textMuted">
+                    {gate.failing_files} {gate.failing_files === 1 ? "file" : "files"}
+                  </span>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+    </section>
   {/if}
 
   <!-- Moved below the summary: this is the act-on-it bar, and it now sits
@@ -1856,7 +2036,7 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="failing_gate">Failing coverage gate</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
@@ -1876,6 +2056,7 @@
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
+              {@const fileGate = fileGateForPath(effectiveGateEvaluation, file.path)}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
@@ -1890,7 +2071,13 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                <span
+                  class="tabular-nums shrink-0"
+                  title={fileGate
+                    ? `${Math.max(0, file.lines_found - file.lines_hit)} missed lines · gate ${formatThresholdPercent(fileGate.required)} (${formatCoverageDelta(fileGate.delta)})`
+                    : `${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                  style="color: {colorForFile(file)}"
+                >{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
               </button>
             {/if}
           {/snippet}
