@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import PaneResizeMenu from "../PaneResizeMenu.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -311,7 +312,22 @@
 >
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
-      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
+      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit}>
+        {#snippet headerActions()}
+          <PaneResizeMenu
+            label="Resize threads panel"
+            value={maviPrefs.railWidth}
+            min={MAVI_RAIL_WIDTH_BOUNDS.min}
+            max={MAVI_RAIL_WIDTH_BOUNDS.max}
+            defaultValue={MAVI_RAIL_WIDTH_BOUNDS.default}
+            step={MAVI_RESIZE_STEP}
+            orientation="horizontal"
+            align="end"
+            testid="mavi-rail-resize-menu"
+            onChange={(next) => maviPrefs.setRailWidth(next)}
+          />
+        {/snippet}
+      </MaviRail>
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -416,7 +432,22 @@
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
-        />
+        >
+          {#snippet headerActions()}
+            <PaneResizeMenu
+              label="Resize changes panel"
+              value={maviPrefs.changesWidth}
+              min={MAVI_CHANGES_WIDTH_BOUNDS.min}
+              max={MAVI_CHANGES_WIDTH_BOUNDS.max}
+              defaultValue={MAVI_CHANGES_WIDTH_BOUNDS.default}
+              step={MAVI_RESIZE_STEP}
+              orientation="horizontal"
+              align="end"
+              testid="mavi-changes-resize-menu"
+              onChange={(next) => maviPrefs.setChangesWidth(next)}
+            />
+          {/snippet}
+        </MaviChanges>
       {/key}
     </div>
   {/if}

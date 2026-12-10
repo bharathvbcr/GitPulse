@@ -2636,6 +2636,12 @@
       case "move":
         void patchCards(cards, { status: item.action.status });
         break;
+      case "moveUp":
+        if (cards[0]) void nudgeCard(cards[0], -1);
+        break;
+      case "moveDown":
+        if (cards[0]) void nudgeCard(cards[0], 1);
+        break;
       case "priority":
         void patchCards(cards, { priority: item.action.priority });
         break;
@@ -3512,6 +3518,9 @@
     <div use:portal={"body"} class="ghost gp-glass bg-surface shadow-float" style="z-index: {LAYERS.SCROLL_CUE}; width: {grab.width}px; height: {grab.height}px; transform: translate3d({drag.x - grab.dx}px, {drag.y - grab.dy}px, 0)" data-testid="task-drag-ghost">{drag.card.title}</div>
   {/if}
   {#if menu}
+    {@const singleCard = menu.cards.length === 1 ? menu.cards[0] : null}
+    {@const singleColItems = singleCard ? (displayColumns[singleCard.status]?.items ?? []) : []}
+    {@const singleCardIndex = singleCard ? singleColItems.findIndex((item) => item.id === singleCard.id) : -1}
     <TaskContextMenu
       items={taskMenuItems({
         cards: menu.cards,
@@ -3520,6 +3529,9 @@
         vocabulary: { owners: facetOptions.owners, labels: facetOptions.labels },
         canHandoff: repositories.length > 0,
         canFileIssue: repositories.length > 0,
+        reorderLocked,
+        canMoveUp: singleCardIndex > 0,
+        canMoveDown: singleCardIndex >= 0 && singleCardIndex < singleColItems.length - 1,
       })}
       x={menu.x}
       y={menu.y}
