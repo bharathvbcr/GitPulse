@@ -4,15 +4,15 @@
 
 <script lang="ts">
   import {
-    AlertCircle,
+    CircleAlert,
     ArrowRight,
     ArrowUpRight,
-    CheckCircle2,
+    CircleCheck,
     ChevronDown,
     ChevronRight,
     Eye,
     Layers,
-    Loader2,
+    LoaderCircle,
     Search,
     ShieldAlert,
     X,
@@ -345,9 +345,9 @@
       </span>
       <span class="ml-auto flex shrink-0 items-center gap-1.5">
         {#if running}
-          <Loader2 size={12} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agent-running" />
+          <LoaderCircle size={12} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agent-running" />
         {:else if row.done && !row.attention}
-          <CheckCircle2 size={12} class="text-ok shrink-0" aria-hidden="true" data-testid="dock-agent-done" />
+          <CircleCheck size={12} class="text-ok shrink-0" aria-hidden="true" data-testid="dock-agent-done" />
         {/if}
         <span class="shrink-0 text-micro {row.status ? row.status.cls : 'text-textMuted'}" data-testid="dock-agent-status">{row.status ? row.status.label : "Idle"}</span>
         {#if typeof row.lastActivityAt === "number" && row.lastActivityAt > 0}
@@ -561,9 +561,9 @@
             {#if trayDangerCount > 0}
               <ShieldAlert size={13} class="shrink-0 text-danger" aria-hidden="true" />
             {:else if trayAttentionCount > 0}
-              <AlertCircle size={13} class="shrink-0 text-warn" aria-hidden="true" />
+              <CircleAlert size={13} class="shrink-0 text-warn" aria-hidden="true" />
             {:else}
-              <CheckCircle2 size={13} class="shrink-0 text-ok" aria-hidden="true" />
+              <CircleCheck size={13} class="shrink-0 text-ok" aria-hidden="true" />
             {/if}
             <span class="text-meta font-semibold text-textPrimary">{trayHeading}</span>
             {#if trayAttentionCount > 0}
@@ -581,7 +581,7 @@
                 data-kind="label"
                 data-testid="dock-agents-tray-done-count"
               >
-                <CheckCircle2 size={10} class="text-ok shrink-0" aria-hidden="true" />
+                <CircleCheck size={10} class="text-ok shrink-0" aria-hidden="true" />
                 {trayDoneCount} done
               </span>
             {/if}
@@ -646,7 +646,7 @@
                           <span class="gp-chip shrink-0" data-tone={attentionTone(row.attention)} data-kind="label">{row.attention}</span>
                         {:else if row.done}
                           <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="info" data-kind="label">
-                            <CheckCircle2 size={10} class="text-ok shrink-0" aria-hidden="true" />
+                            <CircleCheck size={10} class="text-ok shrink-0" aria-hidden="true" />
                             Done
                           </span>
                         {/if}
@@ -701,13 +701,13 @@
                 {/if}
                 {#if group.doneCount > 0}
                   <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="info" data-kind="label" data-testid="dock-agents-group-done">
-                    <CheckCircle2 size={10} class="text-ok shrink-0" aria-hidden="true" />
+                    <CircleCheck size={10} class="text-ok shrink-0" aria-hidden="true" />
                     {group.doneCount} done
                   </span>
                 {/if}
                 {#if group.runningCount > 0}
                   <span class="gp-chip inline-flex shrink-0 items-center gap-1" data-tone="accent" data-kind="label">
-                    <Loader2 size={10} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                    <LoaderCircle size={10} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
                     {group.runningCount} running
                   </span>
                 {/if}

@@ -11,7 +11,7 @@
    * again rather than send somewhere the person did not see.
    */
   import { onDestroy, untrack } from "svelte";
-  import { Send, CheckCircle2, AlertCircle, LoaderCircle } from "@lucide/svelte";
+  import { Send, CircleCheck, CircleAlert, LoaderCircle } from "@lucide/svelte";
   import { getTaskRun, newID, previewAgentMessage, sendAgentMessage, WorkbenchError, type AgentSendPreview, type AttentionSignal } from "../workbench/client";
   import { describeError, describeFailure } from "../ui/copy/describeFailure";
   import { AGENT_NOTE_MAX_CHARS, composeAgentMessage, confirmLabel, describeResume, describeSend, messageProblem, routeTitle, unknownOutcome } from "../workbench/sendToAgent";
@@ -236,16 +236,16 @@
           </div>
         {:else if preview}
           {#if preview.route === "unavailable"}
-            <AlertCircle size={14} class="text-warn shrink-0 mt-0.5" aria-hidden="true" />
+            <CircleAlert size={14} class="text-warn shrink-0 mt-0.5" aria-hidden="true" />
           {:else}
-            <CheckCircle2 size={14} class="{preview.route === 'mailbox' ? 'text-ok' : 'text-accent'} shrink-0 mt-0.5" aria-hidden="true" />
+            <CircleCheck size={14} class="{preview.route === 'mailbox' ? 'text-ok' : 'text-accent'} shrink-0 mt-0.5" aria-hidden="true" />
           {/if}
           <div class="route-body">
             <strong>{routeTitle(preview.route)}</strong>
             <span data-testid="send-to-agent-reason">{preview.reason}</span>
           </div>
         {:else if previewError}
-          <AlertCircle size={14} class="text-danger shrink-0 mt-0.5" aria-hidden="true" />
+          <CircleAlert size={14} class="text-danger shrink-0 mt-0.5" aria-hidden="true" />
           <div class="route-body">
             <span>{previewError} Nothing can be sent until the route is known.</span>
           </div>

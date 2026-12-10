@@ -18,7 +18,7 @@
    * notice reads it itself, once per repository.
    */
   import type { Snippet } from "svelte";
-  import { Loader2 } from "@lucide/svelte";
+  import { LoaderCircle } from "@lucide/svelte";
   import { buildBlockReason } from "../codeintel/buildBlock";
   import { liveIndex } from "../codeintel/liveIndex";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
@@ -167,7 +167,7 @@
         onclick={() => void build()}
       >
         {#if building}
-          <Loader2 size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Building…
+          <LoaderCircle size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Building…
         {:else}
           Build index
         {/if}

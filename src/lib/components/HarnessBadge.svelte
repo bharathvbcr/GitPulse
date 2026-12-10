@@ -21,7 +21,7 @@
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
-  import { ShieldCheck, ShieldAlert, ShieldQuestion, Sparkles, RefreshCw, CircleAlert, Cloud } from "@lucide/svelte";
+  import { ShieldCheck, ShieldAlert, ShieldQuestionMark, Sparkles, RefreshCw, CircleAlert, Cloud } from "@lucide/svelte";
   import {
     claudeCredentialProblem,
     claudeModelLabel,
@@ -279,7 +279,7 @@
         : "gp-menu-item disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"}
       data-tone={inline ? (verdict.status === "blocked" ? "danger" : "unknown") : undefined}
     >
-      <ShieldQuestion size={12} />
+      <ShieldQuestionMark size={12} />
       <span class="truncate max-w-[150px]">{verdictLabel(verdict)}</span>
     </button>
   {/if}
@@ -308,7 +308,7 @@
     {#if permissionMode === "connected"}
       <ShieldCheck size={12} />
     {:else if permissionMode === "not-probed"}
-      <ShieldQuestion size={12} />
+      <ShieldQuestionMark size={12} />
     {:else}
       <ShieldAlert size={12} />
     {/if}

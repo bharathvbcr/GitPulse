@@ -179,9 +179,9 @@ describe("Sidebar repo pulse strip", () => {
     expect(source).toContain("−{totalDeletions}");
     expect(source).toContain("{dirtyCount} changed file{dirtyCount === 1 ? \"\" : \"s\"}");
     expect(source).toContain("{#if conflictedCount > 0}");
-    expect(source).toContain("<AlertTriangle");
+    expect(source).toContain("<TriangleAlert");
     expect(source).toContain("Working tree clean");
-    expect(source).toContain("<CheckCircle2");
+    expect(source).toContain("<CircleCheck");
   });
 
   it("lays a clean working tree out as a title row plus an empty change bar", () => {

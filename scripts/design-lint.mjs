@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -21,11 +21,11 @@
  * a source directory called `coverage` (src/lib/coverage) used to be skipped by name, which
  * is how `coverage/format.ts` shipped `bg-emerald-500/15` past rule 3 in two audits.
  * Each kind of file is read by the rules that apply to it:
- *   .svelte  markup, the scripts (rules 3, 9, 10, 13) and the `<style>` blocks: their
+ *   .svelte  markup, the scripts (rules 3, 9, 10, 13, 20) and the `<style>` blocks: their
  *            declarations (rules 1, 2, 4, 6, 8, 9, 10, 11, 12) and their `@apply`
  *            utilities, which are class tokens like any other;
- *   .ts      string literals only (never identifiers, imports or comments), by rules 1,
- *            3, 9, 10 and 14 (see rule 14 for what counts as copy in a `.ts` file);
+ *   .ts      string literals (rules 1, 3, 9, 10 and 14; see rule 14 for what counts as
+ *            copy in a `.ts` file) and `@lucide/svelte` import statements (rule 20);
  *   .css     src/app.css and the other stylesheets, by rules 1, 3, 4, 8, 9, 10, 17 and
  *            18, plus rule 15 on src/app.css alone. Rule 7 never reads a stylesheet: it
  *            is where the allow-listed utilities (`@utility gp-menu-sep`, ...) are defined.
@@ -219,6 +219,10 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 deprecated Lucide aliases: named imports from `@lucide/svelte` in `.svelte`
+ *      `<script>` blocks and `.ts` files that use a deprecated Lucide v0/v1 alias
+ *      instead of its canonical v1 icon name (`DEPRECATED_LUCIDE_ALIASES`). Comments
+ *      and string literals are ignored.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -253,7 +257,8 @@ export const APP_CSS = "src/app.css";
  * @typedef {{ type: "text" | "expr", start: number, end: number }} Seg
  * @typedef {{ tag: number, tagName: string, name: string, nameStart: number, segs: Seg[] }} Attr
  * @typedef {{ text: string, start: number, css: boolean }} ColorRegion
- * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
+ * @typedef {{ name: string, start: number }} LucideImport
+ * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], lucideImports: LucideImport[], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
  * @typedef {{ rule: number, file: string, line: number, col: number, message: string, term?: string }} Violation
  * @typedef {(offset: number, message: string, term?: string) => void} Report
  * @typedef {(file: string, offset: number, message: string, term?: string) => void} RepoReport
@@ -777,7 +782,7 @@ function stringSource(s) {
 export function buildModel(file, src) {
   const kind = kindOf(file);
   /** @type {Model} */
-  const m = { file, kind, src, clean: src, classSources: [], decls: [], cssRules: [], userStrings: [], copyStrings: [], labels: [], colorRegions: [], codeRegions: [], styleRanges: [] };
+  const m = { file, kind, src, clean: src, classSources: [], decls: [], cssRules: [], userStrings: [], copyStrings: [], labels: [], colorRegions: [], codeRegions: [], styleRanges: [], lucideImports: [] };
   if (kind === "css") {
     // A stylesheet is read twice. The first parse finds the declarations the
     // file OWNS (see isOwnedDeclaration); they are blanked, and the second parse
@@ -805,6 +810,7 @@ export function buildModel(file, src) {
       if (!TS_COPY_EXEMPT_FILES.test(file) && TS_LABEL_KEY.test(src.slice(Math.max(0, s.start - 80), s.start).replace(/["\x27`]$/, ""))) m.labels.push(s);
     }
     m.codeRegions.push([0, src.length]);
+    m.lucideImports.push(...extractLucideImports(m.clean, [[0, src.length]], js.strings));
     return m;
   }
   const p = parseSvelte(src);
@@ -822,6 +828,7 @@ export function buildModel(file, src) {
   const clean = m.clean;
 
   for (const sc of p.scripts) m.codeRegions.push([sc.start, sc.end]);
+  m.lucideImports.push(...extractLucideImports(m.clean, p.scripts.map((sc) => /** @type {[number, number]} */ ([sc.start, sc.end])), scriptJs.strings));
   for (const st of p.styles) m.styleRanges.push([st.start, st.end]);
   for (const e of p.exprs) m.codeRegions.push([e.start, e.end]);
   for (const a of p.attrs) for (const sg of a.segs) if (sg.type === "expr") m.codeRegions.push([sg.start, sg.end]);
@@ -1415,6 +1422,73 @@ function isPageComponent(m) {
   return /<(?:PageHeader|PageBody)\b/.test(m.clean) || m.classSources.some((cs) => cs.tokens.some((t) => t.util === "gp-page" || t.util === "gp-page-body"));
 }
 
+/**
+ * Rule 20. Deprecated `@lucide/svelte` aliases mapped to their canonical v1 icon names.
+ * @type {Record<string, string>}
+ */
+export const DEPRECATED_LUCIDE_ALIASES = Object.freeze({
+  AlertCircle: "CircleAlert",
+  AlertTriangle: "TriangleAlert",
+  CheckCircle2: "CircleCheck",
+  CircleHelp: "CircleQuestionMark",
+  Columns: "Columns2",
+  DownloadCloud: "CloudDownload",
+  Edit3: "PenLine",
+  Filter: "Funnel",
+  GitCommit: "GitCommitHorizontal",
+  HelpCircle: "CircleQuestionMark",
+  Loader2: "LoaderCircle",
+  MoreHorizontal: "Ellipsis",
+  MoreVertical: "EllipsisVertical",
+  PauseCircle: "CirclePause",
+  ShieldQuestion: "ShieldQuestionMark",
+  Sliders: "SlidersVertical",
+  Unlock: "LockOpen",
+  WrapText: "TextWrap",
+  XCircle: "CircleX",
+});
+
+/**
+ * Extract named imports from `@lucide/svelte` within the given script ranges.
+ * Comments are already blanked in `clean`, and `strings` (from `lexJs`) lets us
+ * skip any `import` snippet embedded inside a string or template literal.
+ * @param {string} clean
+ * @param {[number, number][]} ranges
+ * @param {Lit[]} strings
+ * @returns {LucideImport[]}
+ */
+function extractLucideImports(clean, ranges, strings) {
+  /** @type {LucideImport[]} */
+  const out = [];
+  /** @param {number} offset */
+  const inString = (offset) => strings.some((s) => offset >= s.start && offset < s.end);
+  for (const [rStart, rEnd] of ranges) {
+    const slice = clean.slice(rStart, rEnd);
+    for (const m of slice.matchAll(/\bimport\s*(?:type\s+)?\{([^}]*)\}\s*from\s*["']@lucide\/svelte["']/gs)) {
+      const matchStart = rStart + (m.index ?? 0);
+      if (inString(matchStart)) continue;
+      const braceOpen = slice.indexOf("{", m.index ?? 0);
+      if (braceOpen < 0) continue;
+      const bodyStart = rStart + braceOpen + 1;
+      const body = m[1];
+      let cursor = 0;
+      for (const rawPart of body.split(",")) {
+        const lead = rawPart.length - rawPart.trimStart().length;
+        const trimmed = rawPart.trim();
+        if (trimmed !== "") {
+          const specMatch = /^(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+[A-Za-z_$][\w$]*)?$/.exec(trimmed);
+          if (specMatch) {
+            const nameInTrimmed = /^type\s+/.test(trimmed) ? trimmed.indexOf(specMatch[1]) : 0;
+            out.push({ name: specMatch[1], start: bodyStart + cursor + lead + nameInTrimmed });
+          }
+        }
+        cursor += rawPart.length + 1;
+      }
+    }
+  }
+  return out;
+}
+
 /** @type {Rule[]} */
 export const RULES = [
   {
@@ -1960,6 +2034,20 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "deprecated-lucide",
+    summary: "deprecated @lucide/svelte icon alias imports",
+    svelte: true,
+    ts: true,
+    css: false,
+    run(m, report) {
+      for (const imp of m.lucideImports) {
+        if (!Object.hasOwn(DEPRECATED_LUCIDE_ALIASES, imp.name)) continue;
+        report(imp.start, `${imp.name}: deprecated @lucide/svelte alias; use ${DEPRECATED_LUCIDE_ALIASES[imp.name]}`, imp.name);
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2427,7 +2515,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-19) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

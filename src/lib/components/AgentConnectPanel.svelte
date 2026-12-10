@@ -9,7 +9,7 @@
    * not list. "Copy setup prompt" is the no-click alternative: the same facts
    * as text for the user's own agent.
    */
-  import { AlertTriangle, Check, Clipboard, RefreshCw } from "@lucide/svelte";
+  import { TriangleAlert, Check, Clipboard, RefreshCw } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
@@ -137,7 +137,7 @@
           <li class="rounded-xl bg-background/60 p-2 text-micro leading-snug" data-testid="connect-action">
             <span class="flex items-center gap-1.5">
               {#if action.state === "blocked" || (result && !result.ok)}
-                <AlertTriangle size={11} class="text-warn shrink-0" />
+                <TriangleAlert size={11} class="text-warn shrink-0" />
               {:else if action.state === "done"}
                 <Check size={11} class="text-ok shrink-0" />
               {/if}

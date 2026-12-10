@@ -1,6 +1,6 @@
 <script lang="ts">
   import {
-    AlertTriangle,
+    TriangleAlert,
     BatteryCharging,
     Check,
     Clock,
@@ -456,7 +456,7 @@
 
   {#if isMac && !filtering}
     <div class="gp-notice" data-tone="warn" role="note" data-testid="awake-ventilation-notice">
-      <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+      <TriangleAlert size={14} class="shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">
         <strong>Thermal &amp; ventilation safety:</strong> {VENTILATION_SAFETY_NOTICE}. Lid-closed operation keeps the CPU/GPU active with restricted airflow; Waylode ends the session automatically if battery or thermal safety floors trip.
       </div>
@@ -465,7 +465,7 @@
 
   {#if error}
     <div class="gp-notice" data-tone="danger" role="alert" data-testid="awake-error">
-      <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+      <TriangleAlert size={14} class="shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">{error}</div>
     </div>
   {/if}
@@ -697,7 +697,7 @@
 
       {#if effectiveSetup?.uninstallBlockedReason}
         <div class="gp-notice" data-tone="warn" role="status">
-          <AlertTriangle size={13} class="shrink-0 mt-0.5" />
+          <TriangleAlert size={13} class="shrink-0 mt-0.5" />
           <div class="min-w-0 flex-1">{effectiveSetup.uninstallBlockedReason}</div>
         </div>
       {/if}
@@ -849,7 +849,7 @@
       />
       {#if snapshot?.displayRestoreRefused || snapshot?.keyboardRestoreRefused}
         <div class="gp-notice" data-tone="warn" role="status">
-          <AlertTriangle size={13} class="shrink-0 mt-0.5" />
+          <TriangleAlert size={13} class="shrink-0 mt-0.5" />
           <div class="min-w-0 flex-1">
             {keepAwakeBrightnessRestoreRefused(snapshot.displayRestoreRefused, snapshot.keyboardRestoreRefused)}
           </div>

@@ -45,7 +45,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
   import {
-    AlertTriangle,
+    TriangleAlert,
     ArrowDown,
     ArrowUp,
     ExternalLink,
@@ -757,13 +757,13 @@
             onclick={showConflicts}
             title={OPEN_EDITOR}
           >
-            <AlertTriangle size={12} class="mt-px shrink-0" />
+            <TriangleAlert size={12} class="mt-px shrink-0" />
             <span class="min-w-0">{PROBE_FAILED_COPY}</span>
             {@render resolveCta()}
           </button>
         {:else}
           <p class={WARN_BANNER}>
-            <AlertTriangle size={12} class="mt-px shrink-0" />
+            <TriangleAlert size={12} class="mt-px shrink-0" />
             <span>{PROBE_FAILED_COPY}</span>
           </p>
         {/if}
@@ -833,7 +833,7 @@
       <button type="button" class="inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-meta {tileClass('attention')}"
         aria-pressed={facet === "attention"} onclick={() => toggleFacet("attention")}
         title="Parked operations, local changes, unscanned worktrees, failed CI or requested changes">
-        <AlertTriangle size={12} /> Needs attention
+        <TriangleAlert size={12} /> Needs attention
       </button>
       <button
         type="button"
@@ -877,7 +877,7 @@
       class="gp-notice mb-3 w-full text-meta"
       data-tone="unknown"
     >
-      <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
+      <TriangleAlert size={14} class="shrink-0 mt-px text-unknown" />
       <span>Couldn't check overlapping files — {collisionError}. Absence of a list is not “no collisions”.</span>
       <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
     </div>
@@ -887,7 +887,7 @@
       class="mb-3 w-full rounded-xl border border-warn/35 bg-warn/15 p-2.5 text-meta text-warn"
     >
       <div class="flex items-start gap-2 font-medium">
-        <AlertTriangle size={14} class="shrink-0 mt-px" />
+        <TriangleAlert size={14} class="shrink-0 mt-px" />
         <span>Live agent sessions are sharing a worktree. Every dirty file there is open to all of them.</span>
       </div>
       <ul class="mt-1.5 ml-6 space-y-0.5 font-mono text-micro">
@@ -912,7 +912,7 @@
       class="mb-3 w-full rounded-xl border border-warn/35 bg-warn/15 p-2.5 text-meta text-warn"
     >
       <div class="flex items-start gap-2 font-medium">
-        <AlertTriangle size={14} class="shrink-0 mt-px" />
+        <TriangleAlert size={14} class="shrink-0 mt-px" />
         <span>
           {#if collisions.overlapping_files > 0}
             {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
@@ -968,7 +968,7 @@
       class="gp-notice mb-3 w-full text-meta"
       data-tone="unknown"
     >
-      <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
+      <TriangleAlert size={14} class="shrink-0 mt-px text-unknown" />
       <span>{degraded}</span>
       <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
     </div>

@@ -421,12 +421,52 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
     expect(RULES.filter((r) => r.id === 14).map((r) => r.name)).toEqual(["banned-ui-terms"]);
+  });
+});
+
+describe("design-lint rule 20: deprecated @lucide/svelte aliases", () => {
+  const rule20 = (src: string, file = "src/lib/components/Sample.svelte") => lintSource(file, src).filter((v) => v.rule === 20);
+
+  it("flags deprecated aliases in .svelte script blocks and suggests the canonical icon name", () => {
+    const found = rule20(
+      '<script lang="ts">\n  import { AlertCircle, Check, AlertTriangle as WarnIcon, Loader2 } from "@lucide/svelte";\n</script>\n<Check />',
+    );
+    expect(found.map((v) => `${v.line}:${v.message}`)).toEqual([
+      "2:AlertCircle: deprecated @lucide/svelte alias; use CircleAlert",
+      "2:AlertTriangle: deprecated @lucide/svelte alias; use TriangleAlert",
+      "2:Loader2: deprecated @lucide/svelte alias; use LoaderCircle",
+    ]);
+  });
+
+  it("flags deprecated aliases in .ts files across single-line and multi-line imports", () => {
+    const found = rule20(
+      'import {\n  GitCommit,\n  Plus,\n  type Filter,\n} from "@lucide/svelte";\nexport const icons = [GitCommit, Plus];\n',
+      "src/lib/palette/sample.ts",
+    );
+    expect(found.map((v) => `${v.line}:${v.message}`)).toEqual([
+      "2:GitCommit: deprecated @lucide/svelte alias; use GitCommitHorizontal",
+      "4:Filter: deprecated @lucide/svelte alias; use Funnel",
+    ]);
+  });
+
+  it("stays silent on canonical icons, commented-out imports, non-lucide imports, and string snippets", () => {
+    expect(
+      rule20(
+        '<script lang="ts">\n  // import { AlertCircle } from "@lucide/svelte";\n  import { CircleAlert, TriangleAlert, CircleCheck, LoaderCircle } from "@lucide/svelte";\n  import { Filter } from "./local";\n</script>',
+      ),
+    ).toEqual([]);
+    expect(
+      rule20(
+        'const doc = \'import { AlertCircle } from "@lucide/svelte"\';\n// import { GitCommit } from "@lucide/svelte";\nimport { GitCommitHorizontal } from "@lucide/svelte";\nexport { doc, GitCommitHorizontal };\n',
+        "src/lib/sample.ts",
+      ),
+    ).toEqual([]);
   });
 });
 

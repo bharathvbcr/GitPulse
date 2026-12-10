@@ -24,7 +24,7 @@
    * strip, and the bar scale stay on the full `rows` — a collapsed preview
    * that also shrank the rate would lie about the repository.
    */
-  import { CircleAlert, Radio, PauseCircle, GitCommitHorizontal } from "@lucide/svelte";
+  import { CircleAlert, Radio, CirclePause, GitCommitHorizontal } from "@lucide/svelte";
   import { keyedList } from "../ui/eachKeys";
   import { previewSlice } from "../ui/previewList";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
@@ -124,7 +124,7 @@
     <!-- The case that must reach the screen: updates have stopped while
          rows keep rendering. Silence here is how stale reads as current. -->
     <div class="gp-notice" data-tone="warn" role="status" title={live.reason}>
-      <PauseCircle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+      <CirclePause size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 wrap-break-word">Live updates paused — {live.reason}</span>
     </div>
   {/if}

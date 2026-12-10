@@ -4,7 +4,7 @@
   import {
     Eye,
     Code,
-    Columns,
+    Columns2,
     Rows2,
     ExternalLink,
     Copy,
@@ -24,7 +24,7 @@
     Shield,
     Globe,
     RotateCcw,
-    AlertTriangle,
+    TriangleAlert,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
@@ -583,7 +583,7 @@
       {#if effectiveSplitDirection === "vertical"}
         <Rows2 size={12} />
       {:else}
-        <Columns size={12} />
+        <Columns2 size={12} />
       {/if}
       <span class={modeLabelClass}>Split</span>
     </button>
@@ -781,7 +781,7 @@
     <!-- Preview Stage -->
     {#if prepared.tooLarge}
       <div class="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center gap-3">
-        <AlertTriangle size={24} class="text-warn" />
+        <TriangleAlert size={24} class="text-warn" />
         <div class="space-y-1 max-w-md">
           <p class="text-sm font-semibold text-textPrimary">This HTML file is too large for inline live preview</p>
           <p class="text-meta text-textMuted">
@@ -951,7 +951,7 @@
               {#if effectiveSplitDirection === "horizontal"}
                 <Rows2 size={12} />
               {:else}
-                <Columns size={12} />
+                <Columns2 size={12} />
               {/if}
             </button>
           {/if}

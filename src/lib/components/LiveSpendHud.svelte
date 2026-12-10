@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { AlertTriangle, Coins } from "@lucide/svelte";
+  import { TriangleAlert, Coins } from "@lucide/svelte";
   import {
     computeLiveSpendHud,
     formatCompactTokens,
@@ -91,7 +91,7 @@
     `Live AI spend ${formatUsd(hud.costUsd)} · ${formatCompactTokens(hud.totalTokens)} tokens${hud.contextPercent !== null ? ` · ${hud.contextPercent}% context` : ""}`}
 >
   {#if hud.alertLevel !== "ok"}
-    <AlertTriangle size={10} class="shrink-0" />
+    <TriangleAlert size={10} class="shrink-0" />
   {:else}
     <Coins size={10} class="shrink-0 opacity-75" />
   {/if}
