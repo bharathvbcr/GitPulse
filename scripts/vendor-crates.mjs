@@ -261,6 +261,7 @@ export function sources(env = process.env, from = REPO) {
         "dc-regress",
         "dc-regress-store",
         "dc-store",
+        "devmap-accuracy-smoke",
         "devmap-analyze",
         "devmap-extract",
         "devmap-query",

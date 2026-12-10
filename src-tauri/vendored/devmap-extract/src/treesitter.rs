@@ -16,27 +16,45 @@ use tree_sitter::{Language, Node, Parser};
 /// the dependency graph.
 pub mod vendored {
     use tree_sitter::Language;
-    use tree_sitter_language::LanguageFn;
 
-    unsafe extern "C" {
-        fn tree_sitter_vue() -> *const ();
-        fn tree_sitter_liquid() -> *const ();
+    #[cfg(devmap_vendored_grammars)]
+    mod linked {
+        use tree_sitter_language::LanguageFn;
+
+        unsafe extern "C" {
+            fn tree_sitter_vue() -> *const ();
+            fn tree_sitter_liquid() -> *const ();
+        }
+
+        /// SAFETY: `tree_sitter_vue` is the entry point generated into the vendored
+        /// `parser.c`, compiled into this binary by `build.rs`, and returns a
+        /// pointer to a `'static` grammar table.
+        pub const VUE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_vue) };
+
+        /// SAFETY: as `VUE`.
+        pub const LIQUID: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_liquid) };
     }
 
-    /// SAFETY: `tree_sitter_vue` is the entry point generated into the vendored
-    /// `parser.c`, compiled into this binary by `build.rs`, and returns a
-    /// pointer to a `'static` grammar table.
-    pub const VUE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_vue) };
-
-    /// SAFETY: as `VUE`.
-    pub const LIQUID: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_liquid) };
-
-    pub fn vue() -> Language {
-        VUE.into()
+    pub fn vue() -> Option<Language> {
+        #[cfg(devmap_vendored_grammars)]
+        {
+            Some(linked::VUE.into())
+        }
+        #[cfg(not(devmap_vendored_grammars))]
+        {
+            None
+        }
     }
 
-    pub fn liquid() -> Language {
-        LIQUID.into()
+    pub fn liquid() -> Option<Language> {
+        #[cfg(devmap_vendored_grammars)]
+        {
+            Some(linked::LIQUID.into())
+        }
+        #[cfg(not(devmap_vendored_grammars))]
+        {
+            None
+        }
     }
 }
 
