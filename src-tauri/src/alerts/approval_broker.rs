@@ -1866,10 +1866,11 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use waylode_protocol::crypto::{
-        ed25519_public_from_secret, issue_device_certificate, issue_revocation_list,
-        sign_approval_decision_software, x25519_public_from_secret,
+        ed25519_public_from_secret, issue_device_certificate,
+        issue_device_certificate_with_deny_key, issue_revocation_list,
+        sign_approval_decision_software, sign_deny_decision_software, x25519_public_from_secret,
     };
-    use waylode_protocol::wire::DeviceKind;
+    use waylode_protocol::wire::{ApprovalKeyScope, DeviceKind};
 
     /// Deterministic P-256 test keypair from `src-tauri/crates/waylode-protocol/tests/vectors/approval_canonical_v1.json`.
     const TEST_P256_SECRET: [u8; 32] = [0x66; 32];
@@ -2498,5 +2499,79 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[test]
+    fn host_verifier_accepts_background_deny_key_for_deny_and_rejects_allow_once() {
+        let now = wall_now_secs();
+        let keys = TrustedApprovalKeyStore::new();
+        configure_test_trust_anchor(&keys);
+
+        let deny_secret: [u8; 32] = [0x88; 32];
+        let deny_pub = p256::ecdsa::SigningKey::from_bytes((&deny_secret).into())
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(true)
+            .as_bytes()
+            .to_vec();
+
+        let dev_ed = ed25519_public_from_secret(&[0x22; 32]);
+        let dev_x = x25519_public_from_secret(&[0x33; 32]);
+        let cert = issue_device_certificate_with_deny_key(
+            &TEST_IDENTITY_SEED,
+            "mobile-bg-deny-1",
+            DeviceKind::Mobile,
+            "Test iPhone",
+            &dev_ed,
+            &dev_x,
+            Some(&test_p256_pub_sec1()),
+            Some(&deny_pub),
+            now - 60,
+            now + 7 * 24 * 3600,
+        )
+        .unwrap();
+        keys.enroll_device_cert(cert, now).unwrap();
+
+        let input_hash = "a".repeat(64);
+        let bg_deny = sign_deny_decision_software(
+            &deny_secret,
+            "mobile-bg-deny-1",
+            "host-dev-1",
+            "tkt-bg-1",
+            &input_hash,
+            ApprovalDecision::DenyAndInterrupt,
+            "nonce-bg-1",
+            now - 5,
+            now + 120,
+        )
+        .unwrap();
+        assert_eq!(
+            keys.verify_decision(&bg_deny, "host-dev-1", "tkt-bg-1", &input_hash, now)
+                .unwrap(),
+            ApprovalDecision::DenyAndInterrupt
+        );
+
+        // Opus M1: allow_once signed with the non-biometric deny-only key MUST be rejected.
+        let mut forged_allow = sign_approval_decision_software(
+            &deny_secret,
+            "mobile-bg-deny-1",
+            "host-dev-1",
+            "tkt-bg-1",
+            &input_hash,
+            ApprovalDecision::AllowOnce,
+            "nonce-bg-2",
+            now - 5,
+            now + 120,
+        )
+        .unwrap();
+        forged_allow.key_scope = Some(ApprovalKeyScope::BackgroundDenyOnly);
+        assert!(keys
+            .verify_decision(&forged_allow, "host-dev-1", "tkt-bg-1", &input_hash, now)
+            .is_err());
+
+        forged_allow.key_scope = None;
+        assert!(keys
+            .verify_decision(&forged_allow, "host-dev-1", "tkt-bg-1", &input_hash, now)
+            .is_err());
     }
 }

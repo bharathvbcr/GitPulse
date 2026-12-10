@@ -1603,6 +1603,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
+        key_scope: None,
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
     assert!(matches!(rev_policy, RevocationPolicy::Enforced { .. }));

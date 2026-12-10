@@ -295,6 +295,70 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+
+  it("tracks hasReceivedSnapshot and buffers disconnected approval decisions until reconnect", () => {
+    const { client, sent, getSocket } = createHarness();
+    expect(client.getState().hasReceivedSnapshot).toBe(false);
+
+    // Submit a signed decision while disconnected — must be buffered, not dropped
+    const bufferedDecision = {
+      host_id: "host-1",
+      ticket_id: "tkt-offline-1",
+      input_sha256: "a".repeat(64),
+      decision: "deny" as const,
+      key_scope: "background_deny_only" as const,
+      nonce: "nonce-off-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_001_800,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDofflinedeny==",
+    };
+    client.submitApprovalDecision(bufferedDecision);
+    expect(sent).toHaveLength(0);
+
+    // Submitting a newer decision for the same ticket replaces the buffered entry
+    const replacementDecision = {
+      ...bufferedDecision,
+      decision: "deny_and_interrupt" as const,
+      nonce: "nonce-off-2",
+    };
+    client.submitApprovalDecision(replacementDecision);
+
+    // Also buffer an already-expired decision to verify expiry warning on flush
+    client.submitApprovalDecision({
+      ...bufferedDecision,
+      ticket_id: "tkt-expired-offline",
+      expires_at: 1_699_999_999,
+      nonce: "nonce-exp-1",
+    });
+
+    // Connect and open the tunnel -> flushes non-expired buffered decisions and warns on expired ones
+    client.connect();
+    getSocket().onopen?.();
+
+    const approvalSends = sent.filter((m) => m.type === "approval_decide");
+    expect(approvalSends).toHaveLength(1);
+    expect(approvalSends[0]).toEqual({
+      type: "approval_decide",
+      decision: replacementDecision,
+    });
+    expect(
+      client.getState().banners.some(
+        (b) => b.kind === "not_applied" && b.ticket_id === "tkt-expired-offline",
+      ),
+    ).toBe(true);
+
+    // Authoritative inbox_snapshot flips hasReceivedSnapshot to true
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+    expect(client.getState().hasReceivedSnapshot).toBe(true);
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {

@@ -4,7 +4,13 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONObject
+import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
 import java.util.Arrays
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -26,6 +32,9 @@ import javax.crypto.spec.GCMParameterSpec
 object WaylodeRustBridge {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
+    private const val DENY_P256_ALIAS = "com.gitpulse.mobile.deny.p256.v1"
+    private const val META_PREFS = "gitpulse_device_meta"
+    private const val KEY_DEVICE_ID = "device_id"
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
     private const val GCM_TAG_BITS = 128
 
@@ -225,6 +234,112 @@ object WaylodeRustBridge {
         java.security.SecureRandom().nextBytes(secret)
         wrapIdentitySecret(context, keyName, secret)
         return secret
+    }
+
+    /**
+     * Ensures the dedicated non-biometric AndroidKeyStore P-256 deny-only key exists and
+     * returns its uncompressed 65-byte SEC1 public key (Opus M1 & M2).
+     * This key is strictly for background `deny` / `deny_and_interrupt` and is NEVER
+     * accepted by the host for `allow_once`.
+     */
+    fun ensureBackgroundDenyP256PublicKey(): ByteArray {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (!ks.containsAlias(DENY_P256_ALIAS)) {
+            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                DENY_P256_ALIAS,
+                KeyProperties.PURPOSE_SIGN,
+            )
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setUserAuthenticationRequired(false)
+                .build()
+            kpg.initialize(spec)
+            kpg.generateKeyPair()
+        }
+        val ecPub = ks.getCertificate(DENY_P256_ALIAS).publicKey as ECPublicKey
+        return encodeUncompressedSec1P256(ecPub)
+    }
+
+    /**
+     * Signs a `deny` or `deny_and_interrupt` decision using the non-biometric AndroidKeyStore
+     * P-256 deny-only key so lock-screen background workers can sign without a FragmentActivity
+     * or BiometricPrompt (Opus M1 & M2).
+     */
+    fun signBackgroundDenyDecision(
+        context: Context,
+        hostId: String,
+        ticketId: String,
+        inputSha256: String,
+        decision: String,
+        expiresAt: Long,
+    ): JSONObject {
+        require(decision == "deny" || decision == "deny_and_interrupt") {
+            "Opus M1: signBackgroundDenyDecision accepts ONLY deny or deny_and_interrupt."
+        }
+        ensureBackgroundDenyP256PublicKey()
+        val deviceId = getOrCreateDeviceId(context)
+        val nonce = UUID.randomUUID().toString()
+        val issuedAt = System.currentTimeMillis() / 1000L
+        val effectiveExpiresAt = if (expiresAt > issuedAt) expiresAt else issuedAt + 300L
+
+        val signingBytes = nativeBuildApprovalSigningBytes(
+            hostId = hostId,
+            ticketId = ticketId,
+            inputSha256 = inputSha256,
+            decision = decision,
+            nonce = nonce,
+            issuedAt = issuedAt,
+            expiresAt = effectiveExpiresAt,
+        )
+
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val privateKey = ks.getKey(DENY_P256_ALIAS, null) as PrivateKey
+        val sigDer = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(privateKey)
+            update(signingBytes)
+        }.sign()
+
+        return JSONObject().apply {
+            put("host_id", hostId)
+            put("ticket_id", ticketId)
+            put("input_sha256", inputSha256)
+            put("decision", decision)
+            put("nonce", nonce)
+            put("issued_at", issuedAt)
+            put("expires_at", effectiveExpiresAt)
+            put("device_id", deviceId)
+            put("sig_p256_der_b64", Base64.encodeToString(sigDer, Base64.NO_WRAP))
+            put("key_scope", "background_deny_only")
+        }
+    }
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+        prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotEmpty() }?.let { return it }
+        val generated = "android-${UUID.randomUUID()}"
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
+
+    private fun encodeUncompressedSec1P256(pub: ECPublicKey): ByteArray {
+        val x = toFixed32Bytes(pub.w.affineX.toByteArray())
+        val y = toFixed32Bytes(pub.w.affineY.toByteArray())
+        val sec1 = ByteArray(65)
+        sec1[0] = 0x04
+        System.arraycopy(x, 0, sec1, 1, 32)
+        System.arraycopy(y, 0, sec1, 33, 32)
+        return sec1
+    }
+
+    private fun toFixed32Bytes(src: ByteArray): ByteArray {
+        val out = ByteArray(32)
+        if (src.size >= 32) {
+            System.arraycopy(src, src.size - 32, out, 0, 32)
+        } else {
+            System.arraycopy(src, 0, out, 32 - src.size, src.size)
+        }
+        return out
     }
 
     private fun getOrCreateWrapKey(): SecretKey {

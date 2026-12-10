@@ -25,7 +25,7 @@ use crate::canonical::{
 };
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, DeviceKind, SignedApprovalDecision,
+    ApprovalDecisionKind, ApprovalKeyScope, DeviceCertificate, DeviceKind, SignedApprovalDecision,
     SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS,
     MAX_PREVIEW_CT_BYTES,
 };
@@ -245,6 +245,18 @@ fn cert_signed_bytes(cert: &DeviceCertificate) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&cert.created_at.to_be_bytes());
     out.extend_from_slice(&cert.expires_at.to_be_bytes());
+    if let Some(deny_b64) = &cert.deny_pub_p256_b64 {
+        let deny_bytes = STANDARD
+            .decode(deny_b64)
+            .map_err(|_| ProtocolError::Malformed("deny_pub_p256_b64".to_string()))?;
+        if deny_bytes.len() != 33 && deny_bytes.len() != 65 {
+            return Err(ProtocolError::Malformed(
+                "deny_pub_p256 must be 33-byte compressed or 65-byte uncompressed SEC1".to_string(),
+            ));
+        }
+        out.extend_from_slice(b"\x01deny-p256\0");
+        put_u16_bytes(&mut out, &deny_bytes);
+    }
     Ok(out)
 }
 
@@ -258,6 +270,36 @@ pub fn issue_device_certificate(
     ed25519_pub: &[u8; 32],
     x25519_pub: &[u8; 32],
     approval_pub_p256_sec1: Option<&[u8]>,
+    created_at: i64,
+    expires_at: i64,
+) -> Result<DeviceCertificate> {
+    issue_device_certificate_with_deny_key(
+        identity_ed25519_seed,
+        device_id,
+        kind,
+        name,
+        ed25519_pub,
+        x25519_pub,
+        approval_pub_p256_sec1,
+        None,
+        created_at,
+        expires_at,
+    )
+}
+
+/// Issues a short-lived (`<= 30 day`) [`DeviceCertificate`] signed by the Account `IdentityKey`,
+/// optionally binding a dedicated non-biometric `deny_pub_p256_sec1` key strictly for background
+/// `deny` and `deny_and_interrupt` decisions (Opus M1).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_device_certificate_with_deny_key(
+    identity_ed25519_seed: &[u8; 32],
+    device_id: &str,
+    kind: DeviceKind,
+    name: &str,
+    ed25519_pub: &[u8; 32],
+    x25519_pub: &[u8; 32],
+    approval_pub_p256_sec1: Option<&[u8]>,
+    deny_pub_p256_sec1: Option<&[u8]>,
     created_at: i64,
     expires_at: i64,
 ) -> Result<DeviceCertificate> {
@@ -292,6 +334,15 @@ pub fn issue_device_certificate(
         }
         None => None,
     };
+    let deny_pub_p256_b64 = match deny_pub_p256_sec1 {
+        Some(sec1) => {
+            P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
+                ProtocolError::InvalidInput("invalid SEC1 P-256 deny-only public key".to_string())
+            })?;
+            Some(STANDARD.encode(sec1))
+        }
+        None => None,
+    };
 
     let mut cert = DeviceCertificate {
         version: DEVICE_CERT_VERSION,
@@ -301,6 +352,7 @@ pub fn issue_device_certificate(
         ed25519_pub_b64: STANDARD.encode(ed25519_pub),
         x25519_pub_b64: STANDARD.encode(x25519_pub),
         approval_pub_p256_b64,
+        deny_pub_p256_b64,
         created_at,
         expires_at,
         identity_sig_b64: String::new(),
@@ -515,17 +567,44 @@ pub fn verify_approval_decision(
         return Err(ProtocolError::NotYetValid("approval decision".to_string()));
     }
 
-    let p256_b64 = signer_cert
-        .approval_pub_p256_b64
-        .as_deref()
-        .ok_or_else(|| {
-            ProtocolError::BindingMismatch(
-                "signer DeviceCertificate has no enrolled P-256 approval key".to_string(),
-            )
-        })?;
+    let key_scope = decision
+        .key_scope
+        .unwrap_or(ApprovalKeyScope::BiometricApproval);
+
+    // Opus M1 fail-closed invariant: the non-biometric background deny-only key MUST NEVER
+    // be accepted for `allow_once` decisions under any circumstance.
+    if decision.decision == ApprovalDecisionKind::AllowOnce
+        && key_scope == ApprovalKeyScope::BackgroundDenyOnly
+    {
+        return Err(ProtocolError::BindingMismatch(
+            "Opus M1: background_deny_only key is forbidden for allow_once decisions".to_string(),
+        ));
+    }
+
+    let (p256_b64, key_field_name) = match key_scope {
+        ApprovalKeyScope::BiometricApproval => (
+            signer_cert
+                .approval_pub_p256_b64
+                .as_deref()
+                .ok_or_else(|| {
+                    ProtocolError::BindingMismatch(
+                        "signer DeviceCertificate has no enrolled P-256 approval key".to_string(),
+                    )
+                })?,
+            "approval_pub_p256_b64",
+        ),
+        ApprovalKeyScope::BackgroundDenyOnly => (
+            signer_cert.deny_pub_p256_b64.as_deref().ok_or_else(|| {
+                ProtocolError::BindingMismatch(
+                    "signer DeviceCertificate has no enrolled P-256 deny-only key".to_string(),
+                )
+            })?,
+            "deny_pub_p256_b64",
+        ),
+    };
     let p256_sec1 = STANDARD
         .decode(p256_b64)
-        .map_err(|_| ProtocolError::Malformed("approval_pub_p256_b64".to_string()))?;
+        .map_err(|_| ProtocolError::Malformed(key_field_name.to_string()))?;
     let p256_vk = P256VerifyingKey::from_sec1_bytes(&p256_sec1)
         .map_err(|_| ProtocolError::Malformed("invalid SEC1 P-256 public key".to_string()))?;
 
@@ -594,7 +673,43 @@ pub fn sign_approval_decision_software(
         expires_at,
         device_id: device_id.to_string(),
         sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
+        key_scope: None,
     })
+}
+
+/// Software P-256 signing helper for background deny-only decisions (`deny` or `deny_and_interrupt`).
+///
+/// Rejects `allow_once` fail-closed and tags `key_scope = Some(ApprovalKeyScope::BackgroundDenyOnly)`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_deny_decision_software(
+    deny_p256_secret_scalar: &[u8; 32],
+    device_id: &str,
+    host_id: &str,
+    ticket_id: &str,
+    input_sha256: &str,
+    decision: ApprovalDecisionKind,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<SignedApprovalDecision> {
+    if decision == ApprovalDecisionKind::AllowOnce {
+        return Err(ProtocolError::InvalidInput(
+            "Opus M1: background deny-only key cannot sign allow_once".to_string(),
+        ));
+    }
+    let mut signed = sign_approval_decision_software(
+        deny_p256_secret_scalar,
+        device_id,
+        host_id,
+        ticket_id,
+        input_sha256,
+        decision,
+        nonce,
+        issued_at,
+        expires_at,
+    )?;
+    signed.key_scope = Some(ApprovalKeyScope::BackgroundDenyOnly);
+    Ok(signed)
 }
 
 // ---------------------------------------------------------------------------

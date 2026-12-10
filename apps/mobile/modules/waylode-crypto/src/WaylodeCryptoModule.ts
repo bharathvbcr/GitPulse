@@ -12,6 +12,7 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PinnedHostConfig,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -256,5 +257,21 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().authenticateBiometricStepUp(reason);
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
+  },
+
+  /**
+   * Persists a paired host's public Ed25519 key and relay base URL into native shared storage
+   * (iOS App Group Keychain / Android `gitpulse_pinned_hosts`) so iOS NSE, Android FCM, and
+   * background deny workers can verify previews and submit signed deny requests without JS.
+   */
+  async pinHostConfig(config: PinnedHostConfig): Promise<void> {
+    assertNoRawKeyMaterial(config, "pinHostConfig");
+    if (!config.host_id || !config.ed25519_pub_b64 || !config.relay_base_url) {
+      throw new Error("pinHostConfig requires non-empty host_id, ed25519_pub_b64, and relay_base_url.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.pinHostConfig === "function") {
+      await binding.pinHostConfig(config);
+    }
   },
 };
