@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
+import {
+  filterCoverageFiles,
+  fileDirectory,
+  missedLineBlocks,
+  moveLineCursor,
+  moveMissedBlock,
+  partialBranchLines,
+  coverageScanReasons,
+  coverageScanStatus,
+} from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
@@ -115,5 +124,35 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+
+  it("extracts parent directories and filters files by directory", () => {
+    expect(fileDirectory("src/auth/login.ts")).toBe("src/auth");
+    expect(fileDirectory("src\\auth\\login.ts")).toBe("src/auth");
+    expect(fileDirectory("main.rs")).toBe(".");
+    expect(filterCoverageFiles(files, "", "", "all", "path", "src").map(f => f.path)).toEqual([
+      "src/b.ts",
+      "src/empty.ts",
+      "src/Good.ts",
+    ]);
+    expect(filterCoverageFiles(files, "", "", "all", "path", "lib").map(f => f.path)).toEqual(["lib/a.rs"]);
+  });
+
+  it("collects partial-branch lines in ascending order and cycles cursor navigation", () => {
+    const branches = new Map([
+      [12, { found: 2, hit: 1 }],
+      [4, { found: 2, hit: 2 }],
+      [7, { found: 4, hit: 0 }],
+      [2, { found: 3, hit: 2 }],
+      [99, { found: 2, hit: 1 }],
+    ]);
+    const gaps = partialBranchLines(branches, 20);
+    expect(gaps).toEqual([2, 7, 12]);
+    expect(moveLineCursor(gaps, null, 1)).toBe(2);
+    expect(moveLineCursor(gaps, 2, 1)).toBe(7);
+    expect(moveLineCursor(gaps, 12, 1)).toBe(2);
+    expect(moveLineCursor(gaps, null, -1)).toBe(12);
+    expect(moveLineCursor(gaps, 2, -1)).toBe(12);
+    expect(moveLineCursor([], null, 1)).toBeNull();
   });
 });

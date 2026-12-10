@@ -5,9 +5,9 @@ export function coverageBarColor(percentage: number): string {
   return "#f87171";
 }
 
-export function coverageHitClass(hits: number | undefined): string {
+export function coverageHitClass(hits: number | undefined, partialBranch = false): string {
   if (hits === undefined || !Number.isFinite(hits) || hits < 0) return "";
-  if (hits > 0) return "bg-ok/15";
+  if (hits > 0) return partialBranch ? "bg-warn/15" : "bg-ok/15";
   return "bg-danger/20";
 }
 

@@ -1,12 +1,32 @@
 import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { LineBranchCounts } from "./fileCoverage";
 
 export type CoverageFilter = "all" | "missed" | "below80";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+/**
+ * Matches the backend `directory_rollups` grouping key: the direct parent
+ * directory of a repo-relative path, or `"."` for repository-root files.
+ */
+export function fileDirectory(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx <= 0 ? "." : normalized.slice(0, idx);
+}
+
+export function filterCoverageFiles(
+  files: readonly FileCoverageSummary[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+  directory = "",
+): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
-  return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
+  return files.filter(file => file.path.toLowerCase().includes(needle)
+    && (!language || file.language === language)
+    && (!directory || fileDirectory(file.path) === directory)
     && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
     .sort((a, b) => {
       if (sort !== "path") {
@@ -17,6 +37,38 @@ export function filterCoverageFiles(files: readonly FileCoverageSummary[], query
       }
       return a.path.localeCompare(b.path);
     });
+}
+
+/** Sorted source line numbers that have partial branch coverage (`hit < found`). */
+export function partialBranchLines(
+  branches: ReadonlyMap<number, LineBranchCounts>,
+  sourceLength: number,
+): number[] {
+  const lines: number[] = [];
+  for (const [line, counts] of branches) {
+    if (
+      Number.isInteger(line) &&
+      line > 0 &&
+      line <= sourceLength &&
+      counts.found > 0 &&
+      counts.hit < counts.found
+    ) {
+      lines.push(line);
+    }
+  }
+  return lines.sort((a, b) => a - b);
+}
+
+/** Steps forward or backward through a sorted list of line numbers, wrapping around. */
+export function moveLineCursor(
+  lines: readonly number[],
+  current: number | null,
+  direction: 1 | -1,
+): number | null {
+  if (!lines.length) return null;
+  const index = lines.indexOf(current ?? -1);
+  if (index < 0) return direction === 1 ? lines[0] : lines[lines.length - 1];
+  return lines[(index + direction + lines.length) % lines.length];
 }
 
 /** Unknown/uninstrumented lines never become misses; navigation stays inside loaded source. */

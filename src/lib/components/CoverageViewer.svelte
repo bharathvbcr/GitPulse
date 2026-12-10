@@ -2,7 +2,7 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
-  import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
+  import type { CoverageReport, DirectoryCoverageSummary, FileCoverageSummary, UncoveredFunction } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
@@ -15,7 +15,11 @@
       a.language === b.language &&
       a.lines_found === b.lines_found &&
       a.lines_hit === b.lines_hit &&
-      a.percentage === b.percentage
+      a.percentage === b.percentage &&
+      (a.branches_found ?? 0) === (b.branches_found ?? 0) &&
+      (a.branches_hit ?? 0) === (b.branches_hit ?? 0) &&
+      (a.functions_found ?? 0) === (b.functions_found ?? 0) &&
+      (a.functions_hit ?? 0) === (b.functions_hit ?? 0)
     );
   }
 </script>
@@ -51,7 +55,14 @@
     coverageHitClass,
     formatCoveragePercent,
   } from "../coverage/format";
-  import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
+  import {
+    buildBranchMap,
+    buildHitMap,
+    fetchFileCoverage,
+    hitBadgeClass,
+    isPartialBranch,
+    type LineBranchCounts,
+  } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
     coverageFailureHint,
@@ -95,7 +106,18 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    fileDirectory,
+    missedLineBlocks,
+    moveLineCursor,
+    moveMissedBlock,
+    partialBranchLines,
+    coverageScanReasons,
+    coverageScanStatus,
+    type CoverageFilter,
+    type CoverageSort,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -105,6 +127,10 @@
   // Raw: the whole file's lines, replaced wholesale on each load.
   let sourceLines: string[] = $state.raw([]);
   let hitMap: Map<number, number> = $state(new Map());
+  let branchMap: Map<number, LineBranchCounts> = $state(new Map());
+  let uncoveredFunctions: UncoveredFunction[] = $state([]);
+  let uncoveredFunctionsTruncated = $state(false);
+  let uncoveredFunctionsOpen = $state(false);
   let fileError = $state<string | null>(null);
   let contentError = $state<string | null>(null);
   let isLoadingFile = $state(false);
@@ -119,14 +145,17 @@
   let lastScanAt = $state<number | null>(null);
   let fileQuery = $state("");
   let languageFilter = $state("");
+  let directoryFilter = $state("");
   let coverageFilter = $state<CoverageFilter>("all");
   let fileSort = $state<CoverageSort>("missed");
   let fileScrollTop = $state(0);
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
+  let activeBranchGap = $state<number | null>(null);
   let selectedScope = $state(false);
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
+  let directoryStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
   let artifactsExpanded = $state(false);
   // A derived compares by value, so the reset runs on a repository switch and
@@ -136,12 +165,29 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
+  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort, directoryFilter));
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
+  const directoryRollups = $derived(report?.directories ?? []);
+  const filterDirectories = $derived.by(() =>
+    directoryRollups.length > 0
+      ? directoryRollups.map(dir => dir.path)
+      : [...new Set(report?.files.map(file => fileDirectory(file.path)) ?? [])].sort(),
+  );
+  const selectedDirectory = $derived.by<DirectoryCoverageSummary | undefined>(() =>
+    directoryFilter ? directoryRollups.find(dir => dir.path === directoryFilter) : undefined,
+  );
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
+  const branchGapLines = $derived(isLoadingFile || !fileLoaded || fileError ? [] : partialBranchLines(branchMap, sourceLines.length));
+  const activeBranchGapIndex = $derived(activeBranchGap === null ? -1 : branchGapLines.indexOf(activeBranchGap));
+  const branchGapDetails = $derived(
+    branchGapLines.map((line) => {
+      const counts = branchMap.get(line)!;
+      return { line, hit: counts.hit, found: counts.found };
+    }),
+  );
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
 
   $effect(() => {
@@ -157,12 +203,37 @@
   function clearFileFilters() {
     fileQuery = "";
     languageFilter = "";
+    directoryFilter = "";
     coverageFilter = "all";
+  }
+
+  function toggleDirectoryFilter(dirPath: string) {
+    directoryFilter = directoryFilter === dirPath ? "" : dirPath;
   }
 
   function jumpMissed(direction: 1 | -1) {
     activeMissed = moveMissedBlock(missedBlocks, activeMissed, direction);
-    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * rowHeight("coverageSource", $densityStore));
+    if (activeMissed !== null) {
+      activeBranchGap = null;
+      sourceScrollTop = Math.max(0, (activeMissed - 3) * rowHeight("coverageSource", $densityStore));
+    }
+  }
+
+  function jumpBranchGap(direction: 1 | -1) {
+    activeBranchGap = moveLineCursor(branchGapLines, activeBranchGap, direction);
+    if (activeBranchGap !== null) {
+      activeMissed = null;
+      sourceScrollTop = Math.max(0, (activeBranchGap - 3) * rowHeight("coverageSource", $densityStore));
+    }
+  }
+
+  function jumpToLine(lineNo: number) {
+    if (lineNo <= 0) return;
+    activeMissed = null;
+    const branch = branchMap.get(lineNo);
+    activeBranchGap = isPartialBranch(branch) ? lineNo : null;
+    sourceScrollTop = Math.max(0, (lineNo - 3) * rowHeight("coverageSource", $densityStore));
+    uncoveredFunctionsOpen = false;
   }
 
   function coverageKey(event: KeyboardEvent) {
@@ -1301,6 +1372,11 @@
       contentError = null;
       sourceLines = [];
       hitMap = new Map();
+      branchMap = new Map();
+      uncoveredFunctions = [];
+      uncoveredFunctionsTruncated = false;
+      uncoveredFunctionsOpen = false;
+      activeBranchGap = null;
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
@@ -1351,6 +1427,11 @@
         isLoadingFile = false;
         sourceLines = [];
         hitMap = new Map();
+        branchMap = new Map();
+        uncoveredFunctions = [];
+        uncoveredFunctionsTruncated = false;
+        uncoveredFunctionsOpen = false;
+        activeBranchGap = null;
         contentError = null;
         fileLoaded = false;
         linesTruncated = false;
@@ -1361,8 +1442,13 @@
       isLoadingFile = true;
       sourceLines = [];
       hitMap = new Map();
+      branchMap = new Map();
+      uncoveredFunctions = [];
+      uncoveredFunctionsTruncated = false;
+      uncoveredFunctionsOpen = false;
       sourceScrollTop = 0;
       activeMissed = null;
+      activeBranchGap = null;
       fileError = null;
       contentError = null;
       fileLoaded = false;
@@ -1392,6 +1478,9 @@
           ]);
           if (cancelled) return;
           hitMap = buildHitMap(detail.lines);
+          branchMap = buildBranchMap(detail.lines);
+          uncoveredFunctions = detail.uncovered_functions ?? [];
+          uncoveredFunctionsTruncated = detail.uncovered_functions_truncated ?? false;
           linesTruncated = detail.lines_truncated;
           // The backend flags a capped scan explicitly so absence here reads as
           // "unknown", not "uncovered"; surfacing it keeps that contract.
@@ -1413,6 +1502,11 @@
             fileError = reportPanelError("coverage", err);
             sourceLines = [];
             hitMap = new Map();
+            branchMap = new Map();
+            uncoveredFunctions = [];
+            uncoveredFunctionsTruncated = false;
+            uncoveredFunctionsOpen = false;
+            activeBranchGap = null;
             contentError = null;
             fileLoaded = false;
             linesTruncated = false;
@@ -1484,7 +1578,7 @@
   >
     {#snippet meta()}
       {#if report && report.overall.lines_found > 0}
-        <div class="flex items-baseline gap-2 shrink-0">
+        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
           <span
             class="text-sm font-semibold tabular-nums"
             style="color: {coverageBarColor(report.overall.percentage)}"
@@ -1492,6 +1586,16 @@
           <span class="text-textMuted tabular-nums">
             {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
           </span>
+          {#if (report.overall.branches_found ?? 0) > 0}
+            <span class="text-textMuted tabular-nums" title="Branch coverage">
+              · {formatCoveragePercent(report.overall.branch_percentage ?? 0)} branches ({(report.overall.branches_hit ?? 0).toLocaleString()}/{(report.overall.branches_found ?? 0).toLocaleString()})
+            </span>
+          {/if}
+          {#if (report.overall.functions_found ?? 0) > 0}
+            <span class="text-textMuted tabular-nums" title="Function coverage">
+              · {formatCoveragePercent(report.overall.function_percentage ?? 0)} functions ({(report.overall.functions_hit ?? 0).toLocaleString()}/{(report.overall.functions_found ?? 0).toLocaleString()})
+            </span>
+          {/if}
         </div>
       {:else if report}
         <!-- No artifact contributed a line record. Painting a red 0.0% here
@@ -1831,13 +1935,48 @@
     </div>
   {/if}
 
+  {#if report && directoryRollups.length > 0}
+    <div class="relative min-w-0" data-coverage-directory-strip>
+      <div bind:this={directoryStrip} class="px-4 py-1.5 flex items-center gap-2.5 overflow-x-auto font-sans">
+        <span class="gp-label shrink-0">By directory</span>
+        {#each directoryRollups as dir (dir.path)}
+          {@const activeDir = directoryFilter === dir.path}
+          <button
+            type="button"
+            data-coverage-dir={dir.path}
+            aria-pressed={activeDir}
+            onclick={() => toggleDirectoryFilter(dir.path)}
+            title="{dir.path}: {dir.lines_hit.toLocaleString()} of {dir.lines_found.toLocaleString()} lines across {dir.files} {dir.files === 1 ? 'file' : 'files'}{(dir.branches_found ?? 0) > 0 ? ` · branches ${formatCoveragePercent(dir.branch_percentage ?? 0)} (${(dir.branches_hit ?? 0).toLocaleString()}/${(dir.branches_found ?? 0).toLocaleString()})` : ''}{(dir.functions_found ?? 0) > 0 ? ` · functions ${formatCoveragePercent(dir.function_percentage ?? 0)} (${(dir.functions_hit ?? 0).toLocaleString()}/${(dir.functions_found ?? 0).toLocaleString()})` : ''}"
+            class="shrink-0 w-44 rounded-lg px-2 py-1 text-left transition-colors {activeDir ? 'bg-accent/15 ring-1 ring-inset ring-accent/40' : 'hover:bg-surfaceHover/60'}"
+          >
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class="truncate font-mono text-meta text-textPrimary/80">{dir.path}</span>
+                <span class="text-micro text-faint shrink-0">{dir.files}</span>
+              </span>
+              <span class="tabular-nums shrink-0" style="color: {coverageBarColor(dir.percentage)}">{formatCoveragePercent(dir.percentage)}</span>
+            </div>
+            <div data-coverage-dir-bar={dir.path} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
+              <div
+                class="h-full rounded-full"
+                style="width: {Math.min(100, Math.max(0, dir.percentage))}%; background-color: {coverageBarColor(dir.percentage)};"
+              ></div>
+            </div>
+          </button>
+        {/each}
+      </div>
+      <ScrollCue target={directoryStrip} axis="x" />
+    </div>
+  {/if}
+
   <!-- Moved below the summary: this is the act-on-it bar, and it now sits
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
     <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
       onRescan={rescan} scanning={isScanning} bind:selectedScope
-      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
+      directoryScope={selectedDirectory}
+      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, branchGaps: branchGapDetails, uncoveredFunctions, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
 
   <div class="flex-1 flex min-h-0 min-w-0">
@@ -1859,12 +1998,18 @@
               <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
+          {#if filterDirectories.length > 0}
+            <select aria-label="Filter coverage directory" bind:value={directoryFilter} class="gp-select w-full">
+              <option value="">All directories</option>
+              {#each filterDirectories as dir (dir)}<option value={dir}>{dir}</option>{/each}
+            </select>
+          {/if}
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
             <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
-            {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
+            {#if fileQuery || languageFilter || directoryFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
         {#if visibleFiles.length === 0}
@@ -1970,12 +2115,45 @@
             <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
           </div>
           <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          {#if branchGapLines.length > 0}
+            <div class="flex items-center gap-1 shrink-0">
+              <button type="button" class="gp-btn" data-size="sm" aria-label="Previous branch gap" title="Previous partial-branch line" onclick={() => jumpBranchGap(-1)}>↑ Branch</button>
+              <button type="button" class="gp-btn" data-size="sm" aria-label="Next branch gap" title="Next partial-branch line" onclick={() => jumpBranchGap(1)}>↓ Branch</button>
+            </div>
+            <span class="text-meta text-warn shrink-0 tabular-nums" data-branch-gap-status role="status">{activeBranchGapIndex < 0 ? branchGapLines.length : `${activeBranchGapIndex + 1} of ${branchGapLines.length}`} branch {branchGapLines.length === 1 ? "gap" : "gaps"}{activeBranchGap !== null ? ` · line ${activeBranchGap}` : ""}</span>
+          {/if}
+          {#if uncoveredFunctions.length > 0}
+            <details class="relative shrink-0" bind:open={uncoveredFunctionsOpen} data-uncovered-functions-popover>
+              <summary class="gp-chip cursor-pointer hover:text-textPrimary" data-tone="warn" data-kind="label">
+                Uncovered functions ({uncoveredFunctions.length}{uncoveredFunctionsTruncated ? "+" : ""})
+              </summary>
+              <div class="gp-menu absolute right-0 top-full mt-1 w-72 max-h-64 overflow-auto rounded-xl border border-edge bg-surface p-1.5 shadow-pop">
+                <div class="px-2 py-1 text-micro text-textMuted">
+                  {uncoveredFunctions.length} uncovered {uncoveredFunctions.length === 1 ? "function" : "functions"}{uncoveredFunctionsTruncated ? " (list capped)" : ""}
+                </div>
+                {#each uncoveredFunctions as fn (`${fn.line_no}:${fn.name}`)}
+                  <button
+                    type="button"
+                    disabled={fn.line_no <= 0}
+                    onclick={() => jumpToLine(fn.line_no)}
+                    class="w-full px-2 py-1 rounded-lg text-left flex items-center justify-between gap-2 text-meta hover:bg-surfaceHover disabled:opacity-60"
+                  >
+                    <span class="font-mono truncate text-textPrimary" title={fn.name}>{fn.name}</span>
+                    {#if fn.line_no > 0}
+                      <span class="font-mono text-micro text-textMuted tabular-nums shrink-0">L{fn.line_no}</span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            </details>
+          {/if}
           {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
-          <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-textMuted min-w-0" aria-label="Gutter legend">
+            <span class="flex items-center gap-1 shrink-0"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
+            <span class="flex items-center gap-1 shrink-0"><span class="w-2 h-2 rounded-full bg-warn/60"></span> partial branch</span>
+            <span class="flex items-center gap-1 shrink-0"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
+            <span class="flex items-center gap-1 shrink-0"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
         </div>
@@ -2103,10 +2281,35 @@
         <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
-              {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
-                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
+              {@const lineNo = index + 1}
+              {@const hits = hitMap.get(lineNo)}
+              {@const branch = branchMap.get(lineNo)}
+              {@const partialBranch = isPartialBranch(branch)}
+              {@const isActiveMissed = Boolean(activeBlock && lineNo >= activeBlock.start && lineNo <= activeBlock.end)}
+              {@const isActiveBranch = activeBranchGap === lineNo}
+              <div
+                data-coverage-line={lineNo}
+                data-missed-active={isActiveMissed ? "true" : undefined}
+                data-branch-partial={partialBranch ? "true" : undefined}
+                data-branch-active={isActiveBranch ? "true" : undefined}
+                class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits, partialBranch)}"
+                class:ring-1={isActiveMissed || isActiveBranch}
+                class:ring-inset={isActiveMissed || isActiveBranch}
+                class:ring-accent={isActiveMissed}
+                class:ring-warn={isActiveBranch && !isActiveMissed}
+                style:height={`${rowHeight("coverageSource", $densityStore)}px`}
+              >
+                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{lineNo}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
+                {#if branch}
+                  <span
+                    data-branch-badge
+                    class="w-10 px-1 text-right text-micro tabular-nums select-none shrink-0 {partialBranch ? 'text-warn font-medium' : 'text-ok/80'}"
+                    title={`Branches: ${branch.hit} of ${branch.found} taken`}
+                  >{branch.hit}/{branch.found}</span>
+                {:else if branchMap.size > 0}
+                  <span class="w-10 px-1 text-right text-faint/40 text-micro select-none shrink-0" aria-hidden="true"></span>
+                {/if}
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>
             {/if}

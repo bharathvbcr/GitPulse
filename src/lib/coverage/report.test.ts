@@ -1101,3 +1101,97 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+it("includes backend directory rollups, branch/function totals, and uncovered function context", () => {
+  const report: CoverageReport = {
+    overall: {
+      lines_found: 10,
+      lines_hit: 7,
+      percentage: 70,
+      branches_found: 4,
+      branches_hit: 2,
+      branch_percentage: 50,
+      functions_found: 3,
+      functions_hit: 2,
+      function_percentage: 66.7,
+    },
+    languages: [
+      {
+        language: "TypeScript",
+        color_hex: "#3178c6",
+        files: 2,
+        lines_found: 10,
+        lines_hit: 7,
+        percentage: 70,
+        branches_found: 4,
+        branches_hit: 2,
+        branch_percentage: 50,
+        functions_found: 3,
+        functions_hit: 2,
+        function_percentage: 66.7,
+      },
+    ],
+    directories: [
+      {
+        path: "src/auth",
+        files: 1,
+        lines_found: 6,
+        lines_hit: 3,
+        percentage: 50,
+        branches_found: 4,
+        branches_hit: 2,
+        branch_percentage: 50,
+        functions_found: 2,
+        functions_hit: 1,
+        function_percentage: 50,
+      },
+      {
+        path: "src/ui",
+        files: 1,
+        lines_found: 4,
+        lines_hit: 4,
+        percentage: 100,
+      },
+    ],
+    files: [
+      file({
+        path: "src/auth/login.ts",
+        lines_found: 6,
+        lines_hit: 3,
+        percentage: 50,
+        branches_found: 4,
+        branches_hit: 2,
+        branch_percentage: 50,
+        functions_found: 2,
+        functions_hit: 1,
+        function_percentage: 50,
+      }),
+      file({ path: "src/ui/button.ts", lines_found: 4, lines_hit: 4, percentage: 100 }),
+    ],
+    artifacts: [],
+    families: [],
+    truncated: false,
+  };
+
+  const rendered = formatCoverageReport(report, "/repo");
+  expect(rendered).toContain("70.0% (7/10 lines; branches: 50.0% (2/4); functions: 66.7% (2/3))");
+  expect(rendered).toContain("PER-DIRECTORY (worst first, showing 2 of 2)");
+  expect(rendered).toContain("- src/auth: 50.0% (3/6 lines, 1 files; branches: 50.0% (2/4); functions: 50.0% (1/2))");
+  expect(rendered).toContain("- src/ui: 100.0% (4/4 lines, 1 files)");
+
+  const filePrompt = formatCoverageAgentPrompt(report, "/repo", [], false, {
+    file: report.files[0],
+    blocks: [{ start: 10, end: 12 }],
+    branchGaps: [{ line: 4, hit: 1, found: 2 }],
+    uncoveredFunctions: [{ name: "revokeToken", line_no: 10 }],
+    detailAvailable: true,
+    partial: false,
+  });
+  expect(filePrompt).toContain("Partial branch lines: L4 (1/2).");
+  expect(filePrompt).toContain("Uncovered functions: revokeToken (L10).");
+
+  const dirPrompt = formatCoverageAgentPrompt(report, "/repo", [], false, undefined, report.directories![0]);
+  expect(dirPrompt).toContain("Improve test coverage for directory `src/auth`");
+  expect(dirPrompt).toContain("Selected directory: src/auth — 50.0% (3/6 lines, 1 files; branches: 50.0% (2/4); functions: 50.0% (1/2)).");
+  expect(dirPrompt).toContain("- src/auth/login.ts: 50.0%");
+});

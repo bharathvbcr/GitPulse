@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildHitMap, hitBadgeClass, parseFileCoverage } from "./fileCoverage";
+import { buildBranchMap, buildHitMap, hitBadgeClass, isPartialBranch, parseFileCoverage } from "./fileCoverage";
 
 describe("coverage file helpers", () => {
   it("maps covered lines onto line numbers", () => {
@@ -93,5 +93,20 @@ describe("coverage file helpers", () => {
         delete (globalThis as Record<string, unknown>).window;
       }
     }
+  });
+
+  it("builds per-line branch maps and detects partial branches", () => {
+    const branches = buildBranchMap([
+      { line_no: 1, hits: 2, branches_found: 2, branches_hit: 1 },
+      { line_no: 2, hits: 3, branches_found: 2, branches_hit: 2 },
+      { line_no: 3, hits: 1 },
+      { line_no: 4, hits: 0, branches_found: 0, branches_hit: 0 },
+    ]);
+    expect(branches.size).toBe(2);
+    expect(branches.get(1)).toEqual({ found: 2, hit: 1 });
+    expect(branches.get(2)).toEqual({ found: 2, hit: 2 });
+    expect(isPartialBranch(branches.get(1))).toBe(true);
+    expect(isPartialBranch(branches.get(2))).toBe(false);
+    expect(isPartialBranch(undefined)).toBe(false);
   });
 });
