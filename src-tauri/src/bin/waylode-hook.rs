@@ -759,6 +759,8 @@ fn parse_term_cli_with(
                 split,
                 title,
                 max_lines,
+                isolate_worktree: None,
+                worktree_branch: None,
             }
         }
         "open-file" | "open_file" => {
@@ -1564,6 +1566,8 @@ mod tests {
                 split: Some(false),
                 title: Some("Check build".into()),
                 max_lines: Some(300),
+                isolate_worktree: None,
+                worktree_branch: None,
             })
         );
 
