@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ShieldAlert } from "@lucide/svelte";
   import HealthSection from "./HealthSection.svelte";
   import HealthTable from "./HealthTable.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
@@ -67,6 +68,10 @@
     expanded = $bindable(false),
     columns,
     row,
+    freshness = null,
+    showFreshness = false,
+    checking = false,
+    oncheck,
   }: {
     id: string;
     report: AlertsReport | null;
@@ -78,6 +83,10 @@
     expanded?: boolean;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
+    freshness?: { iso: string; label: string } | null;
+    showFreshness?: boolean;
+    checking?: boolean;
+    oncheck?: () => void;
   } = $props();
 
   const spec = $derived(healthSection(id));
@@ -102,6 +111,49 @@
 {/snippet}
 
 <HealthSection {id} count={empty ? null : count} {tone}>
+  {#snippet actions()}
+    {#if oncheck}
+      <button
+        type="button"
+        aria-describedby={showFreshness ? "dependabot-permission-note" : undefined}
+        onclick={() => oncheck?.()}
+        disabled={checking}
+        class="gp-btn shrink-0"
+        data-size="sm"
+        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+      >
+        <ShieldAlert size={12} class={checking ? "animate-pulse" : ""} aria-hidden="true" />
+        {checking ? "Checking GitHub…" : "Check GitHub alerts"}
+      </button>
+    {/if}
+  {/snippet}
+  {#if showFreshness}
+    <details
+      data-health-github-freshness
+      class="rounded-xl border border-edge bg-surface px-3 py-1.5 text-meta text-textMuted"
+    >
+      <!-- `role="status"` belongs on the text, not on the `<summary>`: a
+           summary is an interactive disclosure control and cannot also be a
+           live region. The freshness is what re-announces after a check. -->
+      <summary class="cursor-pointer select-none">
+        <span role="status">
+          {#if freshness}
+            GitHub alerts · last checked
+            <time datetime={freshness.iso}>{freshness.label}</time>
+            · may be cached
+          {:else}
+            GitHub alerts · no result loaded for this repository
+          {/if}
+        </span>
+      </summary>
+      <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
+        GitHub alerts are checked when Waylode starts and when this repository
+        opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
+        its credentials, and the network to fetch Dependabot and code scanning alerts.
+        Critical and high findings raise a warning.
+      </p>
+    </details>
+  {/if}
   {#if !report}
     <!-- Not checked is not "none": the notice is the unknown tone, drawn
          dashed, so it cannot be mistaken for a clean result. -->

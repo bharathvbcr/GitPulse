@@ -194,6 +194,11 @@
     pending = false;
   }
 
+  /** Triggers a manual working-tree rescan (with Kingfisher second opinion when installed). */
+  export function rescan() {
+    return scan(undefined, true);
+  }
+
   /** `secondOpinion` is true only for a click: an automatic scan never starts Kingfisher. */
   async function scan(path?: string, secondOpinion = false) {
     const repoPath = path ?? $repoStore.currentPath;
@@ -386,7 +391,7 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          title="Choose a coding agent for these findings in the agent bar above"
+          title="Open the remediation drawer with Fix secrets selected"
           onclick={() => onagent?.()}
         >
           <Terminal size={13} />

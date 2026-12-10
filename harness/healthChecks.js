@@ -29,7 +29,7 @@ import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/for
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, has, flat, wait, until, button, header, remediationDrawer, agentBar, openRemediation, closeRemediation, openScanMenu, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -43,7 +43,7 @@ export async function runHealthChecks(ctx) {
   // What the app does on a repository switch: its views are keyed on the open
   // repository, so the old panel is destroyed and a new one mounted.
   const switchTo = async path => { await detach(); await repoStore.openRepo(path); await attach(); await wait(); await wait(); };
-  const settled = () => !button("Scan local").disabled && !button("Check GitHub alerts").disabled;
+  const settled = () => !button("Scan local").disabled && !(button("Check GitHub alerts")?.disabled);
   const settle = async () => { await until(settled); await wait(120); };
   const aiResult = text => ({
     text, reasoning: "", model: "fixture-model", base_url: "http://fixture", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1,
@@ -62,13 +62,17 @@ export async function runHealthChecks(ctx) {
     rule_id: "betterleaks.github-pat", rule_name: "github-pat", path: `src/secret-${i}.env`, line: i + 1,
     confidence: "high", location: "tracked", secret_group: i + 1,
   });
-  const runButton = () => agentBar().querySelector('button[aria-label^="Run "]');
+  const runButton = () => agentBar()?.querySelector('button[aria-label^="Run "]');
   // Run asks for repository trust (cmd_repository_trust, terminal/launchRequests.ts
   // `ensureTrusted`) before it files its request on the launch channel (d6ee10745),
   // so the request lands after that round trip, not on the click's own tick. Wait
   // for it (bounded); a launch that never arrives leaves the check after it to fail
   // and say so, rather than ending the page.
-  const startLaunch = async () => { runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
+  const startLaunch = async () => {
+    await openRemediation("agent");
+    runButton().click();
+    await until(() => get(terminalLaunchRequests) !== null).catch(() => {});
+  };
 
   try {
     // The page leaves the GitPulse tab active in its last findings state.
@@ -93,6 +97,7 @@ export async function runHealthChecks(ctx) {
 
     // ---- Remediation plan --------------------------------------------------------
     knobs.fixHandler = () => aiResult("1. Audit: `npm audit`\n2. Update: `npm update`");
+    await openRemediation("manvi");
     button("Fix with Manvi").click();
     await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
     check("the model is sent exactly the report that Copy report copies", () => aiCalls.length === 1 && aiCalls[0].report === copiedReport && aiCalls[0].repoPath === REPO);
@@ -131,16 +136,19 @@ export async function runHealthChecks(ctx) {
     check("the step that settled after the switch is still journaled", () => journal("remediation-step").length === staleJournal + 1);
     await rescan("findings");
 
+    await openRemediation("manvi");
     button("Fix with Manvi").click();
-    await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
+    await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
+    check("the plan card no longer duplicates the header's Rescan health button", () =>
+      !has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
     button("Terminal").click(); await tick();
     check("the plan opens the terminal beside it, not instead of it", () =>
       get(repoStore).terminalOpen === true && !!section("plan") && has(section("plan"), "Run all steps"));
     const scansBeforeRescan = scanCalls(REPO);
-    button("Rescan health").click();
+    button("Scan local").click();
     await settle();
-    check("the plan's Rescan health rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
+    check("sticky Scan local in the header rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
@@ -183,26 +191,44 @@ export async function runHealthChecks(ctx) {
     setClipboard(async text => { copied.push(text); });
 
     // ---- Local scans stay local; GitHub checks are the only credentialed path ---
+    await closeRemediation();
     let mark = ipcLog.length;
     button("Scan local").click();
     await settle();
-    check("a local scan never touches the GitHub CLI", () => calls(mark, "cmd_github").length === 0 && calls(mark, "cmd_scan_deps_health").length === 1);
+    check("a local scan never touches the GitHub CLI or secrets scan", () =>
+      calls(mark, "cmd_github").length === 0
+        && calls(mark, "cmd_scan_secrets").length === 0
+        && calls(mark, "cmd_scan_deps_health").length === 1);
     mark = ipcLog.length;
-    button("Check GitHub alerts").click();
+    const scanMenu = await openScanMenu();
+    [...scanMenu.querySelectorAll('[role="menuitem"]')].find(node => has(node, "Check GitHub alerts")).click();
     await settle();
-    check("the explicit check asks for both feeds", () =>
+    check("the scoped scan menu's Check GitHub alerts asks for both feeds", () =>
       calls(mark, "cmd_github_dependabot_alerts").length === 1 && calls(mark, "cmd_github_code_scanning_alerts").length === 1);
-    check("the check button's permission note exists and says what the check uses", () => {
-      const note = root.querySelector(`#${CSS.escape(button("Check GitHub alerts").getAttribute("aria-describedby"))}`);
+    check("the check button's permission note exists inside the GitHub alerts section and says what the check uses", () => {
+      const checkBtn = section("dependabot").querySelector('button[aria-describedby="dependabot-permission-note"]');
+      const note = section("dependabot").querySelector(`#${CSS.escape(checkBtn?.getAttribute("aria-describedby") ?? "")}`);
       return !!note && has(note, "uses the GitHub CLI, its credentials, and the network");
     });
-    check("the freshness is a machine timestamp on the always-visible summary line", () => {
-      const summaryLine = root.querySelector("[data-health-github-freshness] summary");
+    check("the freshness is a machine timestamp on the always-visible summary line inside GitHub alerts", () => {
+      const summaryLine = section("dependabot").querySelector("[data-health-github-freshness] summary");
       const time = summaryLine?.querySelector("time");
       return !!time && new Date(time.getAttribute("datetime")).toISOString() === time.getAttribute("datetime")
         && has(summaryLine, "last checked") && has(summaryLine, "may be cached")
         && !!summaryLine.querySelector('[role="status"]');
     });
+    mark = ipcLog.length;
+    const secretsMenu = await openScanMenu();
+    [...secretsMenu.querySelectorAll('[role="menuitem"]')].find(node => has(node, "Rescan secrets")).click();
+    await until(() => calls(mark, "cmd_scan_secrets").length === 1);
+    check("the scoped scan menu's Rescan secrets triggers a secrets rescan", () =>
+      calls(mark, "cmd_scan_secrets").length === 1);
+    mark = ipcLog.length;
+    const stewardMenu = await openScanMenu();
+    [...stewardMenu.querySelectorAll('[role="menuitem"]')].find(node => has(node, "Run steward check")).click();
+    await until(() => calls(mark, "cmd_manvi_steward_run_now").length === 1);
+    check("the scoped scan menu's Run steward check invokes the steward command", () =>
+      calls(mark, "cmd_manvi_steward_run_now").length === 1);
     interfaceStore.setAutoScanGithubAlerts(false);
     mark = ipcLog.length;
     await switchTo("/fixture/NoAuto");
@@ -373,9 +399,9 @@ export async function runHealthChecks(ctx) {
     await rescan("findings");
     check("Health never scans coverage or storage itself", noScans);
 
-    // ---- Secrets: a section of Health, with Health's agent bar -------------------
+    // ---- Secrets: a section of Health, with Health's remediation drawer ----------
     check("Health scans secrets once per repository, never again on a local rescan or a remount", () =>
-      secretsScans(REPO) === 1 && secretsScans("/fixture/Other") === 1);
+      secretsScans(REPO) === 2 && secretsScans("/fixture/Other") === 1);
     check("a clean secrets scan reads as clear in the summary", () =>
       has(section("summary"), "Secrets none") && has(section("secrets"), "No secrets reported"));
     // The in-process engine found nothing and Kingfisher never ran: no finding,
@@ -399,9 +425,13 @@ export async function runHealthChecks(ctx) {
       section("secrets").querySelectorAll("tbody tr").length === 5 && has(section("secrets"), "Show all 12 findings"));
     section("secrets").querySelector("[data-list-preview-toggle]").click(); await tick();
     check("Show all reveals every finding", () => section("secrets").querySelectorAll("tbody tr").length === 12);
-    button("Fix with agent").click(); await wait();
-    check("Fix with agent selects the secrets task and opens its prompt for review", () =>
-      agentBar().querySelector('select[aria-label="Health agent task"]').value === "secrets"
+    await closeRemediation();
+    const fixWithAgentBtn = button("Fix with agent");
+    fixWithAgentBtn.focus();
+    fixWithAgentBtn.click(); await wait();
+    check("Fix with agent opens the remediation drawer to Fix secrets, displays the prompt, and focuses Run", () =>
+      !!remediationDrawer()
+        && agentBar().querySelector('select[aria-label="Health agent task"]').value === "secrets"
         && agentBar().querySelector("textarea").value.includes("SECRETS SCAN")
         && has(agentBar(), "Attaches the secrets scan shown below")
         && document.activeElement === runButton());
@@ -414,6 +444,11 @@ export async function runHealthChecks(ctx) {
         && request.prompt.includes("Never print, echo, log, paste or commit a secret value");
     });
     terminalLaunchRequests.take(REPO).complete(); await wait();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await tick();
+    await tick();
+    check("Escape closes the drawer opened from SecretsSection and returns focus", () =>
+      !remediationDrawer() && document.activeElement === fixWithAgentBtn);
     knobs.secrets = null;
     button("Rescan secrets").click();
     await until(() => !button("Rescan secrets").disabled);

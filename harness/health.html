@@ -295,7 +295,34 @@
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
+      const remediationDrawer = () => root.querySelector("[data-health-remediation-drawer]");
       const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
+      const openRemediation = async (tab = "manvi") => {
+        if (!remediationDrawer()) {
+          button("Remediate").click();
+          await tick();
+        }
+        const tabLabel = tab === "agent" ? "Coding agent" : "Manvi plan";
+        const tabBtn = [...remediationDrawer().querySelectorAll('[role="tab"]')]
+          .find(node => node.textContent.trim() === tabLabel);
+        if (tabBtn && tabBtn.getAttribute("aria-selected") !== "true") {
+          tabBtn.click();
+          await tick();
+        }
+      };
+      const closeRemediation = async () => {
+        if (remediationDrawer()) {
+          button("Close remediation drawer")?.click();
+          await tick();
+        }
+      };
+      const openScanMenu = async () => {
+        if (!root.querySelector("#health-scan-menu")) {
+          button("More scan actions").click();
+          await tick();
+        }
+        return root.querySelector("#health-scan-menu");
+      };
       const rescan = async next => {
         mode = next;
         button("Scan local").click();
@@ -367,8 +394,10 @@
           check("the toolchain line left the button row", () =>
             !has(header(), "node 22") && has(section("packages"), "node 22"));
 
-          // ---- The permission wall became a disclosure ----------------------
+          // ---- The permission wall became a disclosure inside GitHub alerts --
           const disclosure = root.querySelector("[data-health-github-freshness]");
+          check("the GitHub freshness disclosure lives inside the GitHub alerts section", () =>
+            !!disclosure && section("dependabot").contains(disclosure));
           check("the permission note is collapsed by default", () => !disclosure.open);
           // The defect was column height, so height is what is measured — not
           // whether a node exists. Four lines of prose at this type size is
@@ -396,14 +425,42 @@
           check("the page does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
 
-          // ---- Coding-agent prompt bar --------------------------------------
-          // Controls only. Run is not clicked: this page mounts HealthPanel
-          // without the terminal dock, so a launch would wait out its timeout.
-          check("the agent prompt bar renders below the header, not inside it", () => {
-            const bar = agentBar();
-            return !!bar && !header().contains(bar)
-              && bar.getBoundingClientRect().top >= header().getBoundingClientRect().bottom - 1;
+          // ---- Single-header top chrome & collapsible Remediation drawer ----
+          check("collapsed top chrome has one primary Remediate button and no persistent agent bar", () => {
+            const headerPrimary = [...header().querySelectorAll('button[data-variant="primary"]')];
+            const aboveFoldPrimary = [...root.querySelectorAll('button[data-variant="primary"]')]
+              .filter(node => node.getBoundingClientRect().bottom <= 800 && node.getBoundingClientRect().height > 0);
+            return headerPrimary.length === 1
+              && has(headerPrimary[0], "Remediate")
+              && aboveFoldPrimary.length === 1
+              && !remediationDrawer()
+              && !agentBar();
           });
+          {
+            const menu = await openScanMenu();
+            const labels = [...menu.querySelectorAll('[role="menuitem"]')].map(node => flat(node));
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            await tick();
+            await tick();
+            check("the scoped scan menu exposes GitHub alerts, secrets, and steward checks", () =>
+              labels.includes("Check GitHub alerts")
+                && labels.includes("Rescan secrets")
+                && labels.includes("Run steward check")
+                && !root.querySelector("#health-scan-menu"));
+          }
+          // Open Remediation drawer and verify both tabs and keyboard focus.
+          button("Remediate").click();
+          await tick();
+          await tick();
+          check("the remediation drawer renders below the header and receives keyboard focus", () => {
+            const drawer = remediationDrawer();
+            return !!drawer && !header().contains(drawer)
+              && drawer.getBoundingClientRect().top >= header().getBoundingClientRect().bottom - 1
+              && drawer.contains(document.activeElement);
+          });
+          check("the Manvi plan tab exposes Fix with Manvi inside the drawer", () =>
+            has(remediationDrawer(), "Fix with Manvi"));
+          await openRemediation("agent");
           check("the agent select offers every coding agent", () =>
             [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
               .map(option => option.value).join(",") === "claude,codex,grok,agy");
@@ -411,13 +468,17 @@
             [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
               .map(option => option.textContent.trim()).join(",")
               === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage");
-          check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () =>
+          check("the Coding agent tab has Run, Copy and Preview", () =>
             !!agentBar().querySelector('button[aria-label^="Run "]')
               && !!agentBar().querySelector('button[aria-label="Copy health agent prompt"]')
-              && !!agentBar().querySelector('button[aria-expanded]')
-              && has(header(), "Fix with Manvi"));
-          check("the agent bar does not clip its controls", () =>
-            agentBar().scrollWidth <= agentBar().clientWidth + 1);
+              && !!agentBar().querySelector('button[aria-expanded]'));
+          check("the remediation drawer does not clip its controls", () =>
+            remediationDrawer().scrollWidth <= remediationDrawer().clientWidth + 1);
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await tick();
+          await tick();
+          check("Escape closes the remediation drawer and restores focus to Remediate", () =>
+            !remediationDrawer() && document.activeElement === button("Remediate"));
 
           // ---- Honesty ------------------------------------------------------
           check("a capped scan is not presented as complete", () =>
@@ -542,8 +603,10 @@
           check("Show fewer collapses it again", () => previewRows("outdated") === 5);
           check("the header still does not clip under a large report", () =>
             header().scrollWidth <= header().clientWidth + 1);
-          check("the agent bar still renders and does not clip under a large report", () =>
-            !!agentBar() && agentBar().scrollWidth <= agentBar().clientWidth + 1);
+          await openRemediation("agent");
+          check("the remediation drawer still renders and does not clip under a large report", () =>
+            !!remediationDrawer() && remediationDrawer().scrollWidth <= remediationDrawer().clientWidth + 1);
+          await closeRemediation();
 
           // ---- Stress: hostile strings ---------------------------------------
           await rescan("hostile");
@@ -698,7 +761,7 @@
           // (healthChecks.js); it hands the page back on the GitPulse tab.
           const { runHealthChecks } = await import("./healthChecks.js");
           await runHealthChecks({
-            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan,
+            check, root, section, has, flat, wait, until, button, scroller, header, remediationDrawer, agentBar, openRemediation, closeRemediation, openScanMenu, rescan,
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });

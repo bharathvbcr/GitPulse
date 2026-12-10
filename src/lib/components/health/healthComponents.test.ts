@@ -103,6 +103,20 @@ describe("GithubAlertsSection — a failed fetch is not a missing CLI", () => {
       expect(body).not.toContain("github-alerts-partial");
       expect(body).toContain("No open Dependabot alerts");
     });
+
+    it("renders the GitHub freshness disclosure, permission note, and machine timestamp when showFreshness is enabled", () => {
+      const { body } = render(GithubAlertsSection, {
+        props: {
+          ...props(report([], []), 0),
+          showFreshness: true,
+          freshness: { iso: "2026-09-03T12:34:56.000Z", label: "9/3/2026, 12:34:56 PM" },
+        },
+      });
+      expect(body).toContain("data-health-github-freshness");
+      expect(body).toContain('id="dependabot-permission-note"');
+      expect(body).toContain('datetime="2026-09-03T12:34:56.000Z"');
+      expect(body).toContain("GitHub alerts are checked when Waylode starts");
+    });
   });
 });
 
@@ -279,18 +293,12 @@ describe("Health components fill the pane and share one link affordance", () => 
 describe("HealthPanel — verdict first, identifiers truncated", () => {
   const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
 
-  it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
-    // The freshness disclosure used to open the scroll in every state. With a
-    // report it now follows the verdict card; before one exists it still leads.
-    // The branches are gated on `shownReport` (the report of the repository
-    // open now), not on `report`; see its comment in HealthPanel.svelte.
-    const lead = panel.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
-    const verdict = panel.indexOf("<HealthSummaryCard");
-    const after = panel.indexOf("{@render githubFreshness()}", verdict);
-    expect(lead).toBeGreaterThan(-1);
-    expect(verdict).toBeGreaterThan(lead);
-    expect(after).toBeGreaterThan(verdict);
-    expect(panel.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
+  it("keeps the GitHub freshness disclosure inside GithubAlertsSection rather than duplicating it above the verdict", () => {
+    expect(panel).not.toContain("{@render githubFreshness()}");
+    expect(panel).toContain("showFreshness={true}");
+    const alertsSection = source("GithubAlertsSection.svelte");
+    expect(alertsSection).toContain("data-health-github-freshness");
+    expect(alertsSection).toContain('id="dependabot-permission-note"');
   });
 
   it("prints every severity chip through one case helper", () => {
