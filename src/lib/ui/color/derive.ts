@@ -114,6 +114,10 @@ export const SHIPPED_SYNTAX: Readonly<Record<Appearance, Readonly<Record<SyntaxK
 /** Alpha of the diff row tints and the selected-line tint that code is read over. */
 export const CODE_TINT_ALPHA = 0.15;
 
+/** Alpha of the selected/active accent tint and warning tint that muted/faint text is read over. */
+export const MUTED_ACCENT_TINT_ALPHA = 0.12;
+export const MUTED_WARN_TINT_ALPHA = 0.06;
+
 /** The syntax floor: 4.5:1 plus headroom for the rounding to whole `rgb()` channels. */
 export const SYNTAX_MIN = TEXT_MIN + 0.05;
 
@@ -151,7 +155,7 @@ export const SHIPPED_LADDER = {
     surfaceHover: [236, 238, 248],
     border: [96, 104, 136],
     text: [34, 40, 62],
-    textMuted: [99, 108, 134],
+    textMuted: [76, 84, 108],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 
@@ -347,25 +351,39 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   ]);
   const report: GuardReportEntry[] = [];
 
-  /** Runs `requested` through the guard against the worst of `against`. */
+  /** Runs `requested` through the guard until it clears `minimum` against every surface in `against`. */
   const guard = (
     key: TokenKey | SyntaxKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
   ): Rgb => {
-    const result = ensureContrast(requested, worstSurface(requested, against), minimum);
-    if (!result.ok) {
-      failures.push({
-        key,
-        message: `cannot reach ${minimum}:1 against its surface`,
-        ratio: result.ratio,
-        minimum,
-      });
-      return requested;
+    let current = requested;
+    let adjusted = false;
+    let weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(current, surfaceRgb)));
+
+    for (let pass = 0; pass <= against.length && weakest < minimum; pass += 1) {
+      const baseWeakest = Math.min(...surfaces.map((surfaceRgb) => contrastRatio(current, surfaceRgb)));
+      const target =
+        against !== surfaces && baseWeakest < minimum
+          ? worstSurface(current, surfaces)
+          : worstSurface(current, against);
+      const result = ensureContrast(current, target, minimum);
+      if (!result.ok) {
+        failures.push({
+          key,
+          message: `cannot reach ${minimum}:1 against its surface`,
+          ratio: result.ratio,
+          minimum,
+        });
+        return requested;
+      }
+      current = result.color;
+      adjusted = adjusted || result.adjusted;
+      weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(current, surfaceRgb)));
     }
+
     // Moving away from the worst surface must not strand it on another one.
-    const weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)));
     if (weakest < minimum) {
       failures.push({
         key,
@@ -374,21 +392,20 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
         minimum,
       });
     }
-    report.push({ key, requested, minimum, ratio: weakest, adjusted: result.adjusted });
-    resolved.set(key, result.color);
-    return result.color;
+    report.push({ key, requested, minimum, ratio: weakest, adjusted });
+    resolved.set(key, current);
+    return current;
   };
 
-  // Ink.
-  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
-  const faintDirection = appearance === "dark" ? -1 : 1;
-  const faintPlaced: Oklch = {
-    ...mutedPlaced,
-    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
-  };
+  /** Straight-alpha composite of `fill` over `surfaceRgb` at `alpha`. */
+  const compositeTint = (fill: Rgb, surfaceRgb: Rgb, alpha: number): Rgb => [
+    fill[0] * alpha + surfaceRgb[0] * (1 - alpha),
+    fill[1] * alpha + surfaceRgb[1] * (1 - alpha),
+    fill[2] * alpha + surfaceRgb[2] * (1 - alpha),
+  ];
+
+  // Primary ink.
   guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
-  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
-  guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
   // Accent, and the ink that sits on an accent fill.
   const accentColor = guard("--c-accent", accent, surfaces, TEXT_MIN);
@@ -426,6 +443,25 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   );
   inkOn("--c-on-unknown", unknown);
 
+  // Secondary ink: guarded against plain surfaces AND the 12% accent and 6%
+  // warning tints that active rows, selected tiles, and notices paint under it.
+  const warnColor = resolved.get("--c-warn");
+  const mutedBackgrounds: Rgb[] = [
+    ...surfaces,
+    ...surfaces.flatMap((surfaceRgb) => [
+      compositeTint(accentColor, surfaceRgb, MUTED_ACCENT_TINT_ALPHA),
+      ...(warnColor ? [compositeTint(warnColor, surfaceRgb, MUTED_WARN_TINT_ALPHA)] : []),
+    ]),
+  ];
+  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
+  const faintDirection = appearance === "dark" ? -1 : 1;
+  const faintPlaced: Oklch = {
+    ...mutedPlaced,
+    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
+  };
+  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), mutedBackgrounds, TEXT_MIN);
+  guard("--c-text-faint", oklchToRgb(faintPlaced), mutedBackgrounds, TEXT_MIN);
+
   // Code. It is read over the three surfaces and over the paints the viewers
   // lay on them: the added and removed row tints and the selected-line tint.
   // The same guard, against the worst of those, so a palette that moves the
@@ -439,8 +475,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     for (const surfaceRgb of surfaces) {
       for (const fill of tintFills) {
         if (!fill) continue;
-        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
-        codeBackgrounds.push([mix(0), mix(1), mix(2)]);
+        codeBackgrounds.push(compositeTint(fill, surfaceRgb, CODE_TINT_ALPHA));
       }
     }
     for (const key of SYNTAX_KEYS) {
