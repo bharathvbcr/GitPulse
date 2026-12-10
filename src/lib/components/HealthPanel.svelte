@@ -96,7 +96,6 @@
   } from "../health/types";
 
   import {
-    dependabotBadgeClass as badgeClassFor,
     formatAuditCoverage,
     severityLabel,
     toneLabel,
@@ -276,22 +275,8 @@
   let auditCensus = $derived(formatAuditCoverage(report?.audit_coverage));
   let auditsRan = $derived((report?.scanners_ran ?? []).length > 0);
 
-  /** Open Dependabot alerts, for the header badge. */
-  let openDependabotCount = $derived(
-    dependabot?.available ? dependabot.alerts.length : 0,
-  );
-  let dependabotBadgeClass = $derived(
-    dependabot?.available ? badgeClassFor(dependabot.alerts) : "",
-  );
   let displayedDependabotFreshness = $derived(
     dependabotCheckedAt === null ? null : dependabotFreshness(dependabotCheckedAt),
-  );
-  /** Open code scanning alerts, for the header badge. */
-  let openCodeScanningCount = $derived(
-    codeScanning?.available ? codeScanning.alerts.length : 0,
-  );
-  let codeScanningBadgeClass = $derived(
-    codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "",
   );
   let displayedCodeScanningFreshness = $derived(
     codeScanningCheckedAt === null ? null : dependabotFreshness(codeScanningCheckedAt),
@@ -391,6 +376,9 @@
     () => new Map((summary?.facets ?? []).map((facet) => [facet.id, facet])),
   );
 
+  /** True while `HealthSummaryCard` is rendered at the top of the scroll. */
+  let hasSummary = $derived(Boolean(shownReport && summary));
+
   /** A section's tone, or null before there is a scan to have an opinion on. */
   function facetTone(id: string): HealthTone | null {
     return facetById.get(id)?.tone ?? null;
@@ -401,10 +389,9 @@
    *
    * The summary card's facet chips double as the page's navigation, and a
    * chip that scrolls nowhere is worse than a chip that does not offer to.
-   * Every catalog section renders whenever there is a report — an explicit
-   * "not checked" beats the blank space that used to make "looked, found
-   * nothing" and "never looked" identical — so this is the report plus the
-   * two conditional sections.
+   * Every catalog section renders whenever there is a report — except the two
+   * GitHub alert sections when neither feed has been checked yet, which
+   * collapse into one shared unchecked notice.
    */
   let renderedSections = $derived.by(() => {
     const ids = new Set<string>();
@@ -413,8 +400,7 @@
     if (plan || fixing) ids.add("plan");
     for (const id of [
       "vulnerabilities",
-      "dependabot",
-      "code-scanning",
+      ...(dependabot || codeScanning ? ["dependabot", "code-scanning"] : []),
       "secrets",
       "issues",
       "outdated",
@@ -1249,37 +1235,49 @@
   <!-- Rendered by both the load-error branch and the report branch: a failed
        local scan says nothing about GitHub alerts that were fetched fine. -->
   {#snippet githubSections()}
-    <GithubAlertsSection
-      id="dependabot"
-      report={dependabot}
-      requestFailed={dependabotRequestFailed}
-      count={dependabotCount}
-      tone={facetTone("dependabot")}
-      noun="Dependabot alerts"
-      rowCount={dependabot?.alerts.length ?? 0}
-      bind:expanded={expandedLists.dependabot}
-      columns={DEPENDABOT_COLUMNS}
-      row={dependabotRows}
-    />
-    <GithubAlertsSection
-      id="code-scanning"
-      report={codeScanning}
-      requestFailed={codeScanningRequestFailed}
-      count={codeScanningCount}
-      tone={facetTone("code-scanning")}
-      noun="code scanning alerts"
-      rowCount={codeScanning?.alerts.length ?? 0}
-      bind:expanded={expandedLists["code-scanning"]}
-      columns={CODE_SCANNING_COLUMNS}
-      row={codeScanningRows}
-    />
+    {#if !dependabot && !codeScanning}
+      <div role="status" class="gp-notice" data-tone="unknown" data-testid="github-alerts-unchecked">
+        <div class="min-w-0 flex-1">
+          GitHub Dependabot and Code Scanning are not checked. Use
+          <span class="font-medium">Check GitHub alerts</span> above to fetch them — no result has
+          been loaded for this repository, which is not the same as there being none.
+        </div>
+      </div>
+    {:else}
+      <GithubAlertsSection
+        id="dependabot"
+        report={dependabot}
+        requestFailed={dependabotRequestFailed}
+        count={dependabotCount}
+        tone={facetTone("dependabot")}
+        summaryPresent={hasSummary}
+        noun="Dependabot alerts"
+        rowCount={dependabot?.alerts.length ?? 0}
+        bind:expanded={expandedLists.dependabot}
+        columns={DEPENDABOT_COLUMNS}
+        row={dependabotRows}
+      />
+      <GithubAlertsSection
+        id="code-scanning"
+        report={codeScanning}
+        requestFailed={codeScanningRequestFailed}
+        count={codeScanningCount}
+        tone={facetTone("code-scanning")}
+        summaryPresent={hasSummary}
+        noun="code scanning alerts"
+        rowCount={codeScanning?.alerts.length ?? 0}
+        bind:expanded={expandedLists["code-scanning"]}
+        columns={CODE_SCANNING_COLUMNS}
+        row={codeScanningRows}
+      />
+    {/if}
   {/snippet}
 
   <!-- Its own scan, independent of the dependency scan: rendered whether that
        is loading, failed or loaded. A remount between those states joins the
        Kingfisher scan already running rather than starting another. -->
   {#snippet secretsSection()}
-    <SecretsSection bind:report={secretsReport} tone={facetTone("secrets")} onagent={sendSecretsToAgent} />
+    <SecretsSection bind:report={secretsReport} tone={facetTone("secrets")} summaryPresent={hasSummary} onagent={sendSecretsToAgent} />
   {/snippet}
 
   <PageHeader title="Health">
@@ -1302,19 +1300,6 @@
           data-tone={roleTone(summary.tone)}
           title={summary.headline}
         >{toneLabel(summary.tone)}</span>
-      {/if}
-      <!-- Open GitHub alerts keep a header badge of their own: it is the one
-           state worth spending header room on, and its tint carries the worst
-           open severity. -->
-      {#if openDependabotCount > 0}
-        <span class={`shrink-0 ${dependabotBadgeClass}`}>
-          · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
-        </span>
-      {/if}
-      {#if openCodeScanningCount > 0}
-        <span class={`shrink-0 ${codeScanningBadgeClass}`}>
-          · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
-        </span>
       {/if}
     {/snippet}
     {#snippet actions()}
@@ -1689,6 +1674,7 @@
         id="vulnerabilities"
         count={vulnerabilityCount}
         tone={facetTone("vulnerabilities")}
+        summaryPresent={hasSummary}
       >
         {#snippet actions()}
           <div class="gp-segmented" role="group" aria-label="Vulnerability scope">
@@ -1768,7 +1754,7 @@
       {@render githubSections()}
       {@render secretsSection()}
 
-      <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
+      <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")} summaryPresent={hasSummary}>
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
         {:else}
@@ -1793,7 +1779,7 @@
         {/if}
       </HealthSection>
 
-      <HealthSection id="outdated" count={outdatedCount} tone={facetTone("outdated")}>
+      <HealthSection id="outdated" count={outdatedCount} tone={facetTone("outdated")} summaryPresent={hasSummary}>
         {#if shownReport.outdated.length === 0}
           {#if shownReport.npm_cli_present}
             <EmptyState icon={Package} title="No outdated npm packages reported." compact />
@@ -1978,6 +1964,7 @@
         id="dead-code"
         count={deadSymbols.length > 0 ? deadCodeCount : null}
         tone={facetTone("dead-code")}
+        summaryPresent={hasSummary}
         caveat={deadCodeCaveat}
       >
         {#if codegraph?.available && !deadSymbolsAvailable}
@@ -2024,12 +2011,9 @@
             bind:expanded={expandedLists["dead-code"]}
           />
         {:else if codegraph && !codegraph.available && !codegraphReadError}
-          <MissingToolNotice
-            repoPath={$currentRepoPath}
-            graph={codegraph}
-            feature="the dead-code table"
-            onBuilt={() => void scan()}
-          />
+          <p class="text-meta text-textMuted" data-testid="dead-code-needs-map">
+            Dead-code detection requires a code map — set up or build the code map above.
+          </p>
         {:else}
           <div role="status" class="gp-notice" data-tone="unknown">
             <div class="min-w-0 flex-1">No dead-code result for this repository yet.</div>

@@ -57,6 +57,7 @@
     /** How many alerts the report carries, with the truncation disclosed. */
     count,
     tone = null,
+    summaryPresent = false,
     /** Lowercase noun for prose: "Dependabot alerts", "code scanning alerts". */
     noun,
     /**
@@ -73,6 +74,7 @@
     requestFailed: boolean;
     count: SectionCount;
     tone?: HealthTone | null;
+    summaryPresent?: boolean;
     noun: string;
     rowCount: number;
     expanded?: boolean;
@@ -101,7 +103,7 @@
   </div>
 {/snippet}
 
-<HealthSection {id} count={empty ? null : count} {tone}>
+<HealthSection {id} count={empty ? null : count} {tone} {summaryPresent}>
   {#if !report}
     <!-- Not checked is not "none": the notice is the unknown tone, drawn
          dashed, so it cannot be mistaken for a clean result. -->

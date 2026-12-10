@@ -501,10 +501,10 @@
           githubMode = "alerts";
           button("Check GitHub alerts").click();
           await until(() => !!section("dependabot").querySelector("table"));
-          check("open alerts reach the header badge", () =>
-            has(header(), "Dependabot 1"));
-          check("a truncated alert list is marked as a floor", () =>
-            has(header(), "Dependabot 1+"));
+          check("open alerts reach the summary card without repeating in the header", () =>
+            has(section("summary"), "Dependabot 1+") && !has(header(), "Dependabot 1"));
+          check("a truncated alert list is marked as a floor in the summary card", () =>
+            has(section("summary"), "Dependabot 1+ open"));
 
           // ---- Stress: a large report ----------------------------------------
           await rescan("huge");
@@ -643,8 +643,9 @@
           check("a missing code graph offers Build index or Set up", () =>
             [...section("code-graph").querySelectorAll("button")]
               .some(b => ["Build index", "Set up code map"].includes(b.textContent.trim())));
-          check("a missing code graph's notice is mounted on the dead-code card too", () =>
-            section("dead-code").querySelector('[data-testid="missing-tool-notice"]') !== null);
+          check("dead-code points to the code map setup above instead of duplicating MissingToolNotice", () =>
+            section("dead-code").querySelector('[data-testid="missing-tool-notice"]') === null
+              && section("dead-code").querySelector('[data-testid="dead-code-needs-map"]') !== null);
 
           // ---- Stress: failure and recovery ----------------------------------
           mode = "failed";

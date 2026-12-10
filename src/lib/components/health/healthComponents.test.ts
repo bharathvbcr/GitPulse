@@ -155,6 +155,46 @@ describe("HealthSection", () => {
     const text = source("HealthSection.svelte");
     expect(text.indexOf("{#if caveat}")).toBeLessThan(text.indexOf("{@render children()}"));
   });
+
+  it("hides redundant non-unknown heading tone chips when HealthSummaryCard is present", () => {
+    for (const tone of ["clear", "note", "warn", "critical"] as const) {
+      const { body } = render(HealthSection, {
+        props: {
+          id: "issues",
+          tone,
+          summaryPresent: true,
+          children: (() => {}) as never,
+        },
+      });
+      expect(body, `tone=${tone}`).not.toContain("gp-chip");
+    }
+  });
+
+  it("keeps the unknown heading tone chip even when HealthSummaryCard is present", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "issues",
+        tone: "unknown",
+        summaryPresent: true,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain("gp-chip");
+    expect(body).toContain('data-tone="unknown"');
+  });
+
+  it("renders any heading tone chip when HealthSummaryCard is absent", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "issues",
+        tone: "warn",
+        summaryPresent: false,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain("gp-chip");
+    expect(body).toContain('data-tone="warn"');
+  });
 });
 
 describe("HealthTable", () => {
