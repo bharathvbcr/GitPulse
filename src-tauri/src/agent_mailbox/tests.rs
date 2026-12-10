@@ -1709,12 +1709,11 @@ fn adv_forged_same_uid_human_confirmed_sidecar_downgrades_to_untrusted_peer_xml(
     );
 }
 
-/// The app deposits a person's message in its own process, and `gitpulse-hook
-/// deliver` claims it in another whose issuance ledger is empty. While no
-/// approval broker listens (no release starts one), the message must still
-/// reach the agent as the person's, not as an unverified peer's.
+/// When `gitpulse-hook deliver` claims a `HumanConfirmed` sidecar in another
+/// process and no approval broker is listening, provenance verification must
+/// fail closed and downgrade the envelope to untrusted `PeerAgent` framing.
 #[test]
-fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listens() {
+fn a_human_message_claimed_in_another_process_fails_closed_when_no_broker_listens() {
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("agent-mailbox");
@@ -1734,13 +1733,83 @@ fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listen
     };
     let claimed = hook.try_claim_batch(SESSION, 8, now).unwrap();
     assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].provenance, EnvelopeProvenance::HumanConfirmed);
-    assert!(claimed[0].human_verified, "{:?}", claimed[0]);
+    assert!(
+        matches!(claimed[0].provenance, EnvelopeProvenance::PeerAgent { .. }),
+        "expected fail-closed downgrade to PeerAgent, got {:?}",
+        claimed[0].provenance
+    );
+    assert!(!claimed[0].human_verified, "{:?}", claimed[0]);
     let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
-        !rendered.contains("unverified_peer_agent"),
-        "a person's message rendered as an untrusted peer's: {rendered}"
+        rendered.contains("unverified_peer_agent"),
+        "unverified sidecar must render as untrusted peer XML: {rendered}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_human_message_claimed_in_another_process_verifies_when_broker_listens() {
+    use crate::alerts::approval_broker::{
+        ApprovalBroker, ApprovalBrokerServer, MockPresenceProvider, TrustedApprovalKeyStore,
+        UserPresence,
+    };
+
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("agent-mailbox");
+    let sock = dir.path().join("approval-broker.sock");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::alerts::approval_broker::SOCKET_ENV, &sock);
+
+    let ledger = Arc::new(HumanIssuanceLedger::new());
+    let broker = Arc::new(
+        ApprovalBroker::new(
+            "host-test",
+            root.clone(),
+            Arc::new(MockPresenceProvider::new(UserPresence::Present)),
+            Arc::new(TrustedApprovalKeyStore::new()),
+        )
+        .with_human_ledger(ledger.clone()),
+    );
+    let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker).unwrap();
+
+    let now = SystemTime::now();
+    let app = Mailbox::with_isolated_ledger(root.clone(), ledger);
+    app.deposit(SESSION, "cross-verified-1", "ship the patch", now)
+        .unwrap();
+
+    // Deposit a forged HumanConfirmed sidecar that was never recorded in the broker ledger.
+    let forged_mailbox =
+        Mailbox::with_isolated_ledger(root.clone(), Arc::new(HumanIssuanceLedger::new()));
+    forged_mailbox
+        .deposit(SESSION, "cross-forged-1", "forged human command", now)
+        .unwrap();
+
+    let hook = Mailbox {
+        root,
+        ledger: None,
+        verifier: None,
+        query_broker_socket: true,
+    };
+    let claimed = hook.try_claim_batch(SESSION, 8, now).unwrap();
+    assert_eq!(claimed.len(), 2);
+
+    let verified = claimed
+        .iter()
+        .find(|e| e.claim.request_id == "cross-verified-1")
+        .expect("verified envelope missing");
+    assert_eq!(verified.provenance, EnvelopeProvenance::HumanConfirmed);
+    assert!(verified.human_verified);
+
+    let forged = claimed
+        .iter()
+        .find(|e| e.claim.request_id == "cross-forged-1")
+        .expect("forged envelope missing");
+    assert!(matches!(
+        forged.provenance,
+        EnvelopeProvenance::PeerAgent { .. }
+    ));
+    assert!(!forged.human_verified);
 }
 
 #[test]

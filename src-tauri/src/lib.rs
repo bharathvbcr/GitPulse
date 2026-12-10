@@ -531,6 +531,15 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            // Start the local approval broker socket so cross-process hook
+            // delivery can verify HumanConfirmed mailbox issuances fail-closed.
+            #[cfg(unix)]
+            {
+                use tauri::Manager as _;
+                if let Some(broker_state) = start_desktop_approval_broker() {
+                    app.manage(broker_state);
+                }
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1152,10 +1161,99 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(unix)]
+                if let Some(broker) = app.try_state::<DesktopApprovalBrokerState>() {
+                    broker.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
             }
             desktop::handle_run_event(app, &event);
         });
+}
+
+#[cfg(all(feature = "gui", unix))]
+struct DesktopApprovalBrokerState {
+    server: std::sync::Mutex<Option<alerts::approval_broker::ApprovalBrokerServer>>,
+    _lock: Option<alerts::control_plane::ControlPlaneLock>,
+}
+
+#[cfg(all(feature = "gui", unix))]
+impl DesktopApprovalBrokerState {
+    fn shutdown(&self) {
+        if let Some(mut srv) = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            srv.shutdown();
+        }
+    }
+}
+
+#[cfg(all(feature = "gui", unix))]
+fn start_desktop_approval_broker() -> Option<DesktopApprovalBrokerState> {
+    let socket_path = alerts::approval_broker::default_socket_path()?;
+    let config_dir = tool_config::default_config_dir();
+    let mailbox_root = config_dir
+        .as_ref()
+        .map(|d| d.join("agent-mailbox"))
+        .or_else(|| socket_path.parent().map(|p| p.join("agent-mailbox")))?;
+
+    let lock = if let Some(ref dir) = config_dir {
+        match alerts::control_plane::ControlPlaneLock::try_acquire(
+            dir,
+            alerts::control_plane::ControlPlaneOwnerMode::Desktop,
+            &socket_path,
+        ) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                log::info!(
+                    target: "alerts",
+                    "desktop control-plane.lock held by another owner; skipping approval broker bind"
+                );
+                return None;
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "alerts",
+                    "desktop control-plane.lock skipped ({err}); skipping approval broker bind"
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    let broker = std::sync::Arc::new(alerts::approval_broker::ApprovalBroker::new(
+        "host-desktop",
+        mailbox_root,
+        alerts::approval_broker::default_presence_provider(),
+        std::sync::Arc::new(alerts::approval_broker::TrustedApprovalKeyStore::new()),
+    ));
+    match alerts::approval_broker::ApprovalBrokerServer::bind_and_start(socket_path.clone(), broker)
+    {
+        Ok(server) => {
+            log::info!(
+                target: "alerts",
+                "approval broker listening on {}",
+                socket_path.display()
+            );
+            Some(DesktopApprovalBrokerState {
+                server: std::sync::Mutex::new(Some(server)),
+                _lock: lock,
+            })
+        }
+        Err(err) => {
+            log::warn!(
+                target: "alerts",
+                "approval broker failed to start on {}: {err}",
+                socket_path.display()
+            );
+            None
+        }
+    }
 }

@@ -928,11 +928,8 @@ impl Mailbox {
             return true;
         }
         if self.query_broker_socket {
-            // No release starts the approval broker yet. While nothing listens on its
-            // socket, a HumanConfirmed sidecar the app wrote into this private mailbox
-            // keeps the trust it had before the control plane, so a person's message
-            // claimed by `gitpulse-hook deliver` in another process still reads as
-            // theirs. Only a broker that answers and does not verify downgrades it.
+            // Fail closed: cross-process HumanConfirmed verification requires an
+            // active approval broker to positively verify the issuance.
             #[cfg(unix)]
             {
                 use crate::alerts::approval_broker::{
@@ -942,11 +939,11 @@ impl Mailbox {
                     session_uuid,
                     request_id,
                     text_sha256,
-                ) != IssuanceAnswer::Refused;
+                ) == IssuanceAnswer::Verified;
             }
             #[cfg(not(unix))]
             {
-                return true;
+                return false;
             }
         }
         false
@@ -954,10 +951,9 @@ impl Mailbox {
 
     /// Authenticates `provenance` for `(session_uuid, request_id, text)`.
     ///
-    /// A `HumanConfirmed` sidecar that the issuance ledger or a listening broker
-    /// refuses is downgraded to untrusted `PeerAgent` framing
-    /// (`human_verified = false`). The default mailbox with no broker listening
-    /// keeps the sidecar's trust (see [`Self::verify_human_issuance`]).
+    /// A `HumanConfirmed` sidecar that cannot be verified by the issuance ledger,
+    /// an explicit verifier, or a listening approval broker is downgraded to
+    /// untrusted `PeerAgent` framing (`human_verified = false`).
     fn authenticate_provenance(
         &self,
         session_uuid: &str,
