@@ -167,9 +167,10 @@ describe("CommitTable failed and loading reloads", () => {
     expect(source).toContain("aria-busy={$graphStore.isLoading}");
   });
 
-  it("retries the failed request at its own page size", () => {
-    expect(source).toContain("$graphStore.errorRequest?.limit");
-    expect(source).toContain("{ forceLimit: limit }");
+  it("retries the failed request through graphStore.retry", () => {
+    expect(source).toContain("graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch)");
+    expect(source).toContain("<HistoryPaneStatus");
+    expect(source).not.toContain("inset-0 flex items-center justify-center pointer-events-none");
   });
 
   it("dims the previous filter's rows and says so when a refining reload failed", () => {
@@ -220,8 +221,10 @@ describe("CommitTable single current commit", () => {
     const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')));
+    const reflogBranch = history.indexOf('{#if list === "moves" || list === "ops"}');
+    expect(reflogBranch).toBeGreaterThan(-1);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(reflogBranch);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", reflogBranch));
     const start = reconciler.indexOf("let reconcileSeen");
     expect(start).toBeGreaterThan(-1);
     const effect = reconciler.slice(start, reconciler.indexOf("</script>"));
@@ -235,14 +238,15 @@ describe("CommitTable single current commit", () => {
 });
 
 describe("CommitTable filtered empty state", () => {
-  it("enables pointer events on the filtered EmptyState card and offers Clear filters", () => {
-    const emptyBlock = source.slice(
-      source.indexOf("{#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}"),
-      source.indexOf("{#if $graphStore.hasMore}"),
-    );
+  it("enables pointer events on the filtered empty card and offers Clear filters", () => {
+    const start = source.indexOf('{#if paneState.kind !== "ready"}');
+    expect(start).toBeGreaterThan(-1);
+    const emptyBlock = source.slice(start, source.indexOf("{#if $graphStore.hasMore}"));
     expect(emptyBlock).toContain("No commits match the filters");
-    expect(emptyBlock).toContain("pointer-events-auto");
-    expect(emptyBlock).toContain('label: "Clear filters"');
-    expect(emptyBlock).toContain("filterStore.clear()");
+    // The overlay no longer swallows clicks, so HistoryPaneStatus's
+    // "Clear filters" action (its default clearLabel) is reachable.
+    expect(emptyBlock).not.toContain("pointer-events-none");
+    expect(emptyBlock).toContain("<HistoryPaneStatus");
+    expect(emptyBlock).toContain("onClearFilter={() => filterStore.clear()}");
   });
 });

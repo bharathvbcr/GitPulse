@@ -57,7 +57,7 @@
   const loading = $derived($graphStore.isLoading);
   const error = $derived($graphStore.error);
   const hasActiveFilter = $derived(
-    $filterStore.searchQuery.trim() !== "" || $filterStore.selectedBranch !== null,
+    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
   );
   const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
   const closeTargets = $derived(buildCloseTargets(rows));
@@ -70,13 +70,8 @@
     const path = $repoStore.currentPath;
     if (!path) return;
     loadError = null;
-    const limit = $graphStore.errorRequest?.limit;
-    void graphStore.loadGraph(
-      path,
-      $filterStore.searchQuery,
-      $filterStore.selectedBranch,
-      limit === undefined ? {} : { forceLimit: limit },
-    );
+    // The store replays the failed request's limit (`errorRequest`) itself.
+    void graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch);
   }
 
   function clearFilter(): void {
@@ -157,7 +152,7 @@
   {idPrefix}
   headId={$graphStore.headId}
   mainlineName={$graphStore.mainlineName}
-  {loading}
+  isLoading={loading}
   {error}
   {hasActiveFilter}
   {hasMore}

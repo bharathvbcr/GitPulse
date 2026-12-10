@@ -29,13 +29,10 @@ describe("SettingSegment size", () => {
     expect(segButton).toMatch(/\[data-size='sm'\] > & \{\s*@apply px-2 text-meta;/);
   });
 
-  // Explorer's search field used this size for its Names | Contents segment
-  // until that became a single contents toggle; Reflog's source switch is the
-  // compact size's caller now.
-  it("is the compact size in Reflog's source switch", () => {
+  // Reflog's source switch flattened into HistoryView's top SettingSegment so
+  // ReflogViewer no longer stacks a second segmented control.
+  it("is not nested inside ReflogViewer after reflog navigation flattened", () => {
     const reflog = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
-    const segment = reflog.slice(reflog.indexOf("<SettingSegment"), reflog.indexOf("/>", reflog.indexOf("<SettingSegment")));
-    expect(segment).toContain('ariaLabel="Reflog source"');
-    expect(segment).toContain('size="sm"');
+    expect(reflog).not.toContain("<SettingSegment");
   });
 });

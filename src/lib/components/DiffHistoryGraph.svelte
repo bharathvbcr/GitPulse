@@ -18,8 +18,7 @@
    * GitPulse provenance from the shared freshness table.
    */
   import { onMount } from "svelte";
-  import { AlertCircle, GitCommit, GitCompareArrows, Pencil, X } from "@lucide/svelte";
-  import EmptyState from "./EmptyState.svelte";
+  import { AlertCircle, GitCompareArrows, Pencil, X } from "@lucide/svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
     GraphRenderer,
@@ -60,7 +59,9 @@
   } from "../diff/historyRail";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
+  import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import { resolveHistoryPaneState } from "../history/paneState";
 
   let {
     rows,
@@ -70,7 +71,7 @@
     idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
-    loading = false,
+    isLoading = false,
     error = null,
     hasActiveFilter = false,
     hasMore = false,
@@ -102,7 +103,7 @@
     headId?: string | null;
     mainlineName?: string | null;
     /** True while the graph store is loading rows. */
-    loading?: boolean;
+    isLoading?: boolean;
     /** Why the last graph load failed, when it did. */
     error?: string | null;
     /** True when a commit search query or branch filter is active. */
@@ -136,6 +137,15 @@
     onExitCompare: () => void;
     onPickWorkingTree: () => void;
   } = $props();
+
+  const paneState = $derived(
+    resolveHistoryPaneState({
+      isLoading,
+      error,
+      rowCount: rows.length,
+      hasActiveFilter,
+    }),
+  );
 
   const ROW = HISTORY_ROW_HEIGHT;
   const OVERSCAN = 8;
@@ -234,7 +244,7 @@
         total: rows.length,
         rowHeight: ROW,
         hasMore,
-        loading: loading || loadingMore || loadError !== null || error !== null,
+        loading: isLoading || loadingMore || loadError !== null || error !== null,
       })
     ) {
       onLoadMore();
@@ -540,48 +550,29 @@
     </p>
   {/if}
 
-  {#if rows.length === 0}
-    {#if loading}
-      <div class="min-h-0 flex-1 overflow-y-auto px-2.5 py-2" data-diff-history-loading>
-        <Skeleton variant="tree-row" count={6} />
-      </div>
-    {:else if error}
-      <div class="min-h-0 flex-1 overflow-y-auto p-2.5" data-diff-history-error>
-        <div class="gp-notice flex-col items-stretch gap-2 text-meta" data-tone="danger" role="alert">
-          <div class="flex items-start gap-1.5">
-            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-            <span class="min-w-0 flex-1 break-words" title={error}>Couldn't load commits. {error}</span>
-          </div>
-          {#if onRetry}
-            <div class="flex justify-end">
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {:else if hasActiveFilter}
-      <div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto" data-diff-history-filtered-empty>
-        <EmptyState
-          icon={GitCommit}
-          title="No commits match the filters"
-          hint="Clear the search or the branch filter to see the full history."
-          compact
-          action={onClearFilter
-            ? { label: "Clear filters", onClick: onClearFilter, variant: "secondary" }
-            : undefined}
-        />
-      </div>
-    {:else}
-      <div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto" data-diff-history-empty>
-        <EmptyState
-          icon={GitCommit}
-          title="No commits yet"
-          hint="This repository has no commits. Make one and it shows up here."
-          compact
-        />
-      </div>
-    {/if}
-  {:else if error && !loading}
+  {#if paneState.kind !== "ready"}
+    <!-- One shared state resolver and presenter (history/paneState.ts), with a
+         per-state hook so the harnesses and tests can tell the states apart. -->
+    <div
+      class="flex min-h-0 flex-1 flex-col overflow-y-auto {paneState.kind === 'loading' || paneState.kind === 'error' ? '' : 'justify-center'}"
+      data-diff-history-loading={paneState.kind === "loading" ? "" : undefined}
+      data-diff-history-error={paneState.kind === "error" ? "" : undefined}
+      data-diff-history-filtered-empty={paneState.kind === "filtered-empty" ? "" : undefined}
+      data-diff-history-empty={paneState.kind === "empty" ? "" : undefined}
+    >
+      <HistoryPaneStatus
+        state={paneState}
+        compact
+        errorPrefix="Couldn't load commits."
+        emptyTitle="No commits yet"
+        emptyHint="This repository has no commits. Make one and it shows up here."
+        filteredTitle="No commits match the filters"
+        filteredHint="Clear the search or the branch filter to see the full history."
+        {onRetry}
+        {onClearFilter}
+      />
+    </div>
+  {:else if error && !isLoading}
     <div class="shrink-0 px-2 py-1.5" data-diff-history-stale-error>
       <div class="gp-notice flex-col items-stretch gap-1.5 text-meta" data-tone="danger" role="alert">
         <div class="flex min-w-0 items-start gap-1.5">

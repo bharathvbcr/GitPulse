@@ -249,7 +249,7 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
  filterStore.setSearch("nothing-matches-this");
  await until(()=>text().includes("No reflog entries match"),"no match");
  check("a filter that matches nothing says so instead of an empty table",()=>!table());
- check("the reflog source toggle says Git reflog without repeating HEAD moves",()=>{const buttons=[...preview.querySelectorAll("button")];return buttons.some(b=>b.textContent.trim()==="Git reflog")&&buttons.filter(b=>b.textContent.trim()==="HEAD moves").length===1;});
+ check("the reflog source is chosen once, by HistoryView's HEAD moves tab, with no nested toggle",()=>{const buttons=[...preview.querySelectorAll("button")];return !buttons.some(b=>b.textContent.trim()==="Git reflog")&&buttons.filter(b=>b.textContent.trim()==="HEAD moves").length===1;});
  const clearReflogFilter=[...preview.querySelectorAll("button")].find(b=>b.textContent.trim()==="Clear filter");
  check("the filtered reflog empty state offers a Clear filter button",()=>Boolean(clearReflogFilter));
  clearReflogFilter?.click();

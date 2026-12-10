@@ -125,10 +125,14 @@
              A repository fact, not a fault: faults go to diagnostics, and
              filing these there too is what turned a crash log into a list of
              true sentences. See `GraphNotes` in src-tauri/src/commands. -->
-        {#if list === "moves"}
+        {#if list === "moves" || list === "ops"}
           <!-- Lazy: the reflog's chunk stays out of the entry bundle until
                someone opens it. -->
-          <LazyView load={loadReflog} name="the reflog" />
+          <LazyView
+            load={loadReflog}
+            name="the reflog"
+            props={{ mode: list === "ops" ? "ops" : "reflog" }}
+          />
         {:else if list === "suspects"}
           <!-- The list that reads the history backwards: from a symptom to
                the commits that could have caused it. Lazy like the reflog. -->
