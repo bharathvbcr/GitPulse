@@ -43,6 +43,9 @@ struct Preparation {
     queue_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    /// Optional remote runner ID when this attempt targets a remote SSH runner.
+    #[serde(default)]
+    runner_id: Option<String>,
 }
 
 fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
@@ -75,6 +78,16 @@ fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
         return Err(WorkbenchError::new(
             "invalid_input",
             "queue_id and member_id must be provided together as valid identifiers.",
+        ));
+    }
+    if request
+        .runner_id
+        .as_ref()
+        .is_some_and(|id| !super::is_record_id(id))
+    {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "runner_id must be a valid identifier.",
         ));
     }
     if ids.iter().any(|id| !super::is_record_id(id))
@@ -394,6 +407,23 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         return Ok(prepared);
     }
     check_task_readiness(state, &input.task_id, input.require_subtasks_done)?;
+    if let Some(runner_id) = input.runner_id.as_deref() {
+        if kind == "managed" {
+            return Err(WorkbenchError::new(
+                "unsupported_operation",
+                "Remote runners launch in a terminal, not as managed Manvi runs.",
+            ));
+        }
+        crate::runner::service::RunnerService::global()
+            .check_target(runner_id, &input.provider, &input.permission_mode)
+            .map_err(|error| {
+                let code = error
+                    .code()
+                    .map(crate::runner::error::Code::as_str)
+                    .unwrap_or("runner_unavailable");
+                WorkbenchError::new(code, error.message())
+            })?;
+    }
     if kind == "managed" {
         managed_adapter_gate(state, &input.provider)?;
     }
@@ -580,7 +610,8 @@ fn replay_verdict(
         && item["provider"] == input.provider
         && item["permission_mode"] == input.permission_mode
         && item["bypass_acknowledged"] == input.acknowledge_bypass
-        && item["kind"] == kind;
+        && item["kind"] == kind
+        && item.get("runner_id").and_then(Value::as_str) == input.runner_id.as_deref();
     if !same {
         return Err(WorkbenchError::new(
             "invalid_state",
@@ -681,6 +712,8 @@ fn prepare_in(
         "git_dir":checkout.git_dir, "git_common_dir":checkout.git_common_dir,
         "head_oid":checkout.head_oid, "head_ref":checkout.head_ref,
         "require_subtasks_done": input.require_subtasks_done,
+        "skip_checkout_occupancy": input.runner_id.is_some(),
+        "runner_id": input.runner_id,
         "queue_id": input.queue_id,
         "member_id": input.member_id,
         // The user's choice, read at each launch so a change in Settings
@@ -2825,5 +2858,65 @@ mod tests {
             .request("queue.get", &json!({"id": "q-1"}).to_string())
             .unwrap();
         assert_eq!(queue["item"]["members"][0]["run_id"], "run-leased");
+    }
+
+    #[test]
+    fn runner_id_validation_rejects_bad_ids_and_managed_launches_and_matches_in_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // Invalid runner_id fails parsing.
+        let mut bad = prepare(&root);
+        bad["runner_id"] = json!("bad runner id with spaces!");
+        let err = state
+            .request("runs.prepare_terminal", &bad.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+
+        // Managed launch with runner_id is refused.
+        let mut managed = prepare(&root);
+        managed["runner_id"] = json!("r-1234567890ab");
+        let err = state
+            .request("runs.prepare_managed", &managed.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "unsupported_operation");
+
+        // replay_verdict checks runner_id equality.
+        let mut input: Preparation = serde_json::from_value(prepare(&root)).unwrap();
+        input.runner_id = Some("r-1234567890ab".into());
+        let saved = json!({
+            "item": {
+                "id": input.id,
+                "task_id": input.task_id,
+                "source_revision": input.source_revision,
+                "repository_id": input.repository_id,
+                "provider": input.provider,
+                "permission_mode": input.permission_mode,
+                "bypass_acknowledged": input.acknowledge_bypass,
+                "kind": "external_terminal",
+                "runner_id": "r-1234567890ab",
+                "state": "prepared",
+                "expires_at": 1000,
+            }
+        });
+        assert!(replay_verdict(&saved, &input, "external_terminal", 500).is_ok());
+        input.runner_id = Some("r-other0000000".into());
+        assert_eq!(
+            replay_verdict(&saved, &input, "external_terminal", 500)
+                .unwrap_err()
+                .code,
+            "invalid_state"
+        );
+        input.runner_id = None;
+        assert_eq!(
+            replay_verdict(&saved, &input, "external_terminal", 500)
+                .unwrap_err()
+                .code,
+            "invalid_state"
+        );
     }
 }

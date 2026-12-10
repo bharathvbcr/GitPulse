@@ -53,11 +53,22 @@ export interface TerminalAgentTouchedFilePayload {
   artifact: boolean;
 }
 
+/** Emitted by `TauriSpawner::spawn` when a remote runner session opens or reconnects. */
+export interface TerminalRunnerSpawnedPayload {
+  id: string;
+  repo_path: string;
+  launcher: string;
+  runner_label: string;
+  run_id?: string | null;
+  interactive?: boolean;
+}
+
 export interface PanelEventHandlers {
   onChildSpawned?: (payload: TerminalChildSpawnedPayload) => void;
   onChildClosed?: (payload: TerminalChildClosedPayload) => void;
   onOpenFile?: (payload: TerminalOpenFileRequestPayload) => void;
   onTouchedFile?: (payload: TerminalAgentTouchedFilePayload) => void;
+  onRunnerSpawned?: (payload: TerminalRunnerSpawnedPayload) => void;
 }
 
 export const MAX_CACHED_AGENT_META = 64;
@@ -79,6 +90,31 @@ function validAgentMeta(raw: unknown): TerminalAgentMetaPayload | null {
     agent: r.agent,
     conversation_id: r.conversation_id,
     artifact_dir: typeof r.artifact_dir === "string" && r.artifact_dir.length > 0 ? r.artifact_dir : null,
+  };
+}
+
+function validRunnerSpawned(raw: unknown): TerminalRunnerSpawnedPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.id !== "string" ||
+    !r.id ||
+    typeof r.repo_path !== "string" ||
+    !r.repo_path ||
+    typeof r.launcher !== "string" ||
+    !r.launcher ||
+    (r.interactive !== undefined && typeof r.interactive !== "boolean")
+  ) {
+    return null;
+  }
+  const run_id = typeof r.run_id === "string" && r.run_id.length > 0 ? r.run_id : null;
+  return {
+    id: r.id,
+    repo_path: r.repo_path,
+    launcher: r.launcher,
+    runner_label: typeof r.runner_label === "string" ? r.runner_label : "",
+    ...(run_id ? { run_id } : {}),
+    ...(typeof r.interactive === "boolean" ? { interactive: r.interactive } : {}),
   };
 }
 
@@ -273,6 +309,13 @@ export function createAgentEventBus(listenFn: EventListen) {
           for (const sub of panelSubscribers) sub.onTouchedFile?.(parsed);
         }),
       ),
+      register(
+        listenFn<unknown>("terminal-runner-spawned", (event) => {
+          const parsed = validRunnerSpawned(event.payload);
+          if (!parsed) return;
+          for (const sub of panelSubscribers) sub.onRunnerSpawned?.(parsed);
+        }),
+      ),
     ])
       .then(() => undefined)
       .finally(() => {
@@ -396,5 +439,57 @@ export async function installChildSpawnListener(
   return () => {
     unSpawn();
     unClose();
+  };
+}
+
+const MAX_PENDING_RUNNER_SPAWNS = 32;
+
+/**
+ * Boot-level queue of `terminal-runner-spawned` events received before a repo's
+ * `TerminalPanel` has mounted, consumed once when that panel mounts.
+ */
+export const pendingRunnerSpawns = writable<TerminalRunnerSpawnedPayload[]>([]);
+
+export function consumePendingRunnerSpawns(
+  repoPath: string,
+  options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
+): TerminalRunnerSpawnedPayload[] {
+  const matched: TerminalRunnerSpawnedPayload[] = [];
+  pendingRunnerSpawns.update((list) => {
+    const keep: TerminalRunnerSpawnedPayload[] = [];
+    for (const item of list) {
+      if (sameRepo(item.repo_path, repoPath, options)) matched.push(item);
+      else keep.push(item);
+    }
+    return keep;
+  });
+  return matched;
+}
+
+export function clearPendingRunnerSpawn(terminalId: string): void {
+  pendingRunnerSpawns.update((list) => {
+    const next = list.filter((item) => item.id !== terminalId);
+    return next.length === list.length ? list : next;
+  });
+}
+
+export function resetPendingRunnerSpawnsForTests(): void {
+  pendingRunnerSpawns.set([]);
+}
+
+/** Subscribes at boot so runner spawns occurring before dock mount are buffered. */
+export async function installRunnerSpawnListener(
+  listenFn: EventListen = (event, handler) => (isTauri() ? listen(event, handler) : Promise.resolve(() => {})),
+): Promise<UnlistenFn> {
+  const unSpawn = await listenFn<unknown>("terminal-runner-spawned", (event) => {
+    const parsed = validRunnerSpawned(event.payload);
+    if (!parsed) return;
+    pendingRunnerSpawns.update((list) => {
+      const next = [...list.filter((item) => item.id !== parsed.id), parsed];
+      return next.slice(-MAX_PENDING_RUNNER_SPAWNS);
+    });
+  });
+  return () => {
+    unSpawn();
   };
 }

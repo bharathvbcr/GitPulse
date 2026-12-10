@@ -168,11 +168,14 @@
   import { classifyDropRegion, terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
   import {
     agentEvents,
+    clearPendingRunnerSpawn,
     consumePendingChildSpawns,
+    consumePendingRunnerSpawns,
     type TerminalAgentTouchedFilePayload,
     type TerminalChildClosedPayload,
     type TerminalChildSpawnedPayload,
     type TerminalOpenFileRequestPayload,
+    type TerminalRunnerSpawnedPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
@@ -316,6 +319,7 @@
     visible = true,
     dockDragging = false,
     onClose,
+    onRevealDock,
     expanded = false,
     onToggleExpanded,
     dockMode = "docked",
@@ -333,6 +337,8 @@
     /** True while the dock height separator is actively dragged. */
     dockDragging?: boolean;
     onClose?: () => void;
+    /** Reveals the terminal dock when an interactive runner session opens a tab. */
+    onRevealDock?: () => void;
     expanded?: boolean;
     onToggleExpanded?: () => void;
     /** Whether the dock floats over the view or takes its own row; the dock owns the choice. */
@@ -462,11 +468,15 @@
       onChildClosed: handleChildClosed,
       onOpenFile: handleAgentOpenFile,
       onTouchedFile: handleAgentTouchedFile,
+      onRunnerSpawned: handleRunnerSpawned,
     });
     const unsubSessionLedger = subscribeSessionLedger();
     if (repoPath) {
       for (const pending of consumePendingChildSpawns(repoPath, pathOpts)) {
         handleChildSpawned(pending);
+      }
+      for (const pending of consumePendingRunnerSpawns(repoPath, pathOpts)) {
+        handleRunnerSpawned(pending);
       }
       if (isTauri()) {
         const panelRepo = repoPath;
@@ -3527,6 +3537,31 @@
       }
     }
     tabState = result.state;
+  }
+
+  function handleRunnerSpawned(payload: TerminalRunnerSpawnedPayload) {
+    if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+    clearPendingRunnerSpawn(payload.id);
+    if (tabIdForBackendSession(payload.id)) return;
+    if (payload.run_id && tabState.tabs.some((tab) => tab.taskRunId === payload.run_id)) return;
+    const interactive = payload.interactive !== false;
+    const title = payload.runner_label ? `${payload.launcher} @ ${payload.runner_label}` : payload.launcher;
+    const result = openAttachedChildTab(tabState, {
+      sessionId: payload.id,
+      launcher: payload.launcher,
+      title,
+      focus: interactive,
+    });
+    if (!result.id) {
+      sessionError = capacityTitleFor("shell");
+      return;
+    }
+    focusTabStrip = false;
+    showShell();
+    tabState = result.state;
+    if (interactive) {
+      onRevealDock?.();
+    }
   }
 
   /**

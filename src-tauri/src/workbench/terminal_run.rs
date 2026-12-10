@@ -63,6 +63,8 @@ struct Source {
     provider: String,
     permission_mode: String,
     bypass_acknowledged: bool,
+    #[serde(default)]
+    runner_id: Option<String>,
     brief: Brief,
 }
 #[derive(Deserialize)]
@@ -321,6 +323,19 @@ pub(super) fn spawn<R: tauri::Runtime>(
     if source.state != "prepared" || source.revision != launch.expected_revision {
         return Err(WorkbenchError::new("launch_consumed", "This attempt was already claimed or ended. Inspect its run state; starting again requires a new attempt."));
     }
+    if let Some(runner_id) = source.runner_id.clone() {
+        let id = source.id.clone();
+        let outcome = start_remote(app, terminals, state, launch, source, runner_id, output);
+        match &outcome {
+            Ok(_) => {
+                log::info!(target: "workbench", "remote launch {id}: started after {}ms", began.elapsed().as_millis())
+            }
+            Err(e) => {
+                log::warn!(target: "workbench", "remote launch {id}: failed after {}ms: {}", began.elapsed().as_millis(), e.code)
+            }
+        }
+        return outcome;
+    }
     let program = terminal_command::program(&source.provider)?;
     // Read once, so the flags the build is checked for are the flags it gets.
     let defaults = crate::tool_config::agent_defaults();
@@ -444,6 +459,174 @@ fn start<R: tauri::Runtime>(
         isolation,
     )
     .map_err(|e| WorkbenchError::new("launch_error", e.into_message()))
+}
+
+/// Bridges a workbench attempt into `RunnerService::start`, claiming the
+/// attempt under `runner-{runner_id}-{session_id}` before any SSH connection
+/// and cancelling or failing it if the remote start does not reach a live tab.
+pub(crate) struct WorkbenchAttemptLink<R: tauri::Runtime> {
+    app: AppHandle<R>,
+    host: WorkbenchState,
+    run_id: String,
+    runner_id: String,
+    claimed: Mutex<Option<(String, String)>>,
+}
+
+impl<R: tauri::Runtime> WorkbenchAttemptLink<R> {
+    pub(crate) fn new(
+        app: AppHandle<R>,
+        host: WorkbenchState,
+        run_id: String,
+        runner_id: String,
+    ) -> Self {
+        Self {
+            app,
+            host,
+            run_id,
+            runner_id,
+            claimed: Mutex::new(None),
+        }
+    }
+}
+
+impl<R: tauri::Runtime> crate::runner::service::AttemptLink for WorkbenchAttemptLink<R> {
+    fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn claim(&self, session_id: &str) -> Result<(), crate::runner::error::RunnerRefusal> {
+        let owner_id = format!("runner-{}-{session_id}", self.runner_id);
+        let payload = json!({
+            "id": self.run_id,
+            "request_id": format!("{owner_id}-claim"),
+            "expected_revision": terminal_launch::PREPARED_REVISION,
+            "owner_id": owner_id,
+            "session_id": session_id,
+        });
+        let result = terminal_launch::claim(&self.host, &payload.to_string()).map_err(|error| {
+            crate::runner::error::RunnerRefusal::new(
+                crate::runner::error::Code::RemoteFailed,
+                message(error),
+            )
+        })?;
+        announce(&self.app, &result);
+        if let Ok(mut slot) = self.claimed.lock() {
+            *slot = Some((owner_id, session_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn abandon(&self, reason: &str) {
+        let claimed = self.claimed.lock().ok().and_then(|slot| slot.clone());
+        match claimed {
+            None => {
+                let payload = json!({
+                    "id": self.run_id,
+                    "request_id": format!("runner-abandon-{}", self.run_id),
+                    "expected_revision": terminal_launch::PREPARED_REVISION,
+                });
+                match terminal_launch::cancel(&self.host, &payload.to_string()) {
+                    Ok(result) => announce(&self.app, &result),
+                    Err(error) => {
+                        log::warn!(
+                            target: "workbench",
+                            "could not cancel abandoned remote attempt {}: {}",
+                            self.run_id,
+                            message(error)
+                        );
+                    }
+                }
+            }
+            Some((owner, session)) => {
+                let observed = receipts::Observed {
+                    run_id: self.run_id.clone(),
+                    owner,
+                    session,
+                    start: None,
+                    exit: None,
+                    spawn_failure: Some(reason.to_owned()),
+                };
+                let store = |method: &str, input: &Value| {
+                    self.host
+                        .with_run_receipt(|store| query(store, method, &input.to_string()))
+                };
+                match receipts::apply(&store, &observed) {
+                    Ok(written) => {
+                        for result in &written {
+                            announce(&self.app, result);
+                        }
+                        receipts::retire(&self.host, &self.run_id);
+                    }
+                    Err(error) => {
+                        log::error!(
+                            target: "workbench",
+                            "could not record failed remote attempt {}: {}",
+                            self.run_id,
+                            message(error)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bound_remote_prompt(markdown: &str) -> String {
+    let max = crate::runner::service::MAX_PROMPT_BYTES;
+    let sanitized = markdown.replace('\0', "");
+    if sanitized.len() <= max {
+        return sanitized;
+    }
+    let mut end = max;
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    sanitized[..end].to_owned()
+}
+
+fn start_remote<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    terminals: &TerminalSessions,
+    state: &WorkbenchState,
+    launch: Launch,
+    source: Source,
+    runner_id: String,
+    output: terminal::OutputSink,
+) -> Result<TerminalSpawned, WorkbenchError> {
+    let brief_markdown = prepare_brief_markdown(state, &source.task_id, &source.brief.markdown);
+    let prompt = bound_remote_prompt(&brief_markdown);
+    let spawner = crate::commands::runners::TauriSpawner::new(
+        app.clone(),
+        terminals.clone(),
+        launch.rows,
+        launch.cols,
+        output,
+        false,
+        false,
+    );
+    let link = WorkbenchAttemptLink::new(app.clone(), state.clone(), source.id, runner_id.clone());
+    let started = crate::runner::service::RunnerService::global()
+        .start(
+            crate::runner::service::StartRequest {
+                repo_path: &source.cwd,
+                runner_id: &runner_id,
+                launcher: &source.provider,
+                permission_mode: Some(&source.permission_mode),
+                acknowledged: source.bypass_acknowledged,
+                prompt: (!prompt.trim().is_empty()).then_some(prompt.as_str()),
+                attempt: Some(&link),
+                signin_account: None,
+            },
+            &spawner,
+        )
+        .map_err(|error| {
+            let code = error
+                .code()
+                .map(crate::runner::error::Code::as_str)
+                .unwrap_or("launch_error");
+            WorkbenchError::new(code, error.message())
+        })?;
+    Ok(started.terminal)
 }
 
 struct RunObserver<R: tauri::Runtime> {
@@ -1436,5 +1619,63 @@ mod tests {
             "section length {} exceeded bound",
             section.len()
         );
+    }
+
+    #[test]
+    fn workbench_attempt_link_claims_with_runner_owner_id_and_handles_abandon() {
+        use crate::runner::service::AttemptLink;
+
+        // 1. Abandon before claim cancels the prepared attempt.
+        let root_a = tempfile::tempdir().unwrap();
+        let state_a = fixture(root_a.path());
+        let app_a = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let link_a = super::WorkbenchAttemptLink::new(
+            app_a.handle().clone(),
+            state_a.clone(),
+            "run".into(),
+            "r-abc123456789".into(),
+        );
+        assert_eq!(link_a.run_id(), "run");
+        link_a.abandon("ssh check failed before claim");
+        let after_cancel = state_a.request("runs.get", r#"{"id":"run"}"#).unwrap();
+        assert_eq!(after_cancel["item"]["state"], "cancelled");
+
+        // 2. Claim sets owner_id to runner-{runner_id}-{session_id}, and abandon after claim marks failed.
+        let root_b = tempfile::tempdir().unwrap();
+        let state_b = fixture(root_b.path());
+        let app_b = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let link_b = super::WorkbenchAttemptLink::new(
+            app_b.handle().clone(),
+            state_b.clone(),
+            "run".into(),
+            "r-abc123456789".into(),
+        );
+        link_b.claim("s-111111111111").unwrap();
+        let claimed = state_b.request("runs.get", r#"{"id":"run"}"#).unwrap();
+        assert_eq!(claimed["item"]["state"], "starting");
+        assert_eq!(
+            claimed["item"]["owner_id"],
+            "runner-r-abc123456789-s-111111111111"
+        );
+        assert_eq!(claimed["item"]["session_id"], "s-111111111111");
+
+        link_b.abandon("remote spawn failed");
+        let failed = state_b.request("runs.get", r#"{"id":"run"}"#).unwrap();
+        assert_eq!(failed["item"]["state"], "failed");
+        assert!(failed["item"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("remote spawn failed"));
+    }
+
+    #[test]
+    fn bound_remote_prompt_strips_nuls_and_truncates_on_utf8_boundary() {
+        let with_nul = "hello\0world";
+        assert_eq!(super::bound_remote_prompt(with_nul), "helloworld");
+
+        let oversized = "é".repeat(crate::runner::service::MAX_PROMPT_BYTES);
+        let bounded = super::bound_remote_prompt(&oversized);
+        assert!(bounded.len() <= crate::runner::service::MAX_PROMPT_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
     }
 }

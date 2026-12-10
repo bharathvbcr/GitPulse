@@ -1,16 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import {
+  clearPendingRunnerSpawn,
   consumePendingChildSpawns,
+  consumePendingRunnerSpawns,
   createAgentEventBus,
   installChildSpawnListener,
+  installRunnerSpawnListener,
   pendingChildSpawns,
+  pendingRunnerSpawns,
   resetPendingChildSpawnsForTests,
+  resetPendingRunnerSpawnsForTests,
   type TerminalAgentMetaPayload,
   type TerminalAgentTouchedFilePayload,
   type TerminalChildClosedPayload,
   type TerminalChildSpawnedPayload,
   type TerminalOpenFileRequestPayload,
+  type TerminalRunnerSpawnedPayload,
 } from "./agentEvents";
 import type { EventListen } from "./ptyBus";
 
@@ -281,5 +287,143 @@ describe("pendingChildSpawns boot listener", () => {
 
     stop();
     resetPendingChildSpawnsForTests();
+  });
+});
+
+describe("terminal-runner-spawned events and pendingRunnerSpawns boot listener", () => {
+  it("routes validated terminal-runner-spawned payloads on the panel bus and drops malformed ones", async () => {
+    const harness = makeHarness();
+    const bus = createAgentEventBus(harness.listenFn);
+    const spawned: TerminalRunnerSpawnedPayload[] = [];
+
+    const unsub = bus.subscribePanelEvents({
+      onRunnerSpawned: (p) => spawned.push(p),
+    });
+
+    await Promise.resolve();
+    expect(harness.has("terminal-runner-spawned")).toBe(true);
+
+    harness.emit("terminal-runner-spawned", {
+      id: "term-r1",
+      repo_path: "/Users/dev/repo",
+      launcher: "claude",
+      runner_label: "gpu-box",
+      run_id: "run-42",
+      interactive: true,
+    });
+    harness.emit("terminal-runner-spawned", {
+      id: "term-r2",
+      repo_path: "/Users/dev/repo",
+      launcher: "codex",
+      runner_label: "build-vm",
+      interactive: false,
+    });
+    // Malformed payloads dropped fail-closed.
+    harness.emit("terminal-runner-spawned", null);
+    harness.emit("terminal-runner-spawned", {
+      id: "",
+      repo_path: "/Users/dev/repo",
+      launcher: "claude",
+      runner_label: "gpu-box",
+      interactive: true,
+    });
+    harness.emit("terminal-runner-spawned", {
+      id: "term-r3",
+      repo_path: "/Users/dev/repo",
+      launcher: "claude",
+      runner_label: "gpu-box",
+      interactive: "yes",
+    });
+
+    expect(spawned).toEqual([
+      {
+        id: "term-r1",
+        repo_path: "/Users/dev/repo",
+        launcher: "claude",
+        runner_label: "gpu-box",
+        run_id: "run-42",
+        interactive: true,
+      },
+      {
+        id: "term-r2",
+        repo_path: "/Users/dev/repo",
+        launcher: "codex",
+        runner_label: "build-vm",
+        interactive: false,
+      },
+    ]);
+
+    unsub();
+    expect(harness.has("terminal-runner-spawned")).toBe(false);
+  });
+
+  it("buffers pre-mount runner spawns per repo, deduplicates, clears, drains once, and caps at 32", async () => {
+    resetPendingRunnerSpawnsForTests();
+    const harness = makeHarness();
+    const stop = await installRunnerSpawnListener(harness.listenFn);
+
+    harness.emit("terminal-runner-spawned", {
+      id: "r1",
+      repo_path: "/repo/a",
+      launcher: "claude",
+      runner_label: "vm-1",
+      interactive: true,
+    });
+    harness.emit("terminal-runner-spawned", {
+      id: "r1",
+      repo_path: "/repo/a",
+      launcher: "claude",
+      runner_label: "vm-1-reconnected",
+      run_id: "run-9",
+      interactive: true,
+    });
+    harness.emit("terminal-runner-spawned", {
+      id: "r2",
+      repo_path: "/repo/b",
+      launcher: "codex",
+      runner_label: "vm-2",
+      interactive: false,
+    });
+    harness.emit("terminal-runner-spawned", {
+      id: "r3",
+      repo_path: "/repo/a",
+      launcher: "claude",
+      runner_label: "vm-3",
+      interactive: true,
+    });
+
+    clearPendingRunnerSpawn("r3");
+    const consumedA = consumePendingRunnerSpawns("/repo/a/", { caseInsensitive: false });
+    expect(consumedA).toEqual([
+      {
+        id: "r1",
+        repo_path: "/repo/a",
+        launcher: "claude",
+        runner_label: "vm-1-reconnected",
+        run_id: "run-9",
+        interactive: true,
+      },
+    ]);
+    expect(consumePendingRunnerSpawns("/repo/a", { caseInsensitive: false })).toEqual([]);
+    expect(get(pendingRunnerSpawns).map((item) => item.id)).toEqual(["r2"]);
+
+    // Cap enforcement: emit 40 distinct items and confirm buffer stays bounded at 32 (newest retained).
+    resetPendingRunnerSpawnsForTests();
+    for (let i = 0; i < 40; i += 1) {
+      harness.emit("terminal-runner-spawned", {
+        id: `cap-${i}`,
+        repo_path: "/repo/cap",
+        launcher: "claude",
+        runner_label: "vm",
+        interactive: false,
+      });
+    }
+    const buffered = get(pendingRunnerSpawns);
+    expect(buffered).toHaveLength(32);
+    expect(buffered[0]?.id).toBe("cap-8");
+    expect(buffered[31]?.id).toBe("cap-39");
+
+    stop();
+    resetPendingRunnerSpawnsForTests();
   });
 });

@@ -116,6 +116,10 @@ pub struct TabSpec {
     pub mode: Option<String>,
     /// The runner's host alias, recorded in the session ledger.
     pub runner: String,
+    /// Human-readable runner label for tab titles and events.
+    pub runner_label: String,
+    /// Task attempt ID when started for a workbench attempt.
+    pub run_id: Option<String>,
     /// Where the session runs: the host, as it is pinned now.
     pub placement: Placement,
 }
@@ -2184,6 +2188,8 @@ impl RunnerService {
             launcher: session.launcher.clone(),
             mode: session.mode.clone(),
             runner: runner.alias.clone(),
+            runner_label: runner.label.clone(),
+            run_id: session.run_id.clone(),
             placement,
         })
     }

@@ -43,6 +43,8 @@ export interface HandoffSettings {
   permission: PermissionMode;
   /** Opt-in multi-turn managed session parking (`max_continuations > 0`). */
   keepWarm?: boolean;
+  /** Optional remote runner ID when launching in a terminal on a remote host. */
+  runnerId?: string;
 }
 
 export interface CheckoutCandidate {
@@ -97,11 +99,16 @@ export function sanitizeHandoff(value: unknown): HandoffSettings {
   const permission = PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
     ? (raw.permission as PermissionMode)
     : base.permission;
+  const runnerId =
+    kind === "external_terminal" && typeof raw.runnerId === "string" && raw.runnerId.trim().length > 0
+      ? raw.runnerId.trim()
+      : undefined;
   return {
     provider,
     kind,
     permission,
     ...(kind === "managed" && raw.keepWarm === true ? { keepWarm: true } : {}),
+    ...(runnerId ? { runnerId } : {}),
   };
 }
 
@@ -137,11 +144,16 @@ export function handoffFromTarget(
 /** Keeps a settings object coherent after one field changes. */
 export function reconcileHandoff(settings: HandoffSettings): HandoffSettings {
   const kind = supportsManaged(settings.provider) ? settings.kind : "external_terminal";
-  const { keepWarm, ...rest } = settings;
+  const { keepWarm, runnerId, ...rest } = settings;
+  const cleanRunnerId =
+    kind === "external_terminal" && typeof runnerId === "string" && runnerId.trim().length > 0
+      ? runnerId.trim()
+      : undefined;
   return {
     ...rest,
     kind,
     ...(kind === "managed" && keepWarm === true ? { keepWarm: true } : {}),
+    ...(cleanRunnerId ? { runnerId: cleanRunnerId } : {}),
   };
 }
 

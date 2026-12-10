@@ -130,7 +130,12 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
   return partial.length ? { held, partial: partial.join("; ") } : { held };
 }
 
-export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number): Promise<WaveDeps> {
+export async function waveDeps(
+  repositoryId: string,
+  persist: WaveDeps["persist"],
+  maxPriority?: number,
+  runnerId?: string,
+): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
   return {
     pollMs: 2_500,
@@ -167,12 +172,38 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       const saved = get(interfaceStore).taskHandoff;
       const latest = await bounded(getTask(taskId), undefined, undefined, signal);
       const repository = await bounded(getRepository(repositoryId), undefined, undefined, signal);
-      const run = await bounded(prepareTaskRun({
-        kind: "managed", id: ids.runId, request_id: ids.requestId, task_id: latest.id, source_revision: latest.revision,
-        repository_id: repository.id, repository_revision: repository.revision, repo_path: checkout, worktree: true,
-        provider: supportsManaged(saved.provider) ? saved.provider : "claude",
-        permission_mode: saved.permission === "bypass" ? "ask" : saved.permission, acknowledge_bypass: false,
-      }), WORKTREE_PREPARE_TIMEOUT_MS, undefined, signal);
+      const remoteRunnerId = runnerId?.trim() || undefined;
+      const run = await bounded(prepareTaskRun(
+        remoteRunnerId
+          ? {
+              kind: "external_terminal",
+              id: ids.runId,
+              request_id: ids.requestId,
+              task_id: latest.id,
+              source_revision: latest.revision,
+              repository_id: repository.id,
+              repository_revision: repository.revision,
+              repo_path: checkout,
+              runner_id: remoteRunnerId,
+              provider: saved.provider === "claude" || saved.provider === "codex" ? saved.provider : "claude",
+              permission_mode: saved.permission === "bypass" ? "ask" : saved.permission,
+              acknowledge_bypass: false,
+            }
+          : {
+              kind: "managed",
+              id: ids.runId,
+              request_id: ids.requestId,
+              task_id: latest.id,
+              source_revision: latest.revision,
+              repository_id: repository.id,
+              repository_revision: repository.revision,
+              repo_path: checkout,
+              worktree: true,
+              provider: supportsManaged(saved.provider) ? saved.provider : "claude",
+              permission_mode: saved.permission === "bypass" ? "ask" : saved.permission,
+              acknowledge_bypass: false,
+            },
+      ), WORKTREE_PREPARE_TIMEOUT_MS, undefined, signal);
       // Ends the wait on a stop; the run it was starting is left to its agent, like any started run.
       const started = await stoppable(startPreparedAttempt(run), signal);
       if (!started.ok) throw new Error(started.error);
@@ -266,12 +297,12 @@ function adopt(runner: WaveRunner): WaveRunner {
   return runner;
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }): Promise<WaveRunner> {
+export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; runnerId?: string }): Promise<WaveRunner> {
   if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
   const found = await findActiveWave(taskApi);
   if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
   if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)));
+  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority, input.runnerId)));
 }
 
 /** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */

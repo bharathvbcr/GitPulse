@@ -186,6 +186,30 @@ describe("launching a member", () => {
     expect(read).toEqual({ state: "running", exitCode: null, cwd: "/wt/a", reason: "" });
   });
 
+  it("prepares an external_terminal run targeting runner_id when a remote runner is selected", async () => {
+    mocks.getTask.mockResolvedValue({ id: "t1", revision: 9 });
+    mocks.prepareTaskRun.mockResolvedValue({ id: "prepared", runner_id: "r-1234567890ab" });
+    mocks.startPreparedAttempt.mockResolvedValue({ ok: true, run: run() });
+    const deps = await waveDeps("repo-1", async () => {}, undefined, "r-1234567890ab");
+    await deps.launch("t1", { runId: "run-1", requestId: "req-1" }, live());
+    expect(mocks.prepareTaskRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "external_terminal",
+        id: "run-1",
+        request_id: "req-1",
+        task_id: "t1",
+        source_revision: 9,
+        repository_id: "repo-1",
+        repository_revision: 4,
+        repo_path: "/repo",
+        runner_id: "r-1234567890ab",
+        acknowledge_bypass: false,
+      }),
+    );
+    expect(mocks.prepareTaskRun.mock.calls[0][0].worktree).toBeUndefined();
+    expect(mocks.startPreparedAttempt).toHaveBeenCalledWith({ id: "prepared", runner_id: "r-1234567890ab" });
+  });
+
   it("throws the host's reason when the prepared run would not start", async () => {
     mocks.getTask.mockResolvedValue({ id: "t1", revision: 1 });
     mocks.prepareTaskRun.mockResolvedValue({ id: "prepared" });
