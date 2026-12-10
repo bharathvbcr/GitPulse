@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { derived, writable, type Readable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -52,6 +52,7 @@ import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLog
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
+import { hostHeadroom } from "../ui/appearance/hostHeadroom";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
@@ -1507,14 +1508,82 @@ function createInterfaceStore() {
 
 export const interfaceStore = createInterfaceStore();
 
+function pickAppearancePrefs(prefs: InterfacePrefs): AppearancePrefs {
+  return {
+    accent: prefs.accent,
+    customAccent: prefs.customAccent,
+    customTheme: prefs.customTheme,
+    customThemeByAppearance: prefs.customThemeByAppearance,
+    fontUi: prefs.fontUi,
+    fontMono: prefs.fontMono,
+    density: prefs.density,
+    radiusScale: prefs.radiusScale,
+    materialIntensity: prefs.materialIntensity,
+    floatBlur: prefs.floatBlur,
+    fieldLevel: prefs.fieldLevel,
+    fieldHue: prefs.fieldHue,
+    reduceTransparency: prefs.reduceTransparency,
+    backdrop: prefs.backdrop,
+    wallpaperIntensity: prefs.wallpaperIntensity,
+    wallpaperMotion: prefs.wallpaperMotion,
+    savedThemes: prefs.savedThemes,
+    logoStyle: prefs.logoStyle,
+    logoPalette: prefs.logoPalette,
+  };
+}
+
+function sameAppearancePrefs(a: AppearancePrefs, b: AppearancePrefs): boolean {
+  return (
+    Object.is(a.accent, b.accent) &&
+    Object.is(a.customAccent, b.customAccent) &&
+    Object.is(a.customTheme, b.customTheme) &&
+    Object.is(a.customThemeByAppearance?.dark ?? null, b.customThemeByAppearance?.dark ?? null) &&
+    Object.is(a.customThemeByAppearance?.light ?? null, b.customThemeByAppearance?.light ?? null) &&
+    Object.is(a.fontUi, b.fontUi) &&
+    Object.is(a.fontMono, b.fontMono) &&
+    Object.is(a.density, b.density) &&
+    Object.is(a.radiusScale, b.radiusScale) &&
+    Object.is(a.materialIntensity.dark, b.materialIntensity.dark) &&
+    Object.is(a.materialIntensity.light, b.materialIntensity.light) &&
+    Object.is(a.floatBlur, b.floatBlur) &&
+    Object.is(a.fieldLevel, b.fieldLevel) &&
+    Object.is(a.fieldHue, b.fieldHue) &&
+    Object.is(a.reduceTransparency, b.reduceTransparency) &&
+    Object.is(a.backdrop, b.backdrop) &&
+    Object.is(a.wallpaperIntensity, b.wallpaperIntensity) &&
+    Object.is(a.wallpaperMotion, b.wallpaperMotion) &&
+    Object.is(a.savedThemes, b.savedThemes) &&
+    Object.is(a.logoStyle, b.logoStyle) &&
+    Object.is(a.logoPalette, b.logoPalette)
+  );
+}
+
+/**
+ * Projects `store` down to the keys `planAppearance` reads and suppresses
+ * emissions whenever an unrelated preference changes.
+ */
+export function selectAppearancePrefs(store: Readable<InterfacePrefs>): Readable<AppearancePrefs> {
+  let last: AppearancePrefs | null = null;
+  return derived<Readable<InterfacePrefs>, AppearancePrefs>(store, (value, set) => {
+    const next = pickAppearancePrefs(value);
+    if (last === null || !sameAppearancePrefs(last, next)) {
+      last = next;
+      set(next);
+    }
+  });
+}
+
+export const appearancePrefs: Readable<AppearancePrefs> = selectAppearancePrefs(interfaceStore);
+
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as
 // long as the page. It is a no-op without a document.
 installAppearance({
-  prefs: interfaceStore,
+  prefs: appearancePrefs,
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  headroom: hostHeadroom,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.

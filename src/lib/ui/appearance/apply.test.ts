@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { get, writable } from "svelte/store";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
@@ -11,6 +11,7 @@ import {
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
   appearanceNotes,
+  clearAppearanceMemoCache,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -22,10 +23,15 @@ import {
 } from "./apply";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
+import * as colorDerive from "../color/derive";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
+import * as materialModel from "./materialModel";
+import { BUSY_LOAD, createHostHeadroomStore } from "./hostHeadroom";
+import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import { appearancePrefs, interfaceStore } from "../../stores/interfaceStore";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
 
@@ -607,5 +613,274 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+class CountingRoot implements AppearanceTarget {
+  readonly values = new Map<string, string>();
+  readonly attributes = new Map<string, string>();
+  readonly setProps: Array<[string, string]> = [];
+  readonly removedProps: string[] = [];
+  readonly setAttrs: Array<[string, string]> = [];
+  readonly removedAttrs: string[] = [];
+  readonly style = {
+    setProperty: (name: string, value: string) => {
+      this.values.set(name, value);
+      this.setProps.push([name, value]);
+    },
+    removeProperty: (name: string) => {
+      this.values.delete(name);
+      this.removedProps.push(name);
+    },
+  };
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+    this.setAttrs.push([name, value]);
+  }
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+    this.removedAttrs.push(name);
+  }
+  resetCounts() {
+    this.setProps.length = 0;
+    this.removedProps.length = 0;
+    this.setAttrs.length = 0;
+    this.removedAttrs.length = 0;
+  }
+}
+
+const quietPulse: HostLoadPulse = {
+  state: "fresh",
+  pressure: "normal",
+  level: "normal",
+  age_ms: 500,
+  enabled: true,
+  compressor_thrash: false,
+  role: "writer",
+  governor: {
+    admit: true,
+    shed_background: false,
+    shed_reactive: false,
+    binding: null,
+    refusing_for_s: null,
+    notice: false,
+    overridden: false,
+    largest_foreign: null,
+  },
+  power: "ac",
+  thermal: "nominal",
+  load_per_core: 0.2,
+};
+
+describe("writeAppearance diffing", () => {
+  it("mutates only changed CSS variables and attributes between consecutive plans", () => {
+    const root = new CountingRoot();
+    const first = planAppearance(prefs({ floatBlur: 20, materialIntensity: both(0.4), density: "compact" }), mac);
+    writeAppearance(first, root);
+    root.resetCounts();
+
+    // Identical plan writes nothing at all.
+    writeAppearance(first, root, first);
+    expect(root.setProps).toEqual([]);
+    expect(root.removedProps).toEqual([]);
+    expect(root.setAttrs).toEqual([]);
+    expect(root.removedAttrs).toEqual([]);
+
+    // Changing only floatBlur mutates only --gp-float-blur.
+    const second = planAppearance(prefs({ floatBlur: 12, materialIntensity: both(0.4), density: "compact" }), mac);
+    writeAppearance(second, root, first);
+    expect(root.setProps).toEqual([["--gp-float-blur", "12px"]]);
+    expect(root.removedProps).toEqual([]);
+    expect(root.setAttrs).toEqual([]);
+    expect(root.removedAttrs).toEqual([]);
+
+    // Turning floatBlur off removes --gp-float-blur and sets data-float-blur="off".
+    root.resetCounts();
+    const third = planAppearance(prefs({ floatBlur: 0, materialIntensity: both(0.4), density: "compact" }), mac);
+    writeAppearance(third, root, second);
+    expect(root.setProps).toEqual([]);
+    expect(root.removedProps).toEqual(["--gp-float-blur"]);
+    expect(root.setAttrs).toEqual([["data-float-blur", "off"]]);
+    expect(root.removedAttrs).toEqual([]);
+  });
+});
+
+describe("appearancePrefs narrow subscription", () => {
+  it("invokes planAppearance zero times when non-appearance interfaceStore keys change", () => {
+    interfaceStore.reset();
+    const root = new CountingRoot();
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const planSpy = vi.fn(planAppearance);
+
+    const stop = installAppearance({
+      prefs: appearancePrefs,
+      theme,
+      platform,
+      target: root,
+      plan: planSpy,
+    });
+    expect(planSpy).toHaveBeenCalledTimes(1);
+    root.resetCounts();
+
+    // Mutate several non-appearance preferences.
+    interfaceStore.setTerminalGpu(false);
+    interfaceStore.setTerminalOptionAsMeta(false);
+    interfaceStore.setTimestampStyle("absolute");
+    interfaceStore.setHighRefresh(true);
+
+    expect(planSpy).toHaveBeenCalledTimes(1);
+    expect(root.setProps).toEqual([]);
+    expect(root.removedProps).toEqual([]);
+    expect(root.setAttrs).toEqual([]);
+    expect(root.removedAttrs).toEqual([]);
+
+    // Mutating an appearance preference runs planAppearance once and writes only that property.
+    interfaceStore.setFloatBlur(18);
+    expect(planSpy).toHaveBeenCalledTimes(2);
+    expect(root.setProps).toEqual([["--gp-float-blur", "18px"]]);
+    expect(root.removedProps).toEqual([]);
+    expect(root.setAttrs).toEqual([]);
+    expect(root.removedAttrs).toEqual([]);
+
+    stop();
+    interfaceStore.reset();
+  });
+});
+
+describe("memoized deriveTokens and measureFloor", () => {
+  it("reuses cached deriveTokens and measureFloor when floatBlur or materialIntensity changes with a custom theme", () => {
+    clearAppearanceMemoCache();
+    const custom = exportTheme({
+      name: "Midnight",
+      appearance: "dark",
+      colors: { base: "#0a0c14", accent: "#6d8cff" },
+    });
+    if (!custom.ok) throw new Error("fixture invalid");
+
+    const floorSpy = vi.spyOn(materialModel, "measureFloor");
+    const deriveSpy = vi.spyOn(colorDerive, "deriveTokens");
+    try {
+      const p1 = planAppearance(prefs({ customTheme: custom.theme, floatBlur: 34, materialIntensity: both(0.2) }), mac);
+      const p2 = planAppearance(prefs({ customTheme: custom.theme, floatBlur: 16, materialIntensity: both(0.2) }), mac);
+      const p3 = planAppearance(prefs({ customTheme: custom.theme, floatBlur: 16, materialIntensity: both(0.75) }), mac);
+
+      expect(p1.materialFloor).toBe(p2.materialFloor);
+      expect(p2.materialFloor).toBe(p3.materialFloor);
+      expect(floorSpy).toHaveBeenCalledTimes(1);
+      expect(deriveSpy).toHaveBeenCalledTimes(1);
+
+      // Changing fieldHue invalidates measureFloor but still reuses deriveTokens.
+      planAppearance(prefs({ customTheme: custom.theme, floatBlur: 16, materialIntensity: both(0.75), fieldHue: 90 }), mac);
+      expect(floorSpy).toHaveBeenCalledTimes(2);
+      expect(deriveSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      floorSpy.mockRestore();
+      deriveSpy.mockRestore();
+    }
+  });
+});
+
+describe("float blur host-headroom load gate", () => {
+  const pressureCases: Array<[string, Partial<HostLoadPulse>]> = [
+    ["battery power", { power: "battery" }],
+    ["serious thermal state", { thermal: "serious" }],
+    ["critical thermal state", { thermal: "critical" }],
+    ["memory pressure", { pressure: "warn" }],
+    ["compressor thrash", { compressor_thrash: true }],
+    ["load above BUSY_LOAD", { load_per_core: BUSY_LOAD + 0.1 }],
+  ];
+
+  it.each(pressureCases)("sets data-float-blur=\"off\" on %s and restores when headroom returns", (_label, patch) => {
+    const root = new CountingRoot();
+    const prefStore = writable<AppearancePrefs>(prefs({ floatBlur: 24 }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const pulse = writable<HostLoadPulse | null>(quietPulse);
+    const headroom = createHostHeadroomStore(pulse);
+
+    const stop = installAppearance({ prefs: prefStore, theme, platform, headroom, target: root });
+    expect(root.values.get("--gp-float-blur")).toBe("24px");
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+
+    // Apply pressure.
+    pulse.set({ ...quietPulse, ...patch });
+    expect(root.attributes.get("data-float-blur")).toBe("off");
+    expect(root.values.has("--gp-float-blur")).toBe(false);
+    expect(get(appearanceNotes).map((n) => n.id)).toContain("float-blur-load-gated");
+    // Saved preference is untouched.
+    expect(get(prefStore).floatBlur).toBe(24);
+
+    // Headroom returns: blur restores automatically.
+    pulse.set(quietPulse);
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.get("--gp-float-blur")).toBe("24px");
+    expect(get(appearanceNotes).map((n) => n.id)).not.toContain("float-blur-load-gated");
+
+    stop();
+  });
+
+  it("leaves float blur untouched when host sensing is disabled", () => {
+    const pulse = writable<HostLoadPulse | null>({ ...quietPulse, enabled: false, power: "battery" });
+    const headroom = createHostHeadroomStore(pulse);
+    const plan = planAppearance(prefs({ floatBlur: 24 }), { ...mac, hostHeadroom: get(headroom) });
+    expect(plan.attributes["data-float-blur"]).toBeNull();
+    expect(plan.vars["--gp-float-blur"]).toBe("24px");
+    expect(plan.notes.map((n) => n.id)).not.toContain("float-blur-load-gated");
+  });
+});
+
+describe("installAppearance frame coalescing", () => {
+  it("coalesces rapid slider bursts to one DOM write per animation frame", () => {
+    const root = new CountingRoot();
+    const prefStore = writable<AppearancePrefs>(prefs({ floatBlur: 34 }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const planSpy = vi.fn(planAppearance);
+
+    let nextId = 1;
+    const frames = new Map<number, () => void>();
+    const scheduleFrame = vi.fn((cb: () => void) => {
+      const id = nextId++;
+      frames.set(id, cb);
+      return id;
+    });
+    const cancelFrame = vi.fn((id: number) => {
+      frames.delete(id);
+    });
+
+    const stop = installAppearance({
+      prefs: prefStore,
+      theme,
+      platform,
+      target: root,
+      plan: planSpy,
+      scheduleFrame,
+      cancelFrame,
+    });
+    // Initial apply is synchronous.
+    expect(planSpy).toHaveBeenCalledTimes(1);
+    root.resetCounts();
+
+    // Burst of 6 rapid slider values within a single frame.
+    for (const px of [30, 26, 22, 18, 14, 10]) {
+      prefStore.set(prefs({ floatBlur: px }));
+    }
+    expect(scheduleFrame).toHaveBeenCalledTimes(1);
+    expect(planSpy).toHaveBeenCalledTimes(1);
+    expect(root.setProps).toEqual([]);
+
+    // Flush the single animation frame: only the final value is written once.
+    for (const cb of [...frames.values()]) cb();
+    frames.clear();
+    expect(planSpy).toHaveBeenCalledTimes(2);
+    expect(root.setProps).toEqual([["--gp-float-blur", "10px"]]);
+
+    // Unsubscribing cancels any pending frame.
+    prefStore.set(prefs({ floatBlur: 6 }));
+    expect(frames.size).toBe(1);
+    stop();
+    expect(cancelFrame).toHaveBeenCalledTimes(1);
+    expect(frames.size).toBe(0);
   });
 });
