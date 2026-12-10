@@ -30,6 +30,7 @@
 
 mod anchor;
 pub mod attribution;
+pub mod audit_export;
 pub mod bindings;
 mod blob_id;
 mod cap;
@@ -88,7 +89,10 @@ CREATE TABLE IF NOT EXISTS events (
   duration_ms    INTEGER,
   detail_json    TEXT,
   occurred_at    TEXT,
-  reflog_ordinal INTEGER
+  reflog_ordinal INTEGER,
+  chain_seq      INTEGER,
+  prev_sha256    TEXT,
+  row_sha256     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_repo_ts ON events(repo_path, ts_utc);
 CREATE INDEX IF NOT EXISTS idx_events_reflog   ON events(worktree_path, object)
@@ -416,9 +420,28 @@ fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
         .map_err(failed)?
         .collect::<Result<_, _>>()
         .map_err(failed)?;
-    Ok(schema_object_names()
+    if !schema_object_names()
         .iter()
-        .all(|name| present.contains(*name)))
+        .all(|name| present.contains(*name))
+    {
+        return Ok(false);
+    }
+    let chain_cols: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('events')
+             WHERE name IN ('chain_seq', 'prev_sha256', 'row_sha256')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
+    Ok(chain_cols == 3)
+}
+
+fn ensure_chain_columns(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_missing(conn, "events", "chain_seq", "INTEGER")?;
+    add_column_if_missing(conn, "events", "prev_sha256", "TEXT")?;
+    add_column_if_missing(conn, "events", "row_sha256", "TEXT")?;
+    Ok(())
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -460,10 +483,12 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped < WRITER_VERSION {
         tx.execute_batch(SCHEMA).map_err(failed)?;
         migrate_to_writer_2(&tx).map_err(failed)?;
+        ensure_chain_columns(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
+        ensure_chain_columns(&tx).map_err(failed)?;
     }
     tx.commit().map_err(failed)
 }
@@ -2292,12 +2317,294 @@ fn insert(conn: &Connection, event: &Prepared) -> Result<i64, LedgerError> {
         .ok_or_else(|| LedgerError::new("insert_failed", "an insert changed no row"))
 }
 
+/// Genesis `prev_sha256` used for the first chained event in a local ledger.
+pub const GENESIS_PREV_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// On-disk tamper-evident hash-chain metadata for a single `events` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventChainRecord {
+    pub id: i64,
+    pub ulid: String,
+    pub chain_seq: Option<i64>,
+    pub prev_sha256: Option<String>,
+    pub row_sha256: Option<String>,
+}
+
+/// Computes the canonical on-disk SHA-256 hash-chain digest for a local ledger row.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_local_event_row_sha256(
+    prev_sha256: &str,
+    chain_seq: i64,
+    ulid: &str,
+    ts_utc: &str,
+    schema_version: i64,
+    repo_path: &str,
+    worktree_path: Option<&str>,
+    actor_kind: &str,
+    actor_id: Option<&str>,
+    session_id: Option<&str>,
+    task_id: Option<&str>,
+    action: &str,
+    object: Option<&str>,
+    argv_json: Option<&str>,
+    outcome: &str,
+    verdict_json: Option<&str>,
+    before_ref: Option<&str>,
+    after_ref: Option<&str>,
+    duration_ms: Option<i64>,
+    detail_json: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn feed_str(h: &mut Sha256, s: &str) {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    }
+    fn feed_opt_str(h: &mut Sha256, v: Option<&str>) {
+        match v {
+            Some(s) => {
+                h.update([1u8]);
+                feed_str(h, s);
+            }
+            None => h.update([0u8]),
+        }
+    }
+    fn feed_opt_i64(h: &mut Sha256, v: Option<i64>) {
+        match v {
+            Some(n) => {
+                h.update([1u8]);
+                h.update(n.to_be_bytes());
+            }
+            None => h.update([0u8]),
+        }
+    }
+
+    let mut h = Sha256::new();
+    h.update(b"gitpulse-local-ledger-chain/v1\0");
+    feed_str(&mut h, prev_sha256);
+    h.update(chain_seq.to_be_bytes());
+    feed_str(&mut h, ulid);
+    feed_str(&mut h, ts_utc);
+    h.update(schema_version.to_be_bytes());
+    feed_str(&mut h, repo_path);
+    feed_opt_str(&mut h, worktree_path);
+    feed_str(&mut h, actor_kind);
+    feed_opt_str(&mut h, actor_id);
+    feed_opt_str(&mut h, session_id);
+    feed_opt_str(&mut h, task_id);
+    feed_str(&mut h, action);
+    feed_opt_str(&mut h, object);
+    feed_opt_str(&mut h, argv_json);
+    feed_str(&mut h, outcome);
+    feed_opt_str(&mut h, verdict_json);
+    feed_opt_str(&mut h, before_ref);
+    feed_opt_str(&mut h, after_ref);
+    feed_opt_i64(&mut h, duration_ms);
+    feed_opt_str(&mut h, detail_json);
+
+    let digest = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn next_chain_link(conn: &Connection) -> Result<(i64, String), LedgerError> {
+    let head: Option<(Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT chain_seq, row_sha256 FROM events
+             WHERE chain_seq IS NOT NULL
+             ORDER BY chain_seq DESC, id DESC
+             LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| LedgerError::new("chain_read_failed", e.to_string()))?;
+    match head {
+        Some((Some(seq), Some(hash))) if !hash.is_empty() => Ok((seq + 1, hash)),
+        Some((Some(seq), _)) => Ok((seq + 1, GENESIS_PREV_SHA256.to_string())),
+        _ => Ok((1, GENESIS_PREV_SHA256.to_string())),
+    }
+}
+
+/// Reads on-disk hash-chain metadata (`chain_seq`, `prev_sha256`, `row_sha256`)
+/// for the specified event IDs in read-only mode. Gracefully returns empty maps
+/// for legacy pre-chain databases that lack the columns.
+pub fn query_event_chain_map_readonly(
+    repo_path: &str,
+    event_ids: &[i64],
+) -> Result<HashMap<i64, EventChainRecord>, LedgerError> {
+    if event_ids.is_empty() || !is_initialised(repo_path) {
+        return Ok(HashMap::new());
+    }
+    with_access(repo_path, Access::ReadOnly, |conn| {
+        let has_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events')
+                 WHERE name IN ('chain_seq', 'prev_sha256', 'row_sha256')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+        if has_cols < 3 {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(event_ids.len());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ulid, chain_seq, prev_sha256, row_sha256
+                 FROM events WHERE id = ?1",
+            )
+            .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+        for &id in event_ids {
+            if let Some(rec) = stmt
+                .query_row(params![id], |row| {
+                    Ok(EventChainRecord {
+                        id: row.get(0)?,
+                        ulid: row.get(1)?,
+                        chain_seq: row.get(2)?,
+                        prev_sha256: row.get(3)?,
+                        row_sha256: row.get(4)?,
+                    })
+                })
+                .optional()
+                .map_err(|e| LedgerError::new("query_failed", e.to_string()))?
+            {
+                out.insert(rec.id, rec);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Verifies the on-disk hash chain for all chained rows in `repo_path`'s ledger.
+/// Returns the number of verified rows and the head `(chain_seq, row_sha256)`.
+pub fn verify_local_chain_readonly(repo_path: &str) -> Result<(usize, i64, String), LedgerError> {
+    if !is_initialised(repo_path) {
+        return Ok((0, 0, GENESIS_PREV_SHA256.to_string()));
+    }
+    with_access(repo_path, Access::ReadOnly, |conn| {
+        let has_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events')
+                 WHERE name IN ('chain_seq', 'prev_sha256', 'row_sha256')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+        if has_cols < 3 {
+            return Ok((0, 0, GENESIS_PREV_SHA256.to_string()));
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT chain_seq, prev_sha256, row_sha256,
+                        ulid, ts_utc, schema_version, repo_path, worktree_path,
+                        actor_kind, actor_id, session_id, task_id, action, object,
+                        argv_json, outcome, verdict_json, before_ref, after_ref,
+                        duration_ms, detail_json
+                 FROM events
+                 WHERE chain_seq IS NOT NULL
+                 ORDER BY chain_seq ASC, id ASC",
+            )
+            .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+        let mut expected_seq = 1i64;
+        let mut expected_prev = GENESIS_PREV_SHA256.to_string();
+        let mut count = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| LedgerError::new("row_failed", e.to_string()))?
+        {
+            let chain_seq: i64 = row
+                .get(0)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let prev_sha256: String = row
+                .get(1)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let row_sha256: String = row
+                .get(2)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            if chain_seq != expected_seq {
+                return Err(LedgerError::new(
+                    "chain_broken",
+                    format!("expected chain_seq {expected_seq}, got {chain_seq}"),
+                ));
+            }
+            if !prev_sha256.eq_ignore_ascii_case(&expected_prev) {
+                return Err(LedgerError::new(
+                    "chain_broken",
+                    format!("prev_sha256 mismatch at chain_seq {chain_seq}"),
+                ));
+            }
+            let ulid: String = row.get(3).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let ts_utc: String = row.get(4).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let schema_version: i64 = row.get(5).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let rpath: String = row.get(6).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let worktree_path: Option<String> = row.get(7).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let actor_kind: String = row.get(8).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let actor_id: Option<String> = row.get(9).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let session_id: Option<String> = row.get(10).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let task_id: Option<String> = row.get(11).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let action: String = row.get(12).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let object: Option<String> = row.get(13).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let argv_json: Option<String> = row.get(14).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let outcome: String = row.get(15).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let verdict_json: Option<String> = row.get(16).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let before_ref: Option<String> = row.get(17).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let after_ref: Option<String> = row.get(18).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let duration_ms: Option<i64> = row.get(19).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+            let detail_json: Option<String> = row.get(20).map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+
+            let computed = compute_local_event_row_sha256(
+                &prev_sha256,
+                chain_seq,
+                &ulid,
+                &ts_utc,
+                schema_version,
+                &rpath,
+                worktree_path.as_deref(),
+                &actor_kind,
+                actor_id.as_deref(),
+                session_id.as_deref(),
+                task_id.as_deref(),
+                &action,
+                object.as_deref(),
+                argv_json.as_deref(),
+                &outcome,
+                verdict_json.as_deref(),
+                before_ref.as_deref(),
+                after_ref.as_deref(),
+                duration_ms,
+                detail_json.as_deref(),
+            );
+            if !computed.eq_ignore_ascii_case(&row_sha256) {
+                return Err(LedgerError::new(
+                    "chain_broken",
+                    format!("row_sha256 mismatch at chain_seq {chain_seq}"),
+                ));
+            }
+            expected_prev = row_sha256;
+            expected_seq += 1;
+            count += 1;
+        }
+        Ok((count, expected_seq - 1, expected_prev))
+    })
+}
+
 const INSERT_SQL: &str = "INSERT INTO events (
              ulid, ts_utc, schema_version, repo_path, worktree_path,
              actor_kind, actor_id, session_id, task_id, action, object,
              argv_json, outcome, verdict_json, before_ref, after_ref,
-             duration_ms, detail_json, occurred_at, reflog_ordinal
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)";
+             duration_ms, detail_json, occurred_at, reflog_ordinal,
+             chain_seq, prev_sha256, row_sha256
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)";
 
 /// What [`insert_transcript_row`] did.
 enum TranscriptInsert {
@@ -2353,6 +2660,29 @@ fn insert_transcript_row(
 /// Runs `sql` (an [`INSERT_SQL`] with an optional conflict clause) for `event`;
 /// `None` when the conflict clause turned the insert into nothing.
 fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<i64>, LedgerError> {
+    let (chain_seq, prev_sha256) = next_chain_link(conn)?;
+    let row_sha256 = compute_local_event_row_sha256(
+        &prev_sha256,
+        chain_seq,
+        &event.ulid,
+        &event.ts,
+        SCHEMA_VERSION,
+        &event.repo_path,
+        event.worktree_path.as_deref(),
+        event.actor_kind,
+        event.actor_id.as_deref(),
+        event.session_id.as_deref(),
+        event.task_id.as_deref(),
+        &event.action,
+        event.object.as_deref(),
+        event.argv.as_deref(),
+        event.outcome,
+        event.verdict.as_deref(),
+        event.before_ref.as_deref(),
+        event.after_ref.as_deref(),
+        event.duration_ms,
+        event.detail.as_deref(),
+    );
     let changed = conn
         .execute(
             sql,
@@ -2377,6 +2707,9 @@ fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<
                 event.detail,
                 event.occurred_at,
                 event.reflog_ordinal,
+                chain_seq,
+                prev_sha256,
+                row_sha256,
             ],
         )
         .map_err(|e| match e {
@@ -4240,13 +4573,15 @@ fn import_legacy_page(
                  ulid, ts_utc, schema_version, repo_path, worktree_path,
                  actor_kind, actor_id, session_id, task_id, action, object,
                  argv_json, outcome, verdict_json, before_ref, after_ref,
-                 duration_ms, detail_json, occurred_at, reflog_ordinal
+                 duration_ms, detail_json, occurred_at, reflog_ordinal,
+                 chain_seq, prev_sha256, row_sha256
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
                  {imported_time},
                  CASE WHEN ?10 LIKE 'reflog.%' AND ?11 IS NOT NULL THEN
                      (SELECT COALESCE(MAX(COALESCE(reflog_ordinal, 0)) + 1, 0)
                       FROM events WHERE {REFLOG_ROWS} AND {group})
-                 WHEN ?10 LIKE 'reflog.%' THEN 0 END)
+                 WHEN ?10 LIKE 'reflog.%' THEN 0 END,
+                 ?19, ?20, ?21)
              ON CONFLICT(ulid) DO NOTHING"
         );
         for source_event in page {
@@ -4258,6 +4593,29 @@ fn import_legacy_page(
                 }
                 None => source_event,
             };
+            let (chain_seq, prev_sha256) = next_chain_link(&transaction)?;
+            let row_sha256 = compute_local_event_row_sha256(
+                &prev_sha256,
+                chain_seq,
+                &event.ulid,
+                &event.ts_utc,
+                event.schema_version,
+                &event.repo_path,
+                event.worktree_path.as_deref(),
+                &event.actor_kind,
+                event.actor_id.as_deref(),
+                event.session_id.as_deref(),
+                event.task_id.as_deref(),
+                &event.action,
+                event.object.as_deref(),
+                event.argv_json.as_deref(),
+                &event.outcome,
+                event.verdict_json.as_deref(),
+                event.before_ref.as_deref(),
+                event.after_ref.as_deref(),
+                event.duration_ms,
+                event.detail_json.as_deref(),
+            );
             let changed = transaction
                 .execute(
                     &insert_sql,
@@ -4280,6 +4638,9 @@ fn import_legacy_page(
                         event.after_ref,
                         event.duration_ms,
                         event.detail_json,
+                        chain_seq,
+                        prev_sha256,
+                        row_sha256,
                     ],
                 )
                 .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
