@@ -1006,32 +1006,62 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
         { target },
       ),
-    createFile: async (filePath: string, target?: MutationTarget | null) =>
+    createFile: async (
+      filePath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating(
         "create",
         filePath,
         (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }),
         {
-          target,
+          ...(repoPath ? { repoPath } : { target }),
           expected: (err) => {
             const refusal = readFileWriteError(err);
             return refusal?.code === "already_exists" && refusal.path === filePath;
           },
         },
       ),
-    movePath: async (from: string, to: string, target?: MutationTarget | null) =>
+    createDir: async (
+      dirPath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
+      runMutating(
+        "create-dir",
+        dirPath,
+        (path) => invokeFn("cmd_create_dir", { repoPath: path, dirPath }),
+        {
+          ...(repoPath ? { repoPath } : { target }),
+          expected: (err) => {
+            const refusal = readFileWriteError(err);
+            return refusal?.code === "already_exists" && refusal.path === dirPath;
+          },
+        },
+      ),
+    movePath: async (
+      from: string,
+      to: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating(
         "move",
         `${from} → ${to}`,
         (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
-        { target },
+        repoPath ? { repoPath } : { target },
       ),
-    deletePath: async (filePath: string, target?: MutationTarget | null) =>
+    deletePath: async (
+      filePath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating<DeleteOutcome>(
         "delete",
         filePath,
         (path) => invokeFn("cmd_delete_path", { repoPath: path, path: filePath }),
-        { target },
+        repoPath ? { repoPath } : { target },
       ),
     pruneWorktrees: async (target?: MutationTarget | null) =>
       runMutating(

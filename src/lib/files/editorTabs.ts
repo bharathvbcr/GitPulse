@@ -4,6 +4,7 @@
  */
 
 import { formatPathParts } from "./formatPath";
+import { isAtOrUnder, remapPath } from "./fileOps";
 
 export interface EditorTab {
   path: string;
@@ -117,4 +118,60 @@ export function dirtyEditorTabPaths(
   return state.tabs
     .filter((tab) => candidates.has(tab.path) && isDirty(tab.path))
     .map((tab) => tab.path);
+}
+
+/**
+ * Updates open tabs and the active selection when `from` (a file or directory)
+ * moves to `to`. Exact matches and descendants under `from/` are remapped;
+ * if a tab already existed at the destination path, the two merge into one
+ * tab that stays pinned if either was pinned.
+ */
+export function remapEditorTabs(
+  state: EditorTabState,
+  from: string,
+  to: string,
+): EditorTabState {
+  if (!from || !to || from === to) return state;
+  let changed = false;
+  const tabs: EditorTab[] = [];
+  const indexByPath = new Map<string, number>();
+  for (const tab of state.tabs) {
+    const nextPath = isAtOrUnder(tab.path, from) ? remapPath(tab.path, from, to) : tab.path;
+    if (nextPath !== tab.path) changed = true;
+    const existingIdx = indexByPath.get(nextPath);
+    if (existingIdx !== undefined) {
+      changed = true;
+      const existing = tabs[existingIdx];
+      tabs[existingIdx] = { ...existing, preview: existing.preview && tab.preview };
+      continue;
+    }
+    indexByPath.set(nextPath, tabs.length);
+    tabs.push(
+      nextPath === tab.path
+        ? tab
+        : { ...tab, path: nextPath, name: formatPathParts(nextPath).name },
+    );
+  }
+  const active =
+    state.active && isAtOrUnder(state.active, from)
+      ? remapPath(state.active, from, to)
+      : state.active;
+  if (active !== state.active) changed = true;
+  return changed ? { tabs, active } : state;
+}
+
+/**
+ * Closes every tab at `path` or nested under `path/`, falling back to a
+ * surviving neighbor when the active tab is among those removed.
+ */
+export function closeEditorTabsUnder(
+  state: EditorTabState,
+  path: string,
+): EditorTabState {
+  if (!path) return state;
+  const victims = state.tabs
+    .filter((tab) => isAtOrUnder(tab.path, path))
+    .map((tab) => tab.path);
+  if (victims.length === 0) return state;
+  return closeEditorTabs(state, victims);
 }

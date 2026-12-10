@@ -29,7 +29,7 @@ export function describeDelete(
   files: readonly string[],
   untracked: ReadonlySet<string>,
 ): string {
-  const inside = files.filter((file) => isAtOrUnder(file, path));
+  const inside = files.filter((file) => !file.endsWith("/") && isAtOrUnder(file, path));
   const lost = inside.filter((file) => untracked.has(file)).length;
   const kept = inside.length - lost;
   const lines = [
