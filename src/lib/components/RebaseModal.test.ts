@@ -26,6 +26,13 @@ describe("RebaseModal plan validation", () => {
     expect(source).toMatch(/\{#if planProblem\}\s*<p role="alert"[^>]*>\{planProblem\}<\/p>/);
   });
 
+  it("refreshes the repository and closes when a rebase parks on conflicts", () => {
+    const fn = source.slice(source.indexOf("async function executeRebase()"), source.indexOf("function setAction("));
+    expect(fn).toContain("await repoStore.refresh(repoPath)");
+    expect(fn).toContain('$repoStore.operation.operation?.kind === "Rebase"');
+    expect(fn).toContain("onClose?.()");
+  });
+
   it("renders closed without a plan problem", () => {
     const { body } = render(RebaseModal, { props: { isOpen: false } });
     expect(body).not.toContain("no kept commit");

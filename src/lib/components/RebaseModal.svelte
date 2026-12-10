@@ -93,6 +93,16 @@
 
       const result = await repoStore.rebaseInteractive(ontoBranch, steps);
       if (!result.ok) {
+        // Native `git rebase -i` parks `.git/rebase-merge/` on conflict. Refresh
+        // so the operation banner and ConflictEditor take over immediately.
+        await repoStore.refresh(repoPath);
+        if (
+          $repoStore.currentPath === repoPath &&
+          $repoStore.operation.operation?.kind === "Rebase"
+        ) {
+          onClose?.();
+          return;
+        }
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
         return;

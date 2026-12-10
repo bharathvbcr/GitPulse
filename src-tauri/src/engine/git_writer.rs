@@ -2204,6 +2204,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for `apply --reverse --unidiff-zero --recount -`: the line
+    /// selective working-tree discard judges and
+    /// [`Self::apply_patch_to_worktree_reverse`] runs.
+    pub fn apply_patch_to_worktree_reverse_argv() -> Vec<&'static str> {
+        vec![
+            "git",
+            "apply",
+            "--reverse",
+            "--unidiff-zero",
+            "--recount",
+            "-",
+        ]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2709,6 +2723,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    pub fn apply_patch_to_worktree_reverse(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_reverse_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
@@ -2723,6 +2751,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if steps.is_empty() {
             return Err("Rebase sequence is empty".into());
         }
+        Self::refuse_if_parked(&repo, "rebase")?;
         Self::refuse_fixture_identity(&repo, false)?;
         validate_rebase_plan(steps)?;
         for step in steps {
@@ -2741,138 +2770,97 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // leaves a commit of onto..HEAD out would delete it from the branch,
         // and one that names a foreign or repeated commit would transplant or
         // duplicate it. Refuse before any state is touched.
-        require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
-        // A refused read is an error: taking it for "detached" would skip the
-        // final `branch -f` and report success with HEAD left detached.
-        let original_branch = crate::engine::git_reader::head_branch(&repo)?;
+        let resolved_oids = require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
+        // A refused read is an error: taking it for "detached" would hide a
+        // broken HEAD probe before invoking git rebase.
+        let _original_branch = crate::engine::git_reader::head_branch(&repo)?;
 
-        // Recovery must never swallow its own failure: the checkout outcome is
-        // captured so a locked index or full disk cannot hide that HEAD was
-        // left detached mid-rebase.
-        let restore = |repo: &std::path::Path| -> Result<(), CommandError> {
-            if let Some(ref branch) = original_branch {
-                git_text(repo, &["checkout", "-f", branch]).map(|_| ())
+        let onto_oid = git_text(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{onto_commit}^{{commit}}"),
+            ],
+        )?
+        .trim()
+        .to_string();
+
+        // Resolve the per-worktree path to `rebase-merge/done` before spawning
+        // git rebase so the message editor can identify `reword` steps without
+        // shelling out to `git` again.
+        let done_rel = git_text(&repo, &["rev-parse", "--git-path", "rebase-merge/done"])?;
+        let done_path = {
+            let p = Path::new(done_rel.trim());
+            if p.is_absolute() {
+                p.to_path_buf()
             } else {
-                git_text(repo, &["checkout", "-f", &original_head]).map(|_| ())
+                repo.join(p)
             }
         };
 
-        git_text(&repo, &["checkout", "--detach", onto_commit])?;
+        let work_dir = tempfile::TempDir::new()
+            .map_err(|e| CommandError::from(format!("Failed to prepare rebase workspace: {e}")))?;
 
-        let result = (|| -> Result<(), CommandError> {
-            for step in steps {
-                match &step.action {
-                    RebaseActionKind::Pick => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (pick {}): {}", step.commit_id, e)
-                            })
+        // Build the native interactive todo list and pre-render any reword messages.
+        let mut todo = String::new();
+        let mut has_rewords = false;
+        let reword_dir = work_dir.path().join("rewords");
+        for (step, oid) in steps.iter().zip(resolved_oids.iter()) {
+            let verb = match &step.action {
+                RebaseActionKind::Pick => "pick",
+                RebaseActionKind::Squash => "squash",
+                RebaseActionKind::Fixup => "fixup",
+                RebaseActionKind::Drop => "drop",
+                RebaseActionKind::Reword(new_msg) => {
+                    if !has_rewords {
+                        std::fs::create_dir_all(&reword_dir).map_err(|e| {
+                            CommandError::from(format!("Failed to create reword dir: {e}"))
                         })?;
+                        has_rewords = true;
                     }
-                    RebaseActionKind::Squash => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (squash {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        Self::commit_inner(&repo, "", true)?;
-                    }
-                    RebaseActionKind::Fixup => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        git_text(&repo, &["commit", "--amend", "--no-edit"])?;
-                    }
-                    RebaseActionKind::Drop => {}
-                    RebaseActionKind::Reword(new_msg) => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (reword {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        // Amending with only the new subject would destroy the
-                        // commit body; rewrite the subject line in place.
-                        let original =
-                            git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                        let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
-                    }
+                    let original = git_text(&repo, &["log", "-1", "--format=%B", oid])?;
+                    let message = reworded_message(&original, new_msg);
+                    std::fs::write(reword_dir.join(format!("{oid}.msg")), message).map_err(
+                        |e| CommandError::from(format!("Failed to write reword message: {e}")),
+                    )?;
+                    "reword"
                 }
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = result {
-            // git_text yields stdout on success; normalize to () so the
-            // composer only ever sees recovery outcomes.
-            let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
-            if let Err(abort_err) = &abort_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: cherry-pick --abort failed in {}: {}",
-                    repo.display(),
-                    abort_err.message()
-                );
-            }
-            let restore_result = restore(&repo);
-            if let Err(restore_err) = &restore_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: checkout -f restore failed in {}: {}",
-                    repo.display(),
-                    restore_err.message()
-                );
-            }
-            return Err(e.wrap(|e| {
-                combine_step_failure_with_recovery(
-                    e,
-                    Some(&abort_result),
-                    &restore_result,
-                    original_branch.as_deref(),
-                    &original_head,
-                )
-            }));
+            };
+            todo.push_str(verb);
+            todo.push(' ');
+            todo.push_str(oid);
+            todo.push('\n');
         }
 
-        if let Some(ref branch) = original_branch {
-            if let Err(e) = git_text(&repo, &["branch", "-f", branch, "HEAD"]) {
-                let restore_result = restore(&repo);
-                if let Err(restore_err) = &restore_result {
-                    log::warn!(
-                        target: "engine",
-                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
-                        repo.display(),
-                        restore_err.message()
-                    );
-                }
-                // No cherry-pick was mid-flight here, so abort_result is None.
-                return Err(e.wrap(|e| {
-                    combine_step_failure_with_recovery(
-                        e,
-                        None,
-                        &restore_result,
-                        original_branch.as_deref(),
-                        &original_head,
-                    )
-                }));
-            }
-            // The rebase is durably applied once `branch -f` succeeded; only
-            // the working-tree checkout remains. Retry once, and if it still
-            // fails never claim total failure — name the true end-state so
-            // the user knows the branch DID move.
-            if let Err(checkout_err) = git_text(&repo, &["checkout", branch]) {
-                if git_text(&repo, &["checkout", branch]).is_err() {
-                    return Err(checkout_err.wrap(|checkout_err| {
-                        format!(
-                            "rebase was applied to '{branch}', but working-tree checkout failed: \
-                         {checkout_err}"
-                        )
-                    }));
-                }
-            }
-        }
+        let todo_path = work_dir.path().join("todo");
+        std::fs::write(&todo_path, &todo)
+            .map_err(|e| CommandError::from(format!("Failed to write rebase todo list: {e}")))?;
+
+        let (seq_editor_cmd, msg_editor_cmd) = write_rebase_editor_scripts(work_dir.path())?;
+
+        let reword_dir_os = if has_rewords {
+            reword_dir.as_os_str()
+        } else {
+            std::ffi::OsStr::new("")
+        };
+        let extra_env: [(&str, &std::ffi::OsStr); 5] = [
+            ("GIT_SEQUENCE_EDITOR", seq_editor_cmd.as_os_str()),
+            ("GIT_EDITOR", msg_editor_cmd.as_os_str()),
+            ("WAYLODE_REBASE_TODO", todo_path.as_os_str()),
+            ("WAYLODE_REBASE_DONE", done_path.as_os_str()),
+            ("WAYLODE_REBASE_REWORD_DIR", reword_dir_os),
+        ];
+
+        // Run native `git rebase -i --onto <onto_oid> <onto_oid>`. On conflict,
+        // Git leaves `.git/rebase-merge/` parked on disk so `repo_op` reports
+        // `OperationKind::Rebase` and ConflictEditor handles Continue/Skip/Abort.
+        crate::engine::git_cli::git_text_with_env(
+            &repo,
+            &["rebase", "-i", "--onto", &onto_oid, &onto_oid],
+            &extra_env,
+        )?;
         Ok(())
     }
 
@@ -4384,7 +4372,7 @@ fn require_plan_covers_range(
     onto: &str,
     head: &str,
     steps: &[RebaseStep],
-) -> Result<(), CommandError> {
+) -> Result<Vec<String>, CommandError> {
     let listing = git_text(
         repo,
         &[
@@ -4421,6 +4409,7 @@ fn require_plan_covers_range(
         .into());
     }
     let mut planned = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(steps.len());
     for step in steps {
         let oid = git_text(
             repo,
@@ -4446,15 +4435,103 @@ fn require_plan_covers_range(
             )
             .into());
         }
-        if !planned.insert(oid) {
+        if !planned.insert(oid.clone()) {
             return Err(format!(
                 "Rebase step {} appears more than once in the plan",
                 step.commit_id
             )
             .into());
         }
+        resolved.push(oid);
     }
-    Ok(())
+    Ok(resolved)
+}
+
+/// Writes cross-platform `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` scripts into
+/// `work_dir` without requiring a POSIX shell in `PATH`.
+///
+/// - On Unix (`macOS` / `Linux`), scripts use `/bin/sh` (guaranteed by POSIX
+///   without consulting `PATH`) with mode `0o755`.
+/// - On Windows, scripts are `.cmd` files invoked via `cmd.exe /c` so no
+///   POSIX shell in `PATH` is required.
+fn write_rebase_editor_scripts(
+    work_dir: &Path,
+) -> Result<(std::ffi::OsString, std::ffi::OsString), CommandError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq_script = work_dir.join("seq-editor.sh");
+        std::fs::write(
+            &seq_script,
+            "#!/bin/sh\ncat \"$WAYLODE_REBASE_TODO\" > \"$1\"\n",
+        )
+        .map_err(|e| CommandError::from(format!("Failed to write sequence editor: {e}")))?;
+        std::fs::set_permissions(&seq_script, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| CommandError::from(format!("Failed to chmod sequence editor: {e}")))?;
+
+        let msg_script = work_dir.join("msg-editor.sh");
+        let msg_body = concat!(
+            "#!/bin/sh\n",
+            "target=\"$1\"\n",
+            "if [ -n \"$WAYLODE_REBASE_REWORD_DIR\" ] && [ -f \"$WAYLODE_REBASE_DONE\" ]; then\n",
+            "  last_line=\"\"\n",
+            "  while IFS= read -r line; do\n",
+            "    [ -n \"$line\" ] && last_line=\"$line\"\n",
+            "  done < \"$WAYLODE_REBASE_DONE\"\n",
+            "  set -- $last_line\n",
+            "  if [ \"$1\" = \"reword\" ] && [ -f \"$WAYLODE_REBASE_REWORD_DIR/$2.msg\" ]; then\n",
+            "    cat \"$WAYLODE_REBASE_REWORD_DIR/$2.msg\" > \"$target\"\n",
+            "  fi\n",
+            "fi\n",
+        );
+        std::fs::write(&msg_script, msg_body)
+            .map_err(|e| CommandError::from(format!("Failed to write message editor: {e}")))?;
+        std::fs::set_permissions(&msg_script, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| CommandError::from(format!("Failed to chmod message editor: {e}")))?;
+
+        let quote = |p: &Path| -> std::ffi::OsString {
+            let escaped = p.to_string_lossy().replace('\'', "'\\''");
+            std::ffi::OsString::from(format!("'{escaped}'"))
+        };
+        Ok((quote(&seq_script), quote(&msg_script)))
+    }
+    #[cfg(windows)]
+    {
+        let seq_script = work_dir.join("seq-editor.cmd");
+        std::fs::write(
+            &seq_script,
+            "@echo off\r\ncopy /y \"%WAYLODE_REBASE_TODO%\" \"%~1\" >nul\r\n",
+        )
+        .map_err(|e| CommandError::from(format!("Failed to write sequence editor: {e}")))?;
+
+        let msg_script = work_dir.join("msg-editor.cmd");
+        let msg_body = concat!(
+            "@echo off\r\n",
+            "setlocal enabledelayedexpansion\r\n",
+            "set \"TARGET=%~1\"\r\n",
+            "if \"%WAYLODE_REBASE_REWORD_DIR%\"==\"\" exit /b 0\r\n",
+            "if not exist \"%WAYLODE_REBASE_DONE%\" exit /b 0\r\n",
+            "set \"LAST=\"\r\n",
+            "for /f \"usebackq delims=\" %%L in (\"%WAYLODE_REBASE_DONE%\") do set \"LAST=%%L\"\r\n",
+            "for /f \"tokens=1,2\" %%A in (\"!LAST!\") do (\r\n",
+            "  if \"%%A\"==\"reword\" (\r\n",
+            "    if exist \"%WAYLODE_REBASE_REWORD_DIR%\\%%B.msg\" (\r\n",
+            "      copy /y \"%WAYLODE_REBASE_REWORD_DIR%\\%%B.msg\" \"!TARGET!\" >nul\r\n",
+            "    )\r\n",
+            "  )\r\n",
+            ")\r\n",
+            "exit /b 0\r\n",
+        );
+        std::fs::write(&msg_script, msg_body)
+            .map_err(|e| CommandError::from(format!("Failed to write message editor: {e}")))?;
+
+        let cmd_for = |p: &Path| -> std::ffi::OsString {
+            let path_str = p.to_string_lossy().replace('\\', "/");
+            std::ffi::OsString::from(format!("cmd.exe /c \"{path_str}\""))
+        };
+        Ok((cmd_for(&seq_script), cmd_for(&msg_script)))
+    }
 }
 
 /// Refuses a plan in which a squash or fixup has no kept commit before it, as
@@ -8294,9 +8371,145 @@ mod tests {
 
         let msg = head_message(&dir);
         assert_eq!(
-            msg, "add feature A\n\nbody of A",
-            "squash must fold into the picked commit without replacing its message"
+            msg, "add feature A\n\nbody of A\n\nadd feature B",
+            "native rebase squash must preserve and concatenate both commit messages"
         );
+    }
+
+    #[test]
+    fn discard_selective_patch_reverts_only_selected_lines_in_worktree() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(
+            dir.path().join("tracked.txt"),
+            "line1\nline2\nline3\nline4\n",
+        )
+        .unwrap();
+        write_commit(&dir, "tracked.txt", "line1\nline2\nline3\nline4\n", "seed");
+
+        // Modify line2 -> line2_mod (selected to discard) and add line5 (unselected, must stay).
+        std::fs::write(
+            dir.path().join("tracked.txt"),
+            "line1\nline2_mod\nline3\nline4\nline5_keep\n",
+        )
+        .unwrap();
+
+        let file_patch = crate::diff::patch_builder::FilePatch {
+            old_path: "tracked.txt".to_string(),
+            new_path: "tracked.txt".to_string(),
+            hunks: vec![crate::diff::patch_builder::UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 5,
+                header: String::new(),
+                lines: vec![
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Context,
+                        old_line_no: Some(1),
+                        new_line_no: Some(1),
+                        content: "line1".to_string(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Deletion,
+                        old_line_no: Some(2),
+                        new_line_no: None,
+                        content: "line2".to_string(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(2),
+                        content: "line2_mod".to_string(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Context,
+                        old_line_no: Some(3),
+                        new_line_no: Some(3),
+                        content: "line3".to_string(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Context,
+                        old_line_no: Some(4),
+                        new_line_no: Some(4),
+                        content: "line4".to_string(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    crate::diff::patch_builder::UnifiedDiffLine {
+                        line_type: crate::diff::patch_builder::DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(5),
+                        content: "line5_keep".to_string(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let patch = crate::diff::patch_builder::PatchBuilder::build_discard_patch(&file_patch);
+        GitWriter::apply_patch_to_worktree_reverse(path, &patch)
+            .expect("reverse selective discard patch should apply cleanly");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "line1\nline2\nline3\nline4\nline5_keep\n",
+            "selected change must be reverted while unselected addition survives"
+        );
+    }
+
+    #[test]
+    fn rebase_conflict_parks_native_rebase_merge_and_supports_abort() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let base = write_commit(&dir, "shared.txt", "line1\n", "base");
+        let c_a = write_commit(&dir, "shared.txt", "line1\nfrom A\n", "commit A");
+        let c_b = write_commit(&dir, "shared.txt", "line1\nfrom A\nfrom B\n", "commit B");
+
+        // Dropping commit A and picking commit B onto base causes a conflict on shared.txt.
+        let steps = vec![
+            RebaseStep {
+                commit_id: c_a,
+                action: RebaseActionKind::Drop,
+            },
+            RebaseStep {
+                commit_id: c_b.clone(),
+                action: RebaseActionKind::Pick,
+            },
+        ];
+        let err = GitWriter::execute_rebase_sequence(path, &base, &steps)
+            .expect_err("conflicting rebase must stop and return an error");
+        assert!(
+            !err.message().is_empty(),
+            "conflict error should carry git's diagnostic"
+        );
+        assert!(
+            dir.path().join(".git").join("rebase-merge").exists(),
+            "native rebase must park .git/rebase-merge/ on conflict"
+        );
+        let detected = crate::engine::repo_op::detect(dir.path())
+            .expect("repo_op::detect should succeed on parked rebase");
+        assert_eq!(
+            detected.as_ref().map(|op| op.kind),
+            Some(crate::engine::repo_op::OperationKind::Rebase),
+            "repo_op::detect must recognize the parked native rebase"
+        );
+
+        // Aborting must cleanly restore HEAD to c_b.
+        git_text(dir.path(), &["rebase", "--abort"])
+            .expect("rebase --abort must clean up parked rebase");
+        assert_eq!(head_oid(&dir), c_b);
+        assert!(crate::engine::repo_op::detect(dir.path())
+            .expect("repo_op::detect should succeed after abort")
+            .is_none());
     }
 
     /// Regression (audit B2): starting a rebase with uncommitted changes must
@@ -9307,7 +9520,7 @@ mod tests {
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("pick, drop, squash folds into the pick");
-        assert_eq!(head_message(&dir), "kept A");
+        assert_eq!(head_message(&dir), "kept A\n\nfolded C");
         let count = git_text(
             dir.path(),
             &["rev-list", "--count", &format!("{base}..HEAD")],

@@ -542,10 +542,8 @@ fn run_git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// The planned sequence for pick+squash on a branch mirrors
-/// execute_rebase_sequence exactly: detach onto the base, replay the
-/// steps (squash picks -n and amends --no-edit), then move the branch
-/// and check it back out. The rollback pair is gated proactively.
+/// The planned command for native interactive rebase gates `git rebase -i --onto <onto> <onto>`
+/// with resolved OIDs.
 #[test]
 fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -563,33 +561,15 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let planned = rebase_planned_commands(path, &base, &steps).unwrap();
     assert_eq!(
         planned,
-        vec![
-            vec!["git", "checkout", "--detach", &base],
-            vec!["git", "cherry-pick", &c_a],
-            vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", "main"],
-            vec!["git", "branch", "-f", "main", "HEAD"],
-            vec!["git", "checkout", "main"],
-        ]
+        vec![vec!["git", "rebase", "-i", "--onto", &base, &base]]
     );
 }
 
-/// Detached sessions have no branch to fast-forward: the restore target
-/// is the detached HEAD oid and there is no branch -f / checkout tail.
+/// Detached sessions also run native `git rebase -i --onto <onto> <onto>`.
 #[test]
 fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
     let path = dir.path().to_str().unwrap();
-    let head = {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output_locked()
-            .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
     let detached = std::process::Command::new("git")
         .args(["checkout", "-q", "--detach"])
         .current_dir(dir.path())
@@ -617,19 +597,11 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     .unwrap();
     assert_eq!(
         planned,
-        vec![
-            vec!["git", "checkout", "--detach", &base],
-            vec!["git", "cherry-pick", &c_a],
-            vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", &head],
-        ]
+        vec![vec!["git", "rebase", "-i", "--onto", &base, &base]]
     );
 }
 
-/// A reword step composes its amend message from the original body plus
-/// the new subject, so the gate judges the real `-m` payload.
+/// A reword step is executed inside native `git rebase -i --onto` via GIT_EDITOR.
 #[test]
 fn rebase_planned_commands_reword_composes_the_real_message() {
     let (dir, base, _c_a, _c_b) = init_repo_with_branch_commits();
@@ -658,15 +630,10 @@ fn rebase_planned_commands_reword_composes_the_real_message() {
         }],
     )
     .unwrap();
-    assert_eq!(planned[2][0], "git");
-    assert_eq!(planned[2][1], "commit");
-    assert_eq!(planned[2][2], "-m");
-    assert!(
-        planned[2][3].starts_with("renamed subject\n\nbody of A"),
-        "reword must keep the original body, got {:?}",
-        planned[2][3]
+    assert_eq!(
+        planned,
+        vec![vec!["git", "rebase", "-i", "--onto", &base, &base]]
     );
-    assert_eq!(planned[2][4], "--amend");
 }
 
 #[test]

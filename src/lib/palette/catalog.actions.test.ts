@@ -6,11 +6,13 @@ import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
 import { toastStore } from "../stores/toastStore";
+import { askConfirm } from "../stores/modalStore";
 import { buildCommands } from "./catalog";
 
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
 vi.mock("../ui/workConflicts", () => ({ openConflicts: vi.fn() }));
 vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: vi.fn() }));
 
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
@@ -65,6 +67,23 @@ describe("palette commands that hand off to the stores and views", () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
     await find(ready(), "pull-rebase").action();
     expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+  });
+
+  it("confirms destructively before force-pushing with lease", async () => {
+    const push = vi.spyOn(repoStore, "push").mockResolvedValue(undefined as never);
+    vi.mocked(askConfirm).mockResolvedValueOnce(false);
+    await find(ready(), "force_push").action();
+    expect(askConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        destructive: true,
+        confirmLabel: "Force push",
+      }),
+    );
+    expect(push).not.toHaveBeenCalled();
+
+    vi.mocked(askConfirm).mockResolvedValueOnce(true);
+    await find(ready(), "force_push").action();
+    expect(push).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
   });
 
   it("drives each repository-group command through the store", async () => {
