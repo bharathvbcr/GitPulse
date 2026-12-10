@@ -65,6 +65,9 @@
      */
     rowCount,
     expanded = $bindable(false),
+    collapsible = false,
+    open = true,
+    ontoggle,
     columns,
     row,
   }: {
@@ -76,6 +79,9 @@
     noun: string;
     rowCount: number;
     expanded?: boolean;
+    collapsible?: boolean;
+    open?: boolean;
+    ontoggle?: (open: boolean) => void;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
   } = $props();
@@ -101,7 +107,7 @@
   </div>
 {/snippet}
 
-<HealthSection {id} count={empty ? null : count} {tone}>
+<HealthSection {id} count={empty ? null : count} {tone} {collapsible} {open} {ontoggle}>
   {#if !report}
     <!-- Not checked is not "none": the notice is the unknown tone, drawn
          dashed, so it cannot be mistaken for a clean result. -->

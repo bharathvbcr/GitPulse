@@ -35,12 +35,19 @@
      * but as text rather than as a control that would scroll nowhere.
      */
     rendered,
+    /**
+     * Called before scrolling to a section so the parent panel can clear a
+     * conflicting domain filter and expand a collapsed target section first.
+     */
+    onjump,
   }: {
     summary: HealthSummary;
     rendered: ReadonlySet<string>;
+    onjump?: (id: string) => void | Promise<void>;
   } = $props();
 
-  function jump(id: string) {
+  async function jump(id: string) {
+    await onjump?.(id);
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });

@@ -122,10 +122,16 @@
      * agent bar exists to receive them, and then no button is offered.
      */
     onagent,
+    collapsible = false,
+    open = true,
+    ontoggle,
   }: {
     report?: SecretsReport | null;
     tone?: HealthTone | null;
     onagent?: () => void;
+    collapsible?: boolean;
+    open?: boolean;
+    ontoggle?: (open: boolean) => void;
   } = $props();
 
   let loading = $state(false);
@@ -366,7 +372,7 @@
   </button>
 {/snippet}
 
-<HealthSection id="secrets" {count} {tone}>
+<HealthSection id="secrets" {count} {tone} {collapsible} {open} {ontoggle}>
   {#snippet actions()}
     <div class="flex items-center gap-2 min-w-0 flex-wrap justify-end">
       {#if report}

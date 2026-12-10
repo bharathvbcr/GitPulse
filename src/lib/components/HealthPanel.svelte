@@ -107,6 +107,13 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    HEALTH_DOMAINS,
+    sectionMatchesDomain,
+    type HealthDomainFilter,
+  } from "../health/sections";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { manviSteward } from "../stores/stewardStore";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -394,6 +401,171 @@
   /** A section's tone, or null before there is a scan to have an opinion on. */
   function facetTone(id: string): HealthTone | null {
     return facetById.get(id)?.tone ?? null;
+  }
+
+  const COLLAPSIBLE_SECTION_IDS = [
+    "vulnerabilities",
+    "dependabot",
+    "code-scanning",
+    "secrets",
+    "issues",
+    "outdated",
+    "packages",
+    "code-graph",
+    "dead-code",
+    "terminal-incidents",
+    "host-load",
+  ] as const;
+
+  let domainFilter = $state<HealthDomainFilter>("all");
+  let sectionOverrides = $state<Record<string, boolean>>({});
+  let terminalIncidentsTone = $state<HealthTone>("clear");
+
+  let hostLoadTone = $derived.by<HealthTone>(() => {
+    const status = $hostLoadStatus;
+    if ($manviSteward.critical_throttle_active) return "critical";
+    if (!status) return "clear";
+    if (
+      status.sensor.level === "critical" ||
+      !status.governor.verdict.admit ||
+      status.governor.disk_fill?.tier === "severe"
+    ) {
+      return "critical";
+    }
+    if (
+      status.sensor.level === "warn" ||
+      (status.problems?.length ?? 0) > 0 ||
+      Boolean(status.sensor.reason)
+    ) {
+      return "warn";
+    }
+    return "clear";
+  });
+
+  let sectionTones = $derived.by<Record<string, HealthTone | null>>(() => ({
+    vulnerabilities: facetTone("vulnerabilities"),
+    dependabot: facetTone("dependabot"),
+    "code-scanning": facetTone("code-scanning"),
+    secrets: facetTone("secrets"),
+    issues: facetTone("issues"),
+    outdated: facetTone("outdated"),
+    packages: null,
+    "code-graph": codegraph?.available ? "clear" : "unknown",
+    "dead-code": facetTone("dead-code"),
+    "terminal-incidents": terminalIncidentsTone,
+    "host-load": hostLoadTone,
+  }));
+
+  function defaultSectionOpen(id: string): boolean {
+    switch (id) {
+      case "vulnerabilities":
+        return facetTone("vulnerabilities") !== "clear" || vulnerabilitiesTotal > 0;
+      case "dependabot":
+        return facetTone("dependabot") !== "clear" || (dependabot?.alerts.length ?? 0) > 0;
+      case "code-scanning":
+        return facetTone("code-scanning") !== "clear" || (codeScanning?.alerts.length ?? 0) > 0;
+      case "secrets":
+        return facetTone("secrets") !== "clear" || (secretsReport?.findings_total ?? 0) > 0;
+      case "issues":
+        return facetTone("issues") !== "clear" || issuesTotal > 0;
+      case "outdated":
+        return facetTone("outdated") !== "clear" || outdatedTotal > 0;
+      case "packages":
+        return false;
+      case "code-graph":
+        return !codegraph?.available || Boolean(codegraphReadError);
+      case "dead-code":
+        return facetTone("dead-code") !== "clear" || deadSymbols.length > 0 || deadSymbolsTotal > 0;
+      case "terminal-incidents":
+        return terminalIncidentsTone !== "clear";
+      case "host-load":
+        return hostLoadTone !== "clear";
+      default:
+        return true;
+    }
+  }
+
+  let prevSectionTones: Record<string, HealthTone | null> = {};
+  function isUrgentTone(tone: HealthTone | null | undefined): boolean {
+    return tone === "critical" || tone === "warn" || tone === "unknown";
+  }
+
+  $effect(() => {
+    const current = sectionTones;
+    let nextOverrides: Record<string, boolean> | null = null;
+    for (const id of COLLAPSIBLE_SECTION_IDS) {
+      const prev = prevSectionTones[id];
+      const now = current[id];
+      if (prev !== undefined && !isUrgentTone(prev) && isUrgentTone(now) && sectionOverrides[id] === false) {
+        nextOverrides ??= { ...sectionOverrides };
+        delete nextOverrides[id];
+      }
+    }
+    prevSectionTones = { ...current };
+    if (nextOverrides) {
+      sectionOverrides = nextOverrides;
+    }
+  });
+
+  function sectionVisible(id: string): boolean {
+    return !shownReport || sectionMatchesDomain(id, domainFilter);
+  }
+
+  function isSectionOpen(id: string): boolean {
+    if (id in sectionOverrides) return sectionOverrides[id];
+    if (shownReport && domainFilter !== "all") return true;
+    return defaultSectionOpen(id);
+  }
+
+  function setSectionOpen(id: string, next: boolean) {
+    sectionOverrides = { ...sectionOverrides, [id]: next };
+  }
+
+  function selectDomainFilter(next: HealthDomainFilter) {
+    domainFilter = next;
+    if (next !== "all") {
+      const cleaned = { ...sectionOverrides };
+      for (const id of COLLAPSIBLE_SECTION_IDS) {
+        if (sectionMatchesDomain(id, next) && cleaned[id] === false) {
+          delete cleaned[id];
+        }
+      }
+      sectionOverrides = cleaned;
+    }
+  }
+
+  let visibleCollapsibleIds = $derived(
+    COLLAPSIBLE_SECTION_IDS.filter((id) => sectionVisible(id)),
+  );
+  let anyVisibleCollapsed = $derived(
+    visibleCollapsibleIds.some((id) => !isSectionOpen(id)),
+  );
+  let anyVisibleClearExpanded = $derived(
+    visibleCollapsibleIds.some((id) => !defaultSectionOpen(id) && isSectionOpen(id)),
+  );
+
+  function toggleExpandCollapseAll() {
+    if (anyVisibleCollapsed) {
+      const next = { ...sectionOverrides };
+      for (const id of visibleCollapsibleIds) next[id] = true;
+      sectionOverrides = next;
+    } else {
+      const next = { ...sectionOverrides };
+      for (const id of visibleCollapsibleIds) {
+        if (!defaultSectionOpen(id)) {
+          next[id] = false;
+        }
+      }
+      sectionOverrides = next;
+    }
+  }
+
+  async function handleSummaryJump(id: string) {
+    if (!sectionMatchesDomain(id, domainFilter)) {
+      domainFilter = "all";
+    }
+    sectionOverrides = { ...sectionOverrides, [id]: true };
+    await tick();
   }
 
   /**
@@ -1064,6 +1236,8 @@
     untrack(() => {
       agentNotice = null;
       expandedLists = { ...COLLAPSED_LISTS };
+      domainFilter = "all";
+      sectionOverrides = {};
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
     // (the placeholder below only fires when there is no cached report).
@@ -1249,37 +1423,56 @@
   <!-- Rendered by both the load-error branch and the report branch: a failed
        local scan says nothing about GitHub alerts that were fetched fine. -->
   {#snippet githubSections()}
-    <GithubAlertsSection
-      id="dependabot"
-      report={dependabot}
-      requestFailed={dependabotRequestFailed}
-      count={dependabotCount}
-      tone={facetTone("dependabot")}
-      noun="Dependabot alerts"
-      rowCount={dependabot?.alerts.length ?? 0}
-      bind:expanded={expandedLists.dependabot}
-      columns={DEPENDABOT_COLUMNS}
-      row={dependabotRows}
-    />
-    <GithubAlertsSection
-      id="code-scanning"
-      report={codeScanning}
-      requestFailed={codeScanningRequestFailed}
-      count={codeScanningCount}
-      tone={facetTone("code-scanning")}
-      noun="code scanning alerts"
-      rowCount={codeScanning?.alerts.length ?? 0}
-      bind:expanded={expandedLists["code-scanning"]}
-      columns={CODE_SCANNING_COLUMNS}
-      row={codeScanningRows}
-    />
+    {#if sectionVisible("dependabot")}
+      <GithubAlertsSection
+        id="dependabot"
+        report={dependabot}
+        requestFailed={dependabotRequestFailed}
+        count={dependabotCount}
+        tone={facetTone("dependabot")}
+        noun="Dependabot alerts"
+        rowCount={dependabot?.alerts.length ?? 0}
+        bind:expanded={expandedLists.dependabot}
+        collapsible={Boolean(shownReport)}
+        open={isSectionOpen("dependabot")}
+        ontoggle={(next) => setSectionOpen("dependabot", next)}
+        columns={DEPENDABOT_COLUMNS}
+        row={dependabotRows}
+      />
+    {/if}
+    {#if sectionVisible("code-scanning")}
+      <GithubAlertsSection
+        id="code-scanning"
+        report={codeScanning}
+        requestFailed={codeScanningRequestFailed}
+        count={codeScanningCount}
+        tone={facetTone("code-scanning")}
+        noun="code scanning alerts"
+        rowCount={codeScanning?.alerts.length ?? 0}
+        bind:expanded={expandedLists["code-scanning"]}
+        collapsible={Boolean(shownReport)}
+        open={isSectionOpen("code-scanning")}
+        ontoggle={(next) => setSectionOpen("code-scanning", next)}
+        columns={CODE_SCANNING_COLUMNS}
+        row={codeScanningRows}
+      />
+    {/if}
   {/snippet}
 
   <!-- Its own scan, independent of the dependency scan: rendered whether that
        is loading, failed or loaded. A remount between those states joins the
        Kingfisher scan already running rather than starting another. -->
   {#snippet secretsSection()}
-    <SecretsSection bind:report={secretsReport} tone={facetTone("secrets")} onagent={sendSecretsToAgent} />
+    {#if sectionVisible("secrets")}
+      <SecretsSection
+        bind:report={secretsReport}
+        tone={facetTone("secrets")}
+        onagent={sendSecretsToAgent}
+        collapsible={Boolean(shownReport)}
+        open={isSectionOpen("secrets")}
+        ontoggle={(next) => setSectionOpen("secrets", next)}
+      />
+    {/if}
   {/snippet}
 
   <PageHeader title="Health">
@@ -1527,9 +1720,33 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard {summary} rendered={renderedSections} onjump={handleSummaryJump} />
         </HealthSection>
       {/if}
+      <div class="flex flex-wrap items-center justify-between gap-2" data-health-filter-bar>
+        <div class="gp-segmented flex-wrap" role="group" aria-label="Filter health sections by domain">
+          {#each HEALTH_DOMAINS as domain (domain.id)}
+            <button
+              type="button"
+              aria-pressed={domainFilter === domain.id}
+              data-active={domainFilter === domain.id ? "true" : "false"}
+              data-health-domain-filter={domain.id}
+              class="gp-seg-btn"
+              onclick={() => selectDomainFilter(domain.id)}
+            >{domain.label}</button>
+          {/each}
+        </div>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-health-collapse-toggle
+          disabled={!anyVisibleCollapsed && !anyVisibleClearExpanded}
+          onclick={toggleExpandCollapseAll}
+        >
+          {anyVisibleCollapsed ? "Expand all" : "Collapse clear"}
+        </button>
+      </div>
       {@render githubFreshness()}
 
       {#if planError}
@@ -1685,10 +1902,14 @@
         </HealthSection>
       {/if}
 
+      {#if sectionVisible("vulnerabilities")}
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
         tone={facetTone("vulnerabilities")}
+        collapsible
+        open={isSectionOpen("vulnerabilities")}
+        ontoggle={(next) => setSectionOpen("vulnerabilities", next)}
       >
         {#snippet actions()}
           <div class="gp-segmented" role="group" aria-label="Vulnerability scope">
@@ -1764,11 +1985,20 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
       {@render githubSections()}
       {@render secretsSection()}
 
-      <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
+      {#if sectionVisible("issues")}
+      <HealthSection
+        id="issues"
+        count={issuesCount}
+        tone={facetTone("issues")}
+        collapsible
+        open={isSectionOpen("issues")}
+        ontoggle={(next) => setSectionOpen("issues", next)}
+      >
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
         {:else}
@@ -1792,8 +2022,17 @@
           <ListPreviewToggle total={shownReport.issues.length} noun="issues" bind:expanded={expandedLists.issues} />
         {/if}
       </HealthSection>
+      {/if}
 
-      <HealthSection id="outdated" count={outdatedCount} tone={facetTone("outdated")}>
+      {#if sectionVisible("outdated")}
+      <HealthSection
+        id="outdated"
+        count={outdatedCount}
+        tone={facetTone("outdated")}
+        collapsible
+        open={isSectionOpen("outdated")}
+        ontoggle={(next) => setSectionOpen("outdated", next)}
+      >
         {#if shownReport.outdated.length === 0}
           {#if shownReport.npm_cli_present}
             <EmptyState icon={Package} title="No outdated npm packages reported." compact />
@@ -1825,8 +2064,15 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
-      <HealthSection id="packages">
+      {#if sectionVisible("packages")}
+      <HealthSection
+        id="packages"
+        collapsible
+        open={isSectionOpen("packages")}
+        ontoggle={(next) => setSectionOpen("packages", next)}
+      >
         {#snippet actions()}
           <!-- The toolchain the local scan actually used. It sat between the
                header buttons, where it wrapped to a second line and read as a
@@ -1923,12 +2169,20 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
            map, and this is the only thing that says which kind of quiet
            it is. -->
-      <HealthSection id="code-graph">
+      {#if sectionVisible("code-graph")}
+      <HealthSection
+        id="code-graph"
+        tone={codegraph?.available ? "clear" : "unknown"}
+        collapsible
+        open={isSectionOpen("code-graph")}
+        ontoggle={(next) => setSectionOpen("code-graph", next)}
+      >
         {#if codegraph?.available}
           <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card">
             <div class="grid grid-cols-3 gap-2 text-center">
@@ -1973,12 +2227,17 @@
           </div>
         {/if}
       </HealthSection>
+      {/if}
 
+      {#if sectionVisible("dead-code")}
       <HealthSection
         id="dead-code"
         count={deadSymbols.length > 0 ? deadCodeCount : null}
         tone={facetTone("dead-code")}
         caveat={deadCodeCaveat}
+        collapsible
+        open={isSectionOpen("dead-code")}
+        ontoggle={(next) => setSectionOpen("dead-code", next)}
       >
         {#if codegraph?.available && !deadSymbolsAvailable}
           <div role="status" class="gp-notice" data-tone="unknown">
@@ -2036,16 +2295,32 @@
           </div>
         {/if}
       </HealthSection>
+      {/if}
 
-      <TerminalIncidentsSection />
+      {#if sectionVisible("terminal-incidents")}
+        <TerminalIncidentsSection
+          collapsible
+          open={isSectionOpen("terminal-incidents")}
+          ontoggle={(next) => setSectionOpen("terminal-incidents", next)}
+          ontonechange={(tone) => (terminalIncidentsTone = tone)}
+        />
+      {/if}
 
       <!-- Machine-wide, not this repository's: the same readings under every
            repository's Health. Last, because it is context for the findings
            above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
+      {#if sectionVisible("host-load")}
+        <HealthSection
+          id="host-load"
+          tone={hostLoadTone}
+          collapsible
+          open={isSectionOpen("host-load")}
+          ontoggle={(next) => setSectionOpen("host-load", next)}
+        >
+          <HostLoadSection />
+          <HostReliefSection />
+        </HealthSection>
+      {/if}
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
