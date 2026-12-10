@@ -215,7 +215,7 @@ export const CONTRACTS = Object.freeze([
     "WorktreeSummary", "AgentKindCount", "AgentSummary", "WorktreeFacet", "ChangesFacet",
     "LiveSession", "LiveSessionNode", "LiveWorktree", "LiveKindStatus", "LiveSessionFacet", "SharedWorktree",
     "CollisionParty", "CollisionItem", "CollisionRisk", "InsightsSnapshot", "StageTimings",
-    "ChangedFile", "ActiveChanges", "ChangeContext", "McpToolInfo", "McpInfo",
+    "CoverageFacet", "ChangedFile", "ActiveChanges", "ChangeContext", "McpToolInfo", "McpInfo",
   ] },
   // `gitpulse_merge_conflicts`: an agent branches on `ok`, `truncated` and the
   // counts to tell a floor from the whole, so a renamed field would read as a

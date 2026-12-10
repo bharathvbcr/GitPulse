@@ -3,6 +3,14 @@
  */
 
 import type { CodeintelStatus } from "../codeintel/types";
+import type {
+  CoverageArtifact,
+  CoverageFamilyStatus,
+  CoverageLanguageSplit,
+  CoverageScanLimit,
+  CoverageTotals,
+  FileCoverageSummary,
+} from "../coverage/types";
 import type { Freshness, LedgerStatus } from "../ledger/types";
 import type { RepoOperation } from "../repos/operation";
 
@@ -276,6 +284,28 @@ export interface StageTimings {
   derive?: number;
   ledger?: number;
   codeintel?: number;
+  /** Opt-in repository coverage scan (only when `include_coverage: true`). */
+  coverage?: number;
+}
+
+/**
+ * Compact repository test coverage summary (Rust `CoverageFacet`), carried by
+ * `waylode://coverage` and the opt-in `InsightsSnapshot.coverage`. `files` is
+ * capped to the lowest-coverage entries; `ok: false` with a non-empty `error`
+ * says why scanning could not run rather than reading as an empty report.
+ */
+export interface CoverageFacet {
+  ok: boolean;
+  /** Omitted when empty. */
+  error?: string;
+  /** Omitted when scanning did not run. */
+  overall?: CoverageTotals;
+  languages: CoverageLanguageSplit[];
+  artifacts: CoverageArtifact[];
+  families: CoverageFamilyStatus[];
+  files: FileCoverageSummary[];
+  truncated: boolean;
+  limit_notices: CoverageScanLimit[];
 }
 
 export interface InsightsSnapshot {
@@ -295,6 +325,8 @@ export interface InsightsSnapshot {
   collisions: CollisionRisk;
   ledger: LedgerStatus;
   codeintel: CodeintelStatus;
+  /** Opt-in coverage summary, present only when `include_coverage: true` was asked. */
+  coverage?: CoverageFacet;
 }
 
 export interface ChangedFile {
