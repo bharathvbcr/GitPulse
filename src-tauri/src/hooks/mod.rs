@@ -4835,7 +4835,10 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
     } else {
         ""
     };
+    const MAX_NAMED: usize = 4;
+    let mut seen = std::collections::HashSet::new();
     let mut named = Vec::new();
+    let mut extra = 0usize;
     for claim in &snapshot.collisions.file_claims {
         if !shared.files.iter().any(|file| file == &claim.path) {
             continue;
@@ -4851,12 +4854,13 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
                 .map(|id| format!("{} claimed by run {id}", claim.path)),
         };
         if let Some(who) = who {
-            if !named.contains(&who) {
-                named.push(who);
+            if seen.insert(who.clone()) {
+                if named.len() < MAX_NAMED {
+                    named.push(who);
+                } else {
+                    extra += 1;
+                }
             }
-        }
-        if named.len() == 4 {
-            break;
         }
     }
     if named.is_empty() {
@@ -4865,12 +4869,162 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
             shared.files.len()
         )
     } else {
+        let more = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
         format!(
-            "{} dirty file(s); {}{trunc}",
+            "{} dirty file(s); {}{more}{trunc}",
             shared.files.len(),
             named.join(", ")
         )
     }
+}
+
+/// Concise worktree label for a file claim row in the session brief.
+fn claim_worktree_label(
+    snapshot: &InsightsSnapshot,
+    claim: &insights::claims::FileClaim,
+) -> String {
+    let raw = if !claim.worktree.trim().is_empty() {
+        claim.worktree.trim()
+    } else {
+        claim.cwd.as_deref().map(str::trim).unwrap_or("")
+    };
+    if raw.is_empty() {
+        return "unknown worktree".to_string();
+    }
+    if let Some(wt) = snapshot
+        .worktrees
+        .items
+        .iter()
+        .find(|w| same_path(&w.path, raw))
+    {
+        if !wt.name.trim().is_empty() {
+            return wt.name.trim().to_string();
+        }
+    }
+    Path::new(raw)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Compact `file claims:` summary block for [`session_brief_with`].
+///
+/// Surfaces active `Declared` (including clean pre-edit) and `Observed` claims
+/// across worktrees, deduplicates identical `(path, holder, worktree)` rows,
+/// caps rendered rows with `(+N more)`, and reports `claims_truncated` /
+/// `claims_total` and degraded `claims_error` warnings without crowding later
+/// brief sections past [`BRIEF_LIMIT`].
+fn file_claims_lines(snapshot: &InsightsSnapshot) -> String {
+    const MAX_BRIEF_CLAIMS: usize = 5;
+    const MAX_CLAIM_LINE: usize = 96;
+    const MAX_CLAIM_WARNING: usize = 120;
+
+    let collisions = &snapshot.collisions;
+    let has_error = !collisions.claims_error.is_empty();
+    if collisions.file_claims.is_empty() && !collisions.claims_truncated {
+        if has_error {
+            return format!(
+                "file claims: UNAVAILABLE ({})\n",
+                or_unknown(&collisions.claims_error)
+            );
+        }
+        return String::new();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut rendered = Vec::new();
+    let mut total_unique = 0usize;
+
+    for claim in &collisions.file_claims {
+        let wt_label = claim_worktree_label(snapshot, claim);
+        let wt_key = if !claim.worktree.trim().is_empty() {
+            claim.worktree.trim().trim_end_matches(['/', '\\'])
+        } else {
+            claim
+                .cwd
+                .as_deref()
+                .map(|c| c.trim().trim_end_matches(['/', '\\']))
+                .unwrap_or("")
+        };
+        let run_id = claim
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let session_id = claim
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let (kind, holder) = match claim.source {
+            insights::claims::ClaimSource::Declared => (
+                "declared",
+                run_id
+                    .map(|id| format!("run {id}"))
+                    .or_else(|| session_id.map(|id| format!("session {id}"))),
+            ),
+            insights::claims::ClaimSource::Observed => (
+                "observed",
+                session_id
+                    .map(|id| format!("session {id}"))
+                    .or_else(|| run_id.map(|id| format!("run {id}"))),
+            ),
+        };
+        let holder_key = holder.as_deref().unwrap_or(wt_label.as_str());
+        let dedup_key = (
+            claim.path.as_str().to_string(),
+            holder_key.to_string(),
+            wt_key.to_string(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        total_unique += 1;
+        if rendered.len() < MAX_BRIEF_CLAIMS {
+            let line = match holder {
+                Some(who) => format!("{} ({kind} by {who} in {wt_label})", claim.path),
+                None => format!("{} ({kind} in {wt_label})", claim.path),
+            };
+            rendered.push(one_bounded_line(&line, MAX_CLAIM_LINE));
+        }
+    }
+
+    let mut notes = Vec::new();
+    if collisions.claims_truncated {
+        if collisions.claims_total > 0 {
+            notes.push(format!("truncated from {} total", collisions.claims_total));
+        } else {
+            notes.push("truncated".to_string());
+        }
+    }
+    if has_error {
+        notes.push(format!(
+            "warning: {}",
+            one_bounded_line(&or_unknown(&collisions.claims_error), MAX_CLAIM_WARNING)
+        ));
+    }
+
+    let mut out = if notes.is_empty() {
+        format!("file claims: {total_unique} active\n")
+    } else {
+        format!(
+            "file claims: {total_unique} active ({})\n",
+            notes.join("; ")
+        )
+    };
+    for line in &rendered {
+        out.push_str(&format!("  - {line}\n"));
+    }
+    let omitted = total_unique.saturating_sub(rendered.len());
+    if omitted > 0 {
+        out.push_str(&format!("  - (+{omitted} more)\n"));
+    }
+    out
 }
 
 /// The SessionStart brief, over a snapshot someone else gathered.
@@ -5063,12 +5217,7 @@ fn session_brief_with(
         ));
     }
     out.push_str(&live_sessions_lines(&snapshot.agents.live, here));
-    if !snapshot.collisions.claims_error.is_empty() {
-        out.push_str(&format!(
-            "file claims: UNAVAILABLE ({})\n",
-            or_unknown(&snapshot.collisions.claims_error)
-        ));
-    }
+    out.push_str(&file_claims_lines(snapshot));
     for shared in &snapshot.collisions.shared_worktrees {
         out.push_str(&format!(
             "  ! {} live sessions share {}: {}\n",
@@ -11547,6 +11696,220 @@ done
             !brief.contains("uncommitted here: 0 file(s)"),
             "a facet that did not run must never be briefed as a zero"
         );
+    }
+
+    #[test]
+    fn the_brief_renders_isolated_worktree_declared_observed_and_clean_pre_edit_claims() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        assert!(snapshot.collisions.shared_worktrees.is_empty());
+        snapshot.collisions.file_claims = vec![
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some("lane:worker-a".into()),
+                path: "src/clean_planned.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 100,
+                cwd: None,
+            },
+            // Duplicate of the same (path, holder, worktree) should be collapsed.
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some("lane:worker-a".into()),
+                path: "src/clean_planned.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 200,
+                cwd: None,
+            },
+            FileClaim {
+                source: ClaimSource::Observed,
+                session_id: Some("sess-42".into()),
+                run_id: None,
+                path: "src/other.rs".into(),
+                worktree: "/repo/.claude/worktrees/other-lane".into(),
+                ts_ms: 300,
+                cwd: None,
+            },
+            // Neither session_id nor run_id: falls back to worktree label instead of dropping path.
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: None,
+                path: "src/anon_claim.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 400,
+                cwd: None,
+            },
+        ];
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(brief.contains("file claims: 3 active\n"), "{brief}");
+        assert!(
+            brief.contains("  - src/clean_planned.rs (declared by run lane:worker-a in feature)\n"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("  - src/other.rs (observed by session sess-42 in other-lane)\n"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("  - src/anon_claim.rs (declared in feature)\n"),
+            "{brief}"
+        );
+        assert_eq!(
+            brief.matches("src/clean_planned.rs").count(),
+            1,
+            "duplicate claim rows should be deduplicated:\n{brief}"
+        );
+        assert!(brief.contains("ledger: readable"), "{brief}");
+        assert!(brief.contains("code graph:"), "{brief}");
+    }
+
+    #[test]
+    fn the_brief_reports_claims_truncation_total_and_degraded_warnings_with_surviving_claims() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        snapshot.collisions.claims_truncated = true;
+        snapshot.collisions.claims_total = 312;
+        snapshot.collisions.claims_error = "2 unreadable claim lines skipped".into();
+        snapshot.collisions.file_claims = (0..7)
+            .map(|i| FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some(format!("run-{i}")),
+                path: format!("src/file_{i}.rs"),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 100 + i as u64,
+                cwd: None,
+            })
+            .collect();
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(
+            brief.contains(
+                "file claims: 7 active (truncated from 312 total; warning: 2 unreadable claim lines skipped)\n"
+            ),
+            "{brief}"
+        );
+        assert!(brief.contains("  - src/file_0.rs"), "{brief}");
+        assert!(brief.contains("  - src/file_4.rs"), "{brief}");
+        assert!(!brief.contains("src/file_5.rs"), "{brief}");
+        assert!(brief.contains("  - (+2 more)\n"), "{brief}");
+
+        // Empty claims with an error still renders UNAVAILABLE.
+        let mut unavailable = snapshot_fixture();
+        unavailable.collisions.claims_error = "repository is not trusted".into();
+        let unavail_brief = session_brief(&unavailable, "/repo", "startup");
+        assert!(
+            unavail_brief.contains("file claims: UNAVAILABLE (repository is not trusted)\n"),
+            "{unavail_brief}"
+        );
+    }
+
+    #[test]
+    fn shared_dirt_clause_reports_omitted_matching_holders_beyond_four() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+        use crate::insights::SharedWorktree;
+
+        let mut snapshot = snapshot_fixture();
+        let files: Vec<String> = (0..6).map(|i| format!("src/dirty_{i}.rs")).collect();
+        let shared = SharedWorktree {
+            path: "/repo".into(),
+            branch: Some("main".into()),
+            sessions: Vec::new(),
+            files: files.clone(),
+            scanned: true,
+            truncated: false,
+        };
+        snapshot.collisions.file_claims = (0..6)
+            .map(|i| FileClaim {
+                source: if i % 2 == 0 {
+                    ClaimSource::Observed
+                } else {
+                    ClaimSource::Declared
+                },
+                session_id: Some(format!("sess-{i}")),
+                run_id: Some(format!("run-{i}")),
+                path: files[i].clone(),
+                worktree: "/repo".into(),
+                ts_ms: 10 + i as u64,
+                cwd: None,
+            })
+            .collect();
+        // Add a duplicate of entry 0 and an unrelated clean file claim: neither should inflate (+N more).
+        snapshot.collisions.file_claims.push(FileClaim {
+            source: ClaimSource::Observed,
+            session_id: Some("sess-0".into()),
+            run_id: None,
+            path: "src/dirty_0.rs".into(),
+            worktree: "/repo".into(),
+            ts_ms: 99,
+            cwd: None,
+        });
+        snapshot.collisions.file_claims.push(FileClaim {
+            source: ClaimSource::Declared,
+            session_id: None,
+            run_id: Some("run-clean".into()),
+            path: "src/not_dirty.rs".into(),
+            worktree: "/repo".into(),
+            ts_ms: 100,
+            cwd: None,
+        });
+
+        let clause = shared_dirt_clause(&snapshot, &shared);
+        assert!(
+            clause.contains(
+                "6 dirty file(s); src/dirty_0.rs holder: session sess-0, src/dirty_1.rs claimed by run run-1, src/dirty_2.rs holder: session sess-2, src/dirty_3.rs claimed by run run-3 (+2 more)"
+            ),
+            "{clause}"
+        );
+        assert!(!clause.contains("src/dirty_4.rs"), "{clause}");
+        assert!(!clause.contains("src/not_dirty.rs"), "{clause}");
+    }
+
+    #[test]
+    fn large_file_claims_list_stays_within_brief_limit_and_preserves_later_sections() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        snapshot.collisions.claims_truncated = true;
+        snapshot.collisions.claims_total = 400;
+        snapshot.collisions.file_claims = (0..256)
+            .map(|i| FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some(format!("lane:long-worker-identifier-{i}")),
+                path: format!(
+                    "src/deeply/nested/module/path/component/with_a_very_long_filename_{i}.rs"
+                ),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: i as u64,
+                cwd: None,
+            })
+            .collect();
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(
+            brief.len() <= BRIEF_LIMIT,
+            "brief exceeded BRIEF_LIMIT ({} > {}):\n{brief}",
+            brief.len(),
+            BRIEF_LIMIT
+        );
+        assert!(
+            !brief.ends_with("… truncated"),
+            "capped file claims block should not push later sections past BRIEF_LIMIT:\n{brief}"
+        );
+        assert!(
+            brief.contains("file claims: 256 active (truncated from 400 total)\n"),
+            "{brief}"
+        );
+        assert!(brief.contains("  - (+251 more)\n"), "{brief}");
+        assert!(brief.contains("ledger: readable"), "{brief}");
+        assert!(brief.contains("code graph:"), "{brief}");
     }
 
     #[test]
