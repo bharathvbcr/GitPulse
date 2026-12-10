@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdownFragment,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -259,5 +260,58 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+describe("prepareRenderedMarkdownFragment", () => {
+  it("returns an empty DocumentFragment for empty html without creating a template", () => {
+    const emptyFragment = { nodeType: 11 } as unknown as DocumentFragment;
+    const createElement = vi.fn();
+    const doc = {
+      createDocumentFragment: vi.fn(() => emptyFragment),
+      createElement,
+    } as unknown as Document;
+
+    const result = prepareRenderedMarkdownFragment("", note, doc);
+    expect(result).toBe(emptyFragment);
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it("returns template.content directly without reading template.innerHTML", () => {
+    const innerHTMLGetter = vi.fn(() => {
+      throw new Error("prepareRenderedMarkdownFragment must not serialize template.innerHTML");
+    });
+    const heading = { id: "intro" };
+    const anchorAttrs: Record<string, string> = { href: "https://example.com" };
+    const anchor = {
+      hasAttribute: (name: string) => name in anchorAttrs,
+      getAttribute: (name: string) => anchorAttrs[name] ?? null,
+      setAttribute: (name: string, value: string) => {
+        anchorAttrs[name] = value;
+      },
+    };
+    const content = {
+      ownerDocument: {} as Document,
+      querySelectorAll(selector: string) {
+        if (selector === "[id]") return [heading];
+        if (selector === "a[href]") return [anchor];
+        return [];
+      },
+    } as unknown as DocumentFragment;
+
+    const template = { content };
+    Object.defineProperty(template, "innerHTML", {
+      get: innerHTMLGetter,
+      set: vi.fn(),
+    });
+    const doc = {
+      createElement: vi.fn(() => template),
+    } as unknown as Document;
+
+    const fragment = prepareRenderedMarkdownFragment('<h1 id="intro">Hi</h1><a href="https://example.com">link</a>', note, doc);
+    expect(fragment).toBe(content);
+    expect(innerHTMLGetter).not.toHaveBeenCalled();
+    expect(heading.id).toBe(`${MARKDOWN_ID_PREFIX}intro`);
+    expect(anchorAttrs.title).toBe("Open https://example.com in your browser");
   });
 });

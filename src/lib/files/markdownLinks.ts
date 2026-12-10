@@ -270,8 +270,8 @@ function namespaceFootnotes(root: ParentNode): void {
 }
 
 /**
- * Prepares rendered Markdown HTML for the app's document, before it is
- * inserted — so an unprefixed id never exists there, not even for a frame:
+ * Prepares rendered Markdown HTML into an inert `DocumentFragment` for direct
+ * DOM mounting without serializing and re-parsing HTML:
  *  - namespaces every id with {@link MARKDOWN_ID_PREFIX};
  *  - gives each code block a copy button (the renderer emits plain `<pre>`);
  *  - replaces each picture that was neither embedded nor https with its alt
@@ -280,10 +280,13 @@ function namespaceFootnotes(root: ParentNode): void {
  *    would show does not exist here.
  *
  * The work happens in an inert `<template>`, where nothing loads or runs.
- * Idempotent: preparing prepared HTML changes nothing.
  */
-export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
-  if (!html) return "";
+export function prepareRenderedMarkdownFragment(
+  html: string,
+  note: MarkdownNote | null,
+  doc: Document = document,
+): DocumentFragment {
+  if (!html) return doc.createDocumentFragment();
   const template = doc.createElement("template");
   template.innerHTML = html;
   const root = template.content;
@@ -352,5 +355,18 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
             : "";
     if (title) anchor.setAttribute("title", title);
   }
+  return root;
+}
+
+/**
+ * Prepares rendered Markdown HTML and returns the serialized string.
+ * Prefer {@link prepareRenderedMarkdownFragment} when mounting directly into
+ * the DOM so the browser only parses the HTML once.
+ * Idempotent: preparing prepared HTML changes nothing.
+ */
+export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
+  if (!html) return "";
+  const template = doc.createElement("template");
+  template.content.append(prepareRenderedMarkdownFragment(html, note, doc));
   return template.innerHTML;
 }
