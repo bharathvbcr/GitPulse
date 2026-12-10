@@ -13,12 +13,12 @@
   import {
     maviPrefs,
     type MaviChatWidth,
-    type MaviDefaultAgent,
     type MaviDensity,
     type MaviMessageStyle,
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
@@ -64,10 +64,16 @@
     { value: "editorial", label: "Editorial" },
   ];
 
-  const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
-    { value: "claude", label: "Claude Code" },
-    { value: "agy", label: "Antigravity" },
-  ];
+  let defaultHarnessOptions = $derived(
+    maviStore.harnesses.map((h) => ({
+      value: h.id,
+      label: h.available ? h.label : `${h.label} (Unavailable)`,
+    })),
+  );
+
+  $effect(() => {
+    if (open) void maviStore.refreshHarnesses();
+  });
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
     { value: "enter", label: "Enter" },
@@ -199,20 +205,21 @@
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-3">
-              <span class="gp-label">Default agent</span>
-              <div class="gp-segmented" data-size="sm" role="group" aria-label="Default agent">
-                {#each DEFAULT_AGENT_OPTIONS as opt (opt.value)}
-                  <button
-                    type="button"
-                    class="gp-seg-btn justify-center"
-                    data-active={maviPrefs.defaultAgent === opt.value}
-                    aria-pressed={maviPrefs.defaultAgent === opt.value}
-                    onclick={() => (maviPrefs.defaultAgent = opt.value)}
-                  >
-                    {opt.label}
-                  </button>
+              <label class="gp-label" for={`mavi-default-agent-${uid}`}>Default agent</label>
+              <select
+                id={`mavi-default-agent-${uid}`}
+                class="gp-select text-xs max-w-44"
+                data-size="sm"
+                aria-label="Default agent"
+                value={maviPrefs.defaultAgent}
+                onchange={(e) => {
+                  maviPrefs.defaultAgent = e.currentTarget.value;
+                }}
+              >
+                {#each defaultHarnessOptions as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
                 {/each}
-              </div>
+              </select>
             </div>
 
             <div class="flex items-center justify-between gap-3">

@@ -11,6 +11,27 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** Host-reported capability flags for a Mavi harness (`HarnessCapabilities` in mavi/harnesses.rs). */
+export interface HarnessCapabilities {
+  readonly supportsSsh: boolean;
+  readonly supportsLiveModeSwitch: boolean;
+  readonly supportsResume: boolean;
+  readonly supportsTerminalHandoff: boolean;
+  readonly supportsModelCatalog: boolean;
+}
+
+/** Registry entry describing one harness available to Mavi (`HarnessDescriptor` in mavi/harnesses.rs). */
+export interface HarnessDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly backend: MaviBackend;
+  readonly launcherId: string | null;
+  readonly available: boolean;
+  readonly availabilityNote: string | null;
+  readonly terminalFallback?: boolean;
+  readonly capabilities: HarnessCapabilities;
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 

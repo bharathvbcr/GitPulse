@@ -92,6 +92,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["DeadbranchRestoreResult", { reason: "deadbranch restore outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchScanResult", { reason: "deadbranch scan result; mirrored in src/lib/branches/types.ts" }],
   ["Graph", { reason: "MarkDev vault graph JSON; pending CONTRACTS row" }],
+  ["HarnessDescriptor", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/harnesses.rs" }],
   ["InstallOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["IpcError", { reason: "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by src-tauri/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract" }],
   ["LegacyHostReport", { reason: "carries the internally tagged enum LegacyStatus (`state`), which the struct checker does not model; read at the boundary by parseLegacyHosts in src/lib/terminal/legacySessions.ts, which validates every field and turns any state but `listed` into an unlisted host, pinned by legacySessions.test.ts and the Rust legacy tests" }],

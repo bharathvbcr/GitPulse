@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub mod harnesses;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -34,6 +35,7 @@ pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
+pub use harnesses::{HarnessCapabilities, HarnessDescriptor};
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
@@ -164,6 +166,9 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
+    /// Registry harness identifier (`claude`, `codex`, `agy`, or `acp:<id>`).
+    #[serde(default)]
+    harness_id: Option<String>,
     /// Backend runtime (`claude` default, `codex`, or `acp`).
     #[serde(default)]
     backend: MaviBackend,
@@ -567,29 +572,48 @@ fn start(
             Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
         }
         MaviBackend::Acp => {
-            let launcher_id = request
-                .launcher_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CommandError::plain("Select an ACP custom launcher profile first.")
-                })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
-            }
+            // Bypass acknowledgement is enforced on the Rust host for every backend.
+            codex::codex_policy_for_mode(&mode, request.acknowledged)?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
             let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
+            let launcher_id = request
+                .launcher_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let harness_id = request
+                .harness_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cfg = if let Some(launcher_id) = launcher_id {
+                let profile =
+                    crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
+                        CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
+                    })?;
+                if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
+                    )));
+                }
+                let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                cfg.args = profile.args;
+                cfg.env = profile.env;
+                cfg
+            } else if harness_id == Some(harnesses::HARNESS_ANTIGRAVITY) {
+                let program = harnesses::resolve_antigravity_acp().ok_or_else(|| {
+                    CommandError::plain(
+                        "Antigravity ACP binary (agy-acp) is not installed on PATH.",
+                    )
+                })?;
+                crate::acp::AcpLaunchConfig::new(program, &cwd)
+            } else {
+                return Err(CommandError::plain(
+                    "Select an ACP harness or custom launcher profile first.",
+                ));
+            };
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
@@ -671,6 +695,12 @@ pub async fn cmd_mavi_start(
     let state = state.inner().clone();
     let emit = tauri_emit(app);
     off_thread(move || start(&state, request, emit)).await
+}
+
+/// Lists built-in and configured ACP harnesses with availability and capabilities.
+#[tauri::command(async)]
+pub async fn cmd_mavi_harnesses() -> Result<Vec<HarnessDescriptor>, IpcError> {
+    off_thread(move || Ok(harnesses::list_harnesses())).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -950,9 +980,34 @@ mod tests {
             model: None,
             resume: None,
             thread_key: None,
+            harness_id: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
         }
+    }
+
+    #[test]
+    fn start_request_accepts_harness_id_backend_and_launcher_id() {
+        let parsed: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask",
+            "harnessId": "acp:cursor",
+            "backend": "acp",
+            "launcherId": "cursor"
+        }))
+        .expect("harness fields parse");
+        assert_eq!(parsed.harness_id.as_deref(), Some("acp:cursor"));
+        assert_eq!(parsed.backend, MaviBackend::Acp);
+        assert_eq!(parsed.launcher_id.as_deref(), Some("cursor"));
+
+        let legacy: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask"
+        }))
+        .expect("legacy StartRequest defaults to claude");
+        assert_eq!(legacy.harness_id, None);
+        assert_eq!(legacy.backend, MaviBackend::Claude);
+        assert_eq!(legacy.launcher_id, None);
     }
 
     #[test]
