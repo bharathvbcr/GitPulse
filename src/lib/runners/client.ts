@@ -187,15 +187,64 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+const CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(kind: string): boolean {
+  return (kind.startsWith("ssh-") || kind.startsWith("ecdsa-")) && !kind.includes("-cert-");
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an explicit SSH host key (`<type> <base64>` or `<host> <type> <base64>`)
+ * or host certificate authority line (`@cert-authority <host> <type> <base64>`),
+ * matching `hostkey.rs` (`parse_pasted_key` and `parse_host_ca`).
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (parts[0] === "@cert-authority") {
+    if (key.length > 2048 || parts.length < 4) return false;
+    const [, pattern, kind, b64] = parts;
+    if (!pattern || /[,!*?|]/.test(pattern)) return false;
+    if (!kind || !CA_KEY_TYPES.has(kind)) return false;
+    return isBase64Token(b64);
+  }
+  if (parts.length >= 2 && isPlainHostKeyType(parts[0]!) && isBase64Token(parts[1])) {
+    return true;
+  }
+  if (parts.length >= 3 && isPlainHostKeyType(parts[1]!) && isBase64Token(parts[2])) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Splits the Runners panel host-key field into the `hostPublicKey` and
+ * `hostCaLine` arguments expected by `addRunner`: blank input passes `null`
+ * for both (triggering `ssh-keyscan` + native SHA-256 fingerprint confirmation),
+ * `@cert-authority ...` routes to `hostCaLine`, and plain or host-prefixed keys
+ * route to `hostPublicKey`.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
 }
 
 export function formatCentsUsd(cents: number): string {

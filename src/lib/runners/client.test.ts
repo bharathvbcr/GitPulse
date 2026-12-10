@@ -36,6 +36,7 @@ import {
   removeRunner,
   removeRunnerMacSigninToken,
   revokeRunnerApproval,
+  routeAddRunnerHostKey,
   saveCloudVmsConfig,
   saveRunnerMacSigninToken,
   setRunnerMacSignin,
@@ -55,9 +56,28 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
   it("validates pinned host public key format and formatting helpers", () => {
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[devbox.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority *.example.com ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
     expect(isValidHostPublicKeyFormat("")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
     expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+    expect(routeAddRunnerHostKey("   ")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(routeAddRunnerHostKey("ssh-ed25519 AAAAC3Nza")).toEqual({
+      hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+    expect(routeAddRunnerHostKey("devbox ssh-ed25519 AAAAC3Nza")).toEqual({
+      hostPublicKey: "devbox ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+    expect(routeAddRunnerHostKey("  @cert-authority devbox ssh-ed25519 AAAAC3Nza  ")).toEqual({
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
+    });
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");

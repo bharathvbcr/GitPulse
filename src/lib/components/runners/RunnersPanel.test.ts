@@ -46,4 +46,13 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("allows blank host-key submission for ssh-keyscan confirmation and routes @cert-authority to hostCaLine", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain("ssh-keyscan");
+    expect(body).toContain("@cert-authority");
+    expect(source).toContain("if (trimmedHostKey && !isValidHostPublicKeyFormat(trimmedHostKey))");
+    expect(source).toContain("routeAddRunnerHostKey(trimmedHostKey)");
+    expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
+  });
 });
