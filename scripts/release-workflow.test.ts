@@ -192,11 +192,14 @@ describe("release workflow contracts", () => {
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
-    for (const name of ["prepare", "publish", "attest", "verify"]) {
+    for (const name of ["prepare", "publish", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
+    expect(writeGrants(job("attest")), "attest").toEqual(["contents: write", "id-token: write", "attestations: write"]);
+    expect(needs("attest"), "attest").toContain("preflight");
+    expect(needs("attest"), "attest").toContain("tests");
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
@@ -324,6 +327,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
+    "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -435,6 +439,7 @@ function boundedCallsInFinalize(): number {
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
       binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
+      verifyAttestation: () => {},
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
     expect(result.stage).toBe("finalize");
@@ -491,10 +496,18 @@ it("attaches checksums and SBOMs after every installer is published and before f
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(attest).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(attest).toContain("RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).toContain(
+    "uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
+  );
+  expect(attest).toContain("subject-checksums: ${{ steps.upload.outputs.checksums_path }}");
+  expect(attest).toContain("subject-path: ${{ steps.upload.outputs.checksums_path }}");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain("gh attestation verify");
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {

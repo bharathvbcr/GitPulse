@@ -383,6 +383,20 @@ installer and verify before opening:
   # Compare the Hash against the matching line in Waylode_<version>_SHA256SUMS.txt
   ```
 
+Every release also publishes SLSA v1.0 build provenance attestations for every
+installer, both SBOMs, and `Waylode_<version>_SHA256SUMS.txt`. With the
+[GitHub CLI](https://cli.github.com/) installed, verify that a downloaded file
+was built by the official Waylode release workflow:
+
+```sh
+gh attestation verify Waylode_<version>_universal.dmg \
+  --repo bharathvbcr/GitPulse \
+  --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml
+```
+
+The same command works for any downloaded installer (`.dmg`, `.deb`, `.rpm`,
+`.AppImage`, `.msi`, `-setup.exe`), SBOM, or `Waylode_<version>_SHA256SUMS.txt`.
+
 ## Updates
 
 Updates are manual downloads. **Settings → Updates** provides:

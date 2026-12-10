@@ -1006,17 +1006,20 @@ jobs:
           }
           NODE
 
-  # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before finalize demands
-  # the complete set. release-state.mjs attest replaces its own earlier
-  # uploads on a rerun and never touches an installer.
+  # Every installer is on the draft. Add the SHA-256 manifest, both SBOMs
+  # (checked against GitHub's own asset digests), and SLSA v1.0 build
+  # provenance attestations before finalize demands the complete set.
+  # release-state.mjs attest replaces its own earlier uploads on a rerun and
+  # never touches an installer.
   attest:
-    name: Checksums & SBOMs
+    name: Checksums, SBOMs & Provenance
     needs: [preflight, tests, prepare, release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1076,11 +1079,23 @@ jobs:
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
       - name: Upload Checksums And SBOMs To The Draft
+        id: upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}
         run: node scripts/release-state.mjs attest
+
+      - name: Attest Build Provenance For Installers And SBOMs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.upload.outputs.checksums_path }}
+
+      - name: Attest Build Provenance For Checksums Manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.upload.outputs.checksums_path }}
 
   verify:
     name: Verify Release Completeness
@@ -1190,7 +1205,7 @@ jobs:
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
+            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, SLSA v1.0 build provenance was cryptographically verified via \`gh attestation verify\` for SHA256SUMS.txt and every downloaded installer, and the tag, commit, draft ID, and changelog notes agree."
+            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, verified for SLSA build provenance, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

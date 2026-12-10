@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { ATTESTATION_VERIFY_TIMEOUT_MS, compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, RELEASE_SIGNER_WORKFLOW_PATH, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, verifyReleaseAttestation, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
@@ -174,18 +174,25 @@ afterAll(() => { for (const dir of scratch) rmSync(dir, {recursive: true, force:
  * exactly one thing. `fetched` and `inspected` record what ran.
  */
 type Verdict = {ok: boolean; invalid: boolean; violations: string[]; opened: string[]; coverage: string};
-function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
+function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; failAttestation?: string; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
   const downloadDir = path.join(mkdtempSync(path.join(tmpdir(), "waylode-release-state-")), "bundles");
   scratch.push(path.dirname(downloadDir));
   const fetched: string[] = [];
+  const verified: Array<{repo: string; filePath: string; name: string; signerWorkflow: string; timeoutMs?: number}> = [];
   const inspected: {binaries: string[]; files: Record<string, string | undefined>}[] = [];
   return {
-    downloadDir, binaries, fetched, inspected,
+    downloadDir, binaries, fetched, verified, inspected,
     fetchAsset: ({asset, dest}: {asset: {name: string}; dest: string}) => {
       fetched.push(asset.name);
       if (fault.fail === asset.name) throw new Error("download refused");
       const bytes = fault.bytesOverride?.get(asset.name) ?? stubBytes(asset.name);
       writeFileSync(dest, fault.corrupt === asset.name ? Buffer.from(bytes.toString().toUpperCase()) : fault.short === asset.name ? bytes.subarray(1) : bytes);
+    },
+    verifyAttestation: (request: {repo: string; filePath: string; name: string; signerWorkflow: string; timeoutMs?: number}) => {
+      verified.push(request);
+      if (fault.failAttestation === request.name) {
+        throw new Error(`Provenance attestation verification failed for ${request.name}: no attestations found`);
+      }
     },
     inspect: (request: {binaries: string[]; files: Record<string, string | undefined>}) => {
       inspected.push(request);
@@ -1077,6 +1084,75 @@ describe("attest stage", () => {
     runReleaseStage(attest, run);
     expect(runReleaseStage(finalizing, run).release_id).toBe("42");
   });
+
+  it("writes the verified SHA256SUMS.txt to checksumsOut only after upload confirmation", () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "waylode-checksums-out-"));
+    scratch.push(outDir);
+    const {run, uploadedBytes} = fixture({release: installersOnly()});
+    const result = runReleaseStage({...attest, checksumsOut: outDir}, run);
+    const expectedPath = path.join(outDir, checksumsAssetName);
+    expect(result.checksums_path).toBe(expectedPath);
+    expect(readFileSync(expectedPath, "utf8")).toBe(uploadedBytes.get(checksumsAssetName)?.toString("utf8"));
+
+    // Also supports an explicit file path ending in Waylode_<version>_SHA256SUMS.txt.
+    const explicitPath = path.join(outDir, "nested", checksumsAssetName);
+    const second = fixture({release: installersOnly()});
+    const secondResult = runReleaseStage({...attest, checksumsOut: explicitPath}, second.run);
+    expect(secondResult.checksums_path).toBe(explicitPath);
+    expect(readFileSync(explicitPath, "utf8")).toBe(second.uploadedBytes.get(checksumsAssetName)?.toString("utf8"));
+
+    // A failed upload never writes checksumsOut.
+    const failedDir = path.join(outDir, "should-not-exist");
+    const broken = fixture({release: installersOnly(), corruptUpload: true});
+    expect(() => runReleaseStage({...attest, checksumsOut: failedDir}, broken.run)).toThrow(/does not match its local SHA-256/);
+    expect(existsSync(failedDir)).toBe(false);
+  });
+
+  it("verifies SLSA provenance for every downloaded bundle and SHA256SUMS.txt, and refuses when verification fails or budget runs out", () => {
+    const {run} = fixture();
+    const deps = bundleDeps();
+    runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "notes", ...deps}, run);
+    const expectedNames = [...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort();
+    expect(deps.verified.map(entry => entry.name).sort()).toEqual(expectedNames);
+    for (const entry of deps.verified) {
+      expect(entry.repo).toBe("owner/repo");
+      expect(entry.signerWorkflow).toBe(`owner/repo/${RELEASE_SIGNER_WORKFLOW_PATH}`);
+    }
+
+    // Missing/invalid attestation on an installer blocks inspection and notes.
+    const badInstaller = fixture();
+    const badInstallerDeps = bundleDeps({failAttestation: "Waylode_1.2.3_amd64.deb"});
+    expect(() => runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "notes", ...badInstallerDeps}, badInstaller.run))
+      .toThrow(/Provenance attestation verification failed for Waylode_1\.2\.3_amd64\.deb/);
+    expect(badInstallerDeps.inspected).toHaveLength(0);
+    expect(badInstaller.patches).toHaveLength(0);
+
+    // Missing/invalid attestation on SHA256SUMS.txt blocks inspection and notes.
+    const badSums = fixture();
+    const badSumsDeps = bundleDeps({failAttestation: checksumsAssetName});
+    expect(() => runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "notes", ...badSumsDeps}, badSums.run))
+      .toThrow(/Provenance attestation verification failed for Waylode_1\.2\.3_SHA256SUMS\.txt/);
+    expect(badSumsDeps.inspected).toHaveLength(0);
+    expect(badSums.patches).toHaveLength(0);
+
+    // Exhausting the shared bundle check budget during provenance verification refuses by name.
+    let clock = 0;
+    const slowFix = fixture();
+    const slowDeps = bundleDeps();
+    const timeouts: (number | undefined)[] = [];
+    const slowVerify = (request: {repo: string; filePath: string; name: string; signerWorkflow: string; timeoutMs?: number}) => {
+      timeouts.push(request.timeoutMs);
+      clock += ATTESTATION_VERIFY_TIMEOUT_MS;
+      slowDeps.verifyAttestation(request);
+    };
+    expect(() => runReleaseStage({
+      ...options, stage: "finalize", releaseId: "42", notes: "notes", ...slowDeps,
+      verifyAttestation: slowVerify, now: () => clock, bundleBudgetMs: 120_000,
+    }, slowFix.run)).toThrow("bundle check budget exhausted after 2 of 8 provenance attestations");
+    expect(timeouts).toEqual([60_000, 60_000]);
+    expect(slowDeps.inspected).toHaveLength(0);
+    expect(slowFix.patches).toHaveLength(0);
+  });
 });
 
 /**
@@ -1168,6 +1244,63 @@ describe.skipIf(process.platform === "win32")("finalize with the real download a
       expect(readFileSync(counterFile, "utf8").trim()).toBe("2");
     } finally {
       process.env.PATH = prevPath;
+    }
+  });
+
+  it("invokes gh attestation verify with pinned --repo and --signer-workflow and fails on non-zero exit", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "gitpulse-attest-gh-"));
+    scratch.push(work);
+    const bin = path.join(work, "bin");
+    const argsFile = path.join(work, "args.txt");
+    const subjectFile = path.join(work, "Waylode_1.2.3_amd64.deb");
+    writeFileSync(subjectFile, "installer-bytes");
+    mkdirSync(bin, { recursive: true });
+    const gh = path.join(bin, "gh");
+    writeFileSync(gh, [
+      "#!/bin/bash",
+      `printf '%s\n' "$@" > "${argsFile}"`,
+      'if [ "$FAKE_ATTEST_FAIL" = "1" ]; then',
+      '  echo "no attestations found for subject" >&2',
+      "  exit 1",
+      "fi",
+      "exit 0",
+      "",
+    ].join("\n"), { mode: 0o755 });
+
+    const prevPath = process.env.PATH;
+    const prevFail = process.env.FAKE_ATTEST_FAIL;
+    process.env.PATH = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+    try {
+      delete process.env.FAKE_ATTEST_FAIL;
+      verifyReleaseAttestation({
+        repo: "owner/repo",
+        filePath: subjectFile,
+        name: "Waylode_1.2.3_amd64.deb",
+        signerWorkflow: "owner/repo/.github/workflows/release.yml",
+        timeoutMs: 10_000,
+      });
+      expect(readFileSync(argsFile, "utf8").trim().split("\n")).toEqual([
+        "attestation",
+        "verify",
+        subjectFile,
+        "--repo",
+        "owner/repo",
+        "--signer-workflow",
+        "owner/repo/.github/workflows/release.yml",
+      ]);
+
+      process.env.FAKE_ATTEST_FAIL = "1";
+      expect(() => verifyReleaseAttestation({
+        repo: "owner/repo",
+        filePath: subjectFile,
+        name: "Waylode_1.2.3_amd64.deb",
+        signerWorkflow: "owner/repo/.github/workflows/release.yml",
+        timeoutMs: 10_000,
+      })).toThrow(/Provenance attestation verification failed for Waylode_1\.2\.3_amd64\.deb: no attestations found/);
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevFail === undefined) delete process.env.FAKE_ATTEST_FAIL;
+      else process.env.FAKE_ATTEST_FAIL = prevFail;
     }
   });
 });

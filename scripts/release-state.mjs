@@ -104,9 +104,10 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
- * name instead of the job being killed. release.yml's verify job has
+ * One deadline for the whole bundle check (seven downloads, provenance
+ * attestation verifications, plus every 7z call). Each call gets min(its own
+ * cap, what is left), so the check refuses by name instead of the job being
+ * killed. release.yml's verify job has
  * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
  * worst:
  *   3 min  checkout, setup-node and the tool check;
@@ -122,11 +123,38 @@ export function isPermanentDownloadFailure(detail, errorCode) {
  * call fails it until the budget or this comment is revisited.
  */
 export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
+/** Per-artifact timeout cap for `gh attestation verify` inside the shared bundle check budget. */
+export const ATTESTATION_VERIFY_TIMEOUT_MS = COMMAND_TIMEOUT_MS;
+/** Workflow path pinned via `--signer-workflow` when verifying SLSA provenance. */
+export const RELEASE_SIGNER_WORKFLOW_PATH = ".github/workflows/release.yml";
 
 /**
  * @typedef {{id: number, name: string, size: number, digest: string}} DraftAsset
  * @typedef {(request: {repo: string, asset: DraftAsset, dest: string, timeoutMs?: number}) => void} AssetFetcher
+ * @typedef {(request: {repo: string, filePath: string, name: string, signerWorkflow: string, timeoutMs?: number}) => void} AttestationVerifier
  */
+
+/**
+ * Verifies SLSA v1.0 build provenance for one downloaded release artifact via
+ * `gh attestation verify`, pinning both `--repo` and `--signer-workflow`.
+ *
+ * @type {AttestationVerifier}
+ */
+export function verifyReleaseAttestation({ repo, filePath, name, signerWorkflow, timeoutMs = ATTESTATION_VERIFY_TIMEOUT_MS }) {
+  const budgetCap = Math.min(timeoutMs, ATTESTATION_VERIFY_TIMEOUT_MS);
+  if (budgetCap <= 0) {
+    throw new Error(`Provenance attestation verification failed for ${name}: timed out`);
+  }
+  const result = spawnSync("gh", ["attestation", "verify", filePath, "--repo", repo, "--signer-workflow", signerWorkflow], {
+    encoding: "utf8",
+    timeout: budgetCap,
+    maxBuffer: 1024 * 1024,
+    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+  });
+  if (!result.error && !result.signal && result.status === 0) return;
+  const detail = result.error?.message ?? result.signal ?? ((result.stderr ?? "").trim() || (result.stdout ?? "").trim() || `exit ${String(result.status)}`).slice(0, 300);
+  throw new Error(`Provenance attestation verification failed for ${name}: ${detail}`);
+}
 
 /**
  * Streams one draft asset's bytes to `dest` through `gh api`, by asset ID:
@@ -354,12 +382,13 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   checksumsOut?: string, downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher,
+ *   verifyAttestation?: AttestationVerifier, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, checksumsOut, downloadDir, binaries, fetchAsset = fetchReleaseAsset, verifyAttestation = verifyReleaseAttestation, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -373,7 +402,12 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
-  if (stage === "attest") validateSbomDocuments(sboms);
+  if (stage === "attest") {
+    validateSbomDocuments(sboms);
+    if (checksumsOut !== undefined && (typeof checksumsOut !== "string" || checksumsOut.trim() === "" || /[\r\n]/.test(checksumsOut))) {
+      throw new Error("Invalid RELEASE_CHECKSUMS_OUT path");
+    }
+  }
   const base = `repos/${repo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
   function api(endpoint, method = "GET", body, allowMissing = false) {
@@ -752,6 +786,36 @@ export function runReleaseStage(options, run = runCommand) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
         }
       }
+      // Verify SLSA v1.0 build provenance attestations for every downloaded
+      // installer and SHA256SUMS.txt before opening any bundle.
+      const signerWorkflow = `${repo}/${RELEASE_SIGNER_WORKFLOW_PATH}`;
+      const toVerify = [
+        ...Object.entries(files).map(([name, filePath]) => ({ name, filePath })),
+        { name: sumsAsset.name, filePath: sumsDest },
+      ];
+      for (const [verified, { name, filePath }] of toVerify.entries()) {
+        /** @type {number} */
+        let verifyTimeoutMs;
+        try {
+          verifyTimeoutMs = budget.callTimeout(ATTESTATION_VERIFY_TIMEOUT_MS);
+        } catch (error) {
+          if (error instanceof BudgetExhausted) {
+            throw new Error(`bundle check budget exhausted after ${verified} of ${toVerify.length} provenance attestations`);
+          }
+          throw error;
+        }
+        try {
+          verifyAttestation({ repo, filePath, name, signerWorkflow, timeoutMs: verifyTimeoutMs });
+        } catch (error) {
+          try { budget.callTimeout(1); } catch (exhausted) {
+            if (exhausted instanceof BudgetExhausted) {
+              throw new Error(`bundle check budget exhausted after ${verified} of ${toVerify.length} provenance attestations`);
+            }
+            throw exhausted;
+          }
+          throw error;
+        }
+      }
       const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
       if (!result.ok) throw new Error(`Bundle contents are wrong: ${result.violations.join("; ")} (${result.coverage})`);
       for (const [name, file] of Object.entries(files)) {
@@ -861,6 +925,8 @@ export function runReleaseStage(options, run = runCommand) {
     release = record(api(`releases/${releaseId}`));
   }
   release = checkDraft(release);
+  /** @type {string | undefined} */
+  let checksumsPath;
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
@@ -929,6 +995,14 @@ export function runReleaseStage(options, run = runCommand) {
       if (uploaded.get(name) !== `sha256:${hash}`) throw new Error(`Uploaded ${name} does not match its local SHA-256`);
     }
     checkTag();
+    if (checksumsOut) {
+      const targetPath = path.basename(checksumsOut) === names.checksums
+        ? checksumsOut
+        : path.join(checksumsOut, names.checksums);
+      mkdirSync(path.dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, sums, { encoding: "utf8", mode: 0o600 });
+      checksumsPath = targetPath;
+    }
   }
   /** @type {string | undefined} */
   let coverage;
@@ -951,7 +1025,14 @@ export function runReleaseStage(options, run = runCommand) {
     if (assetSnapshot(confirmed) !== assets) throw new Error("Release assets changed during finalization");
     checkTag();
   }
-  return { release_id: String(release.id), commit, tag, stage, ...(coverage ? { bundles: coverage } : {}) };
+  return {
+    release_id: String(release.id),
+    commit,
+    tag,
+    stage,
+    ...(checksumsPath ? { checksums_path: checksumsPath } : {}),
+    ...(coverage ? { bundles: coverage } : {}),
+  };
 }
 
 /**
@@ -1008,7 +1089,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO and optionally writes the verified SHA256SUMS file to RELEASE_CHECKSUMS_OUT. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR, verifies SLSA provenance via gh attestation verify, and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
@@ -1033,8 +1114,9 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, checksumsOut: process.env.RELEASE_CHECKSUMS_OUT || undefined, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+    if (process.env.GITHUB_OUTPUT && result.checksums_path) appendFileSync(process.env.GITHUB_OUTPUT, `checksums_path=${result.checksums_path}\n`);
     console.log(JSON.stringify(result));
     return 0;
   } catch (error) {
