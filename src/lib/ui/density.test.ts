@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
+import {
+  DENSITY_SURFACES,
+  INTERACTIVE_LIST_SURFACES,
+  rowHeight,
+  rowHeightFor,
+  type DensitySurface,
+} from "./density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
@@ -15,6 +21,14 @@ describe("rowHeight", () => {
     // Below about 16px monospace text starts clipping descenders.
     expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(16);
   });
+
+  it.each(INTERACTIVE_LIST_SURFACES)(
+    "keeps interactive list surface %s at or above the 24px WCAG 2.2 SC 2.5.8 floor in compact mode",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "compact")).toBeGreaterThanOrEqual(24);
+    },
+  );
 
   it("falls back to spacious rather than returning a NaN height", () => {
     // A NaN row height collapses a virtual list to an empty window, which
@@ -33,6 +47,7 @@ describe("rowHeight", () => {
       diff: 20,
       code: 20,
       fileTree: 26,
+      diffFileRail: 26,
       blame: 24,
       coverageFile: 26,
       coverageSource: 24,
@@ -46,6 +61,7 @@ describe("rowHeight", () => {
 describe("the density setting reaches every fixed-row surface", () => {
   const PANES: Array<[string, string]> = [
     ["DiffViewer.svelte", "diff"],
+    ["DiffFileRail.svelte", "diffFileRail"],
     ["files/CodeViewer.svelte", "code"],
     ["files/FileTreePanel.svelte", "fileTree"],
     ["BlameViewer.svelte", "blame"],

@@ -5,6 +5,7 @@ import { render } from "svelte/server";
 import DiffFileRail from "./DiffFileRail.svelte";
 import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
+import { densityStore } from "../stores/densityStore";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
 function rail(over: Partial<RailInput> = {}) {
@@ -106,6 +107,22 @@ describe("DiffFileRail", () => {
     });
     const { body } = render(DiffFileRail, { props: props({ rail: nasty }) });
     expect(body).not.toContain("<script>alert(1)</script>");
+  });
+
+  it("sizes file rows from densityStore with a 24px minimum floor", () => {
+    try {
+      densityStore.setDensity("comfortable");
+      const comfortable = render(DiffFileRail, { props: props() }).body;
+      expect(comfortable).toContain("height: 26px;");
+      expect(comfortable).toContain("min-h-6");
+
+      densityStore.setDensity("compact");
+      const compact = render(DiffFileRail, { props: props() }).body;
+      expect(compact).toContain("height: 24px;");
+      expect(compact).toContain("min-h-6");
+    } finally {
+      densityStore.setDensity("comfortable");
+    }
   });
 });
 
