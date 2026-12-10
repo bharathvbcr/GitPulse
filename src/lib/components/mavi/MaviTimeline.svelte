@@ -377,6 +377,7 @@
                 {queueTotal}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                {onOpenFile}
               />
             {/if}
           </div>

@@ -17,7 +17,7 @@
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
-  import { describeTool, isEditTool } from "../../mavi/rows";
+  import { describeTool, isEditTool, shortPath, toolPath } from "../../mavi/rows";
   import {
     createApprovalGuard,
     formatWaitDuration,
@@ -38,6 +38,7 @@
     tool,
     root,
     onAnswer,
+    onOpenFile,
     compact = false,
     bypass = false,
     paneFocused = true,
@@ -47,6 +48,7 @@
     tool: ToolItem;
     root: string | null;
     onAnswer: (decision: "allow" | "deny", message?: string) => Promise<void>;
+    onOpenFile?: (path: string) => void;
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
@@ -78,6 +80,7 @@
   onDestroy(commandCopy.dispose);
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
+  let editPath = $derived(toolPath(tool));
   let subject = $derived(describeTool(tool, root));
   let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
   let why = $derived(
@@ -329,6 +332,18 @@
       >
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
+      {#if editPath && onOpenFile}
+        <button
+          type="button"
+          class="gp-btn mt-1.5"
+          data-variant="ghost"
+          data-size="sm"
+          data-testid="mavi-approval-open-full-diff"
+          onclick={() => onOpenFile(shortPath(editPath, root))}
+        >
+          Open full diff
+        </button>
+      {/if}
     {:else if !isEditTool(tool.name)}
       <pre
         bind:this={previewEl}

@@ -978,18 +978,29 @@ pub async fn cmd_mavi_events(
     .await
 }
 
+/// Maximum file size read for turn-scoped context expansion (2 MiB).
+const MAX_TURN_FILE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Serialize)]
 pub struct MaviFileDiff {
     patch: String,
     truncated: bool,
+    /// `"turn_tree"`, `"live_tree"`, `"head"`, or `"remote_head"`.
+    source: &'static str,
 }
 
-/// One file's patch against `HEAD` in a thread's worktree, local or remote.
+/// One file's patch in a thread's worktree, local or remote.
+///
+/// For local sessions with recorded Git ODB turn trees, completed turns diff
+/// `<start_tree_oid>..<end_tree_oid>` and live turns diff `<start_tree_oid>`
+/// against the worktree. Falls back to `HEAD` when no turn tree is recorded,
+/// and keeps SSH remote threads on the read-only `HEAD` diff fallback.
 #[tauri::command(async)]
 pub async fn cmd_mavi_file_diff(
     state: tauri::State<'_, MaviState>,
     id: String,
     path: String,
+    turn: Option<u32>,
 ) -> Result<MaviFileDiff, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
@@ -998,8 +1009,39 @@ pub async fn cmd_mavi_file_diff(
             MaviTarget::Local { root } => {
                 let root = PathBuf::from(root);
                 let path = relative_to(&root, &path);
+                if let Some(trees) = turn.and_then(|t| session.turn_trees(t)) {
+                    if let Some(end_oid) = trees.end_tree_oid.as_deref() {
+                        let (patch, truncated) = crate::engine::turn_checkpoint::diff_tree_to_tree(
+                            &root,
+                            &trees.start_tree_oid,
+                            end_oid,
+                            &path,
+                            worktree::MAX_DIFF_BYTES,
+                        )?;
+                        return Ok(MaviFileDiff {
+                            patch,
+                            truncated,
+                            source: "turn_tree",
+                        });
+                    }
+                    let (patch, truncated) = crate::engine::turn_checkpoint::diff_tree_to_worktree(
+                        &root,
+                        &trees.start_tree_oid,
+                        &path,
+                        worktree::MAX_DIFF_BYTES,
+                    )?;
+                    return Ok(MaviFileDiff {
+                        patch,
+                        truncated,
+                        source: "live_tree",
+                    });
+                }
                 let (patch, truncated) = worktree::file_diff(&root, &path)?;
-                Ok(MaviFileDiff { patch, truncated })
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    source: "head",
+                })
             }
             MaviTarget::Ssh { host, dir } => {
                 // Inside the thread's repository only: relative to its top
@@ -1022,8 +1064,55 @@ pub async fn cmd_mavi_file_diff(
                     ));
                 }
                 let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
-                Ok(MaviFileDiff { patch, truncated })
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    source: "remote_head",
+                })
             }
+        }
+    })
+    .await
+}
+
+/// Reads a file's text content as it stood at the end of `turn` (`<end_tree_oid>:<path>`
+/// from the local Git ODB) for exact historical context expansion in MaviChanges.
+/// Falls back to reading the current worktree file for live turns or turns without
+/// an end tree; returns `None` for SSH remote sessions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_turn_file_content(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    path: String,
+    turn: Option<u32>,
+) -> Result<Option<String>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        match &session.target {
+            MaviTarget::Local { root } => {
+                let root = PathBuf::from(root);
+                let path = relative_to(&root, &path);
+                if let Some(end_oid) = turn
+                    .and_then(|t| session.turn_trees(t))
+                    .and_then(|trees| trees.end_tree_oid)
+                {
+                    let content = crate::engine::turn_checkpoint::read_tree_file(
+                        &root,
+                        &end_oid,
+                        &path,
+                        MAX_TURN_FILE_CONTENT_BYTES,
+                    )?;
+                    return Ok(content);
+                }
+                let content = crate::engine::turn_checkpoint::read_worktree_file(
+                    &root,
+                    &path,
+                    MAX_TURN_FILE_CONTENT_BYTES,
+                )?;
+                Ok(content)
+            }
+            MaviTarget::Ssh { .. } => Ok(None),
         }
     })
     .await

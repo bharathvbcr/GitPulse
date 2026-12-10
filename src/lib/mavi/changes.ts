@@ -46,18 +46,44 @@ export interface FileChange {
   readonly latestState: ChangeState | "moved";
 }
 
-const MAX_INPUT_LINES = 400;
-
 function splitLines(text: string): string[] {
   const lines = text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   return lines;
 }
 
-function capLines(lines: string[], prefix: string): string[] {
-  const out = lines.slice(0, MAX_INPUT_LINES).map((l) => prefix + l);
-  if (lines.length > MAX_INPUT_LINES) out.push(` … ${lines.length - MAX_INPUT_LINES} more lines`);
-  return out;
+function prefixLines(lines: string[], prefix: string): string[] {
+  return lines.map((l) => prefix + l);
+}
+
+/**
+ * Converts MaviHunk[] into standard unified diff text so EmbeddedDiffViewer
+ * can parse, virtualize, syntax-highlight, word-diff, and split-render them
+ * without truncation.
+ */
+export function hunksToUnifiedDiff(
+  filePath: string,
+  hunks: readonly MaviHunk[],
+  options: { numbered?: boolean } = {},
+): string {
+  if (hunks.length === 0) return "";
+  const numbered = options.numbered ?? true;
+  const cleanPath = filePath.replace(/^\/+/, "") || "file";
+  const out: string[] = [
+    `diff --git a/${cleanPath} b/${cleanPath}`,
+    `--- a/${cleanPath}`,
+    `+++ b/${cleanPath}`,
+  ];
+  for (const hunk of hunks) {
+    const header = numbered
+      ? `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`
+      : `@@ -0,${hunk.oldLines} +0,${hunk.newLines} @@ Proposed`;
+    out.push(header);
+    for (const line of hunk.lines) {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
 }
 
 /** Hunks built from an edit request's input (no line numbers are known yet). */
@@ -84,10 +110,10 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
       newStart: 0,
       newLines: newLines.length,
       lines: [
-        ...capLines(oldLines.slice(0, head), " "),
-        ...capLines(removed, "-"),
-        ...capLines(added, "+"),
-        ...capLines(oldLines.slice(oldLines.length - tail), " "),
+        ...prefixLines(oldLines.slice(0, head), " "),
+        ...prefixLines(removed, "-"),
+        ...prefixLines(added, "+"),
+        ...prefixLines(oldLines.slice(oldLines.length - tail), " "),
       ],
     };
   };
