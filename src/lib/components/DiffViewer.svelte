@@ -381,8 +381,10 @@
   import { boundText, summarizeWalkIncomplete, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+  import PreReviewDrawer from "./PreReviewDrawer.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
+  import { Bot } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
@@ -1133,6 +1135,7 @@
   } | null>(null);
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
+  let preReviewDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
 
   function lineAnchorInfo(index: number): {
@@ -2665,6 +2668,20 @@
           <span class="hidden md:inline">Editor</span>
         </button>
 
+        <button
+          type="button"
+          onclick={() => (preReviewDrawerOpen = !preReviewDrawerOpen)}
+          aria-pressed={preReviewDrawerOpen}
+          disabled={!$currentRepoPath}
+          class="gp-btn {preReviewDrawerOpen ? `${PRESSED} font-semibold border-accent/65 bg-accent/15 text-accent` : 'border-accent/35 bg-accent/10 text-accent'}"
+          data-size="sm"
+          data-testid="diff-pre-review-agent"
+          title="Run read-only multi-pass pre-review agent with cross-file context verification"
+        >
+          <Bot size={13} />
+          <span>Pre-review agent</span>
+        </button>
+
         {#if reviewComments.length > 0}
           <button
             type="button"
@@ -3080,6 +3097,21 @@
         {/if}
       </div>
     </div>
+    {#if preReviewDrawerOpen && $currentRepoPath}
+      <div class="flex w-[380px] max-w-[44%] shrink-0 flex-col min-h-0">
+        <PreReviewDrawer
+          repoPath={$currentRepoPath}
+          scopeKey={reviewScopeKey}
+          diffText={$repoStore.selectedDiff || null}
+          commitId={currentCommitId}
+          baseOid={compareBase}
+          headOid={compareBase ? currentCommitId : null}
+          label={changeLabel}
+          autoStart={true}
+          onClose={() => (preReviewDrawerOpen = false)}
+        />
+      </div>
+    {/if}
   </div>
 
   <!-- Anchored comment composer -->

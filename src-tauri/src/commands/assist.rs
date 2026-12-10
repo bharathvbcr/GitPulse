@@ -351,6 +351,81 @@ pub async fn cmd_ai_suggest_branch_name(
     .await
 }
 
+/// Starts a bounded, read-only multi-pass pre-review agent run in the background,
+/// streaming stage progress and verified findings over `pre-review-agent-event`.
+#[tauri::command(async)]
+pub async fn cmd_pre_review_agent_start(
+    request: crate::ai::pre_review_agent::PreReviewRequest,
+    base_url: Option<String>,
+    model: Option<String>,
+    app: AppHandle,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::ai::pre_review_agent::PreReviewStartResponse, IpcError> {
+    use crate::ai::pre_review_agent::{
+        registry, run_pre_review, PreReviewProgressEvent, PreReviewStage, PreReviewStartResponse,
+        RouteModel, RunGuard, DEFAULT_MAX_TOOL_CALLS, PRE_REVIEW_EVENT,
+    };
+    use tauri::Emitter as _;
+
+    if request.repo_path.trim().is_empty() {
+        return Err("Repository path is required for pre-review.".into());
+    }
+
+    let workbench = workbench.inner().clone();
+    let (route, _warning) = off_thread(move || route_for(base_url, model, &workbench)).await?;
+
+    let (run_id, cancel) = registry().register();
+    let response_run_id = run_id.clone();
+    let tool_limit = request
+        .max_tool_calls
+        .unwrap_or(DEFAULT_MAX_TOOL_CALLS)
+        .clamp(1, 64);
+
+    tokio::task::spawn_blocking(move || {
+        let _guard = RunGuard::new(run_id.clone());
+        let repo_path = request.repo_path.clone();
+        let model_adapter = RouteModel::new(repo_path, route);
+        let emit_app = app.clone();
+        let outcome = run_pre_review(run_id.clone(), request, &model_adapter, cancel, |event| {
+            let _ = emit_app.emit(PRE_REVIEW_EVENT, &event);
+        });
+        if let Err(err) = outcome {
+            let _ = app.emit(
+                PRE_REVIEW_EVENT,
+                &PreReviewProgressEvent {
+                    run_id,
+                    stage: PreReviewStage::Failed,
+                    message: format!("Pre-review failed: {err}"),
+                    files_scanned: 0,
+                    files_total: 0,
+                    candidates_found: 0,
+                    candidates_verified: 0,
+                    tool_calls_used: 0,
+                    tool_calls_limit: tool_limit,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    elapsed_ms: 0,
+                    false_positives_filtered: 0,
+                    finding: None,
+                    report: None,
+                    error: Some(err),
+                },
+            );
+        }
+    });
+
+    Ok(PreReviewStartResponse {
+        run_id: response_run_id,
+    })
+}
+
+/// Signals an active pre-review agent run to halt immediately without leaving
+/// orphaned background work.
+#[tauri::command(async)]
+pub async fn cmd_pre_review_agent_cancel(run_id: String) -> bool {
+    crate::ai::pre_review_agent::registry().cancel(&run_id)
+}
+
 #[cfg(test)]
 mod assist_tests {
     use super::*;
