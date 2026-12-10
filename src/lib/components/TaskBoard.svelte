@@ -60,7 +60,7 @@
   import { parseQuickAddDue, quickAddDraft, type QuickAddMode, type QuickAddResult } from "../workbench/taskQuickAdd";
   import { removeFromColumns, restoreSummary, restoreTasks } from "../workbench/taskDelete";
   import { joinAgentCopies, MAX_AGENT_COPY_TASKS, wrapSavedBriefForAgent } from "../workbench/taskCompose";
-  import { createBoardAgents } from "../workbench/boardAgents";
+  import { liveRunsStore } from "../workbench/liveRuns";
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -1086,10 +1086,6 @@
     // asked the whole fan-out again every 1.5 s, which kept it busy.
     retry: { baseMs: LIVE_MIN_GAP_MS, maxMs: LIVE_RETRY_MAX_MS },
     read: async () => {
-      // The agents on the cards follow the same spaced cadence, on screen
-      // focused or not; on every change they cost a read of runs and one per
-      // live run (workbench reads, no git). Their own timer still stops on blur.
-      void boardAgents.refresh();
       if (loading || moving) { background.schedule(); return; }
       membershipToken++;
       let failed = false;
@@ -1146,11 +1142,10 @@
   // The same reads and judgement as each task's Agents pane
   // (`boardAgents.ts`), so a card marked "needs you" opens on a pane that
   // says so too. Read only while the board is shown.
-  const boardAgents = createBoardAgents();
+  const boardAgents = liveRunsStore;
   $effect(() => {
-    if (!active) { boardAgents.stop(); return; }
-    untrack(() => boardAgents.start());
-    return () => boardAgents.stop();
+    if (!active) return;
+    return untrack(() => boardAgents.acquire());
   });
   const agentsByTask = $derived.by((): ReadonlyMap<string, TaskAgentSummary> => {
     const read = $boardAgents;
@@ -1184,7 +1179,6 @@
     const stopClock = createAdaptiveTimer(() => { now = Math.floor(Date.now() / 1000); }, 30_000);
     const returned = createLiveReturn();
     const onForeground = () => {
-      boardAgents.wake();
       // A checkout is moved in a file manager, not here; coming back to the
       // window is when that can have happened.
       if (!readBackgroundDocument()) checkoutToken++;

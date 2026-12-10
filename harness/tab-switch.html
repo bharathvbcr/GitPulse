@@ -294,7 +294,11 @@
       const EMPTY_PAGE_METHODS = new Set([
         "notifications.native.pending", "runs.list", "repositories.list", "workspaces.list", "items.list", "events.list",
       ]);
-      const workbenchFixture = (a) => (EMPTY_PAGE_METHODS.has(a.method) ? emptyWorkbenchPage() : null);
+      const workbenchFixture = (a) => (
+        a.method === "runs.live_snapshot"
+          ? JSON.stringify({ ok: true, runs: [], complete: true, working_complete: true, pending: {} })
+          : EMPTY_PAGE_METHODS.has(a.method) ? emptyWorkbenchPage() : null
+      );
       // Answered with nothing, on purpose: the window's background services
       // (menus, alerts, tool discovery, the ledger, GitHub alerts) that a tab
       // switch neither starts nor waits for. Listed rather than defaulted so a

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { cancelTaskRun, checkoutIdentity, findConversation, listAllLiveRuns, listHoldingRuns, listLiveTaskRuns, releaseTaskRun, getRepository, getTaskRun, launchManagedRun, stopManagedRun, listTaskRuns, prepareTaskRun, taskRun, type RunPreparation, type TaskRun } from "./client";
+import { cancelTaskRun, checkoutIdentity, findConversation, listAllLiveRuns, listHoldingRuns, listLiveTaskRuns, readLiveRunsSnapshot, releaseTaskRun, getRepository, getTaskRun, launchManagedRun, stopManagedRun, listTaskRuns, prepareTaskRun, taskRun, type RunPreparation, type TaskRun } from "./client";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
@@ -130,6 +130,36 @@ describe("task attempt transport", () => {
     // A working state that overflowed does.
     overflowing("running");
     expect(await listAllLiveRuns()).toMatchObject({complete: false, workingComplete: false});
+  });
+  it("reads a batched live runs snapshot and rejects malformed fields", async () => {
+    const managed = { ...run, id: "m1", kind: "managed", state: "running", session_id: "sess-1" };
+    native.mockResolvedValueOnce(JSON.stringify({
+      ok: true,
+      runs: [run, managed],
+      complete: true,
+      working_complete: true,
+      pending: { m1: { count: 2, more: false } },
+    }));
+    const snap = await readLiveRunsSnapshot();
+    expect(native).toHaveBeenLastCalledWith("cmd_workbench_request", { method: "runs.live_snapshot", input: "{}" });
+    expect(snap.runs.map((item) => item.id)).toEqual(["run", "m1"]);
+    expect(snap.complete).toBe(true);
+    expect(snap.workingComplete).toBe(true);
+    expect(snap.pending.get("m1")).toEqual({ count: 2, more: false });
+
+    for (const bad of [
+      { ok: false, runs: [], complete: true, working_complete: true, pending: {} },
+      { ok: true, runs: [{ ...run, state: "exited" }], complete: true, working_complete: true, pending: {} },
+      { ok: true, runs: [], complete: "yes", working_complete: true, pending: {} },
+      { ok: true, runs: [], complete: true, working_complete: 1, pending: {} },
+      { ok: true, runs: [], complete: true, working_complete: true, pending: { m1: { count: -1, more: false } } },
+      { ok: true, runs: [], complete: true, working_complete: true, pending: { m1: { count: 1.5, more: false } } },
+      { ok: true, runs: [], complete: true, working_complete: true, pending: { m1: { count: 1, more: "no" } } },
+      { ok: true, runs: [], complete: true, working_complete: true, pending: { "": { count: 0, more: false } } },
+    ]) {
+      native.mockResolvedValueOnce(JSON.stringify(bad));
+      await expect(readLiveRunsSnapshot()).rejects.toMatchObject({ code: "protocol_error" });
+    }
   });
   it("releases only what the host says it released, and passes a refusal's reason through", async () => {
     const released = {...run, state:"exited", outcome_uncertain:true, reason:"Reconciled: agent process 42 is no longer running"};

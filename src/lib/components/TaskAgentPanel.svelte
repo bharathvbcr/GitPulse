@@ -36,7 +36,7 @@
   import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
   import { attemptWorktreeOffer, discardAttemptWorktree, mergeAttemptWorktree, mergeTargetLabel, reviewAttemptChanges } from "../workbench/attemptWorktree";
   import { describeCheckout } from "../terminal/checkoutLabel";
-  import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
+  import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt } from "../workbench/taskSessions";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { repoStore } from "../stores/repoStore";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
@@ -45,11 +45,10 @@
     cancelTaskRun,
     getTaskRun,
     launchManagedRun,
-    listPendingDecisions,
-    listLiveTaskRuns,
     listTaskRuns,
     releaseTaskRun,
     stopManagedRun,
+    subscribeWorkbenchChanges,
     type Repository,
     type Task,
     type TaskRun,
@@ -66,14 +65,14 @@
     type HandoffGate,
     type HandoffSettings,
   } from "../workbench/taskHandoff";
-  import { TASK_RUN_POLL_MS, nextTaskRunPollDelay } from "../workbench/runPoll";
+  import { createLiveLoader, createLiveReturn, LIVE_MIN_GAP_MS, liveOnScreen } from "../workbench/liveLoader";
+  import { liveRunsStore } from "../workbench/liveRuns";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
-  import { readEventLoopDelay } from "../runtime/loadCadence";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import type { OpenTabRef } from "../workbench/openMembership";
 
-  let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
+  let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, tabActive = active, onCount, onAttention }: {
     task: Task;
     repositories: Repository[];
     openTabs?: OpenTabRef[];
@@ -81,6 +80,8 @@
     disabled?: boolean;
     dirty?: boolean;
     active?: boolean;
+    /** Whether the Agents tab itself is currently visible (gates the 1 s timer and history reads). */
+    tabActive?: boolean;
     /** Attempts working right now (holding a checkout), for the tab badge. */
     onCount?: (count: number) => void;
     /** Of those, how many are asking for the reader (a request, an error). */
@@ -102,16 +103,6 @@
    * sheet keeps in memory and re-renders on every poll.
    */
   const MAX_LOADED_RUNS = 180;
-  /**
-   * One instant per render pass, refreshed wherever polling is reconsidered.
-   *
-   * A prepared attempt stops being live at a wall-clock moment, not on any
-   * event, so without a value the view can depend on, an expired preparation
-   * keeps rendering as "Prepared" — which is precisely what it did: the panel
-   * stopped polling it the second it expired and then showed that last frame
-   * forever, offering a recover button the store would always refuse.
-   */
-  let clock = $state(Date.now());
 
   let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)));
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
@@ -168,20 +159,20 @@
   let pagedBeyond = false;
   let disposed = false;
   let generation = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let historyReadAt = $state(0);
 
   /**
-   * Every attempt holding a checkout, read apart from the history's pages:
-   * "the agents working on this task" must not depend on how far the reader
-   * has paged. `liveComplete` is false when a state overflowed its page, and
-   * the summary then says "at least".
+   * Every attempt holding a checkout for this task, derived from the shared
+   * live-runs store so TaskBoard, AgentsView, and TaskAgentPanel share one
+   * snapshot subscription.
    */
-  let liveRuns = $state<TaskRun[]>([]);
-  let liveComplete = $state(true);
-  /** Pending managed requests per run, from each one's first page. */
-  let pending = $state<ReadonlyMap<string, PendingRequests>>(new Map());
-  /** A one-second clock for "output 4s ago", running only while it is read. */
+  const liveRuns = $derived($liveRunsStore.runs.filter((run) => run.task_id === task.id));
+  const liveComplete = $derived($liveRunsStore.complete);
+  /** Pending managed requests per run, from the shared live-runs snapshot. */
+  const pending = $derived($liveRunsStore.pending);
+  /** A one-second clock for "output 4s ago", running only while the Agents tab is visible. */
   let now = $state(Date.now());
+  const clock = $derived($liveRunsStore.readAt ?? now);
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
@@ -204,8 +195,14 @@
   const capacityFull = $derived($terminalSessions.length >= $terminalSessionLimit);
   /** History and live reads joined by id; the newer revision of a run wins. */
   const allRuns = $derived.by(() => {
+    const liveIds = new Set(liveRuns.map((run) => run.id));
+    const dropStaleHistory = $liveRunsStore.readAt !== null && $liveRunsStore.complete && $liveRunsStore.readAt >= historyReadAt;
     const byId = new Map<string, TaskRun>();
-    for (const run of [...runs, ...liveRuns]) {
+    for (const run of runs) {
+      if (dropStaleHistory && runHoldsCheckout(run, clock) && !liveIds.has(run.id)) continue;
+      byId.set(run.id, run);
+    }
+    for (const run of liveRuns) {
       const seen = byId.get(run.id);
       if (!seen || run.revision >= seen.revision) byId.set(run.id, run);
     }
@@ -264,12 +261,17 @@
   $effect(() => { onAttention?.(askingCount); });
 
   $effect(() => {
-    // Ticks only while there is a working attempt to describe and the page
-    // is in front; a hidden sheet or a background window costs nothing.
+    if (!active) return;
+    return untrack(() => liveRunsStore.acquire());
+  });
+
+  $effect(() => {
+    // Ticks only while there is a working attempt to describe and the Agents
+    // tab is visible in a foreground window; a hidden tab or background window costs nothing.
     // Reads `anyLive`, never `live`: `start()` writes `now`, `now` rebuilds `live`, and an effect
     // that depended on `live` would run again for every tick it wrote, for as long as the clock
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
-    if (!active || !anyLive) return;
+    if (!tabActive || !anyLive) return;
     let interval: ReturnType<typeof setInterval> | null = null;
     const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
     const stop = () => { if (interval) clearInterval(interval); interval = null; };
@@ -278,92 +280,75 @@
     return () => { unbind(); stop(); };
   });
 
-  function schedule() {
-    if (timer) clearTimeout(timer);
-    timer = null;
-    if (disposed || !active) return;
-    // Advanced before the decision below, so "keep polling" and "still live"
-    // are answered against one instant. The final tick after an expiry is what
-    // flips the row from Prepared to expired and then stops the loop.
-    clock = Date.now();
-    const delay = nextTaskRunPollDelay({
-      baseMs: TASK_RUN_POLL_MS,
-      lagMs: readEventLoopDelay(),
-      background: readBackgroundDocument(),
-      live: allRuns.some((run) => runHoldsCheckout(run, clock)),
-      active: true,
-    });
-    if (delay === null) return;
-    timer = setTimeout(() => { timer = null; void refresh(); }, delay);
-  }
   async function refresh(more = false) {
-    if (loading || disposed || !active) return;
+    if (loading || disposed || !tabActive) return;
     loading = true;
     const ticket = generation;
     try {
-      const [page, working] = await Promise.all([
-        listTaskRuns(task.id, more ? cursor ?? undefined : undefined),
-        more ? null : listLiveTaskRuns(task.id),
-      ]);
+      const page = await listTaskRuns(task.id, more ? cursor ?? undefined : undefined);
       if (disposed || ticket !== generation) return;
-      // A head poll folds the fresh first page into what the reader has paged
-      // in; replacing the list wiped Load more within one poll of any live run.
+      const snapshot = $liveRunsStore;
+      const liveForTask = snapshot.runs.filter((run) => run.task_id === task.id);
+      // A head read folds the fresh first page into what the reader has paged
+      // in; replacing the list wiped Load more on refresh.
       // A loaded row that still claims a checkout but is absent from a complete
-      // live read has ended since, and is not shown as running.
+      // live snapshot has ended since, and is not shown as running.
       runs = mergeLoadedPage(runs, page.items, {
         more,
-        dropStale: working?.complete ? (row) => runHoldsCheckout(row, Date.now()) && !working.runs.some((live) => live.id === row.id) : undefined,
+        dropStale: snapshot.readAt !== null && snapshot.complete
+          ? (row) => runHoldsCheckout(row, Date.now()) && !liveForTask.some((live) => live.id === row.id)
+          : undefined,
       });
-      if (working) { liveRuns = working.runs; liveComplete = working.complete; }
+      historyReadAt = Date.now();
       if (more) pagedBeyond = true;
       total = page.total;
       if (more || !pagedBeyond) cursor = page.next_cursor;
       // A terminal request whose attempt can no longer start (ended, expired
       // while it waited, cancelled elsewhere) must not outlive it: judged
       // against these same reads, never against a run they did not return.
-      pruneTaskTerminals(working ? [...page.items, ...working.runs] : page.items, Date.now());
+      pruneTaskTerminals([...page.items, ...liveForTask], Date.now());
       decisionRefresh += 1;
       historyError = "";
       readOnce = true;
-      if (working) void readPending(working.runs, ticket);
     } catch (cause) { if (!disposed && ticket === generation) historyError = describeFailureText({ verb: "read", object: "the runs" }, cause); }
-    finally { loading = false; schedule(); }
+    finally { loading = false; }
   }
-  /**
-   * How many requests each working managed attempt is waiting on. A run whose
-   * read fails shows no count rather than zero: "none pending" would be a
-   * claim nothing checked.
-   */
-  async function readPending(working: TaskRun[], ticket: number) {
-    const read = await readPendingRequests(working, listPendingDecisions);
-    if (disposed || ticket !== generation) return;
-    pending = read;
-  }
-  /** Replaces a run wherever this pane holds it. */
+  const historyLoader = createLiveLoader({
+    canRun: () => tabActive && !disposed,
+    minGapMs: LIVE_MIN_GAP_MS,
+    read: async () => { await refresh(false); },
+    onError: () => {},
+  });
+  /** Replaces a run in local history and refreshes the shared live-runs store. */
   function replaceRun(next: TaskRun) {
     runs = runs.map((item) => item.id === next.id ? next : item);
-    liveRuns = liveRuns.map((item) => item.id === next.id ? next : item);
+    historyReadAt = Date.now();
+    void liveRunsStore.refresh();
   }
   $effect(() => {
-    if (!active) { if (timer) clearTimeout(timer); timer = null; return; }
-    untrack(() => { void refresh(); });
-    const wake = () => {
-      if (readBackgroundDocument()) { if (timer) { clearTimeout(timer); timer = null; } return; }
-      void refresh();
-    };
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, wake);
-    return () => { unbind(); if (timer) clearTimeout(timer); timer = null; };
+    if (!tabActive) { historyLoader.reset(); return; }
+    void task.id;
+    untrack(() => { void refresh(false); });
+    const returned = createLiveReturn();
+    const unsubChanges = subscribeWorkbenchChanges({
+      changed: () => { if (tabActive && !disposed) historyLoader.schedule(); },
+      unavailable: () => {},
+    });
+    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => {
+      if (returned(liveOnScreen()) && tabActive && !disposed) historyLoader.schedule();
+    });
+    return () => { unsubChanges(); unbind(); historyLoader.reset(); };
   });
-  onDestroy(() => { disposed = true; generation += 1; if (timer) clearTimeout(timer); });
+  onDestroy(() => { disposed = true; generation += 1; historyLoader.dispose(); });
 
   /** Puts a run on the pane (history first), counted once whichever callback brings it. */
   function admit(run: TaskRun) {
     const known = runs.some((item) => item.id === run.id);
     runs = [run, ...runs.filter((item) => item.id !== run.id)];
+    historyReadAt = Date.now();
     if (!known) total += 1;
     total = Math.max(total, runs.length);
     if (preparing?.id === run.id) preparing = null;
-    schedule();
   }
   /**
    * The store accepted the attempt. It is listed now, before its start can
@@ -433,7 +418,6 @@
         delete rest[run.id];
         inflight = rest;
         if (mutationHolder === run.id) mutationHolder = null;
-        schedule();
       }
     }
   }
@@ -485,7 +469,7 @@
   }
   function resumeManaged(run: TaskRun) { return act(run, { label: "Resuming", mutates: true }, () => manage(run)); }
   function stopManaged(run: TaskRun) {
-    return act(run, { label: "Stopping", mutates: false }, async () => { await stopManagedRun(run.id); say(run.id, "note", "Stop requested. Waiting for process confirmation."); });
+    return act(run, { label: "Stopping", mutates: false }, async () => { await stopManagedRun(run.id); say(run.id, "note", "Stop requested. Waiting for process confirmation."); void liveRunsStore.refresh(); void refresh(false); });
   }
   /**
    * Ask the host to free a checkout this attempt still holds. It decides on
@@ -719,7 +703,7 @@
       <h3 class="text-sm font-semibold">Agents</h3>
       <p class="meta" data-testid="agents-summary">{summary}</p>
     </div>
-    <button class="gp-btn" data-size="sm" type="button" onclick={() => refresh()} disabled={loading} title="Refresh this task's runs"><RotateCw size={12} /> Refresh</button>
+    <button class="gp-btn" data-size="sm" type="button" onclick={() => { void liveRunsStore.refresh(); void refresh(); }} disabled={loading} title="Refresh this task's runs"><RotateCw size={12} /> Refresh</button>
   </header>
 
   {#if historyError}<div class="gp-notice" data-tone="danger" role="alert"><span class="min-w-0 flex-1">{historyError}</span><button class="gp-btn shrink-0" data-size="sm" type="button" onclick={() => refresh()} disabled={loading}>Try again</button></div>{/if}

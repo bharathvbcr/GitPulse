@@ -42,6 +42,8 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
   addEventListener("error", event => { report.errors.push(event.message); show(); });
   addEventListener("unhandledrejection", event => { report.errors.push(String(event.reason)); show(); });
   const record = item => JSON.stringify({ok:true,item});
+  let workbenchSeq = 0;
+  const notifyWorkbench = () => { const seq = ++workbenchSeq; setTimeout(() => { void emit("workbench-changed", { sequence: seq }); }, 0); };
   mockIPC(async (cmd, args) => {
     if (cmd === "cmd_pick_folder") return "/fixture/GitPulse";
     if (cmd === "cmd_workbench_request") {
@@ -59,6 +61,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         const item=decisions.get(input.id);
         if(!item?.actionable||item.revision!==input.expected_revision||item.payload_digest!==input.payload_digest)throw {code:"decision_stale",message:"Fixture request changed"};
         Object.assign(item,{revision:item.revision+1,state:"decided",decision:input.decision,answer:input.answer??null,actionable:false});
+        notifyWorkbench();
         const receipt=record(item);decisionReceipts.set(input.request_id,receipt);
         if(loseDecision){loseDecision=false;throw {code:"transport_error",message:"Decision committed; fixture reply lost"};}
         return receipt;
@@ -68,6 +71,22 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       if (args.method === "runs.checkout_identity") return JSON.stringify({ok:true,cwd:input.repo_path,git_dir:`${input.repo_path}/.git`,git_common_dir:`${input.repo_path}/.git`});
       if (args.method === "items.get") return record(task);
       if (args.method === "repositories.get") return record(repository);
+      if (args.method === "runs.live_snapshot") {
+        const holdingStates = new Set(["prepared", "starting", "running", "unresolved"]);
+        const live = [...runs.values()].reverse()
+          .filter(run => holdingStates.has(run.state))
+          .map(({output, effective_configuration, ...summary}) => summary);
+        const pending = {};
+        for (const run of live) {
+          if (run.kind !== "managed" || !run.session_id) continue;
+          const all = [...decisions.values()].filter(item => item.run_id === run.id && item.state === "pending")
+            .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          const page = all.slice(0, 30);
+          const count = page.filter(item => item.kind !== "change_review" && item.kind !== "merge_unreviewed" && item.actionable).length;
+          pending[run.id] = { count, more: all.length > 30 };
+        }
+        return JSON.stringify({ ok: true, runs: live, complete: true, working_complete: true, pending });
+      }
       if (args.method === "runs.list") {
         // Honour the filters the store honours. The handoff form reads which
         // checkouts are occupied (by repository and state); those reads are
@@ -88,6 +107,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         if (prepared.has(input.request_id)) return record(prepared.get(input.request_id));
         const run = {kind:args.method === "runs.prepare_managed" ? "managed" : "external_terminal",id:input.id,revision:1,updated_at:1,task_id:task.id,source_revision:task.revision,task_title:task.title,repository_id:repository.id,provider:input.provider,permission_mode:input.permission_mode,state:"prepared",cwd:input.repo_path,created_at:Math.floor(Date.now()/1000),expires_at:Math.floor(Date.now()/1000)+300,session_id:null,exit_code:null,reason:"",outcome_uncertain:false};
         runs.set(run.id,run); prepared.set(input.request_id,{...run});
+        notifyWorkbench();
         if (holdPreparation) { const held=holdPreparation; onPreparationHeld?.(); await held; }
         if (losePreparation) { losePreparation=false; throw {code:"transport_error",message:"Prepared successfully; reply lost by fixture"}; }
         return record(run);
@@ -98,10 +118,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           report.managedSpawns++;Object.assign(run,{state:"running",session_id:"managed-session",revision:4,provider_state:"running",provider_thread_id:"managed-thread",provider_turn_id:"managed-turn",effective_configuration:'{"sandbox":{"type":"readOnly"},"approvalPolicy":"on-request"}',output:"Managed fixture output",output_truncated:false});
         }
         if(loseManagedLaunch){loseManagedLaunch=false;throw {code:"transport_error",message:"Managed launch reply lost"};}
+        notifyWorkbench();
         show();return record(run);
       }
       if (args.method === "runs.get") {report.detailReads++;show();return record(runs.get(input.id));}
-      if (args.method === "runs.stop_managed") {report.managedStops++;Object.assign(runs.get(input.id),{state:"exited",provider_state:"interrupted"});show();return JSON.stringify({ok:true});}
+      if (args.method === "runs.stop_managed") {report.managedStops++;Object.assign(runs.get(input.id),{state:"exited",provider_state:"interrupted"});notifyWorkbench();show();return JSON.stringify({ok:true});}
       if (args.method === "runs.conversation") {
         // The host's answer, from Claude Code's saved transcript. The fixture
         // has one for every started Claude run unless told otherwise.
@@ -109,7 +130,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         if (conversationMissing || !run || run.provider!=="claude") return JSON.stringify({ok:true,resumable:false,reason:"Claude Code has no saved conversation for this attempt."});
         return JSON.stringify({ok:true,resumable:true,session_id:run.id,cwd:run.cwd,permission_mode:run.permission_mode,reason:"Claude Code saved this conversation."});
       }
-      if (args.method === "runs.cancel") { const run=runs.get(input.id); run.state="cancelled";run.revision++;return record(run); }
+      if (args.method === "runs.cancel") { const run=runs.get(input.id); run.state="cancelled";run.revision++;notifyWorkbench();return record(run); }
       throw new Error(`Unconfigured task method: ${args.method}`);
     }
     if (cmd === "cmd_workbench_launch_terminal") {
@@ -123,7 +144,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       // closed, so this is what an unseen terminal measures itself as.
       report.launchGrid ??= {rows:input.rows,cols:input.cols};
       (report.launchGrids ??= []).push({rows:input.rows,cols:input.cols});
-      if (!run.session_id) { run.session_id=`task-session-${++report.taskSpawns}`;run.state="running";run.revision=3;sessions.set(run.session_id,run.id); }
+      if (!run.session_id) { run.session_id=`task-session-${++report.taskSpawns}`;run.state="running";run.revision=3;sessions.set(run.session_id,run.id); notifyWorkbench(); }
       show();
       if (loseLaunch) { loseLaunch=false; throw new Error("Launch reply lost by fixture; reconnect the same attempt"); }
       const id=run.session_id;
@@ -302,19 +323,19 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           card().querySelector('[data-testid="agent-activity-tokens"]').textContent.includes("5 in · 500 out · 3.1k cached · 2 responses")&&card().querySelector('[data-testid="agent-activity-tokens"]').textContent.includes("last activity"));
         check("A read that did not fill its limit does not claim to be capped",!card().querySelector('[data-testid="agent-activity-capped"]'));
         // A run with no lifecycle rows and no recorded usage says what it does not know.
-        activity().open=false;await wait(()=>!activity().open);
+        activity().open=false;await pause(50);
         ledgerRows=[row(run.id,"session.command","ls",{occurred_at:at(1)})];
         activity().open=true;
         await wait(()=>card().querySelector('[data-testid="agent-activity-no-lifecycle"]'));
         check("With no lifecycle rows the time is not drawn as idle or as anything: it says it is not known",
           !spans().length&&card().querySelector('[data-testid="agent-activity-tokens"]').textContent.includes("Tokens were not recorded."));
         // A read that fills its limit says the window is not the whole run.
-        activity().open=false;await wait(()=>!activity().open);
+        activity().open=false;await pause(50);
         ledgerRows=Array.from({length:450},(_,index)=>row(run.id,"session.command",`step ${index}`,{occurred_at:at(index),result:"ok"}));
         activity().open=true;
         await wait(()=>card().querySelector('[data-testid="agent-activity-capped"]'));
         check("A read that fills its row limit says it is capped",/newest 400 rows/.test(card().querySelector('[data-testid="agent-activity-capped"]').textContent));
-        activity().open=false;await wait(()=>!activity().open);
+        activity().open=false;await pause(50);
         ledgerRows=[];
         check("Reading the timeline raised no error",report.errors.length===0&&!card().querySelector('[data-testid="agent-activity-error"]'));
       }
@@ -690,9 +711,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         [...pane().querySelectorAll("button")].find(b=>b.textContent.trim().startsWith("Load more (")).click();
         await wait(()=>loadedCount()>firstPage);
         const pagedIn=loadedCount(),listsBeforePolls=report.lists;
-        await pause(3500);
+        await emit("workbench-changed",{sequence:1});
+        await wait(()=>report.lists>listsBeforePolls);
         check("History paged in with Load more survives the live poll",report.lists>listsBeforePolls&&loadedCount()===pagedIn&&pagedIn>firstPage);
         elder.state="exited";elder.exit_code=0;elder.revision++;
+        await emit("workbench-changed",{sequence:2});
         await wait(()=>!pane().querySelector('[data-testid="agents-working"] [data-run-id="elder-live"]'));
         check("The pane goes on polling for it, and sees it end without a manual refresh",document.querySelector('[data-testid="host-working"]').dataset.count==="0");
         for(const id of [elder.id,...later])runs.delete(id);

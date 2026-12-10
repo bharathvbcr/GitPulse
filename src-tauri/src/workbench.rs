@@ -31,6 +31,7 @@ mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
 mod lineage;
+mod live_snapshot;
 pub(crate) mod managed_run;
 #[cfg(feature = "gui")]
 pub(crate) mod notifications;
@@ -813,6 +814,12 @@ impl WorkbenchState {
         if method == "items.lineage" {
             let store = self.open_readonly_upgraded()?;
             return lineage::read(&store, input);
+        }
+        // All live (checkout-holding) runs and pending provider decision counts
+        // for managed runs in one read-only round-trip, avoiding write-lock
+        // contention and WAL commits.
+        if method == "runs.live_snapshot" {
+            return live_snapshot::read(self, input);
         }
         if method == "verifications.status" || method == "verifications.run" {
             let parsed: Value = serde_json::from_str(input)
