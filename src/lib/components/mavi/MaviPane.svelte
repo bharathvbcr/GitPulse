@@ -43,6 +43,8 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
+  import { describeError } from "../../ui/copy/describeFailure";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
@@ -333,7 +335,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${describeError(e, "mavi")}`);
     }
   }
 
@@ -356,7 +358,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi")}`);
     }
   }
 
@@ -365,7 +367,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi")}`);
     }
   }
 
@@ -552,7 +554,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = describeError(e, "mavi");
     } finally {
       resuming = false;
     }
@@ -738,7 +740,21 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {#if maviStore.errors[record.key]}
+        {@const loadError = maviStore.errors[record.key]!}
+        <div class="flex-1 flex flex-col items-center justify-start px-4 py-8">
+          <div class="w-full max-w-lg">
+            <MaviErrorNotice
+              error={loadError}
+              testId="mavi-thread-error"
+              onRetry={loadError.retryable && loadError.scope === "replay" ? () => maviStore.retryReplay(record.key) : undefined}
+              onDismiss={() => maviStore.clearError(record.key)}
+            />
+          </div>
+        </div>
+      {:else}
+        <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {/if}
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -767,7 +783,15 @@
         />
       {/key}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        {@const threadError = maviStore.errors[record.key]!}
+        <div class="px-3 pt-2">
+          <MaviErrorNotice
+            error={threadError}
+            testId="mavi-thread-error"
+            onRetry={threadError.retryable && threadError.scope === "replay" ? () => maviStore.retryReplay(record.key) : undefined}
+            onDismiss={() => maviStore.clearError(record.key)}
+          />
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -825,7 +849,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = describeError(e, "mavi");
                     });
                   }}
                 />
@@ -858,7 +882,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = describeError(e, "mavi");
                     });
                   }}
                 />

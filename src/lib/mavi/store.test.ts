@@ -169,7 +169,11 @@ describe("maviStore", () => {
     const key = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "Profile it" });
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
-    expect(store.errors[key]).toBe("The agent has ended.");
+    expect(store.errors[key]).toMatchObject({
+      scope: "send",
+      detail: "The agent has ended.",
+      retryable: false,
+    });
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -184,7 +188,7 @@ describe("maviStore", () => {
 
     host.sendError = new Error("A turn is still running; send this when it ends.");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toContain("still running"));
+    await vi.waitFor(() => expect(store.errors[key]?.detail).toContain("still running"));
     expect(store.queues[key]).toEqual(["one", "two"]);
 
     host.sendError = null;
@@ -402,7 +406,11 @@ describe("maviStore", () => {
     });
     expect(store.drafts[key2]).toBeUndefined();
     expect(store.draftAttachments[key2]).toEqual([img]);
-    expect(store.errors[key2]).toBe("Agent ended");
+    expect(store.errors[key2]).toMatchObject({
+      scope: "send",
+      detail: "Agent ended",
+      retryable: false,
+    });
 
     store.setDraftAttachments(key2, []);
     expect(store.draftAttachments[key2]).toBeUndefined();
@@ -456,7 +464,7 @@ describe("maviStore", () => {
     // Flush failure restores both queues and queuedAttachments in lockstep.
     host.sendError = new Error("Still busy");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toBe("Still busy"));
+    await vi.waitFor(() => expect(store.errors[key]?.detail).toBe("Still busy"));
     expect(store.queues[key]).toEqual(["", "third"]);
     expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
 
@@ -876,3 +884,157 @@ describe("maviStore panes and shared context", () => {
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
 });
+
+describe("maviStore host retry coordinator and replay recovery", () => {
+  it("retries host startup up to two bounded backoff attempts and clears error on recovery", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    const { maviClient } = await import("./client");
+    const { maviStore, HOST_RETRY_BASE_MS, MAX_HOST_AUTO_RETRIES } = await import("./store.svelte");
+
+    expect(maviStore.hostStatus).toBe("idle");
+    vi.mocked(maviClient.list)
+      .mockRejectedValueOnce(new Error("host booting 1"))
+      .mockRejectedValueOnce(new Error("host booting 2"))
+      .mockResolvedValueOnce([]);
+
+    await expect(maviStore.init()).rejects.toThrow("host booting 1");
+    expect(maviStore.hostStatus).toBe("error");
+    expect(maviStore.hostError).toMatchObject({ scope: "host", detail: "host booting 1", retryable: true });
+    expect(maviStore.hostRetryAttempt).toBe(1);
+    expect(maviClient.list).toHaveBeenCalledTimes(1);
+
+    // First automatic retry fires after HOST_RETRY_BASE_MS (1000ms).
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS);
+    expect(maviClient.list).toHaveBeenCalledTimes(2);
+    expect(maviStore.hostStatus).toBe("error");
+    expect(maviStore.hostError?.detail).toBe("host booting 2");
+    expect(maviStore.hostRetryAttempt).toBe(MAX_HOST_AUTO_RETRIES);
+
+    // Second automatic retry fires after HOST_RETRY_BASE_MS * 2 (2000ms) and recovers.
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS * 2);
+    expect(maviClient.list).toHaveBeenCalledTimes(3);
+    expect(maviStore.hostStatus).toBe("ready");
+    expect(maviStore.hostError).toBeNull();
+    expect(maviStore.hostRetryAttempt).toBe(0);
+  });
+
+  it("caps automatic host startup retries at two attempts when the host stays down", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    const { maviClient } = await import("./client");
+    const { maviStore, HOST_RETRY_BASE_MS } = await import("./store.svelte");
+
+    vi.mocked(maviClient.list).mockClear();
+    vi.mocked(maviClient.list)
+      .mockRejectedValueOnce(new Error("still down"))
+      .mockRejectedValueOnce(new Error("still down"))
+      .mockRejectedValueOnce(new Error("still down"));
+    await expect(maviStore.init()).rejects.toThrow("still down");
+
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS);
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS * 2);
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS * 10);
+
+    // 1 initial attempt + 2 bounded automatic retries = 3 total.
+    expect(maviClient.list).toHaveBeenCalledTimes(3);
+    expect(maviStore.hostStatus).toBe("error");
+    expect(maviStore.hostRetryAttempt).toBe(0);
+  });
+
+  it("cancels pending automatic retries on manual retryHost() and on cancelHostRetry()", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    const { maviClient } = await import("./client");
+    const { maviStore, HOST_RETRY_BASE_MS } = await import("./store.svelte");
+
+    vi.mocked(maviClient.list).mockClear();
+    vi.mocked(maviClient.list)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([]);
+
+    await expect(maviStore.init()).rejects.toThrow("offline");
+    expect(maviStore.hostRetryAttempt).toBe(1);
+
+    // Manual retry recovers immediately without waiting for the backoff timer.
+    await maviStore.retryHost();
+    expect(maviClient.list).toHaveBeenCalledTimes(2);
+    expect(maviStore.hostStatus).toBe("ready");
+    expect(maviStore.hostError).toBeNull();
+
+    // Advancing timers does not trigger any stale retry.
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS * 5);
+    expect(maviClient.list).toHaveBeenCalledTimes(2);
+
+    // Unmount cancellation stops scheduled retries cleanly.
+    vi.resetModules();
+    const { maviClient: client2 } = await import("./client");
+    const { maviStore: store2 } = await import("./store.svelte");
+    vi.mocked(client2.list).mockClear();
+    vi.mocked(client2.list).mockRejectedValueOnce(new Error("down"));
+    await expect(store2.init()).rejects.toThrow("down");
+    expect(store2.hostRetryAttempt).toBe(1);
+
+    store2.cancelHostRetry();
+    expect(store2.hostRetryAttempt).toBe(0);
+    await vi.advanceTimersByTimeAsync(HOST_RETRY_BASE_MS * 10);
+    expect(client2.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a retryable MaviError without committing an empty timeline on initial replay failure, and recovers on retryReplay", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "k-replay",
+          sessionId: "mavi-r1",
+          title: "Replay test",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.live = [summary("mavi-r1", { target: { kind: "local", root: "/r" } })];
+
+    vi.resetModules();
+    const { maviClient } = await import("./client");
+    const { maviStore } = await import("./store.svelte");
+    await maviStore.init();
+
+    vi.mocked(maviClient.events).mockRejectedValueOnce(new Error("IPC replay timeout"));
+    await maviStore.open("k-replay");
+
+    // Must not trap an empty timeline on initial replay failure.
+    expect(maviStore.timelines["k-replay"]).toBeUndefined();
+    expect(maviStore.errors["k-replay"]).toMatchObject({
+      scope: "replay",
+      headline: "Couldn't load this thread.",
+      detail: "IPC replay timeout",
+      retryable: true,
+      isInternalFault: false,
+    });
+
+    // Retry replay succeeds, populates the timeline, and clears the error.
+    host.replays.set("mavi-r1", {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "Recovered turn", turn: 1 }) }],
+    });
+    await maviStore.retryReplay("k-replay");
+    expect(maviStore.errors["k-replay"]).toBeUndefined();
+    expect(maviStore.timelines["k-replay"]?.items.map((i) => i.kind)).toEqual(["user"]);
+
+    // clearError dismisses thread errors cleanly.
+    vi.mocked(maviClient.events).mockRejectedValueOnce(new TypeError("Cannot read properties of undefined"));
+    await maviStore.retryReplay("k-replay");
+    expect(maviStore.errors["k-replay"]?.isInternalFault).toBe(true);
+    maviStore.clearError("k-replay");
+    expect(maviStore.errors["k-replay"]).toBeUndefined();
+  });
+});
+

@@ -15,7 +15,9 @@
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { formatMaviError, type MaviError } from "../../mavi/errors";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
@@ -55,7 +57,7 @@
    * Patches of unattributed files, read on demand. Keyed by session, path and
    * the last turn that moved the file, so a later turn reads it again.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: MaviError } | "loading">>({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -71,16 +73,19 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId || fetched[key] === "loading") return;
+    if (!force && fetched[key] !== undefined) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      fetched[key] = {
+        error: formatMaviError("diff", { verb: "read", object: "the diff" }, e, { retryable: true }),
+      };
     }
   }
 
@@ -260,7 +265,11 @@
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <MaviErrorNotice
+                    error={patch.error}
+                    testId="mavi-diff-error"
+                    onRetry={() => loadPatch(change, true)}
+                  />
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

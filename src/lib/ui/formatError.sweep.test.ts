@@ -34,6 +34,18 @@ const SWEPT_FILES = [
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
   "../desktop/nativeShell.ts",
+  "../mavi/store.svelte.ts",
+  "../mavi/handoff.ts",
+  "../components/mavi/MaviView.svelte",
+  "../components/mavi/MaviPane.svelte",
+  "../components/mavi/MaviChanges.svelte",
+  "../components/mavi/MaviComposer.svelte",
+  "../components/mavi/MaviNewThread.svelte",
+  "../components/mavi/MaviModePicker.svelte",
+  "../components/mavi/MaviQuestion.svelte",
+  "../components/mavi/MaviApproval.svelte",
+  "../components/mavi/MaviChildTabs.svelte",
+  "../components/mavi/MaviAgentsTable.svelte",
 ];
 
 // Matches String(err), String(reason), String(error), String(e) — the
@@ -61,6 +73,8 @@ const FORMATTER_SEAM = [
   // The same file's `describeError(err)`: `formatError` for what the backend
   // said, plain copy plus a Diagnostics entry for a runtime fault.
   { marker: "describeError(", importNeedle: "ui/copy/describeFailure" },
+  // Centralized Mavi error helper backed by `reportPanelError` and `describeFailure`.
+  { marker: "formatMaviError(", importNeedle: "/errors" },
 ] as const;
 
 function routesThroughFormatter(source: string): boolean {

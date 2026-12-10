@@ -17,7 +17,8 @@
    */
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { MAX_HOST_AUTO_RETRIES, MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { describeError } from "../../ui/copy/describeFailure";
   import { hasAnyChange } from "../../mavi/changes";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
@@ -34,6 +35,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -59,9 +61,16 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
-  let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
+
+  let hostRetryNote = $derived(
+    maviStore.hostStatus === "connecting" && maviStore.hostError
+      ? "Reconnecting to the Mavi host…"
+      : maviStore.hostRetryAttempt > 0
+        ? `Retrying automatically (attempt ${maviStore.hostRetryAttempt} of ${MAX_HOST_AUTO_RETRIES})…`
+        : null,
+  );
 
   let viewEl: HTMLDivElement | undefined = $state();
 
@@ -165,7 +174,7 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void maviStore.init().catch(() => {});
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -179,6 +188,7 @@
     return () => {
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
+      maviStore.cancelHostRetry();
       maviStore.setViewing(false);
     };
   });
@@ -290,7 +300,7 @@
     try {
       await maviStore.stop(key);
     } catch (e) {
-      toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't end the agent: ${describeError(e, "mavi")}`);
       return;
     }
     if (opts.summarize) {
@@ -340,8 +350,16 @@
 
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
-    {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+    {#if maviStore.hostError}
+      <div class="px-3 pt-2">
+        <MaviErrorNotice
+          error={maviStore.hostError}
+          statusNote={hostRetryNote}
+          retrying={maviStore.hostStatus === "connecting"}
+          testId="mavi-host-error"
+          onRetry={() => maviStore.retryHost()}
+        />
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}

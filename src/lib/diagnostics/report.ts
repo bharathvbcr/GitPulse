@@ -36,7 +36,8 @@ export type PanelSource =
   | "submodules"
   | "conflict"
   | "suspects"
-  | "fleet";
+  | "fleet"
+  | "mavi";
 
 export interface ReporterOptions {
   /** Defaults to "warning": a failed panel load is degraded, not fatal. */

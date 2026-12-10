@@ -22,6 +22,8 @@ import {
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { formatMaviError, type MaviError } from "./errors";
+import { describeError } from "../ui/copy/describeFailure";
 import {
   readThreadRecords,
   threadStatus,
@@ -196,6 +198,15 @@ export interface NewThreadOptions {
   paneId?: string;
 }
 
+/** Host startup lifecycle state for MaviView's startup banner and retry coordinator. */
+export type MaviHostStatus = "idle" | "connecting" | "ready" | "error";
+
+/** Maximum automatic backoff attempts after an initial host startup failure. */
+export const MAX_HOST_AUTO_RETRIES = 2;
+
+/** Initial backoff delay in milliseconds before the first automatic host retry. */
+export const HOST_RETRY_BASE_MS = 1000;
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
@@ -222,7 +233,11 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
-  errors = $state<Record<string, string>>({});
+  hostStatus = $state<MaviHostStatus>("idle");
+  hostError = $state<MaviError | null>(null);
+  /** 1-based index of the currently scheduled automatic host retry, or 0 when none is pending. */
+  hostRetryAttempt = $state(0);
+  errors = $state<Record<string, MaviError>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -231,17 +246,89 @@ class MaviStore {
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
+  #hostRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #hostRetryGeneration = 0;
+  #autoRetryCount = 0;
 
   /**
    * Starts listening and reads what the host already runs. Idempotent; a
-   * failed start can be tried again, and every caller sees its error.
+   * failed start schedules at most `MAX_HOST_AUTO_RETRIES` bounded backoff
+   * retries and re-throws so every caller sees its error.
    */
   init(): Promise<void> {
-    this.#init ??= this.#start().catch((error) => {
-      this.#init = null;
-      throw error;
-    });
+    if (!this.#init) {
+      this.#clearHostRetryTimer();
+      this.#init = this.#runInit(true);
+    }
     return this.#init;
+  }
+
+  /**
+   * Cancels any pending automatic retry timer and attempts host startup
+   * immediately. Resolves cleanly after updating `hostStatus` and `hostError`.
+   */
+  async retryHost(): Promise<void> {
+    this.cancelHostRetry();
+    this.#autoRetryCount = 0;
+    this.hostRetryAttempt = 0;
+    if (!this.#init) {
+      this.#init = this.#runInit(false);
+    }
+    try {
+      await this.#init;
+    } catch {
+      // `hostStatus` and `hostError` already reflect the failure.
+    }
+  }
+
+  /** Cancels any pending automatic host retry timers (e.g. on MaviView unmount). */
+  cancelHostRetry(): void {
+    this.#hostRetryGeneration += 1;
+    this.#clearHostRetryTimer();
+    this.hostRetryAttempt = 0;
+  }
+
+  #clearHostRetryTimer(): void {
+    if (this.#hostRetryTimer !== null) {
+      clearTimeout(this.#hostRetryTimer);
+      this.#hostRetryTimer = null;
+    }
+  }
+
+  async #runInit(allowAutoRetry: boolean): Promise<void> {
+    const generation = this.#hostRetryGeneration;
+    this.hostStatus = "connecting";
+    try {
+      await this.#start();
+      this.#clearHostRetryTimer();
+      this.#autoRetryCount = 0;
+      this.hostRetryAttempt = 0;
+      this.hostError = null;
+      this.hostStatus = "ready";
+    } catch (error) {
+      this.#init = null;
+      this.hostError = formatMaviError(
+        "host",
+        { verb: "reach", object: "the Mavi host" },
+        error,
+        { retryable: true, severity: "error" },
+      );
+      this.hostStatus = "error";
+      if (allowAutoRetry && generation === this.#hostRetryGeneration && this.#autoRetryCount < MAX_HOST_AUTO_RETRIES) {
+        const delay = HOST_RETRY_BASE_MS * 2 ** this.#autoRetryCount;
+        this.#autoRetryCount += 1;
+        this.hostRetryAttempt = this.#autoRetryCount;
+        this.#hostRetryTimer = setTimeout(() => {
+          this.#hostRetryTimer = null;
+          if (generation !== this.#hostRetryGeneration || this.hostStatus === "ready") return;
+          this.#init ??= this.#runInit(true);
+          void this.#init.catch(() => {});
+        }, delay);
+      } else if (generation === this.#hostRetryGeneration) {
+        this.hostRetryAttempt = 0;
+      }
+      throw error;
+    }
   }
 
   async #start(): Promise<void> {
@@ -549,6 +636,7 @@ class MaviStore {
   async #replay(record: ThreadRecord): Promise<void> {
     if (!record.sessionId) return;
     this.#loading.add(record.key);
+    const hadTimeline = Boolean(this.timelines[record.key]);
     const timeline = this.timelines[record.key] ?? emptyThread();
     try {
       const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
@@ -558,10 +646,18 @@ class MaviStore {
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
+      if (this.errors[record.key]?.scope === "replay") delete this.errors[record.key];
     } catch (error) {
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      // Leave `timelines[key]` unset when initial replay fails so `#ensureLoaded`
+      // and `retryReplay` can try again instead of trapping an empty timeline.
+      if (hadTimeline) this.timelines[record.key] = timeline;
+      this.errors[record.key] = formatMaviError(
+        "replay",
+        { verb: "load", object: "this thread" },
+        error,
+        { retryable: true },
+      );
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -569,6 +665,20 @@ class MaviStore {
       const live = this.timelines[record.key];
       if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
     }
+  }
+
+  /** Retries replaying a thread's session history after a replay failure. */
+  async retryReplay(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    if (this.errors[key]?.scope === "replay") delete this.errors[key];
+    if (!record.sessionId) return;
+    await this.#load(record);
+  }
+
+  /** Clears the current error notice for a thread. */
+  clearError(key: string): void {
+    delete this.errors[key];
   }
 
   async create(options: NewThreadOptions): Promise<string> {
@@ -615,7 +725,12 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = formatMaviError(
+        "send",
+        { verb: "send", object: "the message" },
+        error,
+        { retryable: false },
+      );
     }
     return record.key;
   }
@@ -862,7 +977,12 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = formatMaviError(
+        "send",
+        { verb: "send", object: "queued messages" },
+        error,
+        { retryable: false },
+      );
     } finally {
       this.#flushing.delete(key);
     }
@@ -953,7 +1073,7 @@ class MaviStore {
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
-        this.summaryErrors[key] = error instanceof Error ? error.message : String(error);
+        this.summaryErrors[key] = describeError(error, "mavi");
       }
       return null;
     } finally {
