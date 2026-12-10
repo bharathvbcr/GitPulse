@@ -3543,9 +3543,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         outcome
     }
 
-    /// Git's arguments (no program) for a pull. Shared by the gate and
-    /// [`Self::pull`]. `rebase`: `Some(true)` rebases local commits onto the
-    /// upstream, `Some(false)` merges, `None` leaves it to `pull.rebase`.
+    /// Git's arguments (no program) for a bare or remote-only pull. `rebase`:
+    /// `Some(true)` rebases local commits onto the upstream, `Some(false)`
+    /// merges, `None` leaves it to `pull.rebase`.
     /// A branch is only named after a remote; git reads a lone word as the
     /// remote, so a branch without one is dropped rather than misread.
     pub fn pull_argv<'a>(
@@ -3566,27 +3566,100 @@ Unset the local override with `git config --local --unset-all user.name` and \
         argv
     }
 
+    /// Arguments after `git` for a pull. The command gate judges this exact
+    /// argv; [`Self::pull_planned`] executes it.
+    ///
+    /// When `branch` is `None`, preserves bare `git pull` / `git pull <remote>`
+    /// behavior. When `branch` is `Some(name)` and matches HEAD, resolves the
+    /// branch's own remote and upstream branch and emits `git pull`. When
+    /// `branch` is `Some(name)` and does not match HEAD (including detached
+    /// HEAD), emits `git fetch <remote> refs/heads/<upstream>:refs/heads/<name>`
+    /// so Git fast-forwards only that branch without mutating HEAD.
+    pub fn plan_pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+    ) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        plan_pull_argv(&repo, remote, branch, rebase)
+    }
+
     pub fn pull(
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
     ) -> Result<String, CommandError> {
+        let args = Self::plan_pull(repo_path, remote, branch, rebase)?;
+        Self::pull_planned(repo_path, &args)
+    }
+
+    /// Runs a previously planned `pull` (or non-HEAD `fetch`) argv. Refuses
+    /// unexpected flags, unconfigured remotes, and refspec smuggling (such as
+    /// a leading `+` force refspec) so the executed command stays within the
+    /// contract of [`Self::plan_pull`].
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if let Some(remote) = remote {
-            crate::engine::remotes::require_configured(&repo, remote)?;
+        match args.first().map(String::as_str) {
+            Some("pull") => {
+                let mut rebase_flag_seen = false;
+                let mut positionals: Vec<&str> = Vec::new();
+                for arg in args.iter().skip(1) {
+                    if arg == "--rebase" || arg == "--no-rebase" {
+                        if std::mem::replace(&mut rebase_flag_seen, true) {
+                            return Err(format!("Duplicate pull rebase flag {arg}").into());
+                        }
+                        if !positionals.is_empty() {
+                            return Err(format!(
+                                "internal: pull flag {arg} must precede positional arguments"
+                            )
+                            .into());
+                        }
+                        continue;
+                    }
+                    validate_agent_ref_name(arg)?;
+                    positionals.push(arg.as_str());
+                }
+                if positionals.len() > 2 {
+                    return Err("internal: planned pull argv has too many arguments".into());
+                }
+                if let Some(branch) = positionals.get(1) {
+                    validate_push_branch(branch)?;
+                }
+                let _repo_lock = repo_mutation_lock(&repo);
+                let _guard = _repo_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(remote) = positionals.first() {
+                    crate::engine::remotes::require_configured(&repo, remote)?;
+                }
+                // A pull that does not fast-forward records a merge or replays local
+                // commits, and either one writes the configured identity.
+                Self::refuse_fixture_identity(&repo, false)?;
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_text_network(&repo, &refs)
+            }
+            Some("fetch") => {
+                if args.len() != 3 {
+                    return Err(
+                        "internal: planned non-HEAD pull must be `fetch <remote> <refspec>`".into(),
+                    );
+                }
+                let remote = args[1].as_str();
+                let refspec = args[2].as_str();
+                validate_agent_ref_name(remote)?;
+                validate_fetch_ff_refspec(refspec)?;
+                let _repo_lock = repo_mutation_lock(&repo);
+                let _guard = _repo_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::engine::remotes::require_configured(&repo, remote)?;
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_text_network(&repo, &refs)
+            }
+            _ => Err("internal: planned pull argv must start with pull or fetch".into()),
         }
-        for name in remote.into_iter().chain(branch) {
-            validate_agent_ref_name(name)?;
-        }
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -5616,33 +5689,134 @@ fn plan_push_argv(
         (None, Some(branch)) => {
             // git reads a lone word after `push` as the repository, so a
             // branch given without a remote must never be emitted alone: it
-            // would turn any caller-supplied word into a push target. The
-            // remote is resolved explicitly, from a configured name.
+            // would turn any caller-supplied word into a push target. Resolve
+            // the branch's own upstream rather than HEAD's.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
-            validate_agent_ref_name(&remote)?;
-            args.push(remote);
-            args.push(branch.to_string());
+            match branch_upstream(repo, branch)? {
+                BranchUpstream::Unconfigured => {
+                    let remote = unpublished_push_remote(repo)?;
+                    validate_agent_ref_name(&remote)?;
+                    args.push("-u".into());
+                    args.push(remote);
+                    args.push(branch.to_string());
+                }
+                BranchUpstream::Configured => {
+                    let key = format!("branch.{branch}.remote");
+                    let remote = config_get_exact(repo, &key)?.ok_or_else(|| {
+                        format!("{PUSH_UPSTREAM_UNKNOWN} of `{branch}`: {key} is no longer set")
+                    })?;
+                    crate::engine::remotes::require_configured(repo, &remote)?;
+                    validate_agent_ref_name(&remote)?;
+                    args.push(remote);
+                    args.push(branch.to_string());
+                }
+            }
         }
     }
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
-    // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
-    // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
-            if crate::engine::remotes::list_names(repo)?.contains(&configured) {
-                return Ok(configured);
+/// Validates a non-force fast-forward fetch refspec of the exact form
+/// `refs/heads/<src>:refs/heads/<dst>` (no leading `+`).
+fn validate_fetch_ff_refspec(refspec: &str) -> Result<(), CommandError> {
+    let Some((src, dst)) = refspec.split_once(':') else {
+        return Err(format!("internal: invalid fetch refspec `{refspec}`").into());
+    };
+    let (Some(src_branch), Some(dst_branch)) = (
+        src.strip_prefix("refs/heads/"),
+        dst.strip_prefix("refs/heads/"),
+    ) else {
+        return Err(format!(
+            "internal: fetch refspec `{refspec}` must be `refs/heads/<src>:refs/heads/<dst>`"
+        )
+        .into());
+    };
+    validate_push_branch(src_branch)?;
+    validate_push_branch(dst_branch)?;
+    Ok(())
+}
+
+/// Resolves the `(remote, upstream_branch)` pair for pulling a named local
+/// branch, consulting `branch.<name>.remote` and `branch.<name>.merge` when
+/// `remote` is omitted.
+fn resolve_branch_pull_target(
+    repo: &Path,
+    remote: Option<&str>,
+    branch: &str,
+) -> Result<(String, String), CommandError> {
+    validate_push_branch(branch)?;
+    if let Some(remote) = remote {
+        crate::engine::remotes::require_configured(repo, remote)?;
+        validate_agent_ref_name(remote)?;
+        return Ok((remote.to_string(), branch.to_string()));
+    }
+    match branch_upstream(repo, branch)? {
+        BranchUpstream::Configured => {
+            let remote_key = format!("branch.{branch}.remote");
+            let configured_remote = config_get_exact(repo, &remote_key)?.ok_or_else(|| {
+                format!("{PUSH_UPSTREAM_UNKNOWN} of `{branch}`: {remote_key} is no longer set")
+            })?;
+            crate::engine::remotes::require_configured(repo, &configured_remote)?;
+            validate_agent_ref_name(&configured_remote)?;
+
+            let merge_key = format!("branch.{branch}.merge");
+            let configured_merge = config_get_exact(repo, &merge_key)?.ok_or_else(|| {
+                format!("{PUSH_UPSTREAM_UNKNOWN} of `{branch}`: {merge_key} is no longer set")
+            })?;
+            let upstream_branch = configured_merge
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&configured_merge);
+            validate_push_branch(upstream_branch)?;
+            Ok((configured_remote, upstream_branch.to_string()))
+        }
+        BranchUpstream::Unconfigured => {
+            let fallback_remote = unpublished_push_remote(repo)?;
+            validate_agent_ref_name(&fallback_remote)?;
+            Ok((fallback_remote, branch.to_string()))
+        }
+    }
+}
+
+fn plan_pull_argv(
+    repo: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    rebase: Option<bool>,
+) -> Result<Vec<String>, CommandError> {
+    match branch {
+        None => {
+            if let Some(remote) = remote {
+                crate::engine::remotes::require_configured(repo, remote)?;
+                validate_agent_ref_name(remote)?;
+            }
+            Ok(GitWriter::pull_argv(remote, None, rebase)
+                .into_iter()
+                .map(String::from)
+                .collect())
+        }
+        Some(name) => {
+            let (resolved_remote, upstream_branch) =
+                resolve_branch_pull_target(repo, remote, name)?;
+            let is_head = read_head_branch(repo)?.as_deref() == Some(name);
+            if is_head {
+                let mut args = vec!["pull".to_string()];
+                match rebase {
+                    Some(true) => args.push("--rebase".into()),
+                    Some(false) => args.push("--no-rebase".into()),
+                    None => {}
+                }
+                args.push(resolved_remote);
+                args.push(upstream_branch);
+                Ok(args)
+            } else {
+                Ok(vec![
+                    "fetch".to_string(),
+                    resolved_remote,
+                    format!("refs/heads/{upstream_branch}:refs/heads/{name}"),
+                ])
             }
         }
     }
-    unpublished_push_remote(repo)
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -10446,8 +10620,8 @@ mod tests {
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
         assert_eq!(
             argv,
-            vec!["push", "origin", "main"],
-            "the branch must never be the lone word git reads as the repository"
+            vec!["push", "-u", "origin", "main"],
+            "an unpublished branch gets -u and a resolved remote rather than a lone branch word"
         );
     }
 
@@ -10748,12 +10922,35 @@ mod tests {
     #[test]
     fn a_branch_named_alone_resolves_the_remote_its_own_configuration_names() {
         let (repo, _origin, _team) = two_remote_repo();
+        // HEAD's remote (branch.main.remote = team) must not bleed into an
+        // unpublished branch `feat`: `feat` resolves via unpublished_push_remote
+        // and carries `-u`.
         git_in(repo.path(), &["config", "branch.main.remote", "team"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "-u", "origin", "feat"]);
+
+        // Partly configured upstream on `feat` fails closed so we never rewrite
+        // partial config with `-u`.
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let err = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap_err();
+        assert!(
+            err.contains("only partly configured"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Once both `branch.feat.remote` and `branch.feat.merge` are set,
+        // `feat` pushes to its own remote (`team`) without `-u`.
+        git_in(
+            repo.path(),
+            &["config", "branch.feat.merge", "refs/heads/feat"],
+        );
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "team", "feat"]);
-        git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
-        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "feat"]);
     }
 
     #[test]
@@ -10761,7 +10958,15 @@ mod tests {
         let (repo, _origin, _team) = two_remote_repo();
         git_in(repo.path(), &["checkout", "-q", "--detach"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
-        assert_eq!(argv, vec!["push", "origin", "main"]);
+        assert_eq!(argv, vec!["push", "-u", "origin", "main"]);
+
+        git_in(repo.path(), &["config", "branch.main.remote", "team"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("main"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "main"]);
     }
 
     #[test]
@@ -11750,6 +11955,195 @@ mod tests {
             GitWriter::pull_argv(None, Some("main"), None),
             ["pull"],
             "git would read a lone branch as a remote"
+        );
+    }
+
+    #[test]
+    fn plan_pull_resolves_head_and_non_head_branches_with_per_branch_remotes() {
+        let (repo, _origin, _team) = two_remote_repo();
+        let path = repo_path(&repo);
+
+        // branch = None preserves bare pull and remote-only pull.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, None, None).unwrap(),
+            vec!["pull"]
+        );
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, None, Some(true)).unwrap(),
+            vec!["pull", "--rebase"]
+        );
+        assert_eq!(
+            GitWriter::plan_pull(&path, Some("team"), None, Some(false)).unwrap(),
+            vec!["pull", "--no-rebase", "team"]
+        );
+
+        // HEAD branch (`main`) with no upstream falls back to unpublished_push_remote.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("main"), Some(true)).unwrap(),
+            vec!["pull", "--rebase", "origin", "main"]
+        );
+
+        // HEAD branch (`main`) with configured upstream on `team` tracking `release`.
+        git_in(repo.path(), &["config", "branch.main.remote", "team"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.main.merge", "refs/heads/release"],
+        );
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("main"), None).unwrap(),
+            vec!["pull", "team", "release"]
+        );
+        // Explicit remote overrides branch upstream config.
+        assert_eq!(
+            GitWriter::plan_pull(&path, Some("origin"), Some("main"), Some(false)).unwrap(),
+            vec!["pull", "--no-rebase", "origin", "main"]
+        );
+
+        // Non-HEAD branch (`feat`) with no upstream uses fetch refspec against fallback remote.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("feat"), Some(true)).unwrap(),
+            vec!["fetch", "origin", "refs/heads/feat:refs/heads/feat"]
+        );
+
+        // Non-HEAD branch (`feat`) with its own upstream on `team` tracking `feat-upstream`.
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        git_in(
+            repo.path(),
+            &["config", "branch.feat.merge", "refs/heads/feat-upstream"],
+        );
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("feat"), None).unwrap(),
+            vec!["fetch", "team", "refs/heads/feat-upstream:refs/heads/feat"]
+        );
+
+        // Detached HEAD pulling `main` uses fetch refspec without touching HEAD.
+        git_in(repo.path(), &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("main"), None).unwrap(),
+            vec!["fetch", "team", "refs/heads/release:refs/heads/main"]
+        );
+    }
+
+    #[test]
+    fn plan_pull_and_pull_planned_reject_partial_upstream_and_refspec_injection() {
+        let (repo, _origin, _team) = two_remote_repo();
+        let path = repo_path(&repo);
+
+        // Partly configured upstream fails closed.
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let err = GitWriter::plan_pull(&path, None, Some("feat"), None).unwrap_err();
+        assert!(
+            err.contains("only partly configured"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Refspec syntax in branch slot is rejected by plan_pull.
+        for bad in ["+main", ":main", "a:b", "--rebase"] {
+            assert!(
+                GitWriter::plan_pull(&path, None, Some(bad), None).is_err(),
+                "expected plan_pull to reject {bad:?}"
+            );
+            assert!(
+                GitWriter::plan_pull(&path, Some("origin"), Some(bad), None).is_err(),
+                "expected plan_pull with explicit remote to reject {bad:?}"
+            );
+        }
+
+        // pull_planned rejects force fetch refspecs (`+refs/heads/...`), unknown flags,
+        // and unconfigured remotes.
+        for bad_args in [
+            vec![
+                "fetch".into(),
+                "origin".into(),
+                "+refs/heads/feat:refs/heads/feat".into(),
+            ],
+            vec![
+                "fetch".into(),
+                "origin".into(),
+                "refs/heads/feat:refs/tags/feat".into(),
+            ],
+            vec![
+                "fetch".into(),
+                "not-a-remote".into(),
+                "refs/heads/feat:refs/heads/feat".into(),
+            ],
+            vec!["pull".into(), "--force".into(), "origin".into()],
+            vec![
+                "pull".into(),
+                "--rebase".into(),
+                "--no-rebase".into(),
+                "origin".into(),
+            ],
+            vec!["pull".into(), "origin".into(), "+main".into()],
+        ] {
+            assert!(
+                GitWriter::pull_planned(&path, &bad_args).is_err(),
+                "expected pull_planned to reject {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pull_non_head_branch_fast_forwards_without_mutating_head_and_fails_on_divergence() {
+        let (local, origin) = diverged_clone();
+        // Create `feat` on the same initial commit as `origin/main` before `local` diverged,
+        // push it to `origin`, then advance `feat` from another clone.
+        git_ok(local.path(), &["branch", "feat", "HEAD~1"]);
+        git_ok(local.path(), &["push", "-q", "-u", "origin", "feat"]);
+
+        let other = tempfile::TempDir::new().unwrap();
+        git_ok(
+            other.path(),
+            &["clone", "-q", &origin.path().to_string_lossy(), "."],
+        );
+        configure_identity(other.path());
+        git_ok(other.path(), &["checkout", "-q", "feat"]);
+        std::fs::write(other.path().join("feat.txt"), "remote feat\n").unwrap();
+        git_ok(other.path(), &["add", "feat.txt"]);
+        git_ok(other.path(), &["commit", "-q", "-m", "remote feat"]);
+        git_ok(other.path(), &["push", "-q", "origin", "feat"]);
+        let remote_feat_tip = git_text(other.path(), &["rev-parse", "HEAD"]).unwrap();
+
+        let head_before = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        // Pull non-HEAD `feat` while HEAD stays on `main`.
+        GitWriter::pull(&repo_path(&local), None, Some("feat"), None).unwrap();
+        let head_after = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        let local_feat_tip = git_text(local.path(), &["rev-parse", "refs/heads/feat"]).unwrap();
+        assert_eq!(head_after, head_before, "HEAD must not move");
+        assert_eq!(
+            local_feat_tip.trim(),
+            remote_feat_tip.trim(),
+            "non-HEAD branch must fast-forward to remote tip"
+        );
+
+        // Now diverge `origin/feat` and `local/feat`: pulling non-HEAD `feat` must fail closed.
+        std::fs::write(other.path().join("feat.txt"), "remote feat 2\n").unwrap();
+        git_ok(other.path(), &["add", "feat.txt"]);
+        git_ok(other.path(), &["commit", "-q", "-m", "remote feat 2"]);
+        git_ok(other.path(), &["push", "-q", "origin", "feat"]);
+
+        // Make a divergent local commit on `feat`, then switch back to `main`.
+        git_ok(local.path(), &["checkout", "-q", "feat"]);
+        std::fs::write(local.path().join("local-feat.txt"), "local\n").unwrap();
+        git_ok(local.path(), &["add", "local-feat.txt"]);
+        git_ok(local.path(), &["commit", "-q", "-m", "local feat"]);
+        let diverged_local_feat = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        git_ok(local.path(), &["checkout", "-q", "main"]);
+
+        assert!(
+            GitWriter::pull(&repo_path(&local), None, Some("feat"), None).is_err(),
+            "diverged non-HEAD branch must fail closed without force-updating"
+        );
+        assert_eq!(
+            git_text(local.path(), &["rev-parse", "refs/heads/feat"])
+                .unwrap()
+                .trim(),
+            diverged_local_feat.trim()
+        );
+        assert_eq!(
+            git_text(local.path(), &["rev-parse", "HEAD"]).unwrap(),
+            head_before
         );
     }
 
