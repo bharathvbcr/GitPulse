@@ -943,9 +943,9 @@ fn collect_proxy_secrets(
 }
 
 /// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
-/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
-/// process, so an ambient token never reaches an agent whose filesystem and
-/// network the sandbox is there to confine. A variable the caller named in
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the child inherited from this process,
+/// so an ambient host token never reaches an agent PTY (under any isolation
+/// posture) or an OS-sandboxed shell. A variable the caller named in
 /// `caller_env` is the launcher's deliberate grant (a provider key for the
 /// CLI being run) and stays. Classification is
 /// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
@@ -2486,6 +2486,14 @@ fn build_pty_command(
     }
     for key in SCRUB_ENV_KEYS {
         cmd.env_remove(key);
+    }
+    // Scrub inherited host credentials on all agent PTY launches (`!is_default_shell`),
+    // regardless of isolation posture (`Native`, provider-owned `Contained`, Waylode
+    // OS-sandboxed `Contained`, or `Container`), while leaving interactive non-agent
+    // user shells intact in `Native` posture (isolated shells are scrubbed in
+    // `prepare_os_sandbox_pty_command`). Explicit `env` grants are preserved.
+    if !is_default_shell {
+        scrub_inherited_credential_env(&mut cmd, env);
     }
     for (key, value) in env.into_iter().flatten() {
         cmd.env(key, value);
@@ -15383,6 +15391,86 @@ mod tests {
             Some("/usr/bin")
         );
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    /// Agent PTY launches (`claude`, `codex`, `agy`, `grok`) scrub inherited host
+    /// credentials in `build_pty_command` regardless of isolation posture while
+    /// preserving `caller_env` grants, whereas interactive non-agent user shells
+    /// (`is_default_shell = true`) keep their inherited environment in `Native` posture.
+    #[test]
+    fn build_pty_command_scrubs_inherited_credentials_for_agents_but_not_default_shells() {
+        const CHILD_GUARD: &str = "GITPULSE_TEST_CHILD_AGENT_CRED_SCRUB";
+        if std::env::var_os(CHILD_GUARD).is_some() {
+            let home = tempfile::tempdir().unwrap();
+            let proc_env = PtyEnv::from_process();
+            let granted =
+                HashMap::from([("ANTHROPIC_API_KEY".to_owned(), "sk-granted".to_owned())]);
+
+            for agent in ["claude", "codex", "agy", "grok"] {
+                let cmd =
+                    build_pty_command(agent, false, None, Some(&granted), home.path(), &proc_env)
+                        .cmd;
+                assert!(
+                    cmd.get_env("GH_TOKEN").is_none(),
+                    "{agent} must not inherit GH_TOKEN"
+                );
+                assert!(
+                    cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none(),
+                    "{agent} must not inherit AWS_SECRET_ACCESS_KEY"
+                );
+                assert!(
+                    cmd.get_env("NPM_TOKEN").is_none(),
+                    "{agent} must not inherit NPM_TOKEN"
+                );
+                assert_eq!(
+                    cmd.get_env("ANTHROPIC_API_KEY").and_then(|v| v.to_str()),
+                    Some("sk-granted"),
+                    "{agent} must preserve explicit caller_env grants"
+                );
+                assert_eq!(
+                    cmd.get_env("EDITOR").and_then(|v| v.to_str()),
+                    Some("vi"),
+                    "{agent} must preserve non-secret toolchain env"
+                );
+            }
+
+            // Interactive non-agent user shell in Native posture keeps host env.
+            let shell_cmd =
+                build_pty_command("/bin/zsh", true, None, None, home.path(), &proc_env).cmd;
+            assert_eq!(
+                shell_cmd.get_env("GH_TOKEN").and_then(|v| v.to_str()),
+                Some("ghp_ambient_secret")
+            );
+            assert_eq!(
+                shell_cmd
+                    .get_env("AWS_SECRET_ACCESS_KEY")
+                    .and_then(|v| v.to_str()),
+                Some("aws_ambient_secret")
+            );
+            return;
+        }
+
+        use crate::procguard::LockedSpawn;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_GUARD, "1")
+            .env("GH_TOKEN", "ghp_ambient_secret")
+            .env("AWS_SECRET_ACCESS_KEY", "aws_ambient_secret")
+            .env("NPM_TOKEN", "npm_ambient_secret")
+            .env("ANTHROPIC_API_KEY", "sk-ambient-should-be-replaced")
+            .env("EDITOR", "vi")
+            .args([
+                "--exact",
+                "terminal::tests::build_pty_command_scrubs_inherited_credentials_for_agents_but_not_default_shells",
+                "--nocapture",
+            ])
+            .output_locked()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

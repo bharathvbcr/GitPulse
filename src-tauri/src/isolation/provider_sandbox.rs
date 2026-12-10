@@ -13,8 +13,9 @@
 //! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
-    EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, expand_protected_home_paths, expand_protected_repo_dotenv_paths,
+    is_protected_dotenv_filename, resolve_git_toplevel, EgressMode, EgressPolicy, IsolationPolicy,
+    IsolationPosture, IsolationSpawnSpec, SandboxOwner,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -69,7 +70,11 @@ pub fn normalize_provider_name(program: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
-fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
+fn collect_deny_read(
+    repo_root: &Path,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
     let mut deny_read = Vec::new();
     if let Some(home) = home_dir {
         for p in expand_protected_home_paths(home) {
@@ -79,6 +84,9 @@ fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<S
         for rel in crate::isolation::policy::default_protected_home_rel_paths() {
             deny_read.push(format!("~/{rel}"));
         }
+    }
+    for p in expand_protected_repo_dotenv_paths(repo_root) {
+        deny_read.push(p.to_string_lossy().into_owned());
     }
     deny_read.extend(policy.deny_read.iter().cloned());
     dedup_strings(&mut deny_read);
@@ -132,7 +140,7 @@ pub fn build_claude_sandbox_value(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Value {
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let allow_write = collect_allow_write(repo_root, policy);
 
@@ -271,6 +279,10 @@ fn looks_like_file_path(norm: &str, native: &str) -> bool {
         || norm.ends_with("/config.json")
         || norm.ends_with("/credentials.toml")
         || norm.ends_with("/auth.json")
+        || norm
+            .rsplit('/')
+            .next()
+            .is_some_and(is_protected_dotenv_filename)
         || Path::new(native.trim().trim_end_matches('/')).is_file()
 }
 
@@ -297,7 +309,7 @@ pub fn build_claude_permissions_value(
              The lane is refused rather than started with a rule that protects nothing."
         )
     };
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let mut deny_rules = Vec::new();
 
@@ -540,7 +552,7 @@ pub fn resolve_contained_strategy(
             })
         }
         name if is_claude_provider(name, cfg!(windows)) => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let sandbox_value =
@@ -582,7 +594,7 @@ pub fn resolve_contained_strategy(
         }
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
@@ -962,6 +974,111 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(domains, vec!["api.anthropic.com", "crates.io"]);
+    }
+
+    #[test]
+    fn collect_deny_read_and_claude_settings_block_repo_dotenv_files_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "README.md",
+        ] {
+            std::fs::write(repo.join(name), "SECRET=1\n").unwrap();
+        }
+        // Directories named `.env.dir` must not be treated as `.env` files.
+        std::fs::create_dir_all(repo.join(".env.dir")).unwrap();
+
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let deny_read = collect_deny_read(&repo, &policy, Some(&home));
+
+        let env_path = repo.join(".env").to_string_lossy().into_owned();
+        let env_local = repo.join(".env.local").to_string_lossy().into_owned();
+        let env_prod = repo.join(".env.production").to_string_lossy().into_owned();
+        let ssh_path = home.join(".ssh").to_string_lossy().into_owned();
+        assert!(deny_read.contains(&ssh_path), "{deny_read:?}");
+        assert!(deny_read.contains(&env_path), "{deny_read:?}");
+        assert!(deny_read.contains(&env_local), "{deny_read:?}");
+        assert!(deny_read.contains(&env_prod), "{deny_read:?}");
+
+        for excluded in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dir",
+            "README.md",
+        ] {
+            let excluded_path = repo.join(excluded).to_string_lossy().into_owned();
+            assert!(
+                !deny_read.contains(&excluded_path),
+                "{excluded} must not be denied: {deny_read:?}"
+            );
+        }
+
+        // Verify Claude Code `--settings` JSON (`sandbox.filesystem.denyRead` + `permissions.deny`).
+        let settings = build_claude_sandbox_settings(&repo, None, &policy, Some(&home))
+            .expect("claude settings");
+        let sb_deny_read: Vec<&str> = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            sb_deny_read.contains(&env_path.as_str()),
+            "{sb_deny_read:?}"
+        );
+        assert!(
+            sb_deny_read.contains(&env_local.as_str()),
+            "{sb_deny_read:?}"
+        );
+        assert!(
+            !sb_deny_read.iter().any(|p| p.ends_with(".env.example")
+                || p.ends_with(".env.sample")
+                || p.ends_with(".env.template")),
+            "{sb_deny_read:?}"
+        );
+
+        let perm_deny: Vec<&str> = settings["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let expected_env_rule = format!(
+            "Read({})",
+            claude_permission_path_pattern(&claude_rule_path(&env_path).unwrap())
+        );
+        let expected_local_rule = format!(
+            "Read({})",
+            claude_permission_path_pattern(&claude_rule_path(&env_local).unwrap())
+        );
+        assert!(
+            perm_deny.contains(&expected_env_rule.as_str()),
+            "missing {expected_env_rule}: {perm_deny:?}"
+        );
+        assert!(
+            perm_deny.contains(&expected_local_rule.as_str()),
+            "missing {expected_local_rule}: {perm_deny:?}"
+        );
+        assert!(
+            !perm_deny.iter().any(|r| r.contains(".env.example")
+                || r.contains(".env.sample")
+                || r.contains(".env.template")),
+            "{perm_deny:?}"
+        );
     }
 
     /// Claude Code matches a permission rule against a POSIX form of the path
