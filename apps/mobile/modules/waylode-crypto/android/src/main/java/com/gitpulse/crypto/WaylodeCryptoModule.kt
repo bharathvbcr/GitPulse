@@ -3,6 +3,7 @@ package com.gitpulse.crypto
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
@@ -22,6 +23,11 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.util.Arrays
 import java.util.UUID
+
+internal data class PreparedP256Signature(
+    val signature: Signature,
+    val keyRegenerated: Boolean,
+)
 
 /**
  * Waylode Native Crypto & Hardware Signing Expo Module for Android (Opus M1–M4).
@@ -205,58 +211,74 @@ class WaylodeCryptoModule : Module() {
             val issuedAt = System.currentTimeMillis() / 1000L
             val deviceId = ensureDeviceId()
 
-            val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
-                hostId = hostId,
-                ticketId = ticketId,
-                inputSha256 = inputSha256,
-                decision = decision,
-                nonce = nonce,
-                issuedAt = issuedAt,
-                expiresAt = expiresAt,
-            )
+            val signingBytes = try {
+                WaylodeRustBridge.nativeBuildApprovalSigningBytes(
+                    hostId = hostId,
+                    ticketId = ticketId,
+                    inputSha256 = inputSha256,
+                    decision = decision,
+                    nonce = nonce,
+                    issuedAt = issuedAt,
+                    expiresAt = expiresAt,
+                )
+            } catch (e: Throwable) {
+                promise.reject("ERR_SIGN_BYTES", e.message ?: "Failed to build approval signing bytes", e)
+                return@AsyncFunction
+            }
 
             activity.runOnUiThread {
-                val signature = prepareP256Signature()
-                val executor = ContextCompat.getMainExecutor(activity)
-                val prompt = BiometricPrompt(
-                    activity,
-                    executor,
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                            try {
-                                val unlockedSig = requireNotNull(result.cryptoObject?.signature)
-                                unlockedSig.update(signingBytes)
-                                val sigDer = unlockedSig.sign()
-                                promise.resolve(
-                                    mapOf(
-                                        "host_id" to hostId,
-                                        "ticket_id" to ticketId,
-                                        "input_sha256" to inputSha256,
-                                        "decision" to decision,
-                                        "nonce" to nonce,
-                                        "issued_at" to issuedAt,
-                                        "expires_at" to expiresAt,
-                                        "device_id" to deviceId,
-                                        "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
-                                    ),
-                                )
-                            } catch (e: Throwable) {
-                                promise.reject("ERR_SIGN_FAILED", e.message, e)
+                try {
+                    val (signature, _) = prepareP256Signature()
+                    val executor = ContextCompat.getMainExecutor(activity)
+                    val prompt = BiometricPrompt(
+                        activity,
+                        executor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                try {
+                                    val unlockedSig = requireNotNull(result.cryptoObject?.signature)
+                                    unlockedSig.update(signingBytes)
+                                    val sigDer = unlockedSig.sign()
+                                    promise.resolve(
+                                        mapOf(
+                                            "host_id" to hostId,
+                                            "ticket_id" to ticketId,
+                                            "input_sha256" to inputSha256,
+                                            "decision" to decision,
+                                            "nonce" to nonce,
+                                            "issued_at" to issuedAt,
+                                            "expires_at" to expiresAt,
+                                            "device_id" to deviceId,
+                                            "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
+                                        ),
+                                    )
+                                } catch (e: Throwable) {
+                                    promise.reject("ERR_SIGN_FAILED", e.message ?: "Failed to sign deny decision", e)
+                                }
                             }
-                        }
 
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                            promise.reject("ERR_BIOMETRIC", errString.toString(), null)
-                        }
-                    },
-                )
-                val info = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle("Confirm Deny Decision")
-                    .setSubtitle("Sign $decision with hardware P-256 key")
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                    .setNegativeButtonText("Cancel")
-                    .build()
-                prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                val code = when (errorCode) {
+                                    BiometricPrompt.ERROR_USER_CANCELED,
+                                    BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                    BiometricPrompt.ERROR_CANCELED,
+                                    -> "ERR_CANCELLED"
+                                    else -> "ERR_BIOMETRIC"
+                                }
+                                promise.reject(code, errString.toString(), null)
+                            }
+                        },
+                    )
+                    val info = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle("Confirm Deny Decision")
+                        .setSubtitle("Sign $decision with hardware P-256 key")
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .setNegativeButtonText("Cancel")
+                        .build()
+                    prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
+                } catch (e: Throwable) {
+                    promise.reject("ERR_SIGN_FAILED", e.message ?: "Failed to initiate biometric signing", e)
+                }
             }
         }
 
@@ -410,12 +432,24 @@ class WaylodeCryptoModule : Module() {
         return builder.build()
     }
 
-    private fun prepareP256Signature(): Signature {
+    private fun prepareP256Signature(): PreparedP256Signature {
         ensureApprovalP256KeyPair()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val privateKey = ks.getKey(APPROVAL_P256_ALIAS, null) as PrivateKey
-        return Signature.getInstance("SHA256withECDSA").apply {
-            initSign(privateKey)
+        return try {
+            val sig = Signature.getInstance("SHA256withECDSA").apply {
+                initSign(privateKey)
+            }
+            PreparedP256Signature(signature = sig, keyRegenerated = false)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            ks.deleteEntry(APPROVAL_P256_ALIAS)
+            ensureApprovalP256KeyPair()
+            val refreshedKs = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val regeneratedKey = refreshedKs.getKey(APPROVAL_P256_ALIAS, null) as PrivateKey
+            val sig = Signature.getInstance("SHA256withECDSA").apply {
+                initSign(regeneratedKey)
+            }
+            PreparedP256Signature(signature = sig, keyRegenerated = true)
         }
     }
 

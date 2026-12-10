@@ -12,7 +12,6 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import java.security.Signature
 import java.util.UUID
 
 /**
@@ -27,11 +26,11 @@ import java.util.UUID
  *   `SignedSteeringConfirm`.
  */
 object WaylodeSteeringSheetPresenter {
-    fun present(
+    internal fun present(
         activity: FragmentActivity,
         request: Map<String, Any?>,
         deviceId: String,
-        prepareSignature: () -> Signature,
+        prepareSignature: () -> PreparedP256Signature,
         onOutcome: (Map<String, Any?>) -> Unit,
     ) {
         val hostId = request["host_id"] as? String ?: ""
@@ -68,6 +67,18 @@ object WaylodeSteeringSheetPresenter {
         }
 
         var settled = false
+        var isSigning = false
+        val actionButtons = mutableListOf<Button>()
+
+        fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
+
+        fun setButtonsEnabled(enabled: Boolean) {
+            for (button in actionButtons) {
+                button.isEnabled = enabled
+                button.alpha = if (enabled) 1.0f else 0.5f
+            }
+        }
+
         fun finish(outcome: Map<String, Any?>) {
             if (!settled) {
                 settled = true
@@ -77,7 +88,7 @@ object WaylodeSteeringSheetPresenter {
 
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 32, 40, 32)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             setBackgroundColor(Color.parseColor("#0F172A"))
         }
 
@@ -102,7 +113,7 @@ object WaylodeSteeringSheetPresenter {
         // Exact UTF-8 steering text rendered natively (Opus #23 P1).
         val textScroll = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#020617"))
-            setPadding(24, 24, 24, 24)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             addView(
                 TextView(activity).apply {
                     text = exactText
@@ -118,46 +129,58 @@ object WaylodeSteeringSheetPresenter {
             textScroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                520,
-            ).apply { topMargin = 20; bottomMargin = 20 },
+                dp(200),
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(12)
+            },
         )
+
+        val rootScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            addView(container)
+        }
 
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Hardware-Signed Steering Confirm")
-            .setView(container)
+            .setView(rootScroll)
             .setOnCancelListener { finish(mapOf("status" to "cancelled")) }
             .create()
 
         fun triggerBiometricSign() {
-            val issuedAt = System.currentTimeMillis() / 1000L
-            val expiresAt = issuedAt + ttlSec
-            val nonce = UUID.randomUUID().toString()
+            if (isSigning || settled) return
+            isSigning = true
+            setButtonsEnabled(false)
 
-            val signingBytes = WaylodeRustBridge.nativeBuildSteeringSigningBytes(
-                hostId = hostId,
-                sessionKey = sessionKey,
-                requestId = requestId,
-                expectRoute = expectRoute,
-                textSha256 = textSha256,
-                nonce = nonce,
-                issuedAt = issuedAt,
-                expiresAt = expiresAt,
-            )
+            try {
+                val issuedAt = System.currentTimeMillis() / 1000L
+                val expiresAt = issuedAt + ttlSec
+                val nonce = UUID.randomUUID().toString()
 
-            val signature = prepareSignature()
-            val executor = ContextCompat.getMainExecutor(activity)
-            val prompt = BiometricPrompt(
-                activity,
-                executor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        try {
-                            val unlocked = requireNotNull(result.cryptoObject?.signature)
-                            unlocked.update(signingBytes)
-                            val sigDer = unlocked.sign()
-                            dialog.dismiss()
-                            finish(
-                                mapOf(
+                val signingBytes = WaylodeRustBridge.nativeBuildSteeringSigningBytes(
+                    hostId = hostId,
+                    sessionKey = sessionKey,
+                    requestId = requestId,
+                    expectRoute = expectRoute,
+                    textSha256 = textSha256,
+                    nonce = nonce,
+                    issuedAt = issuedAt,
+                    expiresAt = expiresAt,
+                )
+
+                val (signature, keyRegenerated) = prepareSignature()
+                val executor = ContextCompat.getMainExecutor(activity)
+                val prompt = BiometricPrompt(
+                    activity,
+                    executor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            try {
+                                val unlocked = requireNotNull(result.cryptoObject?.signature)
+                                unlocked.update(signingBytes)
+                                val sigDer = unlocked.sign()
+                                dialog.dismiss()
+                                val outcome = mutableMapOf<String, Any?>(
                                     "status" to "signed",
                                     "computed_text_sha256" to textSha256,
                                     "signed_confirm" to mapOf(
@@ -172,29 +195,48 @@ object WaylodeSteeringSheetPresenter {
                                         "device_id" to deviceId,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),
-                                ),
-                            )
-                        } catch (e: Throwable) {
-                            dialog.dismiss()
-                            finish(mapOf("status" to "biometric_failed", "error_message" to e.message))
+                                )
+                                if (keyRegenerated) {
+                                    outcome["key_regenerated"] = true
+                                }
+                                finish(outcome)
+                            } catch (e: Throwable) {
+                                dialog.dismiss()
+                                finish(mapOf("status" to "biometric_failed", "error_message" to e.message))
+                            }
                         }
-                    }
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        dialog.dismiss()
-                        finish(mapOf("status" to "biometric_failed", "error_message" to errString.toString()))
-                    }
-                },
-            )
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            val status = when (errorCode) {
+                                BiometricPrompt.ERROR_USER_CANCELED,
+                                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                BiometricPrompt.ERROR_CANCELED,
+                                -> "cancelled"
+                                else -> "biometric_failed"
+                            }
+                            dialog.dismiss()
+                            finish(mapOf("status" to status, "error_message" to errString.toString()))
+                        }
+                    },
+                )
 
-            val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Confirm Steering Message")
-                .setSubtitle("Sign HumanConfirmed steering with StrongBox P-256 key")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButtonText("Cancel")
-                .build()
+                val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Confirm Steering Message")
+                    .setSubtitle("Sign HumanConfirmed steering with StrongBox P-256 key")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .setNegativeButtonText("Cancel")
+                    .build()
 
-            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(signature))
+                prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(signature))
+            } catch (e: Throwable) {
+                dialog.dismiss()
+                finish(
+                    mapOf(
+                        "status" to "biometric_failed",
+                        "error_message" to (e.message ?: "Failed to initiate biometric signing"),
+                    ),
+                )
+            }
         }
 
         val signBtn = Button(activity).apply {
@@ -208,24 +250,27 @@ object WaylodeSteeringSheetPresenter {
             setBackgroundColor(Color.parseColor("#334155"))
             setTextColor(Color.WHITE)
             setOnClickListener {
+                if (isSigning) return@setOnClickListener
                 dialog.dismiss()
                 finish(mapOf("status" to "cancelled"))
             }
         }
+        actionButtons.add(signBtn)
+        actionButtons.add(cancelBtn)
 
         container.addView(
             signBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = 12 },
+            ).apply { topMargin = dp(8) },
         )
         container.addView(
             cancelBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = 12 },
+            ).apply { topMargin = dp(8) },
         )
 
         dialog.show()

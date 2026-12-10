@@ -23,6 +23,9 @@ import {
   type SteeringPreviewResp,
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import { deriveWorktreeLabel, resolveTicketSession } from "./approvalSheetHelpers";
+
+export { deriveWorktreeLabel, resolveTicketSession };
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -192,6 +195,8 @@ export function ControlPlaneProvider({
       deviceKeys,
       client,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
+        const matchingSession = resolveTicketSession(state.sessions, ticket);
+        const worktreeLabel = deriveWorktreeLabel(matchingSession);
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
           ticket_id: ticket.ticket_id,
@@ -203,6 +208,7 @@ export function ControlPlaneProvider({
           cwd: ticket.cwd,
           expected_input_sha256: ticket.input_sha256,
           repo_label: ticket.repo_label ?? ticket.cwd,
+          ...(worktreeLabel ? { worktree_label: worktreeLabel } : {}),
           harness_label: ticket.harness,
           expires_at: ticket.expires_at,
         });
