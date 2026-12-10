@@ -63,7 +63,13 @@
     type InlinedAssetResult,
     type PreparedHtmlDocument,
   } from "../../files/htmlPreview";
+  import {
+    formatPreviewBytes,
+    PREVIEW_SPLIT_DEFAULT_RATIO,
+    resolveLiveUpdateToggle,
+  } from "../../files/previewSplit";
   import CodeViewer from "./CodeViewer.svelte";
+  import PreviewSplitSash from "./PreviewSplitSash.svelte";
   import ScrollCue from "../ScrollCue.svelte";
 
   let {
@@ -147,8 +153,8 @@
   let liveAutoUpdate = $state(true);
   let showInspector = $state(false);
   let copiedSource = $state(false);
-  let splitRatio = $state(50);
-  let splitVerticalRatio = $state(50);
+  let splitRatio = $state(PREVIEW_SPLIT_DEFAULT_RATIO);
+  let splitVerticalRatio = $state(PREVIEW_SPLIT_DEFAULT_RATIO);
   let preferredSplitDirection = $state<HtmlSplitDirection>("horizontal");
   let isDraggingSplit = $state(false);
   let refreshNonce = $state(0);
@@ -162,7 +168,6 @@
   let viewportWidth = $state(0);
   let viewportHeight = $state(0);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  let stopSplitDrag: (() => void) | null = null;
 
   let previewedContent = $state(untrack(() => rawContent));
   let inlinedAssets = $state<InlinedAssetResult>(EMPTY_ASSETS);
@@ -442,9 +447,10 @@
   }
 
   function toggleLiveUpdates() {
-    liveAutoUpdate = !liveAutoUpdate;
-    if (liveAutoUpdate && previewedContent !== rawContent) {
-      previewedContent = rawContent;
+    const next = resolveLiveUpdateToggle(liveAutoUpdate, previewedContent, rawContent);
+    liveAutoUpdate = next.liveAutoUpdate;
+    if (next.previewedContent !== previewedContent) {
+      previewedContent = next.previewedContent;
     }
   }
 
@@ -475,81 +481,12 @@
     }
   }
 
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    return `${(bytes / 1024).toFixed(1)} KiB`;
-  }
-
-  function startSplitDrag(event: PointerEvent, axis: "horizontal" | "vertical") {
-    if (event.button !== 0 || !splitHostEl) return;
-    event.preventDefault();
-    stopSplitDrag?.();
-    const host = splitHostEl;
-    isDraggingSplit = true;
-    const onMove = (moveEvent: PointerEvent) => {
-      const rect = host.getBoundingClientRect();
-      if (axis === "horizontal") {
-        if (rect.width <= 0) return;
-        const pct = ((moveEvent.clientX - rect.left) / rect.width) * 100;
-        splitRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      } else {
-        if (rect.height <= 0) return;
-        const pct = ((moveEvent.clientY - rect.top) / rect.height) * 100;
-        splitVerticalRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      }
-    };
-    const cleanup = () => {
-      isDraggingSplit = false;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      if (stopSplitDrag === cleanup) stopSplitDrag = null;
-    };
-    stopSplitDrag = cleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
-  }
-
   $effect(() => {
     return () => {
       assetGuard?.cancel();
-      stopSplitDrag?.();
       if (copiedTimer) clearTimeout(copiedTimer);
     };
   });
-
-  function handleSplitSashKeydown(event: KeyboardEvent, axis: "horizontal" | "vertical") {
-    if (axis === "horizontal") {
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        splitRatio = Math.max(25, splitRatio - 5);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        splitRatio = Math.min(75, splitRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitRatio = 75;
-      }
-    } else {
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        splitVerticalRatio = Math.max(25, splitVerticalRatio - 5);
-      } else if (event.key === "ArrowDown") {
-        event.preventDefault();
-        splitVerticalRatio = Math.min(75, splitVerticalRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitVerticalRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitVerticalRatio = 75;
-      }
-    }
-  }
 </script>
 
 {#snippet modeSwitch()}
@@ -785,7 +722,7 @@
         <div class="space-y-1 max-w-md">
           <p class="text-sm font-semibold text-textPrimary">This HTML file is too large for inline live preview</p>
           <p class="text-meta text-textMuted">
-            File size is {formatBytes(prepared.stats.byteCount)} (limit {formatBytes(MAX_HTML_PREVIEW_BYTES)}).
+            File size is {formatPreviewBytes(prepared.stats.byteCount)} (limit {formatPreviewBytes(MAX_HTML_PREVIEW_BYTES)}).
             Inspect it in Code view or open it in your browser.
           </p>
         </div>
@@ -1037,7 +974,7 @@
       data-testid="html-inspector-panel"
     >
       <div class="flex flex-wrap items-center gap-2">
-        <span class="gp-chip font-mono" data-tone="neutral">{formatBytes(prepared.stats.byteCount)}</span>
+        <span class="gp-chip font-mono" data-tone="neutral">{formatPreviewBytes(prepared.stats.byteCount)}</span>
         <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.lineCount} lines</span>
         {#if prepared.stats.hasDoctype}
           <span class="gp-chip font-mono" data-tone="ok">DOCTYPE</span>
@@ -1144,47 +1081,23 @@
           />
         </div>
 
-        {#if effectiveSplitDirection === "horizontal"}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="vertical"
-            aria-label="Resize HTML code and preview panes (double-click to reset)"
-            aria-valuenow={Math.round(splitRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
-            class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
-            onpointerdown={(e) => startSplitDrag(e, "horizontal")}
-            ondblclick={() => (splitRatio = 50)}
-            onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
-          >
-            <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
-          </div>
-        {:else}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="horizontal"
-            aria-label="Resize HTML code and preview panes vertically (double-click to reset)"
-            aria-valuenow={Math.round(splitVerticalRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
-            class="h-1.5 shrink-0 flex items-center justify-center cursor-row-resize select-none group"
-            onpointerdown={(e) => startSplitDrag(e, "vertical")}
-            ondblclick={() => (splitVerticalRatio = 50)}
-            onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
-          >
-            <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
-          </div>
-        {/if}
+        <PreviewSplitSash
+          axis={effectiveSplitDirection}
+          ratio={effectiveSplitDirection === "horizontal" ? splitRatio : splitVerticalRatio}
+          hostEl={splitHostEl}
+          ariaLabel={effectiveSplitDirection === "horizontal"
+            ? "Resize HTML code and preview panes (double-click to reset)"
+            : "Resize HTML code and preview panes vertically (double-click to reset)"}
+          testId="html-split-sash"
+          onRatioChange={(next) => {
+            if (effectiveSplitDirection === "horizontal") {
+              splitRatio = next;
+            } else {
+              splitVerticalRatio = next;
+            }
+          }}
+          onDraggingChange={(dragging) => (isDraggingSplit = dragging)}
+        />
 
         <div
           class="flex flex-col overflow-hidden {effectiveSplitDirection === 'vertical'
