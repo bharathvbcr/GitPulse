@@ -78,6 +78,8 @@
     isUntrackedStatusCode,
     dirtyAncestorCounts,
     mergeListedAndStatusPaths,
+    sortFileRowsByChurn,
+    sortFileRowsByStatus,
     statusBadgeClass,
     statusBadgeLabel,
     statusMatchesScope,
@@ -763,7 +765,7 @@
   let listedPaths = $derived.by(() =>
     mergeListedAndStatusPaths(
       files,
-      effectiveStatuses.map((s) => s.path),
+      statusMembership ? statusMembership.split("\n") : [],
     ),
   );
 
@@ -845,35 +847,28 @@
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
+  // Splitting `flattenedRows` and `baseFileRows` from `statusMap` keeps
+  // `name-asc` and `name-desc` modes free of row work on status polls and lets
+  // `status`/`churn` modes sort only the dirty subset.
   let tree = $derived(buildFileTree(filteredPaths));
-  let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
+  let flattenedRows = $derived.by<FileRow[]>(() =>
+    flattenFileTree(tree, (dirPath) =>
       isFiltering ? false : collapsed[dirPath] === true,
-    );
-    if (sortOrder === "name-asc") return flattened;
-    // Non-name sorts are flat file lists. Reset hierarchy metadata along with
-    // removing directory rows so ARIA level and ArrowLeft remain truthful.
-    const fileRows = flattened
+    ),
+  );
+  // Non-name sorts are flat file lists. Reset hierarchy metadata along with
+  // removing directory rows so ARIA level and ArrowLeft remain truthful.
+  let baseFileRows = $derived.by<FileRow[]>(() =>
+    flattenedRows
       .filter((row) => row.kind === "file")
-      .map((row) => ({ ...row, depth: 0 }));
-    if (sortOrder === "name-desc") {
-      return [...fileRows].reverse();
-    }
-    if (sortOrder === "status") {
-      return [...fileRows].sort((a, b) => {
-        const sA = statusMap.get(a.path)?.status_code || "zz";
-        const sB = statusMap.get(b.path)?.status_code || "zz";
-        return sA.localeCompare(sB);
-      });
-    }
-    if (sortOrder === "churn") {
-      return [...fileRows].sort((a, b) => {
-        const chA = (statusMap.get(a.path)?.additions || 0) + (statusMap.get(a.path)?.deletions || 0);
-        const chB = (statusMap.get(b.path)?.additions || 0) + (statusMap.get(b.path)?.deletions || 0);
-        return chB - chA;
-      });
-    }
-    return flattened;
+      .map((row) => ({ ...row, depth: 0 })),
+  );
+  let rows = $derived.by<readonly FileRow[]>(() => {
+    if (sortOrder === "name-asc") return flattenedRows;
+    if (sortOrder === "name-desc") return [...baseFileRows].reverse();
+    if (sortOrder === "status") return sortFileRowsByStatus(baseFileRows, statusMap);
+    if (sortOrder === "churn") return sortFileRowsByChurn(baseFileRows, statusMap);
+    return flattenedRows;
   });
 
   /** Drives the header's one fold control, which flips to Expand when true. */
