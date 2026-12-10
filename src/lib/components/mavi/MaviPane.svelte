@@ -39,6 +39,7 @@
     X,
   } from "@lucide/svelte";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
+  import { formatContextHeader, isHighContext, isRateLimited, isRateLimitWarning } from "../../mavi/telemetry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
@@ -462,6 +463,8 @@
   );
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
+  let telemetry = $derived(summary?.context_telemetry ?? thread?.contextTelemetry ?? null);
+  let contextHeader = $derived(formatContextHeader(telemetry));
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
@@ -678,6 +681,21 @@
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if contextHeader}
+              <span class:text-warn={isHighContext(telemetry)} data-testid="mavi-pane-context" title="Context window usage">
+                · {contextHeader}
+              </span>
+            {/if}
+            {#if isRateLimited(telemetry)}
+              <span
+                class="gp-chip shrink-0"
+                data-tone={isRateLimitWarning(telemetry) ? "warn" : "danger"}
+                data-testid="mavi-pane-rate-limit"
+                title={`Rate limit status: ${telemetry?.rate_limit_status ?? ""}`}
+              >
+                {isRateLimitWarning(telemetry) ? "Limit warn" : "Rate limited"}
+              </span>
+            {/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -877,6 +895,9 @@
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onUpdateQueue={(i, text) => maviStore.updateQueued(record.key, i, text)}
+            onMoveQueue={(from, to) => maviStore.moveQueued(record.key, from, to)}
+            onSteerQueue={(i) => maviStore.steerQueued(record.key, i)}
             onReviewApproval={reviewApproval}
           />
         {/key}

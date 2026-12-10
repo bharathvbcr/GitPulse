@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  canonicalLocalRoot,
+  disambiguatedTargetLabels,
+  readThreadRecords,
+  statusTone,
+  targetGroupKey,
+  targetLabel,
+  THREADS_STORAGE_KEY,
+  threadStatus,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -194,5 +206,48 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("canonicalizes local roots and disambiguates colliding target basenames", () => {
+    expect(canonicalLocalRoot("/work/alpha/app///")).toBe("/work/alpha/app");
+    expect(canonicalLocalRoot("C:\\work\\alpha\\app\\")).toBe("C:\\work\\alpha\\app");
+
+    const t1 = { kind: "local" as const, root: "/work/alpha/app/" };
+    const t2 = { kind: "local" as const, root: "/work/alpha/app" };
+    const t3 = { kind: "local" as const, root: "/work/beta/app" };
+    const t4 = { kind: "local" as const, root: "/work/beta/api" };
+    expect(targetGroupKey(t1)).toBe(targetGroupKey(t2));
+    expect(targetGroupKey(t1)).not.toBe(targetGroupKey(t3));
+
+    const labels = disambiguatedTargetLabels([t1, t2, t3, t4]);
+    expect(labels.get(targetGroupKey(t1))).toBe("alpha/app");
+    expect(labels.get(targetGroupKey(t3))).toBe("beta/app");
+    expect(labels.get(targetGroupKey(t4))).toBe("api");
+  });
+
+  it("marks a thread needs_you when child tabs are waiting", () => {
+    const rec = record("t1", { sessionId: "mavi-1" });
+    const idleSummary = {
+      id: "mavi-1",
+      backend: "claude" as const,
+      target: rec.target,
+      mode: "ask" as const,
+      model: null,
+      phase: "idle" as const,
+      conversation_id: null,
+      pending: 0,
+      turns: 1,
+      cost_usd: 0,
+      touched: [],
+      background_tasks: 0,
+      started_at_ms: 1,
+      last_activity_ms: 1,
+      exit: null,
+      exit_ok: true,
+      last_turn: null,
+    };
+    expect(threadStatus(rec, idleSummary, null, true, 0)).toBe("idle");
+    expect(threadStatus(rec, idleSummary, null, true, 2)).toBe("needs_you");
+    expect(threadStatus(rec, { ...idleSummary, phase: "working" }, null, true, 1)).toBe("needs_you");
   });
 });

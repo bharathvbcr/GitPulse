@@ -86,6 +86,8 @@ export const maviClient = {
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
+  steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_steer", attachments?.length ? { id, text, attachments } : { id, text }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   resumeRateLimit: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_resume", { id }),
   cancelRateLimit: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_cancel", { id }),

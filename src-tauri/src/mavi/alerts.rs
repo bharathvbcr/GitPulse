@@ -206,6 +206,7 @@ mod tests {
             last_turn: last_turn.map(str::to_owned),
             rate_limit: None,
             reconnecting: false,
+            context_telemetry: None,
         }
     }
 

@@ -45,6 +45,19 @@ export interface MaviRateLimit {
   readonly message: string | null;
 }
 
+/** Host-aggregated context saturation and rate-limit snapshot (`MaviContextTelemetry` in session.rs). */
+export interface MaviContextTelemetry {
+  readonly used_tokens?: number | null;
+  readonly context_window?: number | null;
+  readonly autocompact_threshold?: number | null;
+  readonly autocompact_enabled?: boolean | null;
+  readonly last_turn_input_tokens?: number | null;
+  readonly last_turn_output_tokens?: number | null;
+  readonly rate_limit_status?: string | null;
+  readonly rate_limit_utilization?: number | null;
+  readonly rate_limit_resets_at?: number | null;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -71,6 +84,8 @@ export interface MaviSummary {
   readonly rate_limit?: MaviRateLimit | null;
   /** True while a transient SSH transport drop is actively reconnecting. */
   readonly reconnecting: boolean;
+  /** Host-aggregated context saturation and rate-limit telemetry. */
+  readonly context_telemetry?: MaviContextTelemetry;
 }
 
 export interface MaviEntry {
@@ -302,6 +317,10 @@ export interface TurnEndItem {
   readonly durationMs: number | null;
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
+  /** Total input/context tokens reported for this turn, when known. */
+  readonly inputTokens?: number | null;
+  /** Output tokens reported for this turn, when known. */
+  readonly outputTokens?: number | null;
   summary: TurnSummary | null;
   /** An earlier turn read from the transcript: no duration or cost is known. */
   readonly history: boolean;
@@ -352,6 +371,8 @@ export interface ThreadState {
   rateLimit: ThreadRateLimit | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
+  /** Context saturation and rate-limit telemetry mirrored from stream events. */
+  contextTelemetry?: MaviContextTelemetry | null;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */

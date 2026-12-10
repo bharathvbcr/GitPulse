@@ -250,6 +250,7 @@
     "allow-cmd-mavi-ssh-hosts",
     "allow-cmd-mavi-ssh-probe",
     "allow-cmd-mavi-start",
+    "allow-cmd-mavi-steer",
     "allow-cmd-mavi-stop",
     "allow-cmd-mavi-summarize",
     "allow-cmd-markdown-render",

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
+import MaviComposer from "./MaviComposer.svelte";
 import MaviQuestion from "./MaviQuestion.svelte";
 import MaviRail from "./MaviRail.svelte";
 import {
@@ -24,8 +25,9 @@ import {
   type RequestCardElementLike,
 } from "../../mavi/approvalGuard";
 import { applyLine, emptyThread } from "../../mavi/reduce";
+import { maviStore } from "../../mavi/store.svelte";
 import { classifyRailKeyAction } from "../../mavi/triageJump";
-import type { ThreadState, ToolItem } from "../../mavi/types";
+import type { MaviSummary, ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
@@ -819,5 +821,125 @@ describe("PolicyActivity scoped capability grant reason validation", () => {
     expect(diffSource).toContain('data-testid="diff-return-to-mavi-thread"');
     expect(diffSource).toContain("sendToMaviThread(activeThread.key, text)");
     expect(diffSource).toContain("composeMaviThread(text)");
+  });
+});
+
+describe("MaviRail triage filters, disambiguated grouping, and host telemetry", () => {
+  afterEach(() => {
+    maviStore.records = [];
+    maviStore.summaries = {};
+    maviStore.timelines = {};
+  });
+
+  it("renders always-visible search, filter chips, disambiguated colliding local roots, and background telemetry", () => {
+    const baseSummary: MaviSummary = {
+      id: "mavi-1",
+      backend: "claude",
+      target: { kind: "local", root: "/work/alpha/app" },
+      mode: "ask",
+      model: null,
+      phase: "working",
+      conversation_id: null,
+      pending: 0,
+      turns: 2,
+      cost_usd: 0.12,
+      touched: [],
+      background_tasks: 0,
+      started_at_ms: 1,
+      last_activity_ms: 2,
+      exit: null,
+      exit_ok: true,
+      last_turn: null,
+      reconnecting: false,
+      context_telemetry: {
+        used_tokens: 170_000,
+        context_window: 200_000,
+        autocompact_threshold: 160_000,
+      },
+    };
+    maviStore.records = [
+      {
+        key: "k1",
+        sessionId: "mavi-1",
+        title: "Alpha thread",
+        target: { kind: "local", root: "/work/alpha/app" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 20,
+        seenAt: 1,
+        movedToTerminalAt: null,
+      },
+      {
+        key: "k2",
+        sessionId: "mavi-2",
+        title: "Beta thread",
+        target: { kind: "local", root: "/work/beta/app" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 10,
+        seenAt: 1,
+        movedToTerminalAt: null,
+      },
+    ];
+    maviStore.summaries = {
+      "mavi-1": baseSummary,
+      "mavi-2": {
+        ...baseSummary,
+        id: "mavi-2",
+        target: { kind: "local", root: "/work/beta/app" },
+        context_telemetry: { rate_limit_status: "allowed_warning" },
+      },
+    };
+    // Background threads have no open timelines; rail must still render host telemetry.
+    maviStore.timelines = {};
+
+    const { body } = render(MaviRail, {
+      props: {
+        onNew: () => {},
+        onOpen: () => {},
+      },
+    });
+    expect(body).toContain('aria-label="Filter threads by title or agent"');
+    expect(body).toContain('data-testid="mavi-rail-filters"');
+    expect(body).toContain("All");
+    expect(body).toContain("Needs you");
+    expect(body).toContain("Working");
+    expect(body).toContain("Failed");
+    expect(body).toContain("High context");
+    expect(body).toContain("alpha/app");
+    expect(body).toContain("beta/app");
+    expect(body).toContain("106% ctx");
+    expect(body).toContain("Limit warn");
+  });
+});
+
+describe("MaviComposer expandable queue drawer", () => {
+  it("renders the expandable queue drawer toggle and steer action", () => {
+    const { body } = render(MaviComposer, {
+      props: {
+        draft: "",
+        attachments: [],
+        queue: ["Check the migration script carefully before applying"],
+        queuedAttachments: [[]],
+        working: true,
+        pendingApprovals: 0,
+        onDraft: () => {},
+        onSend: async () => {},
+        onStop: async () => {},
+        onUnqueue: () => {},
+        onUpdateQueue: () => {},
+        onMoveQueue: () => {},
+        onSteerQueue: async () => {},
+        onReviewApproval: () => {},
+      },
+    });
+    expect(body).toContain('data-testid="mavi-queue-drawer"');
+    expect(body).toContain('data-testid="mavi-queue-toggle"');
+    expect(body).toContain('data-testid="mavi-queue-steer"');
+    expect(body).toContain("Queued (1)");
   });
 });

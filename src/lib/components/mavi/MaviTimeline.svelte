@@ -32,6 +32,7 @@
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { openApprovals } from "../../mavi/reduce";
+  import { formatCompactTokens } from "../../mavi/telemetry";
   import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
@@ -550,6 +551,11 @@
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
             {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
+            {#if showTurnMeta && (end.inputTokens || end.outputTokens)}
+              <span data-testid="mavi-turn-tokens">
+                · {end.inputTokens ? `${formatCompactTokens(end.inputTokens)} in` : ""}{end.inputTokens && end.outputTokens ? " / " : ""}{end.outputTokens ? `${formatCompactTokens(end.outputTokens)} out` : ""}
+              </span>
+            {/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">
                 {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}

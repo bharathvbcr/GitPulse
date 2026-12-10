@@ -294,11 +294,28 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
         "thread/tokenUsage/updated" => {
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            let mut token_usage = params
+                .get("tokenUsage")
+                .or_else(|| params.get("usage"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(window) = params
+                .get("modelContextWindow")
+                .or_else(|| params.get("model_context_window"))
+                .or_else(|| params.get("contextWindow"))
+                .or_else(|| params.get("context_window"))
+                .and_then(Value::as_u64)
+            {
+                if let Some(obj) = token_usage.as_object_mut() {
+                    obj.entry("modelContextWindow".to_owned())
+                        .or_insert_with(|| json!(window));
+                }
+            }
             out.lines.push(super::wire::synthetic(
                 "mavi_codex_usage",
                 json!({
                     "cost_usd": cost,
-                    "token_usage": params.get("tokenUsage").or_else(|| params.get("usage")).cloned().unwrap_or(Value::Null)
+                    "token_usage": token_usage
                 }),
             ));
         }
@@ -1741,5 +1758,31 @@ mod tests {
                 "unexpected env var leaked to ssh backend spawn: {k}"
             );
         }
+    }
+
+    #[test]
+    fn translates_codex_token_usage_preserving_tokens_and_context_window() {
+        let usage = translate_codex_notification(&CodexNotification {
+            method: "thread/tokenUsage/updated".into(),
+            params: json!({
+                "totalCostUsd": 0.42,
+                "modelContextWindow": 200_000,
+                "tokenUsage": {
+                    "last": {
+                        "inputTokens": 48_000,
+                        "cachedInputTokens": 12_000,
+                        "outputTokens": 650,
+                        "totalTokens": 60_650
+                    }
+                }
+            }),
+        });
+        assert_eq!(usage.cost_usd, Some(0.42));
+        assert_eq!(usage.lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&usage.lines[0]).unwrap();
+        assert_eq!(parsed["type"], "mavi_codex_usage");
+        assert_eq!(parsed["cost_usd"], 0.42);
+        assert_eq!(parsed["token_usage"]["modelContextWindow"], 200_000);
+        assert_eq!(parsed["token_usage"]["last"]["totalTokens"], 60_650);
     }
 }

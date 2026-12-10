@@ -27,6 +27,8 @@ const host = vi.hoisted(() => {
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
+    steers: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
+    failSteer: null as string | null,
     modes: new Map<string, string>(),
     backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
@@ -102,13 +104,22 @@ vi.mock("./client", () => ({
         },
       }),
     ),
+    steer: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
+      host.steers.push({ id, text, attachments });
+      if (host.failSteer) throw new Error(host.failSteer);
+    }),
     stop: vi.fn(async () => {}),
   },
 }));
 
-const closed = vi.hoisted(() => ({ keys: [] as string[] }));
+const closed = vi.hoisted(() => ({ keys: [] as string[], waiting: new Map<string, number>() }));
 vi.mock("./childTabs.svelte", () => ({
-  childTabs: { forget: () => {} },
+  childTabs: {
+    forget: (key: string) => {
+      closed.waiting.delete(key);
+    },
+    waiting: (key: string) => closed.waiting.get(key) ?? 0,
+  },
   closeThreadChildren: vi.fn(async (key: string) => {
     closed.keys.push(key);
     return { closed: 0, skippedProtected: 0 };
@@ -184,6 +195,9 @@ beforeEach(() => {
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  host.steers = [];
+  host.failSteer = null;
+  closed.waiting.clear();
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
@@ -1492,5 +1506,72 @@ describe("SSH reconnect, disk replay cache, and opt-in auto-resume", () => {
       expect.objectContaining({ repoPath: "/repo-a", mode: "edit", resume: convLocal, threadKey: "k-local" }),
       expect.objectContaining({ host: "devbox", dir: "/srv/app", mode: "ask", resume: convSshOk, threadKey: "k-ssh-ok" }),
     ]);
+  });
+});
+
+describe("maviStore queue drawer, steering, and child-tab triage", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("edits, reorders, and steers queued prompts, restoring on steer failure", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "initial" });
+    host.status!(summary("s1", { phase: "working", last_activity_ms: 10 }));
+
+    const att: MaviAttachmentDraft = {
+      id: "att-1",
+      path: "/repo/a.txt",
+      relativePath: "a.txt",
+      name: "a.txt",
+      kind: "file",
+      mimeType: "text/plain",
+      sizeBytes: 12,
+    };
+
+    await store.send(key, "first queued");
+    await store.send(key, "second queued", [att]);
+    expect(store.queues[key]).toEqual(["first queued", "second queued"]);
+
+    store.updateQueued(key, 0, "first edited");
+    expect(store.queues[key]).toEqual(["first edited", "second queued"]);
+
+    store.moveQueued(key, 1, 0);
+    expect(store.queues[key]).toEqual(["second queued", "first edited"]);
+    expect(store.queuedAttachments[key]?.[0]).toEqual([att]);
+
+    // Steer failure restores item and attachments at original index.
+    host.failSteer = "steer timed out";
+    await expect(store.steerQueued(key, 0)).rejects.toThrow("steer timed out");
+    expect(store.queues[key]).toEqual(["second queued", "first edited"]);
+    expect(store.queuedAttachments[key]?.[0]).toEqual([att]);
+
+    // Steer success invokes maviClient.steer and removes item from queue.
+    host.failSteer = null;
+    host.steers = [];
+    await store.steerQueued(key, 0);
+    expect(host.steers).toHaveLength(1);
+    expect(host.steers[0]).toMatchObject({
+      id: "s1",
+      text: "second queued",
+    });
+    expect(host.steers[0]?.attachments).toHaveLength(1);
+    expect(store.queues[key]).toEqual(["first edited"]);
+  });
+
+  it("elevates thread status and attention count when a child tab is waiting", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "initial" });
+    host.status!(summary("s1", { phase: "working", last_activity_ms: 10 }));
+    const rec = store.record(key)!;
+    expect(store.status(rec)).toBe("working");
+    expect(store.attention().needsYou).toBe(0);
+
+    closed.waiting.set(key, 1);
+    expect(store.status(rec)).toBe("needs_you");
+    expect(store.attention().needsYou).toBe(1);
+    expect(store.attention().firstNeedsYou).toBe(key);
+
+    closed.waiting.delete(key);
+    expect(store.status(rec)).toBe("working");
+    expect(store.attention().needsYou).toBe(0);
   });
 });
