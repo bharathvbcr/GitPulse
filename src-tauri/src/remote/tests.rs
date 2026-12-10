@@ -1891,3 +1891,504 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+// ---------------------------------------------------------------------------
+// 8. Atomic RemoteControlConfig persistence, Pairing QR v1 contract,
+//    DeviceCertificate v2 pairing/revocation, PTY consent gate, Control socket,
+//    and Noise IK WS handshake + supervised ReconnectBackoff loop.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn remote_config_save_to_dir_is_atomic_0600_and_roundtrips() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("config dir");
+    let cfg = RemoteControlConfig {
+        version: 1,
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some("wss://relay.waylode.dev".into()),
+        pty_input_entitled: false,
+        keychain_access_group: "dev.waylode.remote".into(),
+        org_policy_bundle: None,
+        workspace_roots: Vec::new(),
+        allow_insecure_loopback: false,
+    };
+
+    let path = cfg.save_to_dir(dir.path()).expect("save_to_dir");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "remote-control.json must be 0600");
+
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).expect("load_from_dir");
+    assert!(loaded.remote_control_enabled);
+    assert_eq!(loaded.relay_url.as_deref(), Some("wss://relay.waylode.dev"));
+    assert_eq!(loaded.tier, Tier::Pro);
+    assert!(!loaded.pty_input_entitled);
+}
+
+#[test]
+fn pairing_qr_payload_matches_mobile_v1_contract() {
+    use base64::Engine as _;
+    let now_ms = super::tunnel::now_unix_ms();
+    let host_x25519 = [0x42u8; 32];
+    let payload = super::commands::build_pairing_qr_payload(
+        "host_test_1",
+        "wss://relay.waylode.dev",
+        &host_x25519,
+        now_ms,
+    )
+    .expect("build_pairing_qr_payload")
+    .payload;
+
+    assert_eq!(payload.v, 1);
+    assert_eq!(payload.host_id, "host_test_1");
+    assert!(payload.relay_url.starts_with("wss://"));
+    assert!(!payload.relay_url.contains('@'));
+
+    let decoded_pub = base64::engine::general_purpose::STANDARD
+        .decode(&payload.host_x25519_pub_b64)
+        .expect("canonical base64");
+    assert_eq!(decoded_pub.len(), 32);
+
+    assert!(
+        payload.pairing_token.len() >= 22 && payload.pairing_token.len() <= 128,
+        "pairing_token length {}",
+        payload.pairing_token.len()
+    );
+    assert!(payload
+        .pairing_token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+
+    // Safety code: NNN-NNN
+    let sc = payload.safety_code.as_bytes();
+    assert_eq!(sc.len(), 7);
+    assert!(sc[0..3].iter().all(|b| b.is_ascii_digit()));
+    assert_eq!(sc[3], b'-');
+    assert!(sc[4..7].iter().all(|b| b.is_ascii_digit()));
+
+    assert!(payload.expires_at_ms > now_ms);
+    assert!(payload.expires_at_ms <= now_ms + 10 * 60 * 1000);
+}
+
+#[test]
+fn pair_and_revoke_device_increments_revocation_version_and_marks_revoked() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().expect("config dir");
+    let now = super::tunnel::now_unix_secs();
+    let identity_seed = [0x11u8; 32];
+    let mob_x25519_b64 = base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]);
+    let mob_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]);
+
+    let cert = super::commands::pair_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        &super::commands::PairMobileDeviceRequest {
+            device_id: "mob_iphone_99".into(),
+            name: "Test iPhone".into(),
+            x25519_pub_b64: mob_x25519_b64,
+            ed25519_pub_b64: mob_ed25519_b64,
+            approval_pub_p256_b64: None,
+            ttl_days: Some(30),
+        },
+        now,
+    )
+    .expect("pair_device_with_identity_seed");
+    assert_eq!(cert.device_id, "mob_iphone_99");
+
+    let rev_list = super::commands::revoke_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        "mob_iphone_99",
+        now,
+    )
+    .expect("revoke_device_with_identity_seed");
+    assert_eq!(rev_list.version, 1);
+    assert!(rev_list
+        .revoked_device_ids
+        .contains(&"mob_iphone_99".to_string()));
+
+    // Verify signed revocation list against the matching Ed25519 public key.
+    let verifying_key = ed25519_dalek::SigningKey::from_bytes(&identity_seed).verifying_key();
+    let mut rev_cache = RevocationCache::new(
+        verifying_key.to_bytes(),
+        super::revocations::DEFAULT_REVOCATION_STALE_TTL,
+    );
+    rev_cache
+        .update(rev_list, now)
+        .expect("signed revocation list must verify");
+    assert!(rev_cache.is_revoked("mob_iphone_99"));
+}
+
+#[test]
+fn pty_input_gate_authorizes_single_session_and_device_and_revokes_on_device_revocation() {
+    use base64::Engine as _;
+    let now = 1_750_000_000i64;
+    let (_, _, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let gate = super::pty_gate::PtyInputGate::new("host-1", true, RemoteApprovalPolicy::Allow);
+    let lease = gate
+        .grant_desktop_consent("sess-42", "mob-1", 600, now)
+        .expect("grant_desktop_consent");
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(b"ls\n");
+
+    // Matching session + device + token_id succeeds.
+    let decoded = gate
+        .authorize_tunnel_input(
+            "sess-42",
+            "mob-1",
+            &lease.token_id,
+            &data_b64,
+            &rev_cache,
+            now + 10,
+        )
+        .expect("authorized within TTL");
+    assert_eq!(decoded, b"ls\n");
+
+    // Wrong session fails closed.
+    assert!(gate
+        .authorize_tunnel_input(
+            "sess-other",
+            "mob-1",
+            &lease.token_id,
+            &data_b64,
+            &rev_cache,
+            now + 10,
+        )
+        .is_err());
+
+    // Wrong device fails closed.
+    assert!(gate
+        .authorize_tunnel_input(
+            "sess-42",
+            "mob-2",
+            &lease.token_id,
+            &data_b64,
+            &rev_cache,
+            now + 10,
+        )
+        .is_err());
+
+    // Expired fails closed.
+    assert!(gate
+        .authorize_tunnel_input(
+            "sess-42",
+            "mob-1",
+            &lease.token_id,
+            &data_b64,
+            &rev_cache,
+            now + 601,
+        )
+        .is_err());
+
+    // Revoking device clears all its active consents immediately.
+    let removed = gate.revoke_consents_for_device("mob-1");
+    assert_eq!(removed, 1);
+    assert!(gate
+        .authorize_tunnel_input(
+            "sess-42",
+            "mob-1",
+            &lease.token_id,
+            &data_b64,
+            &rev_cache,
+            now + 10,
+        )
+        .is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_control_socket_roundtrip_status_grant_revoke_and_shutdown() {
+    let dir = tempfile::tempdir().expect("control sock dir");
+    let pty_gate = Arc::new(super::pty_gate::PtyInputGate::new(
+        "host-ctrl-1",
+        true,
+        RemoteApprovalPolicy::Allow,
+    ));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let gate_for_srv = pty_gate.clone();
+    let tx_for_srv = shutdown_tx.clone();
+    let _server = super::control_socket::RelayControlServer::bind_and_start(
+        dir.path(),
+        move |req| match req {
+            super::control_socket::RelayControlRequest::Status => {
+                super::control_socket::RelayControlResponse::Status {
+                    host_device_id: "host-ctrl-1".into(),
+                    host_epoch: 1,
+                    revocation_version: 0,
+                    connected_devices: Vec::new(),
+                    active_consents: gate_for_srv
+                        .list_active_consents(super::tunnel::now_unix_secs()),
+                    owns_control_plane: true,
+                }
+            }
+            super::control_socket::RelayControlRequest::GrantPtyConsent {
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+            } => match gate_for_srv.grant_desktop_consent(
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+                super::tunnel::now_unix_secs(),
+            ) {
+                Ok(token) => {
+                    super::control_socket::RelayControlResponse::PtyConsentGranted { token }
+                }
+                Err(e) => super::control_socket::RelayControlResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            super::control_socket::RelayControlRequest::ListPtyConsents => {
+                super::control_socket::RelayControlResponse::PtyConsents {
+                    consents: gate_for_srv.list_active_consents(super::tunnel::now_unix_secs()),
+                }
+            }
+            super::control_socket::RelayControlRequest::RevokePtyConsent { token_id } => {
+                let revoked = gate_for_srv.revoke_consent(&token_id);
+                super::control_socket::RelayControlResponse::PtyConsentRevoked { revoked }
+            }
+            super::control_socket::RelayControlRequest::Shutdown => {
+                let _ = tx_for_srv.send(true);
+                super::control_socket::RelayControlResponse::ShuttingDown
+            }
+            _ => super::control_socket::RelayControlResponse::Error {
+                message: "unsupported in test".into(),
+            },
+        },
+    )
+    .expect("bind_and_start");
+
+    let status_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::Status,
+    )
+    .expect("Status");
+    assert!(matches!(
+        status_resp,
+        super::control_socket::RelayControlResponse::Status { ref host_device_id, .. } if host_device_id == "host-ctrl-1"
+    ));
+
+    let grant_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::GrantPtyConsent {
+            session_id: "sess-1".into(),
+            mobile_device_id: "mob-1".into(),
+            ttl_secs: 300,
+        },
+    )
+    .expect("GrantPtyConsent");
+    let token_id = match grant_resp {
+        super::control_socket::RelayControlResponse::PtyConsentGranted { token } => token.token_id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    let list_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::ListPtyConsents,
+    )
+    .expect("ListPtyConsents");
+    match list_resp {
+        super::control_socket::RelayControlResponse::PtyConsents { consents } => {
+            assert_eq!(consents.len(), 1);
+            assert_eq!(consents[0].token_id, token_id);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let revoke_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::RevokePtyConsent {
+            token_id: token_id.clone(),
+        },
+    )
+    .expect("RevokePtyConsent");
+    assert!(matches!(
+        revoke_resp,
+        super::control_socket::RelayControlResponse::PtyConsentRevoked { revoked: true }
+    ));
+
+    let shutdown_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::Shutdown,
+    )
+    .expect("Shutdown");
+    assert!(matches!(
+        shutdown_resp,
+        super::control_socket::RelayControlResponse::ShuttingDown
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+        .await
+        .expect("shutdown watch signaled")
+        .expect("watch ok");
+    assert!(*shutdown_rx.borrow());
+}
+
+#[tokio::test]
+async fn noise_ik_init_emits_noise_ik_resp_and_inbox_snapshot_and_reconnects_after_going_away() {
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let now = super::tunnel::now_unix_secs();
+    let (id_secret, id_pub, _, mob_x25519_priv, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_x25519_priv = [0x77u8; 32];
+    let host_x25519_pub = x25519_public_from_secret(&host_x25519_priv);
+    let trust = InMemoryTrustAnchor::unlocked(id_pub, id_secret, host_x25519_priv);
+
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-ws-1", 1)));
+    let stream_id = noise_mgr.lock().unwrap().stream_id();
+    let peer_certs: super::tunnel::PeerCertStore =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    peer_certs
+        .lock()
+        .unwrap()
+        .insert(mob_cert.device_id.clone(), mob_cert.clone());
+
+    // Bind local mock WS relay server.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock relay");
+    let addr = listener.local_addr().unwrap();
+    let mob_device_id = mob_cert.device_id.clone();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_tx_srv = shutdown_tx.clone();
+    let stream_id_srv = stream_id.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Connection #1: send noise_ik_init -> expect noise_ik_resp + inbox_snapshot -> close 1001 GoingAway
+        let (stream1, _) = listener.accept().await.expect("accept conn 1");
+        let mut ws1 = tokio_tungstenite::accept_async(stream1)
+            .await
+            .expect("ws accept 1");
+
+        // Initiate real Noise IK handshake from mobile side
+        let mut mob_hs = NoiseHandshake::new_initiator_pinned(
+            &mob_x25519_priv,
+            &host_x25519_pub,
+            &stream_id_srv,
+            1,
+        )
+        .expect("mobile noise start");
+        let init_bytes = mob_hs.write_message(&[]).expect("write init");
+        let init_frame =
+            super::tunnel::RelayWireMessage::NoiseIkInit(super::tunnel::NoiseIkInitFrame {
+                v: 1,
+                msg_type: "noise_ik_init".into(),
+                stream_id: stream_id_srv.clone(),
+                from_device: mob_device_id.clone(),
+                to_devices: vec!["host-ws-1".into()],
+                handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_bytes),
+                certificate_b64: None,
+            });
+        ws1.send(WsMessage::Text(
+            serde_json::to_string(&init_frame).unwrap().into(),
+        ))
+        .await
+        .expect("send noise_ik_init");
+
+        // Expect noise_ik_resp
+        let resp_msg = ws1.next().await.expect("resp").expect("ws ok");
+        let resp_wire: super::tunnel::RelayWireMessage =
+            serde_json::from_str(resp_msg.to_text().unwrap()).expect("parse resp");
+        let mut mob_transport = match resp_wire {
+            super::tunnel::RelayWireMessage::NoiseIkResp(r) => {
+                assert_eq!(r.stream_id, stream_id_srv);
+                let resp_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&r.handshake_resp_b64)
+                    .expect("b64 resp");
+                let _ = mob_hs.read_message(&resp_bytes).expect("read resp");
+                mob_hs
+                    .into_transport()
+                    .expect("mobile completes Noise IK handshake")
+            }
+            other => panic!("expected NoiseIkResp, got {other:?}"),
+        };
+
+        // Expect encrypted inbox_snapshot frame immediately after handshake
+        let snap_msg = ws1.next().await.expect("snap").expect("ws ok");
+        let snap_wire: super::tunnel::RelayWireMessage =
+            serde_json::from_str(snap_msg.to_text().unwrap()).expect("parse snap");
+        match snap_wire {
+            super::tunnel::RelayWireMessage::Frame(f) => {
+                assert_eq!(f.stream_id, stream_id_srv);
+                let ct_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&f.ciphertext_b64)
+                    .expect("b64 ciphertext");
+                let pt = mob_transport
+                    .decrypt(&ct_bytes)
+                    .expect("mobile decrypts inbox_snapshot");
+                let ev: super::tunnel::ControlPlaneEvent =
+                    serde_json::from_slice(&pt).expect("parse ControlPlaneEvent");
+                assert!(matches!(
+                    ev,
+                    super::tunnel::ControlPlaneEvent::InboxSnapshot { .. }
+                ));
+            }
+            other => panic!("expected encrypted Frame, got {other:?}"),
+        }
+
+        // Send GoingAway (1001) to trigger ReconnectBackoff loop
+        ws1.send(WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "relay restart".into(),
+        })))
+        .await
+        .ok();
+        let _ = ws1.close(None).await;
+
+        // Connection #2: verify supervised loop automatically reconnected!
+        let (stream2, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("reconnect timeout")
+            .expect("accept conn 2");
+        let _ws2 = tokio_tungstenite::accept_async(stream2)
+            .await
+            .expect("ws accept 2");
+
+        // Signal clean shutdown
+        let _ = shutdown_tx_srv.send(true);
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let params = super::tunnel::HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-ws-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
+    let (_out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    let (in_tx, _in_rx) = tokio::sync::mpsc::channel(16);
+
+    let mut reconnect_reasons = Vec::new();
+    let end = super::tunnel::run_supervised_tunnel_loop(
+        &params,
+        &trust,
+        &rev_arc,
+        &noise_mgr,
+        Some(&peer_certs),
+        &StaticInboxSnapshotProvider::default(),
+        Some(&in_tx),
+        Some(&mut out_rx),
+        shutdown_rx,
+        |ended| {
+            reconnect_reasons.push(format!("{ended:?}"));
+        },
+    )
+    .await;
+
+    server_task.await.expect("mock WS relay task passed");
+    assert!(matches!(end, super::tunnel::TunnelSessionEnd::Shutdown));
+    assert!(
+        reconnect_reasons.iter().any(|r| r.contains("GoingAway")),
+        "expected GoingAway before reconnect, got: {reconnect_reasons:?}"
+    );
+}

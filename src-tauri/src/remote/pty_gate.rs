@@ -377,6 +377,125 @@ impl PtyInputGate {
             .is_some()
     }
 
+    /// Immediately revokes all active consent tokens bound to `mobile_device_id`
+    /// (called on device revocation).
+    pub fn revoke_consents_for_device(&self, mobile_device_id: &str) -> usize {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|_, token| token.mobile_device_id != mobile_device_id);
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns all currently active (non-expired) in-memory consent tokens,
+    /// pruning expired entries.
+    pub fn list_active_consents(&self, now_secs: i64) -> Vec<PtyInputConsentToken> {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, token| now_secs < token.expires_at);
+        let mut out: Vec<PtyInputConsentToken> = guard.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.granted_at
+                .cmp(&b.granted_at)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        out
+    }
+
+    /// Authorizes an interactive `ControlPlaneEvent::PtyInput` frame arriving
+    /// over an authenticated Noise `IK` tunnel within an active Desktop-granted
+    /// consent window (Opus review #23).
+    ///
+    /// Enforces entitlement, enterprise policy, non-stale revocation cache,
+    /// non-revoked mobile device, exact `(session_id, mobile_device_id)` token
+    /// binding, `<= 16 KiB` chunk cap, and appends an audit entry.
+    pub fn authorize_tunnel_input(
+        &self,
+        session_id: &str,
+        mobile_device_id: &str,
+        consent_token_id: &str,
+        data_b64: &str,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<Vec<u8>, PtyGateDenial> {
+        let result = (|| -> Result<(Vec<u8>, String), PtyGateDenial> {
+            if !self.pty_input_entitled {
+                return Err(PtyGateDenial::EntitlementDisabled);
+            }
+            if self.enterprise_policy == RemoteApprovalPolicy::Deny {
+                return Err(PtyGateDenial::EnterprisePolicyDenied);
+            }
+            if revocations.is_stale(now_secs) {
+                return Err(PtyGateDenial::ProtocolVerificationFailed(
+                    "revocation list missing or stale past TTL".into(),
+                ));
+            }
+            if revocations.is_revoked(mobile_device_id) {
+                return Err(PtyGateDenial::ProtocolVerificationFailed(format!(
+                    "device '{mobile_device_id}' is revoked"
+                )));
+            }
+            let consent = {
+                let guard = self
+                    .consents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .get(consent_token_id)
+                    .cloned()
+                    .ok_or(PtyGateDenial::ConsentMissing)?
+            };
+            if now_secs >= consent.expires_at {
+                return Err(PtyGateDenial::ConsentExpired);
+            }
+            if consent.session_id != session_id {
+                return Err(PtyGateDenial::ConsentSessionMismatch);
+            }
+            if consent.mobile_device_id != mobile_device_id {
+                return Err(PtyGateDenial::ConsentDeviceMismatch);
+            }
+            let payload = base64::engine::general_purpose::STANDARD
+                .decode(data_b64.trim())
+                .map_err(|_| PtyGateDenial::PayloadInvalidBase64)?;
+            if payload.is_empty() {
+                return Err(PtyGateDenial::PayloadEmpty);
+            }
+            if payload.len() > MAX_PTY_CHUNK_BYTES {
+                return Err(PtyGateDenial::PayloadTooLarge);
+            }
+            let digest = sha256_hex(&payload);
+            Ok((payload, digest))
+        })();
+
+        let (allowed, payload_bytes, payload_sha256, denial_reason) = match &result {
+            Ok((bytes, digest)) => (true, bytes.len(), digest.clone(), None),
+            Err(denial) => (false, 0, String::new(), Some(denial.to_string())),
+        };
+        let mut log = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while log.len() >= MAX_PTY_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: session_id.to_string(),
+            device_id: mobile_device_id.to_string(),
+            consent_token_id: consent_token_id.to_string(),
+            payload_sha256,
+            payload_bytes,
+            allowed,
+            denial_reason,
+        });
+        result.map(|(bytes, _)| bytes)
+    }
+
     /// Validates a mobile `pty.input` request against all Opus P0-7 gates via
     /// `waylode-protocol`, records an audit entry regardless of outcome, and
     /// returns the verified raw payload bytes only if every check passes.

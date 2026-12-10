@@ -43,6 +43,7 @@
     ArrowDown,
     EyeOff,
     Moon,
+    Smartphone,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -164,6 +165,7 @@
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
   import AwakeSettings from "./AwakeSettings.svelte";
+  import RemoteControlSettings from "./RemoteControlSettings.svelte";
 
   let {
     isOpen = false,
@@ -811,6 +813,7 @@
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
+    remote: Smartphone,
     updates: RefreshCw,
   };
 
@@ -2142,6 +2145,12 @@
                   {shown}
                   filtering={!filter.all}
                   active={isOpen && activeSection === "awake"}
+                />
+              {:else if entry.id === "remote"}
+                <RemoteControlSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "remote"}
                 />
               {:else if entry.id === "updates"}
                 <section

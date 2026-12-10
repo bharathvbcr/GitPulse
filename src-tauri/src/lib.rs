@@ -1146,6 +1146,16 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            remote::commands::cmd_remote_status,
+            remote::commands::cmd_remote_config_save,
+            remote::commands::cmd_remote_provision_trust_anchors,
+            remote::commands::cmd_remote_relay_start,
+            remote::commands::cmd_remote_relay_stop,
+            remote::commands::cmd_remote_pairing_qr_generate,
+            remote::commands::cmd_remote_pair_device,
+            remote::commands::cmd_remote_revoke_device,
+            remote::commands::cmd_remote_pty_consent_grant,
+            remote::commands::cmd_remote_pty_consent_revoke,
         ])
         .build(context())
         .expect("error while building Waylode")

@@ -86,10 +86,47 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Mobile-initiated Noise `IK` handshake frame matching
+/// `apps/mobile/src/client/noiseRelayTransport.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkInitFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_init_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_b64: Option<String>,
+}
+
+/// Host Noise `IK` handshake response frame matching
+/// `apps/mobile/src/client/noiseRelayTransport.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkRespFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_resp_b64: String,
+}
+
+/// Shared map of verified paired mobile `DeviceCertificate`s keyed by `device_id`.
+pub type PeerCertStore = Arc<Mutex<HashMap<String, DeviceCertificate>>>;
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
+    /// Mobile Noise `IK` handshake initiation (`{v: 1, type: "noise_ik_init", ...}`).
+    NoiseIkInit(NoiseIkInitFrame),
+    /// Host Noise `IK` handshake response (`{v: 1, type: "noise_ik_resp", ...}`).
+    NoiseIkResp(NoiseIkRespFrame),
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
@@ -659,6 +696,35 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_peers(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        None,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+    )
+    .await
+}
+
+/// Variant of [`run_host_tunnel_once`] accepting a shared [`PeerCertStore`] so
+/// `noise_ik_init` frames can resolve pre-paired certificates or cache newly
+/// verified certificates for downstream P-256 approval/steering verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_peers(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    peer_certs: Option<&PeerCertStore>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> TunnelSessionEnd {
@@ -868,6 +934,124 @@ pub async fn run_host_tunnel_once(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
+                                RelayWireMessage::NoiseIkInit(init)
+                                    if init.v == GPTF_VERSION
+                                        && init.msg_type == "noise_ik_init" =>
+                                {
+                                    let target_matches = init.to_devices.is_empty()
+                                        || init.to_devices.iter().any(|d| d == &params.host_device_id);
+                                    if !target_matches {
+                                        continue;
+                                    }
+                                    let host_x25519 = match trust.host_noise_static_x25519() {
+                                        Ok(secret) => secret,
+                                        Err(TrustAnchorError::KeychainLocked(reason))
+                                        | Err(TrustAnchorError::Unavailable(reason)) => {
+                                            let _ = write_remote_approval_state(
+                                                &params.state_dir,
+                                                &RemoteApprovalState::ReleasedToNative {
+                                                    reason: format!("keychain_locked: {reason}"),
+                                                    updated_at_ms: now_unix_ms(),
+                                                },
+                                            );
+                                            return TunnelSessionEnd::KeychainLocked(reason);
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "noise_ik_init refused: invalid host x25519 key: {err}"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    let resolved_cert = resolve_mobile_cert(&init, peer_certs);
+                                    let msg1 = base64::engine::general_purpose::STANDARD
+                                        .decode(init.handshake_init_b64.trim());
+                                    if let (Ok(cert), Ok(msg1_bytes)) = (resolved_cert, msg1) {
+                                        let accept_res = {
+                                            let rev = revocations
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            let mut mgr = noise_mgr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            let expected_stream = mgr.stream_id();
+                                            if init.stream_id != expected_stream {
+                                                Err(ProtocolError::BindingMismatch(format!(
+                                                    "noise_ik_init stream_id mismatch: expected {expected_stream}, got {}",
+                                                    init.stream_id
+                                                )))
+                                            } else {
+                                                mgr.accept_mobile(
+                                                    &host_x25519,
+                                                    &cert,
+                                                    &rev,
+                                                    &msg1_bytes,
+                                                    now_unix_secs(),
+                                                )
+                                                .map(|msg2| (expected_stream, msg2))
+                                            }
+                                        };
+                                        match accept_res {
+                                            Ok((stream_id, msg2)) => {
+                                                if let Some(store) = peer_certs {
+                                                    store
+                                                        .lock()
+                                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                        .insert(cert.device_id.clone(), cert);
+                                                }
+                                                let resp = RelayWireMessage::NoiseIkResp(
+                                                    NoiseIkRespFrame {
+                                                        v: GPTF_VERSION,
+                                                        msg_type: "noise_ik_resp".to_string(),
+                                                        stream_id,
+                                                        from_device: params.host_device_id.clone(),
+                                                        to_devices: vec![init.from_device.clone()],
+                                                        handshake_resp_b64:
+                                                            base64::engine::general_purpose::STANDARD
+                                                                .encode(&msg2),
+                                                    },
+                                                );
+                                                if let Ok(json) = serde_json::to_string(&resp) {
+                                                    if let Err(e) =
+                                                        ws_sink.send(Message::Text(json.into())).await
+                                                    {
+                                                        return TunnelSessionEnd::TransportError(
+                                                            format!("send noise_ik_resp: {e}"),
+                                                        );
+                                                    }
+                                                }
+                                                snapshot_seq += 1;
+                                                if let Err(err) = emit_inbox_snapshot(
+                                                    &mut ws_sink,
+                                                    &params.host_device_id,
+                                                    snapshot_seq,
+                                                    noise_mgr,
+                                                    snapshot_provider,
+                                                )
+                                                .await
+                                                {
+                                                    return TunnelSessionEnd::TransportError(err);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "noise_ik_init from '{}' rejected: {err}",
+                                                    init.from_device
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "noise_ik_init from '{}' missing valid certificate or handshake_init_b64",
+                                            init.from_device
+                                        );
+                                    }
+                                }
+                                RelayWireMessage::NoiseIkInit(_)
+                                | RelayWireMessage::NoiseIkResp(_) => {}
                                 RelayWireMessage::CursorGap(event)
                                     if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
                                 {
@@ -959,6 +1143,109 @@ where
             .map_err(|e| format!("send inbox_snapshot: {e}"))?;
     }
     Ok(())
+}
+
+fn resolve_mobile_cert(
+    init: &NoiseIkInitFrame,
+    peer_certs: Option<&PeerCertStore>,
+) -> Result<DeviceCertificate, String> {
+    if let Some(cert_b64) = init.certificate_b64.as_deref() {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(cert_b64.trim())
+            .map_err(|e| format!("invalid certificate_b64: {e}"))?;
+        let cert: DeviceCertificate = serde_json::from_slice(&raw)
+            .map_err(|e| format!("invalid DeviceCertificate json: {e}"))?;
+        if cert.device_id != init.from_device {
+            return Err(format!(
+                "certificate device_id '{}' does not match from_device '{}'",
+                cert.device_id, init.from_device
+            ));
+        }
+        return Ok(cert);
+    }
+    if let Some(store) = peer_certs {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cert) = guard.get(&init.from_device) {
+            return Ok(cert.clone());
+        }
+    }
+    Err(format!(
+        "no DeviceCertificate provided or cached for '{}'",
+        init.from_device
+    ))
+}
+
+/// Runs [`run_host_tunnel_once_with_peers`] inside a supervised
+/// [`ReconnectBackoff`] (`250ms..15s`) loop until graceful shutdown or a
+/// terminal `4003` (`RevokedOrDowngraded`) close.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_supervised_tunnel_loop<F>(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    peer_certs: Option<&PeerCertStore>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    mut shutdown: watch::Receiver<bool>,
+    mut on_session_end: F,
+) -> TunnelSessionEnd
+where
+    F: FnMut(&TunnelSessionEnd),
+{
+    let mut backoff = ReconnectBackoff::default();
+    loop {
+        if *shutdown.borrow() {
+            return TunnelSessionEnd::Shutdown;
+        }
+        let end = run_host_tunnel_once_with_peers(
+            params,
+            trust,
+            revocations,
+            noise_mgr,
+            peer_certs,
+            snapshot_provider,
+            inbound_tx,
+            outbound_rx.as_deref_mut(),
+            shutdown.clone(),
+        )
+        .await;
+        on_session_end(&end);
+        match end {
+            TunnelSessionEnd::Shutdown => return TunnelSessionEnd::Shutdown,
+            TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+                return TunnelSessionEnd::RevokedOrDowngraded(reason);
+            }
+            TunnelSessionEnd::GoingAway(_) => {
+                backoff.reset();
+                let delay = backoff.next_delay();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return TunnelSessionEnd::Shutdown;
+                        }
+                    }
+                }
+            }
+            TunnelSessionEnd::TransportError(_)
+            | TunnelSessionEnd::KeychainLocked(_)
+            | TunnelSessionEnd::RevocationStale => {
+                let delay = backoff.next_delay();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return TunnelSessionEnd::Shutdown;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn now_unix_secs() -> i64 {

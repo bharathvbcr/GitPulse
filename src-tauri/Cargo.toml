@@ -280,6 +280,12 @@ windows-sys = { version = "0.61.2", features = [
 # GitPulse.app on disk a banner click could start a second app. The plugin's
 # macOS mode (a socket in /tmp, claimed by unlink-and-bind) races between two
 # launches and cannot carry a banner response or an Apple-event open.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux Secret Service (`org.freedesktop.secrets`) client for remote-control
+# OS trust anchor probing, reading, and provisioning without shelling out.
+# Already resolved in Cargo.lock at 5.19.0 as a transitive dependency of tauri.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", optional = true }
 
