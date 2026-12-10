@@ -446,8 +446,12 @@ export class ControlPlaneClient {
           nextSessions.push(event.session);
         }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostEpoch:
+            typeof event.host_epoch === "number" ? event.host_epoch : this.state.hostEpoch,
+          lastSeq:
+            typeof event.seq === "number"
+              ? Math.max(this.state.lastSeq, event.seq)
+              : this.state.lastSeq,
           sessions: nextSessions,
         });
         break;
@@ -458,8 +462,12 @@ export class ControlPlaneClient {
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostEpoch:
+            typeof event.host_epoch === "number" ? event.host_epoch : this.state.hostEpoch,
+          lastSeq:
+            typeof event.seq === "number"
+              ? Math.max(this.state.lastSeq, event.seq)
+              : this.state.lastSeq,
           openTickets: [event.ticket, ...filtered],
         });
         break;

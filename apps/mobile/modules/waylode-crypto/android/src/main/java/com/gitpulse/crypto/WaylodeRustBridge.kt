@@ -75,6 +75,7 @@ object WaylodeRustBridge {
         expectedInputSha256: String,
         revocationsJson: String,
         minRevocationVersion: Long,
+        requireStepUpKey: Boolean,
         nowSec: Long,
     ): String
 

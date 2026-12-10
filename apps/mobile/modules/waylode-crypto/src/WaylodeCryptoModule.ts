@@ -257,4 +257,28 @@ export const WaylodeCrypto = {
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
   },
+
+  /**
+   * Reads a non-secret metadata item from persistent OS Keychain (iOS) or private
+   * app storage (Android), e.g. per-host `min_revocation_version` rollback floors.
+   */
+  async getSecureMetadataItem(key: string): Promise<string | null> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.getSecureMetadataItem !== "function") {
+      return null;
+    }
+    return binding.getSecureMetadataItem(key);
+  },
+
+  /**
+   * Persists a non-secret metadata item to OS Keychain (iOS) or private app storage
+   * (Android), e.g. per-host `min_revocation_version` rollback floors.
+   */
+  async setSecureMetadataItem(key: string, value: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.setSecureMetadataItem !== "function") {
+      throw new Error("WaylodeCrypto native binding does not support setSecureMetadataItem");
+    }
+    await binding.setSecureMetadataItem(key, value);
+  },
 };

@@ -836,7 +836,27 @@ pub async fn run_host_tunnel_once(
             MAX_REVOCATION_REFRESH_INTERVAL,
         )
     };
-    let http_client = build_revocation_http_client(&params.relay_url).ok();
+    let http_client = match build_revocation_http_client(&params.relay_url) {
+        Ok(client) => Some(client),
+        Err(err) => {
+            log::warn!(
+                target: "wayloded",
+                "revocation HTTP fallback client unavailable for {}: {err}",
+                params.relay_url
+            );
+            None
+        }
+    };
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let (refresh_tx, mut refresh_rx) = mpsc::channel::<Result<SignedRevocationList, String>>(1);
+    let mut refresh_task = AbortOnDrop(None);
     let mut revocation_tick = tokio::time::interval(refresh_period);
     revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate initial tick (we just verified freshness before connecting).
@@ -873,15 +893,53 @@ pub async fn run_host_tunnel_once(
                 }
             }
             _ = revocation_tick.tick() => {
-                if let Some(client) = &http_client {
-                    if let Ok(list) = fetch_revocation_list_http(
-                        client,
-                        &params.relay_url,
-                        &params.host_device_id,
-                        &seed,
-                    )
-                    .await
-                    {
+                if refresh_task.0.as_ref().is_some_and(|handle| handle.is_finished()) {
+                    refresh_task.0 = None;
+                }
+                if refresh_task.0.is_none() {
+                    if let Some(client) = &http_client {
+                        let client = client.clone();
+                        let relay_url = params.relay_url.clone();
+                        let host_device_id = params.host_device_id.clone();
+                        let seed_copy = seed.clone();
+                        let tx = refresh_tx.clone();
+                        refresh_task.0 = Some(tokio::spawn(async move {
+                            let res = fetch_revocation_list_http(
+                                &client,
+                                &relay_url,
+                                &host_device_id,
+                                &seed_copy,
+                            )
+                            .await;
+                            let _ = tx.send(res).await;
+                        }));
+                    }
+                }
+                let is_stale = {
+                    let rev = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rev.should_bypass_remote_holds(now_unix_secs())
+                };
+                if is_stale {
+                    if let Some(handle) = refresh_task.0.take() {
+                        handle.abort();
+                    }
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = write_remote_approval_state(
+                        &params.state_dir,
+                        &RemoteApprovalState::ReleasedToNative {
+                            reason: "revocation_list_stale".into(),
+                            updated_at_ms: now_unix_ms(),
+                        },
+                    );
+                    return TunnelSessionEnd::RevocationStale;
+                }
+            }
+            Some(refresh_res) = refresh_rx.recv() => {
+                refresh_task.0 = None;
+                match refresh_res {
+                    Ok(list) => {
                         let now_secs = now_unix_secs();
                         let update_outcome = {
                             let mut rev = revocations
@@ -933,23 +991,12 @@ pub async fn run_host_tunnel_once(
                             );
                         }
                     }
-                }
-                let is_stale = {
-                    let rev = revocations
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    rev.should_bypass_remote_holds(now_unix_secs())
-                };
-                if is_stale {
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "revocation_list_stale".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
-                    return TunnelSessionEnd::RevocationStale;
+                    Err(err) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "periodic HTTP revocation refresh failed: {err}"
+                        );
+                    }
                 }
             }
             maybe_out = async {
@@ -1131,20 +1178,36 @@ pub async fn run_host_tunnel_once(
     }
 }
 
-fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(
+        host.map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+pub(crate) fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
     let trimmed = relay_ws_url.trim().trim_end_matches('/');
-    let http_url = if let Some(rest) = trimmed.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
-        format!("http://{rest}")
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
-    } else {
-        return Err(format!("unsupported relay url scheme: {relay_ws_url:?}"));
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("invalid relay url {relay_ws_url:?}: {e}"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("relay url missing host: {relay_ws_url:?}"))?;
+    let http_scheme = match parsed.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" => {
+            if !is_loopback_host(Some(host)) {
+                return Err(format!(
+                    "refusing insecure cleartext relay url for non-loopback host {host:?}"
+                ));
+            }
+            "http"
+        }
+        scheme => {
+            return Err(format!("unsupported relay url scheme: {scheme:?}"));
+        }
     };
-    let parsed = url::Url::parse(&http_url)
-        .map_err(|e| format!("invalid relay http url {http_url:?}: {e}"))?;
-    let mut origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+    let mut origin = format!("{http_scheme}://{host}");
     if let Some(port) = parsed.port() {
         origin.push_str(&format!(":{port}"));
     }
@@ -1153,8 +1216,8 @@ fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
 
 fn build_revocation_http_client(relay_ws_url: &str) -> Result<reqwest::Client, String> {
     let tls = relay_tls_client_config()?;
-    let https_only =
-        relay_ws_url.trim().starts_with("wss://") || relay_ws_url.trim().starts_with("https://");
+    let base = relay_http_base_url(relay_ws_url)?;
+    let https_only = base.starts_with("https://");
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
         .https_only(https_only)
@@ -1298,10 +1361,9 @@ pub(crate) fn chunk_inbox_snapshot(
         if len <= max_plaintext_bytes {
             events.push(delta);
         } else {
-            log::warn!(
-                target: "wayloded",
-                "skipping oversized SessionDelta ({len} bytes > {max_plaintext_bytes})"
-            );
+            return Err(format!(
+                "oversized SessionDelta ({len} bytes > {max_plaintext_bytes})"
+            ));
         }
     }
 
@@ -1313,17 +1375,16 @@ pub(crate) fn chunk_inbox_snapshot(
         if len <= max_plaintext_bytes {
             events.push(created);
         } else {
-            log::warn!(
-                target: "wayloded",
-                "skipping oversized ApprovalCreated ({len} bytes > {max_plaintext_bytes})"
-            );
+            return Err(format!(
+                "oversized ApprovalCreated ({len} bytes > {max_plaintext_bytes})"
+            ));
         }
     }
 
     Ok(events)
 }
 
-async fn emit_inbox_snapshot<S, E>(
+pub(crate) async fn emit_inbox_snapshot<S, E>(
     ws_sink: &mut S,
     host_device_id: &str,
     seq: u64,

@@ -1563,3 +1563,79 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn device_cert_rejects_identical_approval_and_step_up_p256_points() {
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let mobile_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let approval_compressed = p256_compressed_pub(&MOBILE_P256_SECRET);
+    // Derive the uncompressed SEC1 encoding (65 bytes) of the exact same P-256 curve point.
+    let signing = P256SigningKey::from_bytes((&MOBILE_P256_SECRET).into()).unwrap();
+    let approval_uncompressed = signing
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    assert_eq!(approval_compressed.len(), 33);
+    assert_eq!(approval_uncompressed.len(), 65);
+
+    // 1. Same bytes rejected at issuance.
+    let err_same = issue_device_certificate_with_step_up(
+        &IDENTITY_SEED,
+        "dev_mobile_dup",
+        DeviceKind::Mobile,
+        "DupKey",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&approval_compressed),
+        Some(&approval_compressed),
+        NOW - 60,
+        NOW + 3600,
+    )
+    .expect_err("identical approval and step-up SEC1 bytes must be rejected");
+    assert!(matches!(err_same, ProtocolError::InvalidInput(_)));
+
+    // 2. Compressed vs uncompressed encoding of the SAME curve point also rejected at issuance.
+    let err_diff_enc = issue_device_certificate_with_step_up(
+        &IDENTITY_SEED,
+        "dev_mobile_dup",
+        DeviceKind::Mobile,
+        "DupKey",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&approval_compressed),
+        Some(&approval_uncompressed),
+        NOW - 60,
+        NOW + 3600,
+    )
+    .expect_err("compressed and uncompressed forms of the same P-256 point must be rejected");
+    assert!(matches!(err_diff_enc, ProtocolError::InvalidInput(_)));
+
+    // 3. Distinct approval and step-up keys succeed at issuance and verification.
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 30, NOW + 3600, vec![]).unwrap();
+    let distinct_step_up = p256_compressed_pub(&[0x77u8; 32]);
+    let valid_cert = issue_device_certificate_with_step_up(
+        &IDENTITY_SEED,
+        "dev_mobile_distinct",
+        DeviceKind::Mobile,
+        "DistinctKey",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&approval_compressed),
+        Some(&distinct_step_up),
+        NOW - 60,
+        NOW + 3600,
+    )
+    .unwrap();
+    verify_device_certificate(
+        &valid_cert,
+        &identity_pub,
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("distinct approval and step-up keys must verify");
+}

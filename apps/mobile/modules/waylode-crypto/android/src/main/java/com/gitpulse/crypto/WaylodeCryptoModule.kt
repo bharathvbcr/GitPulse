@@ -271,8 +271,22 @@ class WaylodeCryptoModule : Module() {
                 expectedInputSha256 = params["expected_input_sha256"] as? String ?: "",
                 revocationsJson = params["revocations_json"] as? String ?: "",
                 minRevocationVersion = (params["min_revocation_version"] as? Number)?.toLong() ?: 0L,
+                requireStepUpKey = (params["require_step_up_key"] as? Boolean) ?: false,
                 nowSec = (params["now_sec"] as? Number)?.toLong() ?: (System.currentTimeMillis() / 1000L),
             )
+        }
+
+        AsyncFunction("getSecureMetadataItem") { key: String ->
+            val prefs = reactContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+            prefs.getString(key, null)
+        }
+
+        AsyncFunction("setSecureMetadataItem") { key: String, value: String ->
+            val prefs = reactContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+            val ok = prefs.edit().putString(key, value).commit()
+            if (!ok) {
+                throw IllegalStateException("Failed to persist metadata item $key")
+            }
         }
 
         AsyncFunction("authenticateBiometricStepUp") { reason: String, promise: Promise ->

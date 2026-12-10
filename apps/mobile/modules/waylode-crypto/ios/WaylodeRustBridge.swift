@@ -118,6 +118,7 @@ final class WaylodeRustBridge {
         expectedInputSha256: String,
         revocationsJson: String,
         minRevocationVersion: UInt64,
+        requireStepUpKey: Bool,
         nowSec: Int64
     ) throws -> String {
         #if canImport(WaylodeProtocol)
@@ -130,6 +131,7 @@ final class WaylodeRustBridge {
             expectedInputSha256: expectedInputSha256,
             revocationsJson: revocationsJson,
             minRevocationVersion: minRevocationVersion,
+            requireStepUpKey: requireStepUpKey,
             nowSec: nowSec
         )
         return kind.rawValue

@@ -35,7 +35,8 @@ export type NoiseRelayCryptoFacade = Pick<
   | "tunnelEncrypt"
   | "tunnelDecrypt"
   | "tunnelClose"
->;
+> &
+  Partial<Pick<typeof WaylodeCrypto, "getSecureMetadataItem" | "setSecureMetadataItem">>;
 
 export type RelayFetchImpl = (
   url: string,
@@ -54,8 +55,43 @@ export interface SecureKeyValueBackend {
 
 const REVOCATION_VERSION_KEY_PREFIX = "waylode.min_revocation_version.";
 
-function sanitizeHostStorageKey(hostId: string): string {
-  return `${REVOCATION_VERSION_KEY_PREFIX}${hostId.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+/**
+ * Collision-free, injective storage key encoding for arbitrary UTF-8 host IDs.
+ * Keeps `[A-Za-z0-9.-]` intact and escapes every other byte (including `_` as `_5f`)
+ * so distinct host IDs (e.g. `alpha:beta` vs `alpha_beta`) never collide.
+ */
+export function encodeHostStorageKey(hostId: string): string {
+  const bytes = new TextEncoder().encode(hostId);
+  let encoded = "";
+  for (const byte of bytes) {
+    const isSafe =
+      (byte >= 0x30 && byte <= 0x39) || // 0-9
+      (byte >= 0x41 && byte <= 0x5a) || // A-Z
+      (byte >= 0x61 && byte <= 0x7a) || // a-z
+      byte === 0x2e || // .
+      byte === 0x2d; // -
+    if (isSafe) {
+      encoded += String.fromCharCode(byte);
+    } else {
+      encoded += `_${byte.toString(16).padStart(2, "0")}`;
+    }
+  }
+  return `${REVOCATION_VERSION_KEY_PREFIX}${encoded}`;
+}
+
+function parseStrictNonNegativeSafeInt(raw: string, hostId: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Fail-closed: Corrupted persisted min_revocation_version for host "${hostId}".`,
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(
+      `Fail-closed: Corrupted persisted min_revocation_version for host "${hostId}".`,
+    );
+  }
+  return parsed;
 }
 
 export function createInMemoryRevocationVersionStore(
@@ -83,46 +119,108 @@ export function createInMemoryRevocationVersionStore(
 
 /**
  * Monotonic `min_revocation_version` store backed by a secure key-value backend
- * (e.g. `expo-secure-store` Keychain/Keystore) with an in-memory monotonic cache.
+ * (e.g. native Keychain / Keystore via `WaylodeCrypto` or `expo-secure-store`)
+ * with per-host serialized reads/writes and an in-memory monotonic cache.
  */
 export function createSecureRevocationVersionStore(
   backend?: SecureKeyValueBackend | null,
 ): RevocationVersionStore {
   const mem = new Map<string, number>();
+  const hostQueues = new Map<string, Promise<void>>();
+
+  function runExclusive<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = hostQueues.get(hostId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    hostQueues.set(hostId, chained);
+
+    return prev
+      .then(fn)
+      .finally(() => {
+        release();
+        if (hostQueues.get(hostId) === chained) {
+          hostQueues.delete(hostId);
+        }
+      });
+  }
+
+  async function readUnlocked(hostId: string): Promise<number> {
+    const memVal = mem.get(hostId) ?? 0;
+    if (!backend) {
+      return memVal;
+    }
+    const raw = await backend.getItemAsync(encodeHostStorageKey(hostId));
+    if (raw === null || raw === "") {
+      return memVal;
+    }
+    const parsed = parseStrictNonNegativeSafeInt(raw, hostId);
+    const highest = Math.max(memVal, parsed);
+    mem.set(hostId, highest);
+    return highest;
+  }
+
   return {
-    async getMinRevocationVersion(hostId: string): Promise<number> {
-      const memVal = mem.get(hostId) ?? 0;
-      if (!backend) {
-        return memVal;
-      }
-      const raw = await backend.getItemAsync(sanitizeHostStorageKey(hostId));
-      if (raw === null || raw === "") {
-        return memVal;
-      }
-      const parsed = Number.parseInt(raw, 10);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        throw new Error(
-          `Fail-closed: Corrupted persisted min_revocation_version for host "${hostId}".`,
-        );
-      }
-      const highest = Math.max(memVal, parsed);
-      mem.set(hostId, highest);
-      return highest;
+    getMinRevocationVersion(hostId: string): Promise<number> {
+      return runExclusive(hostId, () => readUnlocked(hostId));
     },
-    async setMinRevocationVersion(hostId: string, version: number): Promise<void> {
+    setMinRevocationVersion(hostId: string, version: number): Promise<void> {
       if (!Number.isSafeInteger(version) || version < 0) {
-        throw new Error(`Invalid revocation version: ${String(version)}`);
+        return Promise.reject(new Error(`Invalid revocation version: ${String(version)}`));
       }
-      const prev = mem.get(hostId) ?? 0;
-      if (version <= prev) {
-        return;
-      }
-      if (backend) {
-        await backend.setItemAsync(sanitizeHostStorageKey(hostId), String(version));
-      }
-      mem.set(hostId, version);
+      return runExclusive(hostId, async () => {
+        const current = await readUnlocked(hostId);
+        if (version <= current) {
+          return;
+        }
+        if (backend) {
+          await backend.setItemAsync(encodeHostStorageKey(hostId), String(version));
+        }
+        mem.set(hostId, version);
+      });
     },
   };
+}
+
+function resolveDefaultSecureBackend(
+  crypto: NoiseRelayCryptoFacade,
+): SecureKeyValueBackend | null {
+  if (
+    typeof crypto.getSecureMetadataItem === "function" &&
+    typeof crypto.setSecureMetadataItem === "function"
+  ) {
+    const getItem = crypto.getSecureMetadataItem.bind(crypto);
+    const setItem = crypto.setSecureMetadataItem.bind(crypto);
+    return {
+      getItemAsync: (key) => getItem(key),
+      setItemAsync: (key, value) => setItem(key, value),
+    };
+  }
+  const maybeStorage = (
+    globalThis as {
+      localStorage?: {
+        getItem(key: string): string | null;
+        setItem(key: string, value: string): void;
+      };
+    }
+  ).localStorage;
+  if (
+    maybeStorage &&
+    typeof maybeStorage.getItem === "function" &&
+    typeof maybeStorage.setItem === "function"
+  ) {
+    return {
+      async getItemAsync(key: string): Promise<string | null> {
+        return maybeStorage.getItem(key);
+      },
+      async setItemAsync(key: string, value: string): Promise<void> {
+        maybeStorage.setItem(key, value);
+      },
+    };
+  }
+  return null;
 }
 
 export interface NoiseRelayTransportOptions {
@@ -352,7 +450,26 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const revocationVersionStore =
-    options.revocationVersionStore ?? createSecureRevocationVersionStore();
+    options.revocationVersionStore ??
+    createSecureRevocationVersionStore(resolveDefaultSecureBackend(crypto));
+  const hostSetupQueues = new Map<string, Promise<void>>();
+  const runHostSetupSerialized = <T>(hostId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = hostSetupQueues.get(hostId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    hostSetupQueues.set(hostId, chained);
+    return prev
+      .then(fn)
+      .finally(() => {
+        release();
+        if (hostSetupQueues.get(hostId) === chained) {
+          hostSetupQueues.delete(hostId);
+        }
+      });
+  };
   const now = options.now ?? (() => Date.now());
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
@@ -559,45 +676,48 @@ export function createNoiseRelayTransport(
               );
             }
 
-            const persistedMinVersion = await revocationVersionStore.getMinRevocationVersion(
-              activeHost.hostId,
-            );
-            if (
-              !Number.isSafeInteger(persistedMinVersion) ||
-              persistedMinVersion < 0
-            ) {
-              throw new Error(
-                `Fail-closed: Invalid persisted min_revocation_version (${String(persistedMinVersion)}).`,
-              );
-            }
-            if (
-              !Number.isSafeInteger(revocations.version) ||
-              revocations.version < 0 ||
-              revocations.version < persistedMinVersion
-            ) {
-              throw new Error(
-                `Fail-closed: SignedRevocationList rollback detected (version ${String(revocations.version)} < persisted minimum ${persistedMinVersion}).`,
-              );
-            }
-
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
-            const init = await crypto.tunnelInitiatorNew({
-              remote_cert_json: activeHost.remoteCertJson,
-              revocations_json: JSON.stringify(revocations),
-              min_revocation_version: persistedMinVersion,
-              now_sec: Math.floor(now() / 1000),
-              stream_id: streamId,
-              host_epoch: hostEpoch,
-            });
-            assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
-
-            if (revocations.version > persistedMinVersion) {
-              await revocationVersionStore.setMinRevocationVersion(
+            const init = await runHostSetupSerialized(activeHost.hostId, async () => {
+              const persistedMinVersion = await revocationVersionStore.getMinRevocationVersion(
                 activeHost.hostId,
-                revocations.version,
               );
-            }
+              if (
+                !Number.isSafeInteger(persistedMinVersion) ||
+                persistedMinVersion < 0
+              ) {
+                throw new Error(
+                  `Fail-closed: Invalid persisted min_revocation_version (${String(persistedMinVersion)}).`,
+                );
+              }
+              if (
+                !Number.isSafeInteger(revocations.version) ||
+                revocations.version < 0 ||
+                revocations.version < persistedMinVersion
+              ) {
+                throw new Error(
+                  `Fail-closed: SignedRevocationList rollback detected (version ${String(revocations.version)} < persisted minimum ${persistedMinVersion}).`,
+                );
+              }
+
+              const created = await crypto.tunnelInitiatorNew({
+                remote_cert_json: activeHost.remoteCertJson,
+                revocations_json: JSON.stringify(revocations),
+                min_revocation_version: persistedMinVersion,
+                now_sec: Math.floor(now() / 1000),
+                stream_id: streamId,
+                host_epoch: hostEpoch,
+              });
+              assertNoRawKeyMaterial(created, "tunnelInitiatorNew");
+
+              if (revocations.version > persistedMinVersion) {
+                await revocationVersionStore.setMinRevocationVersion(
+                  activeHost.hostId,
+                  revocations.version,
+                );
+              }
+              return created;
+            });
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;

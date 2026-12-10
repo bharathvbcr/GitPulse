@@ -566,6 +566,12 @@ impl RevocationCache {
             0
         };
         verify_revocation_list(&list, &self.identity_pub_ed25519, min_version, now_secs)?;
+        if self.last_refreshed_at.is_some() && list.version == self.current_version {
+            return Err(ProtocolError::RevocationRollback {
+                got: list.version,
+                min: self.current_version.saturating_add(1),
+            });
+        }
 
         self.current_version = list.version;
         self.revoked_ids = list.revoked_device_ids.iter().cloned().collect();

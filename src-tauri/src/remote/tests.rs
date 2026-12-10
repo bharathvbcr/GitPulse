@@ -33,10 +33,11 @@ use super::revocations::{
     SignedRevocationList, TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, chunk_inbox_snapshot, read_remote_approval_state, run_host_tunnel_once,
-    sign_relay_request, ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent,
-    FrameClass, HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    RelayWireMessage, SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
+    build_host_tunnel_url, chunk_inbox_snapshot, emit_inbox_snapshot, read_remote_approval_state,
+    relay_http_base_url, run_host_tunnel_once, sign_relay_request, ApprovalChannel,
+    ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass, HostNoiseManager,
+    HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff, RelayWireMessage,
+    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
     SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
     RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
@@ -382,14 +383,33 @@ fn revocation_cache_fails_closed_when_missing_stale_or_rolled_back() {
     assert!(cache.should_bypass_remote_holds(now));
     assert!(cache.enforced_policy(now).is_err());
 
-    let v2 = issue_revocation_list(&identity_seed, 2, now - 10, now + 3600, vec![]).unwrap();
+    let v2 = issue_revocation_list(
+        &identity_seed,
+        2,
+        now - 10,
+        now + 3600,
+        vec!["mob-a".into()],
+    )
+    .unwrap();
     cache.update(v2, now).unwrap();
     assert!(!cache.should_bypass_remote_holds(now));
+    assert!(cache.is_revoked("mob-a"));
 
     let v1 = issue_revocation_list(&identity_seed, 1, now - 5, now + 3600, vec![]).unwrap();
     assert_eq!(
         cache.update(v1, now),
         Err(ProtocolError::RevocationRollback { got: 1, min: 2 })
+    );
+
+    // Equal-version list must be rejected without replacing revoked_ids or refreshing last_refreshed_at.
+    let v2_conflict = issue_revocation_list(&identity_seed, 2, now, now + 7200, vec![]).unwrap();
+    assert_eq!(
+        cache.update(v2_conflict, now + 500),
+        Err(ProtocolError::RevocationRollback { got: 2, min: 3 })
+    );
+    assert!(
+        cache.is_revoked("mob-a"),
+        "rejected equal-version list must not clear existing revocations"
     );
 
     assert!(cache.should_bypass_remote_holds(now + 601));
@@ -1933,12 +1953,12 @@ async fn tunnel_revocation_push_evicts_session_and_silent_relay_fails_closed_on_
     let host_ed_seed = [0x45u8; 32];
     let host_x_secret = [0x89u8; 32];
 
-    // Use a short staleness TTL (1 second) so the test verifies both immediate push eviction
-    // and fail-closed staleness timeout deterministically without long sleeps.
-    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(1));
+    // Use a 3-second staleness TTL so setup and push processing have ample headroom
+    // under CI load while still exercising fail-closed staleness deterministically.
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(3));
     let initial_list =
         issue_revocation_list(&identity_seed, 5, now - 5, now + 3600, vec![]).unwrap();
-    rev_cache.update(initial_list, now).unwrap();
+    rev_cache.update(initial_list, now_secs()).unwrap();
 
     let mut host_mgr = HostNoiseManager::new("host-mac-1", 9);
     let _mob_session = handshake_mobile_and_host(
@@ -2163,7 +2183,7 @@ fn broadcast_event_rejects_oversized_without_advancing_seq_and_chunks_large_inbo
         4,
         1,
         vec![],
-        tickets,
+        tickets.clone(),
         1_700_000_000_000,
         MAX_CONTROL_FRAME_BYTES - 24,
     )
@@ -2173,14 +2193,96 @@ fn broadcast_event_rejects_oversized_without_advancing_seq_and_chunks_large_inbo
         "oversized snapshot must be split into multiple frames"
     );
 
+    // A single oversized ticket that cannot fit in one frame must return Err rather than silently dropping.
+    let single_huge_ticket = ApprovalTicket {
+        ticket_id: "tk-huge".into(),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-chunk".into(),
+        dedup_key: "sess-chunk:huge".into(),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "z".repeat(MAX_CONTROL_FRAME_BYTES + 256) }),
+        cwd: "/repo".into(),
+        input_sha256: "a".repeat(64),
+        summary: Some("huge".into()),
+        repo_label: Some("repo".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    };
+    let single_err = chunk_inbox_snapshot(
+        "host-mac-1",
+        4,
+        1,
+        vec![],
+        vec![single_huge_ticket],
+        1_700_000_000_000,
+        MAX_CONTROL_FRAME_BYTES - 24,
+    )
+    .expect_err("individually oversized ticket must fail instead of being silently dropped");
+    assert!(single_err.contains("oversized ApprovalCreated"));
+
+    struct VecSink(Vec<Message>);
+    impl futures_util::Sink<Message> for VecSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    // Exercise the production `emit_inbox_snapshot` emitter directly over an in-memory sink.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(tickets);
+    let mut vec_sink = VecSink(Vec::new());
+    rt.block_on(emit_inbox_snapshot(
+        &mut vec_sink,
+        "host-mac-1",
+        1,
+        &mgr_arc,
+        &snapshot_provider,
+    ))
+    .expect("emit_inbox_snapshot must chunk and send oversized snapshot");
+
+    let emitted_messages = vec_sink.0;
+    assert!(
+        emitted_messages.len() > 1,
+        "emit_inbox_snapshot must emit multiple chunked WS frames"
+    );
+
     let mut reconstructed_ids = Vec::new();
-    for (idx, ev) in chunked.iter().enumerate() {
-        let frames = host_mgr
-            .broadcast_event(FrameClass::Control, 60, ev)
-            .expect("each chunked frame must fit within MAX_CONTROL_FRAME_BYTES");
-        assert_eq!(frames.len(), 1);
+    for (idx, msg) in emitted_messages.into_iter().enumerate() {
+        let Message::Text(text) = msg else {
+            panic!("expected Text WS frame at idx {idx}");
+        };
+        let outer: OuterFrame = serde_json::from_str(&text).unwrap();
         let wire_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&frames[0].ciphertext_b64)
+            .decode(&outer.ciphertext_b64)
             .unwrap();
         assert!(wire_bytes.len() <= MAX_CONTROL_FRAME_BYTES);
         let decrypted = mob_session.decrypt(&wire_bytes).unwrap();
@@ -2198,6 +2300,28 @@ fn broadcast_event_rejects_oversized_without_advancing_seq_and_chunks_large_inbo
     assert_eq!(reconstructed_ids.len(), 25);
     assert_eq!(reconstructed_ids[0], "tk-chunk-0");
     assert_eq!(reconstructed_ids[24], "tk-chunk-24");
+}
+
+#[test]
+fn relay_http_base_url_enforces_tls_for_non_loopback_hosts() {
+    let insecure_scheme = "ws";
+    assert_eq!(
+        relay_http_base_url("wss://relay.gitpulse.dev/v1/tunnel/ws").unwrap(),
+        "https://relay.gitpulse.dev"
+    );
+    assert_eq!(
+        relay_http_base_url(&format!("{insecure_scheme}://127.0.0.1:8787/v1/tunnel/ws")).unwrap(),
+        "http://127.0.0.1:8787"
+    );
+    assert_eq!(
+        relay_http_base_url(&format!("{insecure_scheme}://localhost:8787")).unwrap(),
+        "http://localhost:8787"
+    );
+    let err = relay_http_base_url(&format!(
+        "{insecure_scheme}://relay.example.com/v1/tunnel/ws"
+    ))
+    .expect_err("non-loopback cleartext relay url must be rejected");
+    assert!(err.contains("non-loopback"));
 }
 
 #[test]
@@ -2257,17 +2381,14 @@ fn enterprise_relay_mode_loads_pinned_org_key_from_trust_anchor_and_fails_closed
     assert_eq!(code_wrong, 1);
     assert!(relay_running(dir.path()).unwrap().is_none());
 
-    // 3. When the trust anchor provides the pinned org key, `evaluate_relay_gate` validates
-    // the Enterprise bundle and `run_relay_mode_with_anchor` passes the gate!
+    // 3. When the trust anchor provides the pinned org key, `run_relay_mode_with_anchor`
+    // loads it, validates the Enterprise bundle through `evaluate_relay_gate`, and succeeds (`once=true`).
     let anchor_with_org_key =
         InMemoryTrustAnchor::unlocked([0x11u8; 32], [0x22u8; 32], [0x33u8; 32])
             .with_org_key(org_pub);
-    let loaded_key = anchor_with_org_key.pinned_org_key_ed25519().unwrap();
-    assert_eq!(loaded_key, Some(org_pub));
-    let org_vk = ed25519_dalek::VerifyingKey::from_bytes(&loaded_key.unwrap())
-        .expect("valid Ed25519 verifying key");
-    let gate = evaluate_relay_gate(&cfg, Some(&org_vk), now_secs())
-        .expect("Enterprise bundle with matching pinned org key must pass relay gate");
-    assert_eq!(gate.relay_url, "wss://relay.acme.internal");
-    assert_eq!(gate.remote_approval_policy, RemoteApprovalPolicy::StepUp);
+    let code_valid = run_relay_mode_with_anchor(dir.path(), true, &cfg, None, &anchor_with_org_key);
+    assert_eq!(
+        code_valid, 0,
+        "Enterprise bundle with matching pinned org key in trust anchor must pass run_relay_mode_with_anchor"
+    );
 }

@@ -198,6 +198,8 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  getSecureMetadataItem?(key: string): Promise<string | null>;
+  setSecureMetadataItem?(key: string, value: string): Promise<void>;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [

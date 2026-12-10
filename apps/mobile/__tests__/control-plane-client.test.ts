@@ -13,6 +13,7 @@ import {
   createInMemoryRevocationVersionStore,
   createNoiseRelayTransport,
   createSecureRevocationVersionStore,
+  encodeHostStorageKey,
   utf8ToBase64,
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
@@ -798,5 +799,182 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(maxConcurrentDecrypts).toBe(1);
     expect(decryptedOrder).toEqual(["seq-1", "seq-2", "seq-3"]);
     sock.close();
+  });
+
+  it("uses collision-free host storage keys, rejects malformed persisted floors, and serializes concurrent floor updates", async () => {
+    expect(encodeHostStorageKey("alpha:beta")).not.toBe(encodeHostStorageKey("alpha_beta"));
+    expect(encodeHostStorageKey("mac-studio-1")).toBe("waylode.min_revocation_version.mac-studio-1");
+
+    // Malformed floor string with trailing garbage must fail closed.
+    const corruptedBacking = new Map<string, string>([
+      [encodeHostStorageKey("mac-corrupt"), "0junk"],
+    ]);
+    const corruptStore = createSecureRevocationVersionStore({
+      async getItemAsync(key) {
+        return corruptedBacking.get(key) ?? null;
+      },
+      async setItemAsync(key, value) {
+        corruptedBacking.set(key, value);
+      },
+    });
+    await expect(corruptStore.getMinRevocationVersion("mac-corrupt")).rejects.toThrow(
+      /Corrupted persisted min_revocation_version/i,
+    );
+
+    // Concurrent updates with slow higher write vs fast lower write must never lower the persisted floor.
+    const backing = new Map<string, string>();
+    const store = createSecureRevocationVersionStore({
+      async getItemAsync(key) {
+        return backing.get(key) ?? null;
+      },
+      async setItemAsync(key, value) {
+        const delayMs = value === "10" ? 25 : 2;
+        await new Promise((r) => setTimeout(r, delayMs));
+        backing.set(key, value);
+      },
+    });
+    await Promise.all([
+      store.setMinRevocationVersion("host-race", 10),
+      store.setMinRevocationVersion("host-race", 4),
+    ]);
+    expect(await store.getMinRevocationVersion("host-race")).toBe(10);
+    expect(backing.get(encodeHostStorageKey("host-race"))).toBe("10");
+  });
+
+  it("persists revocation floor via crypto secure metadata backend across transport restarts", async () => {
+    const nativeKeychain = new Map<string, string>();
+    let revVersion = 9;
+    const makeTransport = () => {
+      let sockRef: RawCarrierSocketLike | null = null;
+      const transport = createNoiseRelayTransport({
+        relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+        getDeviceId: () => "ios-dev-42",
+        getHostEpoch: () => 3,
+        getPairedHost: () => ({
+          hostId: "mac-persist",
+          remoteCertJson: '{"version":2,"device_id":"mac-persist"}',
+        }),
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          async json() {
+            return { ...validRevocationsResp, version: revVersion };
+          },
+        }),
+        createRawSocket: () => {
+          const sock: RawCarrierSocketLike = {
+            send() {},
+            close() {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          sockRef = sock;
+          return sock;
+        },
+        crypto: {
+          async signRelayRequest() {
+            return {
+              "X-GitPulse-Device": "ios-dev-42",
+              "X-GitPulse-Timestamp": "1700000000000",
+              "X-GitPulse-Signature": "sig==",
+            };
+          },
+          async tunnelInitiatorNew() {
+            return { session_id: "sess-p", handshake_init_b64: "init==" };
+          },
+          async tunnelHandshakeComplete(sessionId) {
+            return { session_id: sessionId, handshake_hash_b64: "hash==" };
+          },
+          async tunnelEncrypt(_s, pt) {
+            return pt;
+          },
+          async tunnelDecrypt(_s, ct) {
+            return ct;
+          },
+          async tunnelClose() {},
+          async getSecureMetadataItem(key) {
+            return nativeKeychain.get(key) ?? null;
+          },
+          async setSecureMetadataItem(key, value) {
+            nativeKeychain.set(key, value);
+          },
+        },
+      });
+      return { transport, getRawSocket: () => sockRef };
+    };
+
+    // First run persists version 9 to nativeKeychain.
+    const run1 = makeTransport();
+    const s1 = run1.transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    await new Promise((r) => setTimeout(r, 10));
+    run1.getRawSocket()!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(nativeKeychain.get(encodeHostStorageKey("mac-persist"))).toBe("9");
+    s1.close();
+
+    // Simulated restart (fresh transport instance): version 8 must be rejected!
+    revVersion = 8;
+    const run2 = makeTransport();
+    const errors: unknown[] = [];
+    const s2 = run2.transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    s2.onerror = (e) => errors.push(e);
+    await new Promise((r) => setTimeout(r, 10));
+    run2.getRawSocket()!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(String(errors[0])).toMatch(/rollback detected/i);
+  });
+
+  it("preserves hostEpoch and lastSeq when chunked session_delta or approval_created omits cursor fields", () => {
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-42",
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted: () => ({
+          sendEncryptedEvent() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        }),
+      },
+    });
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 7,
+      seq: 42,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    // Simulate Rust wire events emitted by chunk_inbox_snapshot (no host_epoch / seq fields).
+    client.applyEvent({
+      type: "session_delta",
+      session: {
+        session_key: "sess-chunk-1",
+        host_id: "host-1",
+        harness: "claude",
+        repo_label: "Waylode",
+        cwd: "/repo",
+        status: "running",
+        updated_at_ms: 1_700_000_000_000,
+      },
+    } as unknown as Parameters<ControlPlaneClient["applyEvent"]>[0]);
+
+    client.applyEvent({
+      type: "approval_created",
+      ticket: makeTicket("tk-chunk-1"),
+    } as unknown as Parameters<ControlPlaneClient["applyEvent"]>[0]);
+
+    const state = client.getState();
+    expect(state.hostEpoch).toBe(7);
+    expect(state.lastSeq).toBe(42);
+    expect(state.sessions).toHaveLength(1);
+    expect(state.openTickets).toHaveLength(1);
   });
 });

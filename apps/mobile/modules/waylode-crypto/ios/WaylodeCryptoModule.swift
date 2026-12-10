@@ -251,6 +251,7 @@ public final class WaylodeCryptoModule: Module {
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1007)
             }
+            let requireStepUpKey = params["require_step_up_key"] as? Bool ?? false
             let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
             return try WaylodeRustBridge.shared.verifyApprovalDecision(
                 decisionJson: decisionJson,
@@ -261,8 +262,49 @@ public final class WaylodeCryptoModule: Module {
                 expectedInputSha256: expectedInputSha256,
                 revocationsJson: revocationsJson,
                 minRevocationVersion: UInt64(max(0, minRevVersion)),
+                requireStepUpKey: requireStepUpKey,
                 nowSec: nowSec
             )
+        }
+
+        AsyncFunction("getSecureMetadataItem") { (key: String) throws -> String? in
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: key,
+                kSecAttrAccessGroup as String: Self.appGroup,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            if status == errSecItemNotFound {
+                return nil
+            }
+            guard status == errSecSuccess, let data = item as? Data else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to read Keychain metadata item \(key)",
+                ])
+            }
+            return String(data: data, encoding: .utf8)
+        }
+
+        AsyncFunction("setSecureMetadataItem") { (key: String, value: String) throws in
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: key,
+                kSecAttrAccessGroup as String: Self.appGroup,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: Data(value.utf8),
+            ]
+            SecItemDelete(addQuery as CFDictionary)
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to persist Keychain metadata item \(key)",
+                ])
+            }
         }
 
         AsyncFunction("authenticateBiometricStepUp") { (reason: String, promise: Promise) in

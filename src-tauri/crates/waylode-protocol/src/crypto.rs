@@ -327,24 +327,33 @@ pub fn issue_device_certificate_with_step_up(
             "all-zero X25519 public key".to_string(),
         ));
     }
-    let approval_pub_p256_b64 = match approval_pub_p256_sec1 {
+    let approval_vk = match approval_pub_p256_sec1 {
         Some(sec1) => {
-            P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
+            let vk = P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
                 ProtocolError::InvalidInput("invalid SEC1 P-256 public key".to_string())
             })?;
-            Some(STANDARD.encode(sec1))
+            Some((vk, STANDARD.encode(sec1)))
         }
         None => None,
     };
-    let step_up_pub_p256_b64 = match step_up_pub_p256_sec1 {
+    let step_up_vk = match step_up_pub_p256_sec1 {
         Some(sec1) => {
-            P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
+            let vk = P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
                 ProtocolError::InvalidInput("invalid SEC1 step-up P-256 public key".to_string())
             })?;
-            Some(STANDARD.encode(sec1))
+            Some((vk, STANDARD.encode(sec1)))
         }
         None => None,
     };
+    if let (Some((a_vk, _)), Some((s_vk, _))) = (&approval_vk, &step_up_vk) {
+        if a_vk.to_sec1_point(true) == s_vk.to_sec1_point(true) {
+            return Err(ProtocolError::InvalidInput(
+                "step_up_pub_p256_b64 must be distinct from approval_pub_p256_b64".to_string(),
+            ));
+        }
+    }
+    let approval_pub_p256_b64 = approval_vk.map(|(_, b64)| b64);
+    let step_up_pub_p256_b64 = step_up_vk.map(|(_, b64)| b64);
 
     let mut cert = DeviceCertificate {
         version: DEVICE_CERT_VERSION,
@@ -390,6 +399,27 @@ pub fn verify_device_certificate(
     identity_vk
         .verify_strict(&msg, &EdSignature::from_bytes(&sig_bytes))
         .map_err(|_| ProtocolError::BadSignature("device certificate".to_string()))?;
+
+    if let (Some(approval_b64), Some(step_up_b64)) = (
+        cert.approval_pub_p256_b64.as_deref(),
+        cert.step_up_pub_p256_b64.as_deref(),
+    ) {
+        let approval_sec1 = decode_optional_p256_sec1(Some(approval_b64), "approval_pub_p256_b64")?
+            .ok_or_else(|| ProtocolError::Malformed("approval_pub_p256_b64".to_string()))?;
+        let step_up_sec1 = decode_optional_p256_sec1(Some(step_up_b64), "step_up_pub_p256_b64")?
+            .ok_or_else(|| ProtocolError::Malformed("step_up_pub_p256_b64".to_string()))?;
+        let approval_vk = P256VerifyingKey::from_sec1_bytes(&approval_sec1).map_err(|_| {
+            ProtocolError::Malformed("invalid SEC1 approval_pub_p256_b64".to_string())
+        })?;
+        let step_up_vk = P256VerifyingKey::from_sec1_bytes(&step_up_sec1).map_err(|_| {
+            ProtocolError::Malformed("invalid SEC1 step_up_pub_p256_b64".to_string())
+        })?;
+        if approval_vk.to_sec1_point(true) == step_up_vk.to_sec1_point(true) {
+            return Err(ProtocolError::BindingMismatch(
+                "step_up_pub_p256_b64 must be distinct from approval_pub_p256_b64".to_string(),
+            ));
+        }
+    }
 
     if cert.expires_at <= cert.created_at
         || cert.expires_at.saturating_sub(cert.created_at) > MAX_CERT_TTL_SECS
