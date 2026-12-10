@@ -1027,19 +1027,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+  # Generate both SBOMs in a read-only job with no token so third-party SBOM
+  # actions and package installs never execute with write permissions. Runs in
+  # parallel with platform builds; `attest` downloads the artifact, validates
+  # non-empty dependency arrays, and attaches them to the draft.
+  sbom:
+    name: Generate SBOMs
+    needs: [preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Holds contents: write solely to verify the prepared draft identity and
-    # upload the already-built, immutable installer artifacts.
     permissions:
-      contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+      contents: read
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1050,109 +1048,6 @@ jobs:
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22
-
-      - name: Confirm Draft And Tag Before Uploads
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release-state.mjs check
-
-      - name: Download Built Installers
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-assets-*
-          path: ${{ runner.temp }}/release-assets
-          merge-multiple: true
-
-      - name: Upload Installers To The Draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASSETS_DIR: ${{ runner.temp }}/release-assets
-        run: |
-          node --input-type=module - <<'NODE'
-          import { spawnSync } from "node:child_process";
-          import { readdirSync } from "node:fs";
-          import path from "node:path";
-          import { parseTag } from "./scripts/check-release-version.mjs";
-          import { expectedInstallerNames } from "./scripts/check-release-assets.mjs";
-
-          const repo = process.env.GH_REPO;
-          const releaseId = process.env.RELEASE_ID;
-          const assetsDir = process.env.ASSETS_DIR;
-          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
-          if (!parsed.ok) throw new Error(parsed.reason);
-
-          const expected = expectedInstallerNames(parsed.version);
-          const actual = readdirSync(assetsDir).sort();
-          if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-            throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
-          }
-
-          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-          if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
-            throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
-          }
-
-          for (const name of actual) {
-            const filePath = path.join(assetsDir, name);
-            let uploaded = false;
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              const res = spawnSync("gh", [
-                "api", "--include", "--method", "POST",
-                `${uploadPrefix}?name=${encodeURIComponent(name)}`,
-                "-H", "Content-Type: application/octet-stream",
-                "--input", filePath,
-              ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-              const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
-                console.log(`Uploaded ${name} (HTTP ${status})`);
-                uploaded = true;
-                break;
-              }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
-              }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-              for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
-                }
-              }
-            }
-            if (!uploaded) throw new Error(`Upload failed for ${name}`);
-          }
-          NODE
-
-  # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before sign attaches the
-  # Cosign signature bundle and finalize demands the complete set.
-  # release-state.mjs attest replaces its own earlier uploads on a rerun and
-  # never touches an installer.
-  attest:
-    name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    outputs:
-      checksums_name: ${{ steps.attest.outputs.checksums_name }}
-      checksums_sha256: ${{ steps.attest.outputs.checksums_sha256 }}
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
-    steps:
-      - name: Checkout Release Tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.preflight.outputs.commit }}
-          fetch-tags: true
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1213,6 +1108,99 @@ jobs:
           git diff --exit-code -- src-tauri/Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
+      - name: Upload SBOMs Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-sboms
+          path: |
+            ${{ runner.temp }}/sbom.spdx.json
+            ${{ runner.temp }}/sbom.cargo.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish Draft Installers
+    needs: [preflight, tests, prepare, release, macos-bundle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Holds contents: write solely to verify the prepared draft identity and
+    # upload the already-built, immutable installer artifacts.
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Confirm Draft And Tag Before Uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-state.mjs check
+
+      - name: Download Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Upload Installers To The Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: node scripts/release-state.mjs publish
+
+  # Every installer is on the draft and both SBOMs were generated in the
+  # read-only `sbom` job. Add the SHA-256 manifest and the two SBOMs, checked
+  # against GitHub's own asset digests, before sign attaches the Cosign
+  # signature bundle and finalize demands the complete set. release-state.mjs
+  # attest replaces its own earlier uploads on a rerun and never touches an
+  # installer.
+  attest:
+    name: Checksums & SBOMs
+    needs: [preflight, tests, prepare, release, macos-bundle, publish, sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      checksums_name: ${{ steps.attest.outputs.checksums_name }}
+      checksums_sha256: ${{ steps.attest.outputs.checksums_sha256 }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Download SBOMs Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+
       - name: Resolve Checksums Manifest Path
         id: checksums-path
         run: |
@@ -1223,8 +1211,8 @@ jobs:
         id: attest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
-          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/release-sboms/sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json
           RELEASE_CHECKSUMS_OUT: ${{ steps.checksums-path.outputs.path }}
           RELEASE_CHECKSUMS_OUT_DIR: ${{ runner.temp }}/checksums
         run: node scripts/release-state.mjs attest
@@ -1236,6 +1224,14 @@ jobs:
           path: ${{ steps.checksums-path.outputs.path }}
           retention-days: 1
           if-no-files-found: error
+
+      - name: Upload Checksums Manifest Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums
+          path: ${{ runner.temp }}/checksums/${{ steps.attest.outputs.checksums_name }}
+          if-no-files-found: error
+          retention-days: 7
 
   # Isolated SLSA v1.0 provenance signing: receives only the verified
   # SHA256SUMS.txt manifest from `attest`, holds no `contents: write`, runs no
@@ -1278,14 +1274,6 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.manifest.outputs.path }}
-
-      - name: Upload Checksums Manifest Artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-checksums
-          path: ${{ runner.temp }}/checksums/${{ steps.attest.outputs.checksums_name }}
-          if-no-files-found: error
-          retention-days: 7
 
   # Isolated keyless signing job: holds id-token: write only to mint a
   # short-lived Sigstore Fulcio certificate for SHA256SUMS.txt, and never runs
@@ -1347,7 +1335,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, provenance, sign]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, sbom, publish, attest, provenance, sign]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1383,6 +1371,7 @@ jobs:
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
+          echo "sbom job result: ${{ needs.sbom.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           echo "provenance job result: ${{ needs.provenance.result }}"
@@ -1405,6 +1394,10 @@ jobs:
           fi
           if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
             echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sbom.result }}" != "success" ]; then
+            echo "::error::SBOM generation concluded ${{ needs.sbom.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then
