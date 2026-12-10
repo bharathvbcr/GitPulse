@@ -781,9 +781,11 @@ jobs:
               exit 1
               ;;
           esac
-          echo "triple=$triple" >> "$GITHUB_OUTPUT"
-          echo "config=$config" >> "$GITHUB_OUTPUT"
-          echo "exe_ext=$exe_ext" >> "$GITHUB_OUTPUT"
+          {
+            echo "triple=$triple"
+            echo "config=$config"
+            echo "exe_ext=$exe_ext"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Cache DevCouncil Sidecars
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1083,6 +1085,81 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+
+      # The Windows legs bundle the same schema-verified DevCouncil sidecars as
+      # the Linux legs (no Manvi on Windows: see tauri.sidecars.windows.conf.json).
+      - name: Resolve Target Triple And Sidecar Config
+        id: sidecar_config
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            windows-latest)
+              triple="x86_64-pc-windows-msvc"
+              ;;
+            windows-11-arm)
+              triple="aarch64-pc-windows-msvc"
+              ;;
+            *)
+              echo "::error::Unknown Windows release platform: $PLATFORM"
+              exit 1
+              ;;
+          esac
+          {
+            echo "triple=$triple"
+            echo "config=src-tauri/tauri.sidecars.windows.conf.json"
+            echo "exe_ext=.exe"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache DevCouncil Sidecars
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devcouncil-sidecars
+          key: devcouncil-sidecars-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Build And Stage DevCouncil Sidecars
+        shell: bash
+        env:
+          TRIPLE: ${{ steps.sidecar_config.outputs.triple }}
+          EXE_EXT: ${{ steps.sidecar_config.outputs.exe_ext }}
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devcouncil-sidecars"
+          mkdir -p "$root/bin" src-tauri/binaries
+          if [ ! -x "$root/bin/devmap$EXE_EXT" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          if [ ! -x "$root/bin/dcstore$EXE_EXT" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-store --bin dcstore --locked --root "$root"
+          fi
+          if [ ! -x "$root/bin/dcverify$EXE_EXT" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-verify --bin dcverify --locked --root "$root"
+          fi
+          if [ ! -x "$root/bin/dcgrep$EXE_EXT" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --bin dcgrep --locked --root "$root"
+          fi
+          for name in devmap dcstore dcverify dcgrep; do
+            src="$root/bin/${name}${EXE_EXT}"
+            dest="src-tauri/binaries/${name}-${TRIPLE}${EXE_EXT}"
+            cp "$src" "$dest"
+            chmod +x "$dest" || true
+            ls -lh "$dest"
+          done
+
+      - name: Verify Bundled devmap Matches Vendored Schema
+        shell: bash
+        env:
+          TRIPLE: ${{ steps.sidecar_config.outputs.triple }}
+          EXE_EXT: ${{ steps.sidecar_config.outputs.exe_ext }}
+        run: bun run check:vendor-schema -- --bin "src-tauri/binaries/devmap-${TRIPLE}${EXE_EXT}"
+
+      - name: Keep Verified DevCouncil Sidecars
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devcouncil-sidecars
+          key: devcouncil-sidecars-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
       - name: Bundle Targets For This Version
         id: bundle_args
