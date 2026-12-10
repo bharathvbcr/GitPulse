@@ -456,3 +456,26 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+describe("WorktreesPanel error recovery", () => {
+  it("gives hooksError and the main error banner role='alert' and inline recovery controls", () => {
+    const hooksBlock = source.slice(
+      source.indexOf("{#if hooksError}"),
+      source.indexOf("{:else if hooksBusy && !hooksPreview}"),
+    );
+    expect(hooksBlock).toContain('role="alert"');
+    expect(hooksBlock).toContain('data-testid="worktree-hooks-retry"');
+    expect(hooksBlock).toContain("onclick={() => void readHooksPreview()}");
+
+    const errorBlock = source.slice(
+      source.indexOf("{#if error}"),
+      source.indexOf("{#if dirtyQueue.length > 0 || eligibleLand.length > 0}"),
+    );
+    expect(errorBlock).toContain('role="alert"');
+    expect(errorBlock).toContain('data-testid="worktrees-error-retry"');
+    expect(errorBlock).toContain("onclick={() => void load()}");
+    expect(errorBlock).toContain('data-testid="worktrees-error-dismiss"');
+    expect(errorBlock).toContain('aria-label="Dismiss error"');
+    expect(errorBlock).toContain("onclick={() => (error = null)}");
+  });
+});

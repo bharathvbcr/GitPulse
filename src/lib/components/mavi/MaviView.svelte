@@ -29,6 +29,7 @@
     type MaviSummaryEngine,
   } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { formatError } from "../../ui/formatError";
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
@@ -60,6 +61,7 @@
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
   let initError = $state<string | null>(null);
+  let retryingInit = $state(false);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
 
@@ -164,8 +166,21 @@
     }
   }
 
+  async function initHost() {
+    if (retryingInit) return;
+    retryingInit = true;
+    initError = null;
+    try {
+      await maviStore.init();
+    } catch (e) {
+      initError = formatError(e);
+    } finally {
+      retryingInit = false;
+    }
+  }
+
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void initHost();
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -290,7 +305,7 @@
     try {
       await maviStore.stop(key);
     } catch (e) {
-      toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't end the agent: ${formatError(e)}`);
       return;
     }
     if (opts.summarize) {
@@ -341,7 +356,20 @@
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <div class="gp-notice gp-notice-error text-meta flex items-center justify-between gap-2" role="alert" data-testid="mavi-init-error">
+        <span class="min-w-0 truncate">Mavi couldn't reach its host: {initError}</span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={retryingInit}
+          data-testid="mavi-init-retry"
+          onclick={() => void initHost()}
+        >
+          Try again
+        </button>
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
