@@ -20,12 +20,17 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::remote_ops::{build_bootstrap_plan, BootstrapPlan, BootstrapPlanRequest};
+use super::tunnel::{RemoteTunnelConfig, RemoteWorkspaceClient, TunnelError};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
     TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
+use crate::daemon::protocol::{
+    WorkspaceReviewPageResult, WorkspaceSyncStatusResult, DEFAULT_SYNC_CHUNK_BYTES,
+};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
@@ -165,6 +170,8 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Multiplexed `RemoteWorkspaceClient` tunnels keyed by `runner.id` for daemon-capable hosts.
+    tunnels: Mutex<BTreeMap<String, Arc<RemoteWorkspaceClient>>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -247,6 +254,29 @@ impl From<LocalBundleError> for RunnerError {
 
 fn refuse(code: Code, message: impl Into<String>) -> RunnerRefusal {
     RunnerRefusal::new(code, message)
+}
+
+fn tunnel_error_to_refusal(err: TunnelError) -> RunnerRefusal {
+    match err {
+        TunnelError::Refused { code, message } => RunnerRefusal::new(code, message),
+        TunnelError::Transport { message, .. } => {
+            RunnerRefusal::new(Code::RunnerUnreachable, message)
+        }
+        TunnelError::Timeout {
+            method, timeout, ..
+        } => RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!(
+                "Remote daemon RPC '{method}' timed out after {}ms.",
+                timeout.as_millis()
+            ),
+        ),
+        TunnelError::Rpc(rpc) => RunnerRefusal::new(Code::RemoteFailed, rpc.message),
+        TunnelError::Protocol(msg) => RunnerRefusal::new(Code::RemoteFailed, msg),
+        TunnelError::Closed => {
+            RunnerRefusal::new(Code::RunnerUnreachable, "Remote daemon tunnel is closed.")
+        }
+    }
 }
 
 fn state_error(error: registry::Unusable) -> RunnerRefusal {
@@ -334,8 +364,10 @@ enum TabKind {
 
 /// What a start has ready before its first connection.
 struct LocalSend {
-    /// The bundle of unpublished work, when there is any.
+    /// The bundle of unpublished work for legacy SSH hosts (when `wayloded` is absent).
     bundle: Option<Vec<u8>>,
+    /// Path to the local bundle for chunked daemon streaming when `wayloded` is present.
+    bundle_path: Option<PathBuf>,
     /// The text of `start.sh`.
     script: String,
     /// Whether any history is on a remote and so goes to the mirror by push.
@@ -499,6 +531,7 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                tunnels: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -3289,6 +3322,117 @@ impl RunnerService {
         }
     }
 
+    /// Registers a pre-connected [`RemoteWorkspaceClient`] for `runner_id`
+    /// (used by tests and explicit daemon handoffs).
+    pub fn register_daemon_client(&self, runner_id: &str, client: Arc<RemoteWorkspaceClient>) {
+        self.shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner_id.to_string(), client);
+    }
+
+    /// Returns a multiplexed [`RemoteWorkspaceClient`] for `runner` when `wayloded` is present
+    /// (or a client was pre-registered), returning `Ok(None)` when `wayloded` is absent so
+    /// callers preserve legacy SSH/tmux fallback.
+    pub fn daemon_client(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+    ) -> Result<Option<Arc<RemoteWorkspaceClient>>, RunnerRefusal> {
+        if let Some(existing) = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned()
+        {
+            return Ok(Some(existing));
+        }
+        let Some(wayloded_bin) = tools.wayloded.as_deref() else {
+            return Ok(None);
+        };
+        let env = self.env_for(runner);
+        let mut cfg = RemoteTunnelConfig::new(runner.alias.clone());
+        cfg.ssh_binary = Some(env.ssh.clone());
+        cfg.config_file = env.config_file.clone();
+        cfg.known_hosts_file = env.known_hosts_file.clone();
+        cfg.remote_binary = wayloded_bin.to_string();
+        let client = RemoteWorkspaceClient::connect_ssh(cfg).map_err(tunnel_error_to_refusal)?;
+        let shared = Arc::new(client);
+        self.shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner.id.clone(), Arc::clone(&shared));
+        Ok(Some(shared))
+    }
+
+    /// Queries live dirty-tree, HEAD, rebase, divergence, and `160000` submodule gitlink status
+    /// for an active remote session over `RemoteWorkspaceClient` without spawning ad-hoc SSH
+    /// shell commands.
+    pub fn live_sync_status(
+        &self,
+        session_id: &str,
+    ) -> Result<WorkspaceSyncStatusResult, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let (runner, session) = Self::session_in(&file, session_id)?;
+        let (runner, session) = (runner.clone(), session.clone());
+        let tools = runner.tools.clone().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "No tool paths are recorded for this runner; probe it again.",
+            )
+        })?;
+        let Some(client) = self.daemon_client(&runner, &tools)? else {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "This runner does not have wayloded installed; live workspace sync requires \
+                 consent-gated daemon bootstrap (SSH bundle fallback remains active).",
+            )
+            .into());
+        };
+        let remote_worktree = format!(
+            "~/{}/{}/{}",
+            wire::RUNNER_DIR,
+            wire::WORKTREES_DIR,
+            session.id
+        );
+        let status = client
+            .workspace_sync_status(&remote_worktree, Some(&session.head))
+            .map_err(tunnel_error_to_refusal)?;
+        Ok(status)
+    }
+
+    /// Builds a consent-gated, SHA-256-verified static Linux bootstrap plan for `wayloded`,
+    /// `waylode-ptyd`, or `devmap`, refusing silent `BackgroundReconnect` triggers and keeping
+    /// `tmux` fallback intact when declined.
+    pub fn bootstrap_remote_tool(
+        &self,
+        runner_id: &str,
+        req: BootstrapPlanRequest,
+    ) -> Result<BootstrapPlan, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let _runner = Self::runner_in(&file, runner_id)?;
+        build_bootstrap_plan(&req).map_err(Into::into)
+    }
+
+    /// Paginates diff entries for a quarantined snapshot past 500 files without truncation.
+    pub fn review_quarantine_page(
+        &self,
+        repo_path: &str,
+        base_oid: &str,
+        tip_oid: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<WorkspaceReviewPageResult, RunnerError> {
+        local_bundle::review_quarantine_page(repo_path, base_oid, tip_oid, offset, limit)
+            .map_err(Into::into)
+    }
+
     /// Everything a start reads and decides on this machine before it opens
     /// the first connection: the bundle's bytes and size, the start script and
     /// whether any history is published. A refusal here has touched nothing on
@@ -3305,36 +3449,44 @@ impl RunnerService {
         has_prompt: bool,
         sign_in: SignIn,
     ) -> Result<LocalSend, RunnerError> {
-        let bundle_bytes = match built {
+        let daemon_capable = tools.wayloded.is_some();
+        let (bundle_bytes, bundle_path) = match built {
             Some(built) => {
                 let size = std::fs::metadata(&built.bundle)
                     .map_err(|_| refuse(Code::SnapshotRefused, "could not read the bundle"))?
                     .len();
-                let limit = self.deps().max_bundle_bytes;
-                if size > limit {
-                    return Err(refuse(
-                        Code::SnapshotRefused,
-                        format!(
-                            "The unpublished work is {} MiB, over the {} MiB that can be sent. \
-                             Push the commits to a remote first; only what is not on a remote is \
-                             copied.",
-                            size.div_ceil(1024 * 1024),
-                            limit / (1024 * 1024)
-                        ),
+                if daemon_capable {
+                    (None, Some(built.bundle.clone()))
+                } else {
+                    let limit = self.deps().max_bundle_bytes;
+                    if size > limit {
+                        return Err(refuse(
+                            Code::SnapshotRefused,
+                            format!(
+                                "The unpublished work is {} MiB, over the {} MiB that can be sent. \
+                                 Push the commits to a remote first; only what is not on a remote is \
+                                 copied.",
+                                size.div_ceil(1024 * 1024),
+                                limit / (1024 * 1024)
+                            ),
+                        )
+                        .into());
+                    }
+                    (
+                        Some(std::fs::read(&built.bundle).map_err(|_| {
+                            refuse(Code::SnapshotRefused, "could not read the bundle")
+                        })?),
+                        None,
                     )
-                    .into());
                 }
-                Some(
-                    std::fs::read(&built.bundle)
-                        .map_err(|_| refuse(Code::SnapshotRefused, "could not read the bundle"))?,
-                )
             }
-            None => None,
+            None => (None, None),
         };
         let script = launch::start_script(tools, sid, launcher, flags, has_prompt, sign_in)?;
         let remotes = local_bundle::remote_tips(repo)?;
         Ok(LocalSend {
             bundle: bundle_bytes,
+            bundle_path,
             script,
             has_remotes: !remotes.is_empty(),
         })
@@ -3369,7 +3521,28 @@ impl RunnerService {
         if local.has_remotes {
             self.push_remotes(repo, &env, alias, tools, repo_key)?;
         }
-        if let Some(bytes) = &local.bundle {
+        if let Some(bundle_path) = &local.bundle_path {
+            if let Some(client) = self.daemon_client(runner, tools)? {
+                let mirror_path = format!(
+                    "~/{}/{}/{repo_key}.git",
+                    wire::RUNNER_DIR,
+                    wire::MIRRORS_DIR
+                );
+                let transfer_id = format!("start-{sid}");
+                client
+                    .upload_file_resumable(
+                        &mirror_path,
+                        &transfer_id,
+                        bundle_path,
+                        DEFAULT_SYNC_CHUNK_BYTES,
+                    )
+                    .map_err(tunnel_error_to_refusal)?;
+            } else {
+                let bytes = std::fs::read(bundle_path)
+                    .map_err(|_| refuse(Code::SnapshotRefused, "could not read the bundle"))?;
+                self.put_session_file(&env, alias, sid, "lane.bundle", &bytes)?;
+            }
+        } else if let Some(bytes) = &local.bundle {
             self.put_session_file(&env, alias, sid, "lane.bundle", bytes)?;
         }
         self.put_session_file(&env, alias, sid, "start.sh", local.script.as_bytes())?;
@@ -3900,7 +4073,7 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        let is_ancestor = git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
@@ -3912,25 +4085,39 @@ impl RunnerService {
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
-        {
-            return Err(refuse(
-                Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+        .is_ok();
+        let merge_base = if is_ancestor {
+            session.head.clone()
+        } else {
+            git_out(
+                &repo,
+                &[
+                    "--git-dir",
+                    &bare,
+                    "merge-base",
+                    &session.head,
+                    &fetched.tip,
+                ],
             )
-            .into());
-        }
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_hex_oid(s))
+            .unwrap_or_else(|| session.head.clone())
+        };
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &merge_base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let mut review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        if !is_ancestor {
+            review.diverged = true;
+            review.merge_base = merge_base;
+        }
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {

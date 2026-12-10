@@ -21,6 +21,18 @@ pub const MIN_TIMEOUT_MS: u64 = 100;
 /// Maximum allowed caller-specified timeout in milliseconds.
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
 
+/// Default raw chunk size for `workspace.put_chunk` / `workspace.get_chunk` (512 KiB).
+/// Base64-encoded (~683 KiB) + JSON envelope stays well within `MAX_FRAME_BYTES` (2 MiB).
+pub const DEFAULT_SYNC_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Maximum raw chunk size accepted by `workspace.put_chunk` / `workspace.get_chunk` (1 MiB).
+/// Base64-encoded (~1.33 MiB) + JSON envelope stays strictly within `MAX_FRAME_BYTES` (2 MiB).
+pub const MAX_SYNC_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Default and maximum number of files returned per `workspace.review_page` call.
+pub const DEFAULT_REVIEW_PAGE_LIMIT: usize = 500;
+pub const MAX_REVIEW_PAGE_LIMIT: usize = 500;
+
 /// Methods advertised by `waylode-daemon/v1`.
 pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.handshake",
@@ -29,6 +41,10 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.shutdown",
     "workspace.insights",
     "workspace.worktrees",
+    "workspace.sync_status",
+    "workspace.put_chunk",
+    "workspace.get_chunk",
+    "workspace.review_page",
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
@@ -280,6 +296,154 @@ pub struct WorktreesResult {
     pub repo_path: String,
     pub count: usize,
     pub worktrees: Vec<crate::engine::worktree::WorktreeInfo>,
+}
+
+/// Parameters for `workspace.sync_status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceSyncStatusParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Optional starting commit OID to detect rebases/divergence and ahead/behind counts.
+    #[serde(default)]
+    pub base_oid: Option<String>,
+}
+
+/// Status of one submodule gitlink (`160000`) entry in the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubmoduleGitlinkStatus {
+    pub path: String,
+    pub mode: String,
+    pub recorded_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_oid: Option<String>,
+    pub dirty: bool,
+}
+
+/// Reply returned by `workspace.sync_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSyncStatusResult {
+    pub repo_path: String,
+    pub head_oid: String,
+    pub head_tree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub dirty_files: Vec<String>,
+    pub dirty_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    pub diverged: bool,
+    pub rebase_in_progress: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    #[serde(default)]
+    pub submodules: Vec<SubmoduleGitlinkStatus>,
+}
+
+/// Parameters for `workspace.put_chunk` (resumable chunked upload framed within `MAX_FRAME_BYTES`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePutChunkParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub transfer_id: String,
+    pub seq: u32,
+    pub total_chunks: u32,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub chunk_sha256: String,
+    pub final_sha256: String,
+    pub payload_b64: String,
+    pub is_last: bool,
+}
+
+/// Reply returned by `workspace.put_chunk`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePutChunkResult {
+    pub transfer_id: String,
+    pub seq: u32,
+    pub received_bytes: u64,
+    pub next_offset: u64,
+    pub chunk_sha256: String,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_path: Option<String>,
+}
+
+/// Parameters for `workspace.get_chunk` (resumable chunked download framed within `MAX_FRAME_BYTES`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceGetChunkParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub transfer_id: String,
+    pub seq: u32,
+    pub offset: u64,
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
+    #[serde(default)]
+    pub base_oid: Option<String>,
+    #[serde(default)]
+    pub prepare_snapshot: bool,
+}
+
+/// Reply returned by `workspace.get_chunk`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceGetChunkResult {
+    pub transfer_id: String,
+    pub seq: u32,
+    pub total_chunks: u32,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub chunk_sha256: String,
+    pub final_sha256: String,
+    pub payload_b64: String,
+    pub is_last: bool,
+}
+
+/// Submodule gitlink (`160000`) diff entry reported by `workspace.review_page`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubmoduleGitlinkChange {
+    pub path: String,
+    pub status: String,
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_oid: String,
+    pub new_oid: String,
+}
+
+/// Parameters for `workspace.review_page` (paginated diff inspection past 500 files).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceReviewPageParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub base_oid: String,
+    pub tip_oid: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Reply returned by `workspace.review_page`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceReviewPageResult {
+    pub base_oid: String,
+    pub tip_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    pub diverged: bool,
+    pub offset: usize,
+    pub limit: usize,
+    pub files_total: usize,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub files: Vec<crate::runner::bundle::ReviewedFile>,
+    #[serde(default)]
+    pub submodules_changed: Vec<SubmoduleGitlinkChange>,
 }
 
 /// Parameters for `codeintel.search`.

@@ -124,6 +124,15 @@ pub struct Tools {
     /// not known (no `claude`, a timeout, any other exit code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_signed_in: Option<bool>,
+    /// Remote `wayloded` daemon binary path, when installed on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayloded: Option<String>,
+    /// Remote `waylode-ptyd` terminal host binary path, when installed on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waylode_ptyd: Option<String>,
+    /// Remote `devmap` code-intelligence CLI path, when installed on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap: Option<String>,
 }
 
 impl Tools {
@@ -426,6 +435,9 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
             .into_iter()
             .chain(tools.claude.iter())
             .chain(tools.codex.iter())
+            .chain(tools.wayloded.iter())
+            .chain(tools.waylode_ptyd.iter())
+            .chain(tools.devmap.iter())
             {
                 if !path.starts_with('/') || !is_remote_text(path) {
                     return Err(unusable(
@@ -574,6 +586,9 @@ mod tests {
             login_path: "/usr/local/bin:/usr/bin".into(),
             claude_version: None,
             claude_signed_in: None,
+            wayloded: None,
+            waylode_ptyd: None,
+            devmap: None,
         }
     }
 

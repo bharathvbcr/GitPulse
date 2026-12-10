@@ -108,6 +108,7 @@ export interface SnapshotReview {
   quarantine_ref: string;
   manifest: SnapshotManifest;
   merge_base: string;
+  diverged?: boolean;
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;

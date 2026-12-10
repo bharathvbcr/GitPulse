@@ -7,6 +7,7 @@
 
 pub mod handlers;
 pub mod protocol;
+pub mod sync;
 
 #[cfg(test)]
 mod tests;
@@ -15,8 +16,12 @@ pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities, HandshakeParams,
     HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, SubmoduleGitlinkChange,
+    SubmoduleGitlinkStatus, ToolAvailability, WorkspaceGetChunkParams, WorkspaceGetChunkResult,
+    WorkspacePutChunkParams, WorkspacePutChunkResult, WorkspaceReviewPageParams,
+    WorkspaceReviewPageResult, WorkspaceSyncStatusParams, WorkspaceSyncStatusResult,
+    WorktreesResult, DEFAULT_REVIEW_PAGE_LIMIT, DEFAULT_SYNC_CHUNK_BYTES, DEFAULT_TIMEOUT_MS,
+    MAX_FRAME_BYTES, MAX_REVIEW_PAGE_LIMIT, MAX_SYNC_CHUNK_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 

@@ -164,6 +164,12 @@ pub const PROBE_WAYLODE_HOOK_PATH: &str = "waylode_hook_path";
 pub const PROBE_WAYLODE_HOOK_VERSION: &str = "waylode_hook_version";
 pub const PROBE_WAYLODE_MCP_PATH: &str = "waylode_mcp_path";
 pub const PROBE_WAYLODE_MCP_VERSION: &str = "waylode_mcp_version";
+pub const PROBE_WAYLODED_PATH: &str = "wayloded_path";
+pub const PROBE_WAYLODED_VERSION: &str = "wayloded_version";
+pub const PROBE_WAYLODE_PTYD_PATH: &str = "waylode_ptyd_path";
+pub const PROBE_WAYLODE_PTYD_VERSION: &str = "waylode_ptyd_version";
+pub const PROBE_DEVMAP_PATH: &str = "devmap_path";
+pub const PROBE_DEVMAP_VERSION: &str = "devmap_version";
 /// `ok`, or `missing:<names>`: whether PATH set to the login PATH alone finds
 /// the helpers `start.sh` runs.
 pub const PROBE_LOGIN_PATH_HELPERS: &str = "login_path_helpers";
@@ -339,6 +345,12 @@ mod tests {
                     PROBE_WAYLODE_HOOK_VERSION.to_string(),
                     PROBE_WAYLODE_MCP_PATH.to_string(),
                     PROBE_WAYLODE_MCP_VERSION.to_string(),
+                    PROBE_WAYLODED_PATH.to_string(),
+                    PROBE_WAYLODED_VERSION.to_string(),
+                    PROBE_WAYLODE_PTYD_PATH.to_string(),
+                    PROBE_WAYLODE_PTYD_VERSION.to_string(),
+                    PROBE_DEVMAP_PATH.to_string(),
+                    PROBE_DEVMAP_VERSION.to_string(),
                     PROBE_LOGIN_PATH_HELPERS.to_string(),
                     format!("runner_dir=\"$HOME/{RUNNER_DIR}\""),
                     format!("printf '{PROBE_BEGIN}\\n'"),

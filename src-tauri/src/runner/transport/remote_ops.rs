@@ -45,6 +45,7 @@ pub const MAX_PUT_CHUNK_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BootstrapTool {
+    Wayloded,
     WaylodePtyd,
     Devmap,
 }
@@ -52,6 +53,7 @@ pub enum BootstrapTool {
 impl BootstrapTool {
     pub const fn binary_name(self) -> &'static str {
         match self {
+            Self::Wayloded => "wayloded",
             Self::WaylodePtyd => "waylode-ptyd",
             Self::Devmap => "devmap",
         }

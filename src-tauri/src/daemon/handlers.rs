@@ -58,6 +58,10 @@ pub(crate) fn dispatch_request(
         }
         "workspace.insights" => handle_workspace_insights(req.params, config, timeout),
         "workspace.worktrees" => handle_workspace_worktrees(req.params, config),
+        "workspace.sync_status" => super::sync::handle_workspace_sync_status(req.params, config),
+        "workspace.put_chunk" => super::sync::handle_workspace_put_chunk(req.params, config),
+        "workspace.get_chunk" => super::sync::handle_workspace_get_chunk(req.params, config),
+        "workspace.review_page" => super::sync::handle_workspace_review_page(req.params, config),
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
