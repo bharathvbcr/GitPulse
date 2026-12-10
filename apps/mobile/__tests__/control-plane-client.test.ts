@@ -15,6 +15,7 @@ import {
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
 import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
+import { resolveSteeringHostId } from "../src/state/ControlPlaneContext";
 
 function makeTicket(id: string): ApprovalTicket {
   return {
@@ -202,16 +203,34 @@ describe("ControlPlaneClient state machine", () => {
       probe_gaps: [],
     });
 
-    const preview = await client.previewSteering({
+    const previewPromise = client.previewSteering({
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
     });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "steering_preview_req",
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+      }),
+    );
+    client.applyEvent({
+      type: "steering_preview_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+      },
+    });
+    const preview = await previewPromise;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
 
-    const confirm = await client.confirmSteering({
+    const confirmPromise = client.confirmSteering({
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
@@ -229,7 +248,6 @@ describe("ControlPlaneClient state machine", () => {
         sig_p256_der_b64: "MEUCIQDagy==",
       },
     });
-    expect(confirm.status).toBe("queued");
     expect(sent).toContainEqual(
       expect.objectContaining({
         type: "steering_confirm_req",
@@ -241,6 +259,19 @@ describe("ControlPlaneClient state machine", () => {
         }),
       }),
     );
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        status: "queued",
+        route_used: "queued_next_turn",
+        expires_at: 1_700_007_200,
+        reason: "Queued (next turn) — 2h TTL.",
+      },
+    });
+    const confirm = await confirmPromise;
+    expect(confirm.status).toBe("queued");
 
     // Rejects unsigned or mismatched steering confirm (Opus #23 P1)
     await expect(
@@ -437,8 +468,8 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(initFrame.stream_id).toBe("mac-studio-1:7");
     expect(initFrame.handshake_init_b64).toBe("noiseInitPayload==");
 
-    // Queued send before handshake completion must NOT emit plaintext JSON
-    client.requestInboxSnapshot();
+    // Send before handshake completion must fail closed and NOT emit plaintext JSON
+    expect(() => client.requestInboxSnapshot()).toThrow(/Tunnel connection is closed/i);
     await new Promise((r) => setTimeout(r, 10));
     expect(rawSent).toHaveLength(1);
 
@@ -574,5 +605,292 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+});
+
+describe("Fail-closed transport guards and local RPC hooks", () => {
+  function createTimerHarness(rpcTimeoutMs = 15_000) {
+    const sent: Array<Record<string, unknown>> = [];
+    let activeSocket: EncryptedTunnelSocket | null = null;
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      rpcTimeoutMs,
+      now: () => 1_700_000_000_000,
+      random: () => 0.5,
+      scheduleTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number);
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          const ws: EncryptedTunnelSocket = {
+            sendEncryptedEvent(payload) {
+              sent.push(payload);
+            },
+            close() {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          activeSocket = ws;
+          return ws;
+        },
+      },
+    });
+
+    return {
+      client,
+      sent,
+      timers,
+      getSocket: () => activeSocket!,
+    };
+  }
+
+  function makeSignedApproval(ticketId: string) {
+    return {
+      host_id: "host-1",
+      ticket_id: ticketId,
+      input_sha256: "a".repeat(64),
+      decision: "allow_once" as const,
+      nonce: `nonce-${ticketId}`,
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_001_800,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDfakep256sig==",
+    };
+  }
+
+  function makeSignedSteering(requestId: string) {
+    return {
+      host_id: "host-1",
+      session_key: "claude:repo:1",
+      request_id: requestId,
+      expect_route: "peer_inbox",
+      text_sha256: "b".repeat(64),
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      nonce: `nonce-${requestId}`,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDsteering==",
+    };
+  }
+
+  it("throws immediately on sendControlFrame when disconnected and rejects in-flight RPCs on socket.onclose", async () => {
+    const { client, sent, getSocket } = createTimerHarness();
+
+    // Disconnected before connect()
+    expect(() => client.requestInboxSnapshot()).toThrow(/Tunnel connection is closed/i);
+    await expect(
+      client.previewSteering({
+        request_id: "req-offline",
+        session_key: "claude:repo:1",
+        text: "hello",
+      }),
+    ).rejects.toThrow(/Tunnel connection is closed/i);
+    await expect(client.submitApprovalDecision(makeSignedApproval("tkt-offline"))).rejects.toThrow(
+      /Tunnel connection is closed/i,
+    );
+    expect(sent).toHaveLength(0);
+
+    // Connect and put all 3 RPC types in flight
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    const pPreview = client.previewSteering({
+      request_id: "req-inflight-1",
+      session_key: "claude:repo:1",
+      text: "hello",
+    });
+    const pConfirm = client.confirmSteering({
+      request_id: "req-inflight-2",
+      session_key: "claude:repo:1",
+      expect_route: "peer_inbox",
+      text: "hello",
+      signed: makeSignedSteering("req-inflight-2"),
+    });
+    const pApproval = client.submitApprovalDecision(makeSignedApproval("tkt-inflight-1"));
+
+    // Tunnel drops mid-flight -> all pending promises reject immediately
+    getSocket().onclose?.({ code: 1006, reason: "network_drop" });
+
+    await expect(pPreview).rejects.toThrow(/Tunnel connection closed/i);
+    await expect(pConfirm).rejects.toThrow(/Tunnel connection closed/i);
+    await expect(pApproval).rejects.toThrow(/Tunnel connection closed/i);
+  });
+
+  it("resolves submitApprovalDecision with host ApprovalResolvedEvent and rejects on timeout", async () => {
+    const { client, timers, getSocket } = createTimerHarness(15_000);
+    client.connect();
+    getSocket().onopen?.();
+
+    const pApplied = client.submitApprovalDecision(makeSignedApproval("tkt-ok"));
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 20,
+      ticket_id: "tkt-ok",
+      host_id: "host-1",
+      outcome: "applied",
+      applied_decision: "allow_once",
+      resolved_by: "ios-device-1",
+      resolved_at: 1_700_000_010,
+    });
+    const resolved = await pApplied;
+    expect(resolved.outcome).toBe("applied");
+    expect(resolved.applied_decision).toBe("allow_once");
+    expect(timers.size).toBe(0);
+
+    // Timeout case
+    const pTimeout = client.submitApprovalDecision(makeSignedApproval("tkt-timeout"));
+    expect(timers.size).toBe(1);
+    const [timerEntry] = [...timers.values()];
+    expect(timerEntry!.ms).toBe(15_000);
+    timerEntry!.fn();
+    await expect(pTimeout).rejects.toThrow(/timed out/i);
+  });
+
+  it("revokes device via signed relay REST DELETE /v1/devices/{id} without optimistic pairedDevices write", async () => {
+    const restCalls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    let shouldFail = false;
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 1,
+      getPairedHost: () => null,
+      fetchImpl: async (url, init) => {
+        restCalls.push({ url, method: init.method, headers: init.headers });
+        if (shouldFail) {
+          return {
+            ok: false,
+            status: 503,
+            async json() {
+              return { error: "unavailable", message: "Relay temporarily unavailable" };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 204,
+          async json() {
+            throw new Error("204 No Content must not call json()");
+          },
+        };
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519Sig==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "s", handshake_init_b64: "i" };
+        },
+        async tunnelHandshakeComplete() {
+          return { session_id: "s", handshake_hash_b64: "h" };
+        },
+        async tunnelEncrypt() {
+          return "c";
+        },
+        async tunnelDecrypt() {
+          return "p";
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-42",
+      transport,
+    });
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+      paired_devices: [
+        {
+          device_id: "old-phone-1",
+          name: "Old iPhone",
+          kind: "mobile",
+          hardware_backed: true,
+          expires_at: 1_900_000_000,
+          revoked: false,
+        },
+      ],
+    });
+
+    // Relay 204 succeeds, signed DELETE /v1/devices/old-phone-1 is sent, and local state is NOT optimistically mutated
+    await client.revokeDevice("old-phone-1");
+    expect(restCalls).toHaveLength(1);
+    expect(restCalls[0]!.method).toBe("DELETE");
+    expect(restCalls[0]!.url).toBe("https://relay.gitpulse.dev/v1/devices/old-phone-1");
+    expect(restCalls[0]!.headers["X-GitPulse-Signature"]).toBe("ed25519Sig==");
+    expect(client.getState().pairedDevices[0]!.revoked).toBe(false);
+
+    // Relay error rejects cleanly
+    shouldFail = true;
+    await expect(client.revokeDevice("old-phone-1")).rejects.toThrow(
+      /Relay temporarily unavailable/i,
+    );
+  });
+
+  it("refuses sendPtyInput when tunnel is disconnected even with valid consent and biometric step-up", () => {
+    const { client } = createTimerHarness();
+    client.applyEvent({
+      type: "pty_consent_granted",
+      host_epoch: 1,
+      seq: 1,
+      grant: {
+        session_key: "pty:sess:1",
+        host_id: "host-1",
+        device_id: "ios-device-1",
+        scope: "pty.input",
+        granted_at_ms: 1_699_999_990_000,
+        expires_at_ms: 1_700_000_060_000,
+        audit_id: "aud-1",
+      },
+    });
+
+    expect(() =>
+      client.sendPtyInput("pty:sess:1", "bHMK", 1_699_999_995_000),
+    ).toThrow(/Tunnel connection is closed/i);
+  });
+
+  it("resolveSteeringHostId uses session.host_id or pairedHost.hostId and throws when neither is present", () => {
+    expect(
+      resolveSteeringHostId(
+        { session_key: "claude:1", host_id: "mac-studio-1" },
+        null,
+      ),
+    ).toBe("mac-studio-1");
+
+    expect(
+      resolveSteeringHostId(
+        { session_key: "claude:1", host_id: undefined },
+        { hostId: "macbook-pro-1", remoteCertJson: "{}" },
+      ),
+    ).toBe("macbook-pro-1");
+
+    expect(() =>
+      resolveSteeringHostId({ session_key: "claude:1", host_id: undefined }, null),
+    ).toThrow(/missing host_id/i);
   });
 });

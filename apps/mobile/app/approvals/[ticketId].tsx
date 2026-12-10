@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import type { ApprovalResolvedEvent } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -20,9 +21,51 @@ export default function ApprovalTicketScreen() {
   const router = useRouter();
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
+  const [resolution, setResolution] = useState<ApprovalResolvedEvent | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
+
+  if (resolution) {
+    const isApplied = resolution.outcome === "applied";
+    const isNotApplied = resolution.outcome === "not_applied";
+    const title = isApplied
+      ? "Decision Applied on Host"
+      : isNotApplied
+        ? "Decision Not Applied — Resolved Elsewhere"
+        : `Ticket ${resolution.outcome.toUpperCase()}`;
+    const body = isApplied
+      ? `Host \`${resolution.host_id}\` confirmed and applied \`${resolution.applied_decision ?? outcome?.signed_decision?.decision ?? "decision"}\` from this device.`
+      : resolution.reason ??
+        (isNotApplied
+          ? "This approval request was already resolved on desktop or cancelled before your mobile decision arrived."
+          : `Host \`${resolution.host_id}\` reported outcome \`${resolution.outcome}\`.`);
+
+    return (
+      <View style={styles.emptyWrap}>
+        <View
+          style={[
+            styles.resolvedBanner,
+            isApplied ? styles.resolvedApplied : styles.resolvedWarning,
+          ]}
+        >
+          <Text
+            style={[
+              styles.resolvedTitle,
+              isApplied ? styles.resolvedAppliedTitle : styles.resolvedWarningTitle,
+            ]}
+          >
+            {title}
+          </Text>
+          <Text style={styles.resolvedBody}>{body}</Text>
+        </View>
+        <Pressable style={styles.backBtn} onPress={() => router.back()}>
+          <Text style={styles.btnText}>Return to Inbox</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   if (!ticket) {
     return (
@@ -41,13 +84,31 @@ export default function ApprovalTicketScreen() {
 
   const handleOpenNativeSheet = async () => {
     setBusy(true);
+    setSubmitError(null);
+    setOutcome(null);
     try {
       const result = await launchNativeApprovalSheet(ticket);
-      setOutcome(result);
+      setOutcome(result.sheet);
+      if (result.resolution) {
+        setResolution(result.resolution);
+      }
+    } catch (e) {
+      setSubmitError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const isDisconnected = state.connectionState !== "connected";
+  const errorBannerTitle =
+    submitError && /closed|disconnect|revoked/i.test(submitError)
+      ? "Not Sent — Host Disconnected"
+      : submitError
+        ? "Decision Not Confirmed"
+        : "Not Sent — Host Disconnected";
+  const errorBannerBody =
+    submitError ??
+    `Tunnel connection is closed. Decision cannot be sent to host ${ticket.host_id}. Reconnect and try again.`;
 
   const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
 
@@ -88,20 +149,21 @@ export default function ApprovalTicketScreen() {
         >
           <Text style={styles.btnText}>
             {busy
-              ? "Waiting for Biometric Signature..."
+              ? "Awaiting Signature & Host Confirmation..."
               : "Inspect Full Payload & Decide (Native Sheet)"}
           </Text>
         </Pressable>
 
-        {outcome && (
+        {(submitError || isDisconnected) && (
+          <View style={styles.errorBanner} accessibilityRole="alert">
+            <Text style={styles.errorBannerTitle}>{errorBannerTitle}</Text>
+            <Text style={styles.errorBannerBody}>{errorBannerBody}</Text>
+          </View>
+        )}
+
+        {outcome && outcome.status !== "signed" && (
           <View style={styles.outcomeBox}>
             <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
-            {outcome.signed_decision && (
-              <Text style={styles.outcomeText}>
-                Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
-                dispatched to host `{outcome.signed_decision.host_id}`.
-              </Text>
-            )}
             {outcome.status === "hash_mismatch" && (
               <Text style={styles.errorText}>
                 Canonical payload verification failed (hash mismatch or non-canonical numeric
@@ -181,4 +243,34 @@ const styles = StyleSheet.create({
   outcomeTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   outcomeText: { color: colors.textMuted, fontSize: 12, marginTop: 4 },
   errorText: { color: colors.danger, fontSize: 12, marginTop: 4 },
+  errorBanner: {
+    marginTop: spacing.md,
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    gap: 4,
+  },
+  errorBannerTitle: { color: colors.danger, fontWeight: "800", fontSize: 13 },
+  errorBannerBody: { color: colors.text, fontSize: 12, lineHeight: 18 },
+  resolvedBanner: {
+    borderWidth: 1,
+    borderRadius: radii.md,
+    padding: spacing.lg,
+    marginBottom: spacing.lg,
+    gap: spacing.xs,
+  },
+  resolvedApplied: {
+    backgroundColor: colors.successBg,
+    borderColor: colors.success,
+  },
+  resolvedWarning: {
+    backgroundColor: colors.warningBg,
+    borderColor: colors.warning,
+  },
+  resolvedTitle: { fontSize: 16, fontWeight: "800" },
+  resolvedAppliedTitle: { color: colors.success },
+  resolvedWarningTitle: { color: colors.warning },
+  resolvedBody: { color: colors.text, fontSize: 13, lineHeight: 19 },
 });

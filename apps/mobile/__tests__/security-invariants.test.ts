@@ -750,4 +750,33 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
   });
+
+  it("enforces fail-closed host_id resolution and mobile screen guards without fake success states", () => {
+    const ctxSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/state/ControlPlaneContext.tsx"),
+      "utf8",
+    );
+    expect(ctxSrc).not.toContain('"local-host"');
+    expect(ctxSrc).toContain("resolveSteeringHostId");
+
+    const clientSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/client/ControlPlaneClient.ts"),
+      "utf8",
+    );
+    expect(clientSrc).not.toContain("device_revoke_req");
+
+    const pairSrc = fs.readFileSync(path.join(MOBILE_ROOT, "app/pair.tsx"), "utf8");
+    expect(pairSrc).not.toContain("DeviceCertificate v2 enrollment queued");
+    expect(pairSrc).toContain("await revokeDevice(deviceId)");
+
+    const ptySrc = fs.readFileSync(path.join(MOBILE_ROOT, "app/pty/[sessionKey].tsx"), "utf8");
+    expect(ptySrc).toMatch(/try\s*\{[\s\S]*?sendPtyInput\(/);
+
+    const approvalSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "app/approvals/[ticketId].tsx"),
+      "utf8",
+    );
+    expect(approvalSrc).toContain("Not Sent — Host Disconnected");
+    expect(approvalSrc).toContain("Decision Applied on Host");
+  });
 });

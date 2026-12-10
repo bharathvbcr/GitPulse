@@ -15,6 +15,7 @@ import {
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
 import {
+  type ApprovalResolvedEvent,
   type ApprovalTicket,
   type SessionSnapshot,
   type SteeringConfirmReq,
@@ -36,7 +37,10 @@ export interface ControlPlaneContextValue {
   readonly client: ControlPlaneClient;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
-  ) => Promise<NativeApprovalSheetOutcome>;
+  ) => Promise<{
+    sheet: NativeApprovalSheetOutcome;
+    resolution?: ApprovalResolvedEvent;
+  }>;
   readonly launchNativeSteeringConfirmSheet: (
     session: SessionSnapshot,
     preview: SteeringPreviewResp,
@@ -55,6 +59,23 @@ export interface ControlPlaneContextValue {
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
+}
+
+/**
+ * Resolves the authoritative target host ID for steering confirmation.
+ * Fails closed when neither the session snapshot nor the paired host provides a host ID.
+ */
+export function resolveSteeringHostId(
+  session: Pick<SessionSnapshot, "session_key" | "host_id">,
+  pairedHost: PairedRelayHost | null,
+): string {
+  const hostId = session.host_id?.trim() || pairedHost?.hostId?.trim();
+  if (!hostId) {
+    throw new Error(
+      `Cannot sign steering confirmation for session "${session.session_key}": missing host_id and no paired host is configured.`,
+    );
+  }
+  return hostId;
 }
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
@@ -172,9 +193,11 @@ export function ControlPlaneProvider({
           input_sha256: inputSha256,
           decision,
           expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+        })
+          .then((signed) => client.submitApprovalDecision(signed))
+          .catch(() => {
+            // Notification action fired while tunnel was closed or confirmation timed out.
+          });
       });
       subRemove = () => subscription?.remove();
     } catch {
@@ -191,8 +214,8 @@ export function ControlPlaneProvider({
       state,
       deviceKeys,
       client,
-      async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
-        const outcome = await WaylodeCrypto.presentApprovalSheet({
+      async launchNativeApprovalSheet(ticket: ApprovalTicket) {
+        const sheet = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
           ticket_id: ticket.ticket_id,
           tool_name: ticket.tool_name,
@@ -206,18 +229,20 @@ export function ControlPlaneProvider({
           harness_label: ticket.harness,
           expires_at: ticket.expires_at,
         });
-        if (outcome.status === "signed" && outcome.signed_decision) {
-          client.submitApprovalDecision(outcome.signed_decision);
+        if (sheet.status === "signed" && sheet.signed_decision) {
+          const resolution = await client.submitApprovalDecision(sheet.signed_decision);
+          return { sheet, resolution };
         }
-        return outcome;
+        return { sheet };
       },
       async launchNativeSteeringConfirmSheet(
         session: SessionSnapshot,
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        const hostId = resolveSteeringHostId(session, pairedHostRef.current);
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: hostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,

@@ -97,7 +97,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           disabled={!draft.trim() || busy}
         >
           <Text style={styles.btnText}>
-            {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
+            {busy ? "Waiting for host preview..." : "Step 1: Preview Delivery Route"}
           </Text>
         </Pressable>
       ) : (
@@ -116,12 +116,20 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           <Text style={styles.reqId}>Idempotent ID: {preview.request_id}</Text>
 
           <View style={styles.confirmRow}>
-            <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
+            <Pressable
+              style={[styles.cancelBtn, busy && styles.disabled]}
+              onPress={() => setPreview(null)}
+              disabled={busy}
+            >
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
+            <Pressable
+              style={[styles.confirmBtn, busy && styles.disabled]}
+              onPress={handleConfirm}
+              disabled={busy}
+            >
               <Text style={styles.btnText}>
-                {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
+                {busy ? "Awaiting host confirmation..." : "Step 2: Biometric Sign & Send"}
               </Text>
             </Pressable>
           </View>
