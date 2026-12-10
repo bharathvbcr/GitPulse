@@ -265,6 +265,7 @@ impl CollisionMemo {
         let oldest = AtomicU64::new(0);
         let obs_ttl = self.ttl.min(live_sessions::OBSERVATION_TTL);
         let (observation, obs_age) = initial_obs(obs_ttl);
+        let obs_started = Instant::now().checked_sub(obs_age);
         let (mut risk, list_age) =
             self.assemble(&key, repo_path, focus, &observation, &oldest, &[]);
 
@@ -302,13 +303,19 @@ impl CollisionMemo {
         let mut refreshed_obs = false;
         if !contended.is_empty() || has_shared_worktree {
             let fresh = fresh_obs();
-            refreshed_obs = true;
+            let verified_obs = if live_sessions::refresh_preserves_coverage(&observation, &fresh) {
+                refreshed_obs = true;
+                &fresh
+            } else {
+                &observation
+            };
             risk = self
-                .assemble(&key, repo_path, focus, &fresh, &oldest, &contended)
+                .assemble(&key, repo_path, focus, verified_obs, &oldest, &contended)
                 .0;
         }
         if !refreshed_obs {
-            oldest.fetch_max(obs_age.as_millis() as u64, Ordering::Relaxed);
+            let elapsed_obs_age = obs_started.map_or(obs_age, |t| t.elapsed());
+            oldest.fetch_max(elapsed_obs_age.as_millis() as u64, Ordering::Relaxed);
         }
 
         // The symbol verdict costs a DevMap open and two diffs per party. The

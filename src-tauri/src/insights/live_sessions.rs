@@ -189,13 +189,35 @@ fn is_failed_observation(obs: &Observation) -> bool {
     !obs.is_empty() && obs.iter().all(|kind| !kind.ok)
 }
 
+/// Returns true when `fresh` preserves coverage for every detector kind that
+/// succeeded in `initial`.
+///
+/// Positive collision re-verification uses this guard so a transient scan
+/// failure during refresh never erases a known positive collision.
+pub(crate) fn refresh_preserves_coverage(initial: &Observation, fresh: &Observation) -> bool {
+    if is_failed_observation(fresh) {
+        return false;
+    }
+    initial.iter().filter(|kind| kind.ok).all(|init_kind| {
+        fresh
+            .iter()
+            .any(|fresh_kind| fresh_kind.kind == init_kind.kind && fresh_kind.ok)
+    })
+}
+
+struct CachedObservation {
+    started_at: Instant,
+    completed_at: Instant,
+    obs: Observation,
+}
+
 /// Process-wide singleflight cache for live session observations.
 ///
 /// Modeled on `collision_memo::Memo`: the mutex is held across a fill so
 /// concurrent callers within `max_age` wait on one in-flight scan instead of
 /// running parallel process scans and registry disk walks.
 struct ObservationCache {
-    held: Mutex<Option<(Instant, Observation)>>,
+    held: Mutex<Option<CachedObservation>>,
 }
 
 impl ObservationCache {
@@ -205,10 +227,10 @@ impl ObservationCache {
         }
     }
 
-    /// Returns the cached observation when its age is strictly less than
-    /// `max_age`, otherwise runs `fill`. Failed scans clear the slot and are
-    /// never cached. Returns `(observation, age)` with `Duration::ZERO` when
-    /// `fill` ran.
+    /// Returns the cached observation when its age (measured from scan start)
+    /// is strictly less than `max_age`, otherwise runs `fill`. Failed scans
+    /// clear the slot and are never cached. Returns `(observation, age)` with
+    /// `Duration::ZERO` when `fill` ran.
     fn get_or_fill(
         &self,
         max_age: Duration,
@@ -217,25 +239,50 @@ impl ObservationCache {
         // Held across the fill: concurrent callers wait for the in-flight scan
         // and then reuse its answer (singleflight coalescing).
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, obs)) = held.as_ref() {
-            let age = at.elapsed();
+        if let Some(entry) = held.as_ref() {
+            let age = entry.started_at.elapsed();
             if age < max_age {
-                return (obs.clone(), age);
+                return (entry.obs.clone(), age);
             }
         }
+        let started_at = Instant::now();
         let obs = fill();
         if is_failed_observation(&obs) {
             *held = None;
         } else {
-            *held = Some((Instant::now(), obs.clone()));
+            *held = Some(CachedObservation {
+                started_at,
+                completed_at: Instant::now(),
+                obs: obs.clone(),
+            });
         }
         (obs, Duration::ZERO)
     }
 
-    /// Runs `fill` unconditionally, updating the cached slot on success or
-    /// clearing it on failure.
+    /// Forces a fresh scan, updating the cached slot on success or clearing it
+    /// on failure. Concurrent callers waiting on an in-flight refresh reuse the
+    /// scan that completed after they began waiting instead of running
+    /// back-to-back duplicate scans.
     fn refresh(&self, fill: impl FnOnce() -> Observation) -> Observation {
-        self.get_or_fill(Duration::ZERO, fill).0
+        let requested_at = Instant::now();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = held.as_ref() {
+            if entry.completed_at >= requested_at {
+                return entry.obs.clone();
+            }
+        }
+        let started_at = Instant::now();
+        let obs = fill();
+        if is_failed_observation(&obs) {
+            *held = None;
+        } else {
+            *held = Some(CachedObservation {
+                started_at,
+                completed_at: Instant::now(),
+                obs: obs.clone(),
+            });
+        }
+        obs
     }
 }
 
@@ -272,26 +319,64 @@ fn observe_uncached() -> Observation {
     }
 }
 
+#[cfg(debug_assertions)]
+fn observe_cached_with_fixture(
+    fixture: Option<&std::ffi::OsStr>,
+    cache: &ObservationCache,
+    max_age: Duration,
+    fill: impl FnOnce() -> Observation,
+) -> (Observation, Duration) {
+    if let Some(path) = fixture {
+        return (fixture_observation(Path::new(path)), Duration::ZERO);
+    }
+    cache.get_or_fill(max_age, fill)
+}
+
+#[cfg(debug_assertions)]
+fn observe_fresh_with_fixture(
+    fixture: Option<&std::ffi::OsStr>,
+    cache: &ObservationCache,
+    fill: impl FnOnce() -> Observation,
+) -> Observation {
+    if let Some(path) = fixture {
+        return fixture_observation(Path::new(path));
+    }
+    cache.refresh(fill)
+}
+
 /// Observes every agent kind on this machine, reusing the process-wide cached
 /// observation when younger than `max_age`. Concurrent misses coalesce onto one
 /// in-flight scan. Returns `(observation, age)` where `age` is `Duration::ZERO`
 /// on a fresh scan.
 pub(crate) fn observe_cached(max_age: Duration) -> (Observation, Duration) {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
-        return (fixture_observation(Path::new(&path)), Duration::ZERO);
+    {
+        let fixture = std::env::var_os(OBSERVATION_FIXTURE_ENV);
+        observe_cached_with_fixture(
+            fixture.as_deref(),
+            &OBSERVATION_CACHE,
+            max_age,
+            observe_uncached,
+        )
     }
-    OBSERVATION_CACHE.get_or_fill(max_age, observe_uncached)
+    #[cfg(not(debug_assertions))]
+    {
+        OBSERVATION_CACHE.get_or_fill(max_age, observe_uncached)
+    }
 }
 
 /// Forces a fresh observation of every agent kind on this machine, bypassing
 /// any cached snapshot and updating the cache on success.
 pub(crate) fn observe_fresh() -> Observation {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
-        return fixture_observation(Path::new(&path));
+    {
+        let fixture = std::env::var_os(OBSERVATION_FIXTURE_ENV);
+        observe_fresh_with_fixture(fixture.as_deref(), &OBSERVATION_CACHE, observe_uncached)
     }
-    OBSERVATION_CACHE.refresh(observe_uncached)
+    #[cfg(not(debug_assertions))]
+    {
+        OBSERVATION_CACHE.refresh(observe_uncached)
+    }
 }
 
 /// Observes every agent kind on this machine using the default
@@ -4003,15 +4088,20 @@ mod observation_cache_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn debug_fixture_env_always_bypasses_observation_cache() {
-        let serial = crate::test_support::env::env_serial();
+        let cache = ObservationCache::new();
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("sessions.json");
         std::fs::write(&path, br#"[{"kind":"claude","ok":true}]"#).expect("write first");
 
-        let _env = crate::test_support::env::bind_env(&serial)
-            .set(OBSERVATION_FIXTURE_ENV, path.to_string_lossy().as_ref());
+        // Prime the cache with a different value to prove the fixture bypasses it.
+        let _ = cache.get_or_fill(Duration::from_secs(60), || ok_obs("cached"));
 
-        let (first, first_age) = observe_cached(Duration::from_secs(60));
+        let (first, first_age) = observe_cached_with_fixture(
+            Some(path.as_os_str()),
+            &cache,
+            Duration::from_secs(60),
+            || panic!("fixture must bypass fill"),
+        );
         assert_eq!(first_age, Duration::ZERO);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].kind, "claude");
@@ -4019,13 +4109,82 @@ mod observation_cache_tests {
         // Update the fixture file and immediately re-read: must not return the
         // earlier snapshot.
         std::fs::write(&path, br#"[{"kind":"codex","ok":true}]"#).expect("write second");
-        let (second, second_age) = observe_cached(Duration::from_secs(60));
+        let (second, second_age) = observe_cached_with_fixture(
+            Some(path.as_os_str()),
+            &cache,
+            Duration::from_secs(60),
+            || panic!("fixture must bypass fill"),
+        );
         assert_eq!(second_age, Duration::ZERO);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].kind, "codex");
 
-        let third = observe_fresh();
+        let third = observe_fresh_with_fixture(Some(path.as_os_str()), &cache, || {
+            panic!("fixture must bypass refresh")
+        });
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].kind, "codex");
+    }
+
+    #[test]
+    fn concurrent_refreshes_coalesce_onto_in_flight_scan() {
+        let cache = Arc::new(ObservationCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let threads = 6;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.refresh(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(30));
+                        ok_obs("refreshed")
+                    })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let obs = handle.join().expect("worker joined");
+            assert_eq!(obs[0].kind, "refreshed");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn refresh_preserves_coverage_rejects_degraded_scans() {
+        let initial = vec![
+            KindObservation {
+                kind: "claude".into(),
+                ok: true,
+                ..KindObservation::default()
+            },
+            KindObservation {
+                kind: "codex".into(),
+                ok: true,
+                ..KindObservation::default()
+            },
+        ];
+        let degraded = vec![
+            KindObservation {
+                kind: "claude".into(),
+                ok: false,
+                error: "scan failed".into(),
+                ..KindObservation::default()
+            },
+            KindObservation {
+                kind: "codex".into(),
+                ok: true,
+                ..KindObservation::default()
+            },
+        ];
+        assert!(refresh_preserves_coverage(&initial, &initial));
+        assert!(!refresh_preserves_coverage(&initial, &degraded));
+        assert!(!refresh_preserves_coverage(&initial, &failed_scan("boom")));
     }
 }

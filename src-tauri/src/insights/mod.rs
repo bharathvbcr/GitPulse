@@ -2525,7 +2525,15 @@ pub fn scan_holders_of_path(
     path: &str,
     deadline: Option<&worktree::ScanDeadline>,
 ) -> CollisionRisk {
-    scan_holders_observed(repo_path, path, &live_sessions::observe(), deadline)
+    let (observation, obs_age) = live_sessions::observe_cached(live_sessions::OBSERVATION_TTL);
+    let risk = scan_holders_observed(repo_path, path, &observation, deadline);
+    if obs_age > Duration::ZERO && !risk.shared_worktrees.is_empty() {
+        let fresh = live_sessions::observe_fresh();
+        if live_sessions::refresh_preserves_coverage(&observation, &fresh) {
+            return scan_holders_observed(repo_path, path, &fresh, deadline);
+        }
+    }
+    risk
 }
 
 fn scan_holders_observed(
@@ -2560,7 +2568,15 @@ fn scan_holders_observed(
 /// The repo-wide view: porcelain paths only, no symbol verdict. A caller that
 /// is about to edit one file asks [`collision_for_path`] instead.
 pub fn collision_risk(repo_path: &str) -> CollisionRisk {
-    collision_risk_observed(repo_path, &live_sessions::observe())
+    let (observation, obs_age) = live_sessions::observe_cached(live_sessions::OBSERVATION_TTL);
+    let risk = collision_risk_observed(repo_path, &observation);
+    if obs_age > Duration::ZERO && !risk.shared_worktrees.is_empty() {
+        let fresh = live_sessions::observe_fresh();
+        if live_sessions::refresh_preserves_coverage(&observation, &fresh) {
+            return collision_risk_observed(repo_path, &fresh);
+        }
+    }
+    risk
 }
 
 /// [`collision_risk`] over a live-session observation the caller made.

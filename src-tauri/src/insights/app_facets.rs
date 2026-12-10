@@ -532,11 +532,18 @@ fn serve_with_observer(
         .filter(|party| stamps.was_from_memory(party))
         .cloned()
         .collect();
-    let refresh_obs = !parties.is_empty() || (!positive.is_empty() && obs_age > Duration::ZERO);
+    let has_positive = !positive.is_empty() || !derived.collisions.shared_worktrees.is_empty();
+    let refresh_obs = !parties.is_empty() || (has_positive && obs_age > Duration::ZERO);
+    let mut adopted_fresh_obs = false;
     if refresh_obs {
-        obs_began = Instant::now();
-        observation = fresh_obs();
-        obs_age = Duration::ZERO;
+        let fresh_started = Instant::now();
+        let fresh = fresh_obs();
+        if live_sessions::refresh_preserves_coverage(&observation, &fresh) {
+            obs_began = fresh_started;
+            observation = fresh;
+            obs_age = Duration::ZERO;
+            adopted_fresh_obs = true;
+        }
     }
     if !parties.is_empty() {
         if let Ok(list) = &mut read.listed {
@@ -584,7 +591,7 @@ fn serve_with_observer(
                 read.deadline_expired,
             );
         }
-    } else if refresh_obs {
+    } else if adopted_fresh_obs {
         derived = derive_facets(
             repo,
             &clock,
