@@ -758,7 +758,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select selection auto copy clipboard xterm option alt meta mac macos keyboard layout german word motion escape smooth wheel scroll scrolling glide notch trackpad webgl gpu renderer hardware acceleration cpu performance glitch screen reader voiceover accessibility a11y announce assistive prompt box composer input field claude codex dictation voice typing proofread devtype writing tools shell console",
+    keywords: "terminal copy select selection auto copy clipboard xterm option alt meta mac macos keyboard layout german word motion escape smooth wheel scroll scrolling glide notch trackpad webgl gpu renderer hardware acceleration cpu performance glitch screen reader voiceover accessibility a11y announce assistive prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools rendering shell console",
   },
   {
     id: "profiles-presets",

@@ -102,6 +102,13 @@
       ? "Off (1:1)"
       : `${$interfaceStore.terminalMinimumContrastRatio.toFixed(1)}:1`,
   );
+
+  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
+    [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
+      value: String(rows),
+      label: rows.toLocaleString("en-US"),
+      title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
+    }));
 </script>
 
 {#if part === "dock"}
@@ -338,52 +345,68 @@
     </div>
   </section>
 {:else if part === "type"}
-  <section class="gp-card p-4 flex flex-col gap-3">
+  <section class="gp-card p-4 flex flex-col gap-4">
     <h3 class="gp-label">Typography &amp; Buffer</h3>
-    <Slider
-      label="Terminal font size"
-      min={TERMINAL_FONT_MIN}
-      max={TERMINAL_FONT_MAX}
-      step={1}
-      value={$interfaceStore.terminalFontSize}
-      format={(n) => `${n}px`}
-      oninput={(next) => interfaceStore.setTerminalFontSize(next)}
-    />
-    <SettingRow label={`Shell scrollback (${$interfaceStore.terminalScrollback} rows)`}>
-      {#snippet children({ id })}
-        <input
-          {id}
-          type="number"
-          class="gp-field text-xs w-28"
-          data-size="sm"
-          min={TERMINAL_SCROLLBACK_MIN}
-          max={TERMINAL_SCROLLBACK_MAX}
-          placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
-          value={$interfaceStore.terminalScrollback}
-          onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
-        />
-      {/snippet}
-    </SettingRow>
-    <SettingRow label={`Agent session scrollback (${$interfaceStore.terminalAgentScrollback} rows)`}>
-      {#snippet children({ id })}
-        <input
-          {id}
-          type="number"
-          class="gp-field text-xs w-28"
-          data-size="sm"
-          min={TERMINAL_SCROLLBACK_MIN}
-          max={TERMINAL_SCROLLBACK_MAX}
-          placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
-          value={$interfaceStore.terminalAgentScrollback}
-          onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
-        />
-      {/snippet}
-    </SettingRow>
-    <p class="text-micro text-textMuted">
-      Rows of history each terminal keeps. Every terminal holds about twelve bytes per column per row whether or not
-      the row has text (roughly 12 MB for 5,000 rows at 200 columns), and the terminals of every repository tab you
-      have visited stay open, so agents default to 4,000. Lowering a value trims open terminals at once.
-    </p>
+    <div data-testid="terminal-font-size">
+      <Slider
+        label="Terminal font size"
+        min={TERMINAL_FONT_MIN}
+        max={TERMINAL_FONT_MAX}
+        step={1}
+        value={$interfaceStore.terminalFontSize}
+        format={(n) => `${n}px`}
+        oninput={(next) => interfaceStore.setTerminalFontSize(next)}
+      />
+    </div>
+    <div class="flex flex-col gap-2" data-testid="terminal-scrollback">
+      <SettingRow label={`Shell scrollback (${$interfaceStore.terminalScrollback.toLocaleString("en-US")} rows)`}>
+        {#snippet children({ id })}
+          <input
+            {id}
+            type="number"
+            class="gp-field text-xs w-28"
+            data-size="sm"
+            min={TERMINAL_SCROLLBACK_MIN}
+            max={TERMINAL_SCROLLBACK_MAX}
+            placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
+            value={$interfaceStore.terminalScrollback}
+            onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+          />
+        {/snippet}
+      </SettingRow>
+      <SettingSegment
+        ariaLabel="Shell terminal scrollback presets"
+        options={TERMINAL_SCROLLBACK_OPTIONS}
+        value={String($interfaceStore.terminalScrollback)}
+        onselect={(rows) => interfaceStore.setTerminalScrollback(Number(rows))}
+      />
+      <SettingRow label={`Agent session scrollback (${$interfaceStore.terminalAgentScrollback.toLocaleString("en-US")} rows)`}>
+        {#snippet children({ id })}
+          <input
+            {id}
+            type="number"
+            class="gp-field text-xs w-28"
+            data-size="sm"
+            min={TERMINAL_SCROLLBACK_MIN}
+            max={TERMINAL_SCROLLBACK_MAX}
+            placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
+            value={$interfaceStore.terminalAgentScrollback}
+            onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+          />
+        {/snippet}
+      </SettingRow>
+      <SettingSegment
+        ariaLabel="Agent terminal scrollback presets"
+        options={TERMINAL_SCROLLBACK_OPTIONS}
+        value={String($interfaceStore.terminalAgentScrollback)}
+        onselect={(rows) => interfaceStore.setTerminalAgentScrollback(Number(rows))}
+      />
+      <p class="text-micro text-textMuted">
+        Rows of history each terminal keeps. Every terminal holds about twelve bytes per column per row whether or not
+        the row has text (roughly 12 MB for 5,000 rows at 200 columns), and the terminals of every repository tab you
+        have visited stay open, so agents default to 4,000. Lowering a value trims open terminals at once.
+      </p>
+    </div>
   </section>
 {:else}
   <section class="gp-card p-4 flex flex-col gap-3">

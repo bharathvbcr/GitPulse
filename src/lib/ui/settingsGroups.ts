@@ -151,9 +151,9 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "host-load-disk",
       "host-load-disk-fill",
       "host-load-disk-coverage",
-      "watch-scope",
     ],
   },
+  { section: "host-load", label: "Watch scope", settings: ["watch-scope"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

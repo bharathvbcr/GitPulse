@@ -40,8 +40,8 @@
 
   /**
    * Settings -> Appearance, in the seven groups of the design language (§11):
-   * Theme, Colors, Type, Shape, Material, Motion and Density, plus the terminal
-   * and interface rows that were already on this page.
+   * Theme, Colors, Type, Shape, Material, Motion and Density, plus the
+   * interface rows that live on this page.
    *
    * The Theme group holds everything that sets the look in one place: the
    * light/dark mode, what is in force with its Remove, the presets, the
