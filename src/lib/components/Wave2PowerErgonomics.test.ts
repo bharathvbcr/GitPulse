@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LiveSpendHud from "./LiveSpendHud.svelte";
+import RunSpendBadge from "./RunSpendBadge.svelte";
 import PolicyActivity from "./PolicyActivity.svelte";
 import CodeStackViewer from "./CodeStackViewer.svelte";
 import StatusBar from "./StatusBar.svelte";
@@ -13,33 +13,44 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(join(here, rel), "utf8");
 
 describe("Wave-2 Power Ergonomics UI wiring", () => {
-  it("renders LiveSpendHud with tokens, spend, and context formatting", () => {
-    const { body } = render(LiveSpendHud, {
+  it("renders RunSpendBadge with exact tokens, spend, and latest-turn context formatting", () => {
+    const { body } = render(RunSpendBadge, {
       props: {
-        variant: "run",
         repoPath: "/repo",
-        runTokens: {
-          input: 100_000,
-          output: 20_000,
-          cacheRead: 60_000,
-          cacheCreation: 10_000,
-          total: 190_000,
+        sessionIds: ["run-1", "pty-1"],
+        initialSummary: {
+          session_ids: ["run-1", "pty-1"],
+          model: "claude-sonnet-4",
+          pricing_source: "models.dev_baseline",
+          input_tokens: 100_000,
+          output_tokens: 20_000,
+          cache_read_tokens: 60_000,
+          cache_creation_tokens: 10_000,
           responses: 4,
+          cost_usd: 0.6555,
+          cost_nano_usd: 655_500_000,
+          last_turn_context_tokens: 170_000,
+          session_cap_usd: 5.0,
+          session_tripped: false,
         },
-        model: "claude-sonnet-4",
       },
     });
     expect(body).toContain('data-testid="agent-activity-spend-hud"');
     expect(body).toContain("190.0k tok");
+    expect(body).toContain("$0.66");
     expect(body).toContain("85% ctx");
     expect(body).toContain('data-tone="warn"');
   });
 
-  it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity", () => {
+  it("mounts LiveSpendHud in StatusBar and TerminalPanel, and RunSpendBadge in RunActivity", () => {
     const statusBody = render(StatusBar, { props: {} }).body;
     expect(statusBody).toContain('data-testid="statusbar-spend-hud"');
     expect(read("TerminalPanel.svelte")).toContain('<LiveSpendHud variant="terminal"');
-    expect(read("RunActivity.svelte")).toContain('<LiveSpendHud variant="run"');
+    const runActivitySrc = read("RunActivity.svelte");
+    expect(runActivitySrc).toContain("<RunSpendBadge");
+    expect(runActivitySrc).toContain("repoPath={run.cwd}");
+    expect(runActivitySrc).toContain("sessionIds={runSessionIds(run)}");
+    expect(runActivitySrc).not.toContain("<LiveSpendHud");
   });
 
   it("renders Policy dry-run simulator and grant modal trigger in PolicyActivity", () => {

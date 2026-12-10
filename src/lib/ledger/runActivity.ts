@@ -29,7 +29,7 @@ export function runSessionIds(run: Pick<TaskRun, "id" | "session_id">): string[]
 }
 
 /** Whether an attempt in this state is still going. */
-const LIVE_STATES: readonly TaskRun["state"][] = ["starting", "running"];
+export const LIVE_STATES: readonly TaskRun["state"][] = ["starting", "running"];
 
 /**
  * The run's own clock, for the segments the lifecycle rows cannot bound.

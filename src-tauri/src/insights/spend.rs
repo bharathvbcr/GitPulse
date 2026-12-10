@@ -6,7 +6,7 @@
 //!   and sign-in-free (`requires_sign_in: false`, `paywalled: false`, zero network).
 
 use crate::ipc_error::CommandError;
-use crate::ledger::visit_readonly_usage_events;
+use crate::ledger::{query_readonly_page, visit_readonly_usage_events, EventQuery};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +19,10 @@ pub const MODELS_PRICING_CACHE_FILE: &str = "models-pricing-cache.json";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_PRICING_CACHE_BYTES: u64 = 256 * 1024;
 const MAX_USAGE_EVENTS_PER_PERIOD: usize = 500_000;
+const MAX_LEDGER_READ_BYTES: usize = 4 * 1024 * 1024;
+const LEDGER_PAGE_SIZE: u32 = 1000;
+const MAX_LEDGER_PAGES: usize = 500;
+const MAX_RUN_SESSION_IDS: usize = 16;
 const MAX_CAP_USD: f64 = 100_000.0;
 const NANO_PER_USD: f64 = 1_000_000_000.0;
 
@@ -491,6 +495,10 @@ pub struct SessionSpendRow {
     pub cost_usd: f64,
     pub cost_nano_usd: u64,
     pub tripped: bool,
+    #[serde(default)]
+    pub last_activity_ts: String,
+    #[serde(default)]
+    pub last_turn_context_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -510,6 +518,14 @@ pub struct SpendSummary {
     pub pricing_source: String,
     pub today_cost_usd: f64,
     pub today_cost_nano_usd: u64,
+    #[serde(default)]
+    pub today_input_tokens: u64,
+    #[serde(default)]
+    pub today_output_tokens: u64,
+    #[serde(default)]
+    pub today_cache_read_tokens: u64,
+    #[serde(default)]
+    pub today_cache_creation_tokens: u64,
     pub month_cost_usd: f64,
     pub month_cost_nano_usd: u64,
     pub total_input_tokens: u64,
@@ -519,6 +535,26 @@ pub struct SpendSummary {
     pub sessions: Vec<SessionSpendRow>,
     pub breakers: SpendBreakerConfig,
     pub breaker_status: SpendBreakerStatus,
+}
+
+/// Exact, age-independent spend summary for one agent run across its session IDs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSpendSummary {
+    pub session_ids: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub pricing_source: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub responses: u64,
+    pub cost_usd: f64,
+    pub cost_nano_usd: u64,
+    pub last_turn_context_tokens: u64,
+    #[serde(default)]
+    pub session_cap_usd: Option<f64>,
+    pub session_tripped: bool,
 }
 
 fn utc_today_and_period() -> (String, String) {
@@ -835,6 +871,10 @@ pub fn spend_summary_in_dir(
     let breakers = load_breaker_config_in_dir(config_dir);
 
     let mut today_nano: u64 = 0;
+    let mut today_input: u64 = 0;
+    let mut today_output: u64 = 0;
+    let mut today_cache_read: u64 = 0;
+    let mut today_cache_creation: u64 = 0;
     let mut month_nano: u64 = 0;
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
@@ -847,6 +887,9 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        last_activity_ts: String,
+        last_event_id: i64,
+        last_turn_context_tokens: u64,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -870,6 +913,10 @@ pub fn spend_summary_in_dir(
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {
                 today_nano = today_nano.saturating_add(nano);
+                today_input = today_input.saturating_add(usage.input);
+                today_output = today_output.saturating_add(usage.output);
+                today_cache_read = today_cache_read.saturating_add(usage.cache_read);
+                today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
             }
             total_input = total_input.saturating_add(usage.input);
             total_output = total_output.saturating_add(usage.output);
@@ -887,7 +934,23 @@ pub fn spend_summary_in_dir(
             if entry.agent_kind.is_empty() {
                 entry.agent_kind = agent_kind;
             }
-            if entry.model.is_empty() {
+            let turn_context = usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_creation);
+            let is_latest = entry.last_activity_ts.is_empty()
+                || (ev.ts_utc.as_str(), ev.id)
+                    >= (entry.last_activity_ts.as_str(), entry.last_event_id);
+            if is_latest {
+                entry.last_activity_ts = ev.ts_utc.clone();
+                entry.last_event_id = ev.id;
+                entry.last_turn_context_tokens = turn_context;
+                if let Some(ref explicit_model) = model_opt {
+                    entry.model = explicit_model.clone();
+                } else if entry.model.is_empty() {
+                    entry.model = pricing.model_id.clone();
+                }
+            } else if entry.model.is_empty() {
                 entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
             }
             entry.usage.input = entry.usage.input.saturating_add(usage.input);
@@ -923,6 +986,8 @@ pub fn spend_summary_in_dir(
                 cost_usd,
                 cost_nano_usd: acc.cost_nano,
                 tripped,
+                last_activity_ts: acc.last_activity_ts,
+                last_turn_context_tokens: acc.last_turn_context_tokens,
             }
         })
         .collect();
@@ -941,6 +1006,10 @@ pub fn spend_summary_in_dir(
         pricing_source,
         today_cost_usd,
         today_cost_nano_usd: today_nano,
+        today_input_tokens: today_input,
+        today_output_tokens: today_output,
+        today_cache_read_tokens: today_cache_read,
+        today_cache_creation_tokens: today_cache_creation,
         month_cost_usd: nano_to_usd(month_nano),
         month_cost_nano_usd: month_nano,
         total_input_tokens: total_input,
@@ -950,6 +1019,133 @@ pub fn spend_summary_in_dir(
         sessions,
         breakers,
         breaker_status,
+    })
+}
+
+/// Computes exact, age-independent AI spend for a single agent run by querying
+/// only `session.usage` ledger events indexed by the run's `session_ids` across
+/// all dates without the 400-row activity timeline cap. Runs 100% locally.
+pub fn run_spend_summary_in_dir(
+    repo_path: &str,
+    session_ids: &[String],
+    config_dir: Option<&Path>,
+) -> Result<RunSpendSummary, CommandError> {
+    if session_ids.len() > MAX_RUN_SESSION_IDS {
+        return Err(CommandError::plain(format!(
+            "Too many session_ids ({}); at most {MAX_RUN_SESSION_IDS} are allowed.",
+            session_ids.len()
+        )));
+    }
+    let resolved = crate::engine::git_cli::validate_repo(repo_path)?;
+    let repo_str = resolved.to_string_lossy().into_owned();
+    let (catalog, pricing_source) = load_pricing_catalog(config_dir);
+    let breakers = load_breaker_config_in_dir(config_dir);
+    let session_cap_usd = if breakers.enabled {
+        breakers.session_cap_usd
+    } else {
+        None
+    };
+
+    let mut clean_ids: Vec<String> = Vec::with_capacity(session_ids.len());
+    for raw in session_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !clean_ids.iter().any(|existing| existing == trimmed) {
+            clean_ids.push(trimmed.to_string());
+        }
+    }
+
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
+    let mut cache_creation_tokens: u64 = 0;
+    let mut responses: u64 = 0;
+    let mut cost_nano_usd: u64 = 0;
+    let mut latest_ts = String::new();
+    let mut latest_id: i64 = 0;
+    let mut last_turn_context_tokens: u64 = 0;
+    let mut model: Option<String> = None;
+
+    for sid in &clean_ids {
+        let mut after_id: i64 = 0;
+        for _ in 0..MAX_LEDGER_PAGES {
+            let query = EventQuery {
+                after: after_id,
+                limit: LEDGER_PAGE_SIZE,
+                descending: false,
+                since_ts: None,
+                action: Some("session.usage".to_string()),
+                session_id: Some(sid.clone()),
+                ..Default::default()
+            };
+            let Some(page) = query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES)
+                .map_err(|e| {
+                    CommandError::plain(format!("Could not read ledger for run spend summary: {e}"))
+                })?
+            else {
+                break;
+            };
+            if page.events.is_empty() {
+                break;
+            }
+            let mut last_id = after_id;
+            for ev in &page.events {
+                if ev.id > last_id {
+                    last_id = ev.id;
+                }
+                let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+                    continue;
+                };
+                let agent_kind =
+                    sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
+                let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
+                let nano = compute_cost_nano_usd(usage, pricing);
+
+                input_tokens = input_tokens.saturating_add(usage.input);
+                output_tokens = output_tokens.saturating_add(usage.output);
+                cache_read_tokens = cache_read_tokens.saturating_add(usage.cache_read);
+                cache_creation_tokens = cache_creation_tokens.saturating_add(usage.cache_creation);
+                responses = responses.saturating_add(1);
+                cost_nano_usd = cost_nano_usd.saturating_add(nano);
+
+                let turn_context = usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_creation);
+                let is_latest = latest_ts.is_empty()
+                    || (ev.ts_utc.as_str(), ev.id) >= (latest_ts.as_str(), latest_id);
+                if is_latest {
+                    latest_ts = ev.ts_utc.clone();
+                    latest_id = ev.id;
+                    last_turn_context_tokens = turn_context;
+                    model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
+                } else if model.is_none() {
+                    model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
+                }
+            }
+            if last_id <= after_id || (!page.more && !page.byte_capped) {
+                break;
+            }
+            after_id = last_id;
+        }
+    }
+
+    let cost_usd = nano_to_usd(cost_nano_usd);
+    let session_tripped = session_cap_usd.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
+
+    Ok(RunSpendSummary {
+        session_ids: clean_ids,
+        model,
+        pricing_source,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        responses,
+        cost_usd,
+        cost_nano_usd,
+        last_turn_context_tokens,
+        session_cap_usd,
+        session_tripped,
     })
 }
 
@@ -1050,6 +1246,14 @@ pub fn hook_refusal(cwd: &str, session_id: &str) -> Option<String> {
 
 pub fn spend_summary(repo_path: &str) -> Result<SpendSummary, CommandError> {
     spend_summary_in_dir(repo_path, effective_config_dir().as_deref(), None, None)
+}
+
+/// Production entry point for per-run spend summary reading `effective_config_dir()`.
+pub fn run_spend_summary(
+    repo_path: &str,
+    session_ids: &[String],
+) -> Result<RunSpendSummary, CommandError> {
+    run_spend_summary_in_dir(repo_path, session_ids, effective_config_dir().as_deref())
 }
 
 pub fn save_breaker_config(cfg: SpendBreakerConfig) -> Result<SpendBreakerConfig, CommandError> {
@@ -1600,5 +1804,212 @@ mod tests {
             best_legacy as f64 / best_new.max(1) as f64
         );
         assert!(best_new <= best_legacy);
+    }
+
+    #[test]
+    fn run_spend_summary_isolates_run_sessions_and_tracks_latest_turn_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(1.0),
+            },
+        )
+        .unwrap();
+
+        // Two turns belonging to the inspected run across its two session IDs.
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("run-agent-1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 100_000, "output": 20_000, "cache_read": 50_000, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("run-pty-1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 40_000, "output": 30_000, "cache_read": 80_000, "cache_creation": 10_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Unrelated repo session that must NOT bleed into this run's spend.
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("other-session".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-opus-4-6",
+                    "usage": { "input": 500_000, "output": 100_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let summary = run_spend_summary_in_dir(
+            &repo_str,
+            &[
+                "run-agent-1".into(),
+                "run-pty-1".into(),
+                "run-agent-1".into(),
+            ],
+            Some(dir.path()),
+        )
+        .unwrap();
+
+        assert_eq!(summary.session_ids, vec!["run-agent-1", "run-pty-1"]);
+        assert_eq!(summary.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(summary.responses, 2);
+        assert_eq!(summary.input_tokens, 140_000);
+        assert_eq!(summary.output_tokens, 50_000);
+        assert_eq!(summary.cache_read_tokens, 130_000);
+        assert_eq!(summary.cache_creation_tokens, 10_000);
+        // Latest turn context = 40_000 + 80_000 + 10_000 = 130_000 (not cumulative 280_000).
+        assert_eq!(summary.last_turn_context_tokens, 130_000);
+        // Turn 1: 0.1*3 + 0.02*15 + 0.05*0.3 = 0.615 USD
+        // Turn 2: 0.04*3 + 0.03*15 + 0.08*0.3 + 0.01*3.75 = 0.12 + 0.45 + 0.024 + 0.0375 = 0.6315 USD
+        // Total = 1.2465 USD -> trips $1.00 per-session cap!
+        assert_eq!(summary.cost_nano_usd, 1_246_500_000);
+        assert_eq!(summary.session_cap_usd, Some(1.0));
+        assert!(summary.session_tripped);
+    }
+
+    #[test]
+    fn run_spend_summary_enforces_session_id_cap_and_handles_empty_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let too_many: Vec<String> = (0..=MAX_RUN_SESSION_IDS)
+            .map(|i| format!("s-{i}"))
+            .collect();
+        assert!(run_spend_summary_in_dir(&repo_str, &too_many, Some(dir.path())).is_err());
+
+        let empty = run_spend_summary_in_dir(&repo_str, &["  ".into()], Some(dir.path())).unwrap();
+        assert!(empty.session_ids.is_empty());
+        assert_eq!(empty.responses, 0);
+        assert_eq!(empty.cost_nano_usd, 0);
+        assert!(!empty.session_tripped);
+    }
+
+    #[test]
+    fn spend_summary_separates_today_tokens_and_tracks_latest_turn_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("s-multi".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 100_000, "output": 5_000, "cache_read": 20_000, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("s-multi".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 15_000, "output": 2_000, "cache_read": 35_000, "cache_creation": 5_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let summary_today =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert_eq!(summary_today.today_input_tokens, 115_000);
+        assert_eq!(summary_today.today_output_tokens, 7_000);
+        assert_eq!(summary_today.today_cache_read_tokens, 55_000);
+        assert_eq!(summary_today.today_cache_creation_tokens, 5_000);
+        assert_eq!(summary_today.sessions.len(), 1);
+        assert!(!summary_today.sessions[0].last_activity_ts.is_empty());
+        // Latest turn context = 15_000 + 35_000 + 5_000 = 55_000
+        assert_eq!(summary_today.sessions[0].last_turn_context_tokens, 55_000);
+
+        // When today_override is another day in the same period, today_*_tokens are 0 while month totals remain.
+        let summary_other_day = spend_summary_in_dir(
+            &repo_str,
+            Some(dir.path()),
+            Some("1999-01-01"),
+            Some(&period),
+        )
+        .unwrap();
+        assert_eq!(summary_other_day.today_input_tokens, 0);
+        assert_eq!(summary_other_day.today_output_tokens, 0);
+        assert_eq!(summary_other_day.today_cost_nano_usd, 0);
+        assert_eq!(summary_other_day.total_input_tokens, 115_000);
     }
 }
