@@ -81,7 +81,7 @@ export interface MaviSummary {
   /** How the last turn ended: "ok", "failed", "interrupted", or "rate_limited"; null before any. */
   readonly last_turn: string | null;
   /** Active rate-limit cooldown metadata when `phase === "rate_limited"`. */
-  readonly rate_limit?: MaviRateLimit | null;
+  readonly rate_limit?: MaviRateLimit;
   /** True while a transient SSH transport drop is actively reconnecting. */
   readonly reconnecting: boolean;
   /** Host-aggregated context saturation and rate-limit telemetry. */
