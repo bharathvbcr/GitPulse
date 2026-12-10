@@ -24,6 +24,7 @@ export interface RegisterPushTokenOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly now?: () => number;
   readonly path?: string;
+  readonly shouldCommit?: () => boolean;
 }
 
 export interface RegisterPushTokenResult {
@@ -124,6 +125,10 @@ export async function registerDevicePushToken(
   const token = typeof devicePushToken?.data === "string" ? devicePushToken.data.trim() : "";
   if (!token) {
     return { registered: false, reason: "empty_token" };
+  }
+
+  if (options.shouldCommit && !options.shouldCommit()) {
+    return { registered: false, platform: normalizePushPlatform(String(devicePushToken.type ?? "")), token, reason: "relay_error" };
   }
 
   const platform = normalizePushPlatform(String(devicePushToken.type ?? ""));

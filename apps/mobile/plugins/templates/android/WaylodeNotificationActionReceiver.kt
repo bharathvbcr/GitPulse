@@ -30,9 +30,12 @@ class WaylodeNotificationActionReceiver : BroadcastReceiver() {
         // Persist pending deny intent synchronously before resuming the app so ControlPlaneProvider
         // immediately drains `gitpulse_pending_denials`, signs with StrongBox/TEE P-256, and dispatches `approval_decide`.
         val prefs = context.getSharedPreferences("gitpulse_pending_denials", Context.MODE_PRIVATE)
-        prefs.edit()
+        val persisted = prefs.edit()
             .putString(ticketId, "$decision|$hostId|$inputSha256|$expiresAt|${System.currentTimeMillis()}")
             .commit()
+        if (!persisted) {
+            return
+        }
 
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(ticketId.hashCode())

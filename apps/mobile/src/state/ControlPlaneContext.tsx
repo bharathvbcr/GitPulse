@@ -159,20 +159,26 @@ export function ControlPlaneProvider({
   // using Ed25519 headers from WaylodeCrypto.signRelayRequest once device keys are ready.
   useEffect(() => {
     if (!deviceKeys) return;
+    let active = true;
+    let registrationGen = 0;
     let tokenSubRemove: (() => void) | undefined;
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const Notifications = require("expo-notifications") as PushNotificationsPermissionsModule;
 
+      const initialGen = ++registrationGen;
       void registerDevicePushToken({
         notifications: Notifications,
         relayWsBaseUrl,
+        shouldCommit: () => active && registrationGen === initialGen,
       }).catch(() => {});
 
       const tokenSub = Notifications.addPushTokenListener?.((refreshed) => {
         const token = typeof refreshed?.data === "string" ? refreshed.data.trim() : "";
         if (!token) return;
+        const refreshGen = ++registrationGen;
+        if (!active || registrationGen !== refreshGen) return;
         void submitDevicePushTokenToRelay({
           relayWsBaseUrl,
           platform: normalizePushPlatform(String(refreshed.type ?? "")),
@@ -185,9 +191,17 @@ export function ControlPlaneProvider({
     }
 
     return () => {
+      active = false;
+      registrationGen += 1;
       tokenSubRemove?.();
     };
   }, [deviceKeys, relayWsBaseUrl]);
+
+  // Drain queued Android pending denials once the encrypted tunnel connects.
+  useEffect(() => {
+    if (state.connectionState !== "connected") return;
+    void drainPendingDenials({ client }).catch(() => {});
+  }, [client, state.connectionState]);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve),
   // handle warm & cold notification tap deep-linking to /approvals/[ticketId], and drain Android

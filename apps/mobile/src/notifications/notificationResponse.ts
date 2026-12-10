@@ -29,7 +29,10 @@ export interface ApprovalRouterLike {
 }
 
 export interface ApprovalResponseClientLike {
-  getState: () => { readonly openTickets: readonly ApprovalTicket[] };
+  getState: () => {
+    readonly openTickets: readonly ApprovalTicket[];
+    readonly connectionState?: string;
+  };
   requestInboxSnapshot: () => void;
   submitApprovalDecision: (signed: SignedApprovalDecision) => void;
 }
@@ -104,18 +107,43 @@ export async function handleApprovalNotificationResponse(params: {
   }
 
   const ticketId = extractTicketIdFromNotificationData(data);
-  const hostId =
+  if (!ticketId) {
+    return "ignored";
+  }
+
+  // Only allow Deny signing if the ticket matches trusted openTickets state or was
+  // explicitly authenticated by the native NSE after Ed25519 + X25519 preview decryption.
+  const trustedTicket = client.getState().openTickets.find((t) => t.ticket_id === ticketId);
+  const previewAuthenticated = data.preview_authenticated === true;
+  if (!trustedTicket && !previewAuthenticated) {
+    return "ignored";
+  }
+
+  const rawHostId =
     typeof data.host_id === "string" && data.host_id.trim().length > 0
       ? data.host_id.trim()
       : typeof data.host_device === "string"
         ? data.host_device.trim()
         : "";
-  const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256.trim() : "";
-  const expiresAt =
-    typeof data.expires_at === "number" && Number.isFinite(data.expires_at)
+  const rawInputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256.trim() : "";
+
+  if (trustedTicket) {
+    if (rawHostId && rawHostId !== trustedTicket.host_id) {
+      return "ignored";
+    }
+    if (rawInputSha256 && rawInputSha256 !== trustedTicket.input_sha256) {
+      return "ignored";
+    }
+  }
+
+  const hostId = trustedTicket ? trustedTicket.host_id : rawHostId;
+  const inputSha256 = trustedTicket ? trustedTicket.input_sha256 : rawInputSha256;
+  const expiresAt = trustedTicket
+    ? trustedTicket.expires_at
+    : typeof data.expires_at === "number" && Number.isFinite(data.expires_at)
       ? data.expires_at
       : Math.floor(Date.now() / 1000) + 300;
-  if (!ticketId || !hostId || !inputSha256) {
+  if (!hostId || !inputSha256) {
     return "ignored";
   }
 
@@ -139,12 +167,15 @@ export async function handleApprovalNotificationResponse(params: {
  * over the encrypted tunnel, and clears the persisted entry.
  */
 export async function drainPendingDenials(params: {
-  readonly client: Pick<ApprovalResponseClientLike, "submitApprovalDecision">;
+  readonly client: Pick<ApprovalResponseClientLike, "submitApprovalDecision"> &
+    Partial<Pick<ApprovalResponseClientLike, "getState">>;
   readonly crypto?: NotificationCryptoLike;
   readonly inFlightTicketIds?: Set<string>;
+  readonly nowSec?: () => number;
 }): Promise<PendingDenialEntry[]> {
   const crypto = params.crypto ?? WaylodeCrypto;
   const inFlight = params.inFlightTicketIds ?? new Set<string>();
+  const nowSec = params.nowSec ?? (() => Math.floor(Date.now() / 1000));
   const entries = await crypto.getPendingDenials();
   const processed: PendingDenialEntry[] = [];
 
@@ -154,6 +185,16 @@ export async function drainPendingDenials(params: {
     }
     if (!entry.ticket_id || !entry.host_id || !entry.input_sha256) {
       await crypto.clearPendingDenial(entry.ticket_id);
+      continue;
+    }
+    // Discard expired pending denials without signing or submitting stale decisions.
+    if (entry.expires_at > 0 && entry.expires_at <= nowSec()) {
+      await crypto.clearPendingDenial(entry.ticket_id);
+      continue;
+    }
+    // Keep pending denials persisted while the encrypted control-plane tunnel is disconnected.
+    const connectionState = params.client.getState?.().connectionState;
+    if (connectionState && connectionState !== "connected") {
       continue;
     }
     if (inFlight.has(entry.ticket_id)) {

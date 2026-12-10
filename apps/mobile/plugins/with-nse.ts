@@ -109,6 +109,7 @@ interface XcodeProjectLike {
     buildPhaseType: string,
     comment: string,
     target?: string,
+    optionsOrFolderType?: string,
   ) => unknown;
   addFramework?: (
     path: string,
@@ -327,6 +328,19 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
             embed: false,
             link: true,
           });
+
+          // Establish target dependency and embed the .appex in the main app target.
+          const mainTargetUuid = xcodeProject.getFirstTarget?.()?.uuid;
+          if (mainTargetUuid && mainTargetUuid !== targetUuid) {
+            xcodeProject.addTargetDependency?.(mainTargetUuid, [targetUuid]);
+            xcodeProject.addBuildPhase?.(
+              [`${extName}.appex`],
+              "PBXCopyFilesBuildPhase",
+              "Embed App Extensions",
+              mainTargetUuid,
+              "app_extension",
+            );
+          }
         }
 
         // Apply App Group entitlements, Info.plist, bundle ID, and framework search paths to NSE build configs.
@@ -365,6 +379,15 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     }
 
     if (configPlugins.withAndroidManifest) {
+      const appAndroidPackage = config.android?.package ?? "com.gitpulse.mobile";
+      const useFullyQualifiedAndroidNames = androidPackage !== appAndroidPackage;
+      const serviceManifestName = useFullyQualifiedAndroidNames
+        ? `${androidPackage}.push.WaylodeMessagingService`
+        : ".push.WaylodeMessagingService";
+      const receiverManifestName = useFullyQualifiedAndroidNames
+        ? `${androidPackage}.push.WaylodeNotificationActionReceiver`
+        : ".push.WaylodeNotificationActionReceiver";
+
       nextConfig = configPlugins.withAndroidManifest(nextConfig, (modConfig) => {
         const app = modConfig.modResults.manifest.application?.[0];
         if (app) {
@@ -372,12 +395,12 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           const hasService = services.some(
             (s) =>
               (s.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeMessagingService",
+              serviceManifestName,
           );
           if (!hasService) {
             services.push({
               $: {
-                "android:name": ".push.WaylodeMessagingService",
+                "android:name": serviceManifestName,
                 "android:exported": "false",
               },
               "intent-filter": [
@@ -393,12 +416,12 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           const hasReceiver = receivers.some(
             (r) =>
               (r.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeNotificationActionReceiver",
+              receiverManifestName,
           );
           if (!hasReceiver) {
             receivers.push({
               $: {
-                "android:name": ".push.WaylodeNotificationActionReceiver",
+                "android:name": receiverManifestName,
                 "android:exported": "false",
               },
             });

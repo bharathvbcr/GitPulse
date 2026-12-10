@@ -74,6 +74,17 @@ final class NotificationService: UNNotificationServiceExtension {
             if let expiresAt = preview.expiresAt {
                 mutableContent.userInfo["expires_at"] = expiresAt
             }
+            let hasDenyMetadata =
+                (preview.ticketId?.isEmpty == false) &&
+                (preview.hostId?.isEmpty == false) &&
+                (preview.inputSha256?.isEmpty == false)
+            if hasDenyMetadata {
+                mutableContent.userInfo["preview_authenticated"] = true
+                mutableContent.categoryIdentifier = Self.approvalCategoryIdentifier
+            } else {
+                mutableContent.userInfo.removeValue(forKey: "preview_authenticated")
+                mutableContent.categoryIdentifier = ""
+            }
         } catch {
             applyGenericFallback(to: mutableContent)
         }
@@ -92,7 +103,12 @@ final class NotificationService: UNNotificationServiceExtension {
         content.title = "Waylode Approval Required"
         content.subtitle = ""
         content.body = "Open Waylode to inspect the full command and verify its hash before deciding."
-        content.categoryIdentifier = Self.approvalCategoryIdentifier
+        content.categoryIdentifier = ""
+        content.userInfo.removeValue(forKey: "preview_authenticated")
+        content.userInfo.removeValue(forKey: "ticket_id")
+        content.userInfo.removeValue(forKey: "host_id")
+        content.userInfo.removeValue(forKey: "input_sha256")
+        content.userInfo.removeValue(forKey: "expires_at")
         content.sound = .default
     }
 

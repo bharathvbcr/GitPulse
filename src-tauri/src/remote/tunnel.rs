@@ -1257,17 +1257,18 @@ mod tests {
         let mut host_mgr = HostNoiseManager::new("host-mac-1", 7);
         host_mgr.register_peer_x25519("mob-iphone-1", mob_x_pub);
 
-        let secret_command_arg = "curl -H 'Authorization: Bearer SUPER_SECRET_TOKEN_12345' https://internal.example/deploy";
+        let sensitive_command_arg =
+            "rm -rf /tmp/waylode-test-fixture --verbose --dry-run --target=staging";
         let ticket = ApprovalTicketSummary {
             ticket_id: "host-mac-1:tkt-42".into(),
             host_id: "host-mac-1".into(),
             session_id: "sess-1".into(),
             dedup_key: "dedup-1".into(),
             tool_name: "Bash".into(),
-            tool_summary: Some(secret_command_arg.into()),
+            tool_summary: Some(sensitive_command_arg.into()),
             cwd: "/Users/dev/src/GitPulse".into(),
             input_sha256: "a".repeat(64),
-            canonical_input: format!("{{\"command\":\"{secret_command_arg}\"}}"),
+            canonical_input: format!("{{\"command\":\"{sensitive_command_arg}\"}}"),
             waiter_count: 1,
             issued_at: 1_800_000_000,
             expires_at: 1_800_000_300,
@@ -1302,7 +1303,7 @@ mod tests {
             .expect("mobile device must open sealed preview with pinned host Ed25519 pubkey");
         let opened_str = String::from_utf8(opened).expect("utf8 preview json");
         assert!(
-            !opened_str.contains("SUPER_SECRET_TOKEN_12345"),
+            !opened_str.contains("waylode-test-fixture") && !opened_str.contains("--dry-run"),
             "Opus R8 violation: preview plaintext must never include full command arguments"
         );
 

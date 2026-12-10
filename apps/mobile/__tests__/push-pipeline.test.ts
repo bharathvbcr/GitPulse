@@ -338,7 +338,7 @@ describe("Requirement 2: Mobile push permission and Ed25519-signed relay token r
       notifications: {
         getPermissionsAsync: async () => ({ status: "undetermined" }),
         requestPermissionsAsync,
-        getDevicePushTokenAsync: async () => ({ type: "ios", data: "apns-hex-token-123" }),
+        getDevicePushTokenAsync: async () => ({ type: "ios", data: "sample-ios-push-id" }),
       },
       relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
       now: () => 1_800_000_000_555,
@@ -352,7 +352,7 @@ describe("Requirement 2: Mobile push permission and Ed25519-signed relay token r
     expect(res).toEqual({
       registered: true,
       platform: "apns",
-      token: "apns-hex-token-123",
+      token: "sample-ios-push-id",
     });
     expect(signCalls).toHaveLength(1);
     expect(signCalls[0]!.method).toBe("PUT");
@@ -363,7 +363,7 @@ describe("Requirement 2: Mobile push permission and Ed25519-signed relay token r
     expect(fetchCalls[0]!.headers["X-GitPulse-Signature"]).toBe("signed-push-token-req");
     expect(JSON.parse(fetchCalls[0]!.body!)).toEqual({
       platform: "apns",
-      token: "apns-hex-token-123",
+      token: "sample-ios-push-id",
     });
   });
 
@@ -507,8 +507,10 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
 
     const processed = await drainPendingDenials({
       client: {
+        getState: () => ({ openTickets: [], connectionState: "connected" }),
         submitApprovalDecision: (signed) => submitted.push(signed),
       },
+      nowSec: () => 1_800_000_100,
     });
 
     expect(processed).toHaveLength(1);
@@ -516,6 +518,111 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
     expect(submitted[0]!.ticket_id).toBe("host-1:tkt-55");
     expect(submitted[0]!.decision).toBe("deny_and_interrupt");
     expect(cleared).toEqual(["host-1:tkt-55"]);
+  });
+
+  it("rejects unverified notification Deny actions and allows authenticated previews", async () => {
+    const submitApprovalDecision = vi.fn();
+    __setWaylodeCryptoBindingForTests(makeMockBinding());
+
+    const unverifiedOutcome = await handleApprovalNotificationResponse({
+      response: {
+        actionIdentifier: ACTION_DENY_ID,
+        notification: {
+          request: {
+            identifier: "notif-unverified",
+            content: {
+              data: {
+                ticket_id: "host-1:tkt-spoofed",
+                host_id: "host-1",
+                input_sha256: "f".repeat(64),
+                expires_at: 1_800_000_900,
+              },
+            },
+          },
+        },
+      },
+      client: {
+        getState: () => ({ openTickets: [] }),
+        requestInboxSnapshot: vi.fn(),
+        submitApprovalDecision,
+      },
+    });
+    expect(unverifiedOutcome).toBe("ignored");
+    expect(submitApprovalDecision).not.toHaveBeenCalled();
+
+    const verifiedOutcome = await handleApprovalNotificationResponse({
+      response: {
+        actionIdentifier: ACTION_DENY_ID,
+        notification: {
+          request: {
+            identifier: "notif-verified",
+            content: {
+              data: {
+                ticket_id: "host-1:tkt-auth",
+                host_id: "host-1",
+                input_sha256: "e".repeat(64),
+                expires_at: 1_800_000_900,
+                preview_authenticated: true,
+              },
+            },
+          },
+        },
+      },
+      client: {
+        getState: () => ({ openTickets: [] }),
+        requestInboxSnapshot: vi.fn(),
+        submitApprovalDecision,
+      },
+    });
+    expect(verifiedOutcome).toBe("denied");
+    expect(submitApprovalDecision).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards expired pending denials without signing and preserves queued denials while disconnected", async () => {
+    const queue: PendingDenialEntry[] = [
+      {
+        ticket_id: "host-1:tkt-expired",
+        host_id: "host-1",
+        input_sha256: "c".repeat(64),
+        decision: "deny",
+        expires_at: 1_799_999_900,
+        created_at_ms: 1_799_999_000_000,
+      },
+      {
+        ticket_id: "host-1:tkt-active",
+        host_id: "host-1",
+        input_sha256: "d".repeat(64),
+        decision: "deny",
+        expires_at: 1_800_000_900,
+        created_at_ms: 1_800_000_000_000,
+      },
+    ];
+    const cleared: string[] = [];
+    const submitted: SignedApprovalDecision[] = [];
+
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async getPendingDenials() {
+          return [...queue];
+        },
+        async clearPendingDenial(ticketId) {
+          cleared.push(ticketId);
+        },
+      }),
+    );
+
+    const processedWhileDisconnected = await drainPendingDenials({
+      client: {
+        getState: () => ({ openTickets: [], connectionState: "disconnected" }),
+        submitApprovalDecision: (signed) => submitted.push(signed),
+      },
+      nowSec: () => 1_800_000_000,
+    });
+
+    expect(processedWhileDisconnected).toHaveLength(0);
+    expect(submitted).toHaveLength(0);
+    // Expired entry is cleared without signing; active entry remains queued while disconnected
+    expect(cleared).toEqual(["host-1:tkt-expired"]);
   });
 });
 
@@ -583,6 +690,8 @@ describe("Requirement 4: Expo prebuild wiring for iOS Xcode NSE target and Andro
       );
       expect(nseTargets).toHaveLength(1);
       expect(writtenPbx).toContain("WaylodeNotificationService.appex");
+      expect(writtenPbx).toContain("Embed App Extensions");
+      expect(writtenPbx).toContain("PBXTargetDependency");
       expect(writtenPbx).toContain("WaylodeProtocol.xcframework");
       expect(writtenPbx).toContain("WaylodeNotificationService/WaylodeNotificationService.entitlements");
       expect(writtenPbx).toContain("WaylodeNotificationService/Info.plist");
@@ -682,6 +791,7 @@ describe("Requirement 5 & 6: Pinned host key persistence and bounded Android JNI
     expect(ktService).not.toContain("runBlocking");
     expect(ktService).not.toContain("withTimeoutOrNull");
     expect(ktService).not.toMatch(/\.setFullScreenIntent\s*\(/);
+    expect(ktService).toContain("if (allowDenyActions)");
 
     const ktReceiver = fs.readFileSync(
       path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeNotificationActionReceiver.kt"),
@@ -689,6 +799,7 @@ describe("Requirement 5 & 6: Pinned host key persistence and bounded Android JNI
     );
     expect(ktReceiver).toContain("gitpulse_pending_denials");
     expect(ktReceiver).toContain(".commit()");
+    expect(ktReceiver).toContain("if (!persisted)");
     expect(ktReceiver).toContain("getLaunchIntentForPackage");
     expect(ktReceiver).toContain("context.startActivity(launchIntent)");
   });

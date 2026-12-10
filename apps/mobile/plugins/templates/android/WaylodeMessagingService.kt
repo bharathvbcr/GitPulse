@@ -60,10 +60,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         ensureNotificationChannel()
 
         val data = message.data
-        val ticketId = data["ticket_id"].orEmpty()
         val hostDevice = data["host_device"] ?: data["host_id"].orEmpty()
-        val inputSha256 = data["input_sha256"].orEmpty()
-        val expiresAt = data["expires_at"]?.toLongOrNull() ?: (System.currentTimeMillis() / 1000L + 300L)
         val previewCtB64 = data["preview_ct_b64"] ?: data["preview_ct"]
 
         val future = decryptExecutor.submit<JSONObject?> {
@@ -78,11 +75,19 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             null
         }
 
-        val resolvedTicketId = preview?.optString("ticket_id")?.takeIf { it.isNotEmpty() } ?: ticketId
-        val resolvedHostId = preview?.optString("host_id")?.takeIf { it.isNotEmpty() } ?: hostDevice
-        val resolvedInputSha256 =
-            preview?.optString("input_sha256")?.takeIf { it.isNotEmpty() } ?: inputSha256
-        val resolvedExpiresAt = preview?.optLong("expires_at", 0L)?.takeIf { it > 0L } ?: expiresAt
+        // Only trust denial metadata from an authenticated (Ed25519 + X25519) decrypted preview.
+        // Unverified outer FCM data must never enable lock-screen Deny actions.
+        val resolvedTicketId = preview?.optString("ticket_id").orEmpty()
+        val resolvedHostId = preview?.optString("host_id")?.takeIf { it.isNotEmpty() }
+            ?: if (preview != null) hostDevice else ""
+        val resolvedInputSha256 = preview?.optString("input_sha256").orEmpty()
+        val resolvedExpiresAt = preview?.optLong("expires_at", 0L)?.takeIf { it > 0L }
+            ?: (System.currentTimeMillis() / 1000L + 300L)
+        val allowDenyActions =
+            preview != null &&
+                resolvedTicketId.isNotEmpty() &&
+                resolvedHostId.isNotEmpty() &&
+                resolvedInputSha256.isNotEmpty()
         val title = preview?.optString("title")?.takeIf { it.isNotEmpty() }
             ?: "Waylode Approval Required"
         val body = preview?.optString("body")?.takeIf { it.isNotEmpty() }
@@ -93,6 +98,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             hostId = resolvedHostId,
             inputSha256 = resolvedInputSha256,
             expiresAt = resolvedExpiresAt,
+            allowDenyActions = allowDenyActions,
             title = title,
             body = body,
         )
@@ -137,6 +143,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         hostId: String,
         inputSha256: String,
         expiresAt: Long,
+        allowDenyActions: Boolean,
         title: String,
         body: String,
     ) {
@@ -155,26 +162,9 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val denyPendingIntent = buildActionPendingIntent(
-            action = ACTION_DENY,
-            requestCode = notificationId xor 0x11,
-            ticketId = ticketId,
-            hostId = hostId,
-            inputSha256 = inputSha256,
-            expiresAt = expiresAt,
-        )
-        val denyStopPendingIntent = buildActionPendingIntent(
-            action = ACTION_DENY_AND_INTERRUPT,
-            requestCode = notificationId xor 0x22,
-            ticketId = ticketId,
-            hostId = hostId,
-            inputSha256 = inputSha256,
-            expiresAt = expiresAt,
-        )
-
         // Opus M1: Expose ONLY Deny and Deny & Stop on notifications — NEVER Approve.
         // Opus M5: Always post a visible notification; never use full-screen intents.
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(title)
             .setContentText(body)
@@ -184,9 +174,30 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
-            .addAction(0, "Deny", denyPendingIntent)
-            .addAction(0, "Deny & Stop", denyStopPendingIntent)
-            .build()
+
+        if (allowDenyActions) {
+            val denyPendingIntent = buildActionPendingIntent(
+                action = ACTION_DENY,
+                requestCode = notificationId xor 0x11,
+                ticketId = ticketId,
+                hostId = hostId,
+                inputSha256 = inputSha256,
+                expiresAt = expiresAt,
+            )
+            val denyStopPendingIntent = buildActionPendingIntent(
+                action = ACTION_DENY_AND_INTERRUPT,
+                requestCode = notificationId xor 0x22,
+                ticketId = ticketId,
+                hostId = hostId,
+                inputSha256 = inputSha256,
+                expiresAt = expiresAt,
+            )
+            builder
+                .addAction(0, "Deny", denyPendingIntent)
+                .addAction(0, "Deny & Stop", denyStopPendingIntent)
+        }
+
+        val notification = builder.build()
 
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(notificationId, notification)
