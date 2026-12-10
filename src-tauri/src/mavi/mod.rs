@@ -886,8 +886,9 @@ pub async fn cmd_mavi_file_diff(
 }
 
 /// Validates and reverse-applies one selective hunk patch against a local
-/// worktree, enforcing [`PatchBuilder::validate_file_patch`], `guard_file`,
-/// and [`crate::engine::git_writer::GitWriter::apply_patch_to_worktree`].
+/// worktree, enforcing [`PatchBuilder::validate_file_patch`], header/line-type
+/// agreement, `guard_file` with the effective file operation, `guard_command`
+/// for `git apply`, and [`crate::engine::git_writer::GitWriter::apply_patch_to_worktree`].
 ///
 /// Remote (`MaviTarget::Ssh`) sessions are explicitly refused so local
 /// worktree revert controls cannot target remote checkouts.
@@ -895,7 +896,7 @@ fn revert_hunk_for_target(
     target: &MaviTarget,
     file_patch: &crate::diff::patch_builder::FilePatch,
 ) -> Result<crate::commands::Guarded<()>, CommandError> {
-    use crate::diff::patch_builder::PatchBuilder;
+    use crate::diff::patch_builder::{DiffLineType, PatchBuilder};
     use crate::engine::git_writer::GitWriter;
 
     let root = match target {
@@ -909,18 +910,57 @@ fn revert_hunk_for_target(
 
     PatchBuilder::validate_file_patch(file_patch)?;
 
-    // Enforce the file write gate on every concrete repo-relative path touched
-    // by the patch so restricted/credential files cannot be overwritten.
-    crate::engine::process::mark_user_action(root);
-    let primary_path = if file_patch.new_path != "/dev/null" {
-        file_patch.new_path.as_str()
-    } else {
-        file_patch.old_path.as_str()
+    // Determine the effective file operation for the reverse patch and verify
+    // that path headers agree with the selected hunk line types so a crafted
+    // patch cannot delete or create a file under a weaker "modify" verdict.
+    let (primary_path, file_op) = match (file_patch.old_path.as_str(), file_patch.new_path.as_str())
+    {
+        ("/dev/null", "/dev/null") => {
+            return Err(CommandError::plain(
+                "Patch must reference a concrete repository file.",
+            ));
+        }
+        (old, "/dev/null") => {
+            let only_additions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Addition)
+            });
+            if !only_additions {
+                return Err(CommandError::plain(
+                    "Deletion revert patch may only select added lines.",
+                ));
+            }
+            (old, "delete")
+        }
+        ("/dev/null", new) => {
+            let only_deletions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Deletion)
+            });
+            if !only_deletions {
+                return Err(CommandError::plain(
+                    "Creation revert patch may only select deleted lines.",
+                ));
+            }
+            (new, "create")
+        }
+        (old, new) if old == new => (new, "modify"),
+        _ => {
+            return Err(CommandError::plain(
+                "Hunk revert patch must target a single file path.",
+            ));
+        }
     };
-    let policy = crate::harness::guard_file(root, primary_path, "modify")?;
-    if file_patch.old_path != "/dev/null" && file_patch.old_path != primary_path {
-        crate::harness::guard_file(root, &file_patch.old_path, "modify")?;
-    }
+
+    // Enforce both the file write gate (with the exact operation) and the
+    // command gate for `git apply` before mutating the worktree.
+    crate::engine::process::mark_user_action(root);
+    let file_policy = crate::harness::guard_file(root, primary_path, file_op)?;
+    let cmd_policy =
+        crate::harness::guard_command(root, &GitWriter::apply_patch_to_worktree_argv())?;
+    let policy = crate::commands::strictest_verdict(file_policy, cmd_policy);
 
     let reverse_patch = PatchBuilder::build_selective_patch(file_patch, false);
     GitWriter::apply_patch_to_worktree(root, &reverse_patch)?;
@@ -1346,6 +1386,28 @@ mod tests {
         };
         let err = revert_hunk_for_target(&local_target, &traversal).unwrap_err();
         assert!(err.to_string().contains(".."));
+
+        let mismatched_delete = FilePatch {
+            old_path: "src/app.ts".into(),
+            new_path: "/dev/null".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 0,
+                new_lines: 0,
+                header: "@@ -1,1 +0,0 @@".into(),
+                lines: vec![UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(1),
+                    new_line_no: None,
+                    content: "line1".into(),
+                    is_selected: true,
+                    no_newline: false,
+                }],
+            }],
+        };
+        let err = revert_hunk_for_target(&local_target, &mismatched_delete).unwrap_err();
+        assert!(err.to_string().contains("only select added lines"));
     }
 
     #[test]
@@ -1387,11 +1449,11 @@ mod tests {
             old_path: "sample.txt".into(),
             new_path: "sample.txt".into(),
             hunks: vec![UnifiedDiffHunk {
-                old_start: 10,
-                old_lines: 3,
-                new_start: 11,
-                new_lines: 4,
-                header: "@@ -10,3 +11,4 @@".into(),
+                old_start: 11,
+                old_lines: 4,
+                new_start: 10,
+                new_lines: 3,
+                header: "@@ -11,4 +10,3 @@".into(),
                 lines: vec![
                     UnifiedDiffLine {
                         line_type: DiffLineType::Context,

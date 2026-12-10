@@ -94,6 +94,7 @@ describe("MaviReviewWorkspace & MaviChanges integration", () => {
   it("mounts MaviReviewWorkspace lazily through a module-scope LazyView loader in MaviView", () => {
     const source = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
     expect(source).toContain('const loadMaviReviewWorkspace: ViewLoader = () => import("./MaviReviewWorkspace.svelte")');
+    expect(source).not.toMatch(/import\s+[^;]*from\s+["']\.\/MaviReviewWorkspace\.svelte["']/);
     expect(source).toContain("<LazyView");
     expect(source).toContain("load={loadMaviReviewWorkspace}");
     expect(source).toContain("style:z-index={LAYERS.MODAL}");
@@ -124,6 +125,7 @@ describe("MaviReviewWorkspace & MaviChanges integration", () => {
     expect(body).toContain('data-testid="mavi-changes-review-all"');
     expect(body).toContain("Review all");
     expect(body).toContain('data-testid="mavi-change-comment-count"');
+    expect(body).toMatch(/data-testid="mavi-change-comment-count"[^>]*>[\s\S]*?\b1\b[\s\S]*?<\/span>/);
   });
 
   it("renders multi-file review workspace with file rail, unified/split toggle, and send comments action", () => {

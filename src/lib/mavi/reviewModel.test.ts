@@ -42,6 +42,23 @@ describe("mavi reviewModel", () => {
     ]);
   });
 
+  it("swaps old and new hunk coordinates so reverse patch targets current worktree lines", () => {
+    const shiftedHunk: MaviHunk = {
+      oldStart: 10,
+      oldLines: 3,
+      newStart: 25,
+      newLines: 4,
+      lines: [" ctx1", "-oldLine", "+newLine1", "+newLine2", " ctx2"],
+    };
+    const patch = buildRevertHunkPatch("src/app.ts", shiftedHunk);
+    expect(patch).not.toBeNull();
+    expect(patch!.hunks[0]!.old_start).toBe(25);
+    expect(patch!.hunks[0]!.old_lines).toBe(4);
+    expect(patch!.hunks[0]!.new_start).toBe(10);
+    expect(patch!.hunks[0]!.new_lines).toBe(3);
+    expect(patch!.hunks[0]!.header).toBe("@@ -25,4 +10,3 @@");
+  });
+
   it("returns null when a hunk has no additions or deletions", () => {
     const contextOnly: MaviHunk = {
       oldStart: 1,

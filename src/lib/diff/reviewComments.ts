@@ -120,15 +120,24 @@ function formatLineAnchor(comment: ReviewComment): string {
     : `${safePath}:${comment.startLine}`;
 }
 
+export interface FormattedReviewCommentsBatch {
+  readonly text: string;
+  readonly includedIds: readonly string[];
+  readonly omittedCount: number;
+}
+
 /**
  * Formats anchored review comments into a deterministic, control-char-safe
- * agent prompt capped to `AGENT_MESSAGE_MAX_BYTES`.
+ * agent prompt capped to `AGENT_MESSAGE_MAX_BYTES`, returning the exact IDs
+ * included so callers only clear comments that were actually delivered.
  */
-export function formatReviewCommentsForAgent(
+export function formatReviewCommentsForAgentBatch(
   comments: readonly ReviewComment[],
   options: { label?: string; prNumber?: number } = {},
-): string {
-  if (comments.length === 0) return "";
+): FormattedReviewCommentsBatch {
+  if (comments.length === 0) {
+    return { text: "", includedIds: [], omittedCount: 0 };
+  }
   const header = options.prNumber
     ? `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"} on PR #${options.prNumber}:`
     : options.label
@@ -143,20 +152,40 @@ export function formatReviewCommentsForAgent(
       lines.push("```diff", ...snippetLines, "```");
     }
     lines.push(`Note: ${safeText(comment.note)}`);
-    return lines.join("\n");
+    return { id: comment.id, text: lines.join("\n") };
   });
 
   const encoder = new TextEncoder();
   const parts: string[] = [header];
+  const includedIds: string[] = [];
   for (const block of blocks) {
-    const candidate = `${parts.join("\n\n")}\n\n${block}`;
+    const candidate = `${parts.join("\n\n")}\n\n${block.text}`;
     if (encoder.encode(candidate).length <= AGENT_MESSAGE_MAX_BYTES) {
-      parts.push(block);
+      parts.push(block.text);
+      includedIds.push(block.id);
     } else {
       break;
     }
   }
-  return parts.join("\n\n");
+  if (includedIds.length === 0) {
+    return { text: "", includedIds: [], omittedCount: comments.length };
+  }
+  return {
+    text: parts.join("\n\n"),
+    includedIds,
+    omittedCount: comments.length - includedIds.length,
+  };
+}
+
+/**
+ * Formats anchored review comments into a deterministic, control-char-safe
+ * agent prompt capped to `AGENT_MESSAGE_MAX_BYTES`.
+ */
+export function formatReviewCommentsForAgent(
+  comments: readonly ReviewComment[],
+  options: { label?: string; prNumber?: number } = {},
+): string {
+  return formatReviewCommentsForAgentBatch(comments, options).text;
 }
 
 export interface ReviewCommentDispatchDeps {

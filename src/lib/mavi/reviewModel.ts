@@ -107,16 +107,20 @@ export function buildRevertHunkPatch(filePath: string, hunk: MaviHunk): FilePatc
 
   if (!hasChange) return null;
 
+  // `PatchBuilder::build_selective_patch(..., false)` emits `@@ -old_start,old_count +new_start,new_count @@`
+  // using the hunk's coordinates directly while inverting +/- rows. For a reverse patch applied to
+  // the current worktree, the pre-image (`-`) lives at `hunk.newStart` and the post-image (`+`)
+  // restores `hunk.oldStart`, so we swap the coordinates here.
   return {
     old_path: filePath,
     new_path: filePath,
     hunks: [
       {
-        old_start: hunk.oldStart,
-        old_lines: hunk.oldLines,
-        new_start: hunk.newStart,
-        new_lines: hunk.newLines,
-        header: `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
+        old_start: hunk.newStart,
+        old_lines: hunk.newLines,
+        new_start: hunk.oldStart,
+        new_lines: hunk.oldLines,
+        header: `@@ -${hunk.newStart},${hunk.newLines} +${hunk.oldStart},${hunk.oldLines} @@`,
         lines,
       },
     ],

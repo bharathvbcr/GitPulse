@@ -39,7 +39,7 @@
   import { buildSplitRows } from "../../diff/rowModel";
   import type { AnnotatedDiffLine } from "../../diff/wordDiff";
   import {
-    formatReviewCommentsForAgent,
+    formatReviewCommentsForAgentBatch,
     reviewCommentsStore,
     type ReviewComment,
     type ReviewCommentSide,
@@ -90,8 +90,8 @@
   let busyFile = $state<string | null>(null);
   let busyHunk = $state<string | null>(null);
 
-  /** Files reverted with `Revert file` during this overlay session. */
-  let revertedFiles = $state<Set<string>>(new Set());
+  /** Version fingerprint of files reverted with `Revert file`, so later edits to the same path reappear. */
+  let revertedFileVersions = $state<Map<string, string>>(new Map());
   /** Hunk IDs marked as kept/reviewed by the developer. */
   let keptHunks = $state<Set<string>>(new Set());
   /** Live patches fetched on demand (unattributed files or post-revert refreshes). */
@@ -116,8 +116,15 @@
   let turns = $derived(changedTurns(thread));
   let shownTurn = $derived(selectedTurn ?? turns[0] ?? thread.turn);
   let scope = $derived<ChangeScope>(wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn });
+  function changeFingerprint(change: FileChange): string {
+    const editIds = change.edits.map((e) => `${e.toolId}:${e.state}:${e.hunks.length}`).join(",");
+    return `${change.added}:${change.removed}:${change.code ?? ""}:${editIds}`;
+  }
+
   let allChanges = $derived(collectChanges(thread, root, scope));
-  let visibleChanges = $derived(allChanges.filter((c) => !revertedFiles.has(c.path)));
+  let visibleChanges = $derived(
+    allChanges.filter((c) => revertedFileVersions.get(c.path) !== changeFingerprint(c)),
+  );
   let totals = $derived({
     added: visibleChanges.reduce((n, c) => n + c.added, 0),
     removed: visibleChanges.reduce((n, c) => n + c.removed, 0),
@@ -386,9 +393,9 @@
     busyFile = change.path;
     try {
       await invoke("cmd_discard_changes", { repoPath: root, filePath: change.path });
-      const nextReverted = new Set(revertedFiles);
-      nextReverted.add(change.path);
-      revertedFiles = nextReverted;
+      const nextReverted = new Map(revertedFileVersions);
+      nextReverted.set(change.path, changeFingerprint(change));
+      revertedFileVersions = nextReverted;
       if (selectedFilePath === change.path) clearSelection();
       if (commentComposer?.filePath === change.path) commentComposer = null;
       toastStore.success(`Reverted ${change.path}.`);
@@ -402,15 +409,23 @@
   async function sendCommentsToThread(): Promise<void> {
     if (reviewComments.length === 0 || sendingComments) return;
     const label = wholeThread ? "Mavi thread review" : `Mavi turn ${shownTurn} review`;
-    const text = formatReviewCommentsForAgent(reviewComments, { label });
-    if (!text) return;
+    const batch = formatReviewCommentsForAgentBatch(reviewComments, { label });
+    if (!batch.text || batch.includedIds.length === 0) return;
     sendingComments = true;
     try {
-      const count = reviewComments.length;
-      await maviStore.send(threadKey, text);
-      reviewCommentsStore.clearScope(reviewScopeKey);
-      toastStore.success(`Sent ${count} review comment${count === 1 ? "" : "s"} to thread.`);
-      onClose();
+      await maviStore.send(threadKey, batch.text);
+      for (const id of batch.includedIds) {
+        reviewCommentsStore.remove(reviewScopeKey, id);
+      }
+      const sentCount = batch.includedIds.length;
+      if (batch.omittedCount > 0) {
+        toastStore.info(
+          `Sent ${sentCount} review comment${sentCount === 1 ? "" : "s"} to thread (${batch.omittedCount} remaining due to message size limit).`,
+        );
+      } else {
+        toastStore.success(`Sent ${sentCount} review comment${sentCount === 1 ? "" : "s"} to thread.`);
+        onClose();
+      }
     } catch (err) {
       toastStore.error(`Couldn't send comments: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

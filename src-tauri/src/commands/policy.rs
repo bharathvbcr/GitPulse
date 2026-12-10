@@ -107,7 +107,7 @@ pub(super) fn no_git_verdict() -> crate::harness::PolicyVerdict {
 /// the one worth surfacing when a multi-command action produced both.
 /// `Degraded` sits below them because no rule fired at all — some simply could
 /// not be asked — but above `Demoted`, which is a posture the user chose.
-pub(super) fn strictest_verdict(
+pub(crate) fn strictest_verdict(
     a: crate::harness::PolicyVerdict,
     b: crate::harness::PolicyVerdict,
 ) -> crate::harness::PolicyVerdict {
