@@ -15,13 +15,110 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 static ENV_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Lane-scoped `0600` temporary `--env-file` deleted automatically on [`Drop`].
+/// Sanitizes a lane ID into the safe filename segment used in `waylode-env-*.env`.
+pub(crate) fn sanitize_env_lane_id(lane_id: &str) -> String {
+    let clean: String = lane_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "lane".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Returns the per-user private subdirectory under `std::env::temp_dir()` used
+/// to store ephemeral container `--env-file` payloads.
+pub(crate) fn ephemeral_env_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("waylode-env-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("waylode-env")
+    }
+}
+
+/// Creates `dir` if needed and verifies it is a real directory private to the
+/// current user (mode `0o700` on Unix; owner + protected DACL via `win_private`
+/// on Windows). Symlinks and directories owned by other users are refused.
+pub(crate) fn ensure_private_env_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create parent env directory: {e}"))?;
+            }
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("failed to create private env directory: {e}")),
+        }
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to inspect private env directory: {e}"))?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} is not a private directory of this user",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use crate::win_private::sys;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create private env directory: {e}"))?;
+        let insecure = || format!("{} is not a private directory of this user", dir.display());
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to inspect private env directory: {e}"))?;
+        if !meta.is_dir() {
+            return Err(insecure());
+        }
+        let security = sys::of_path(dir).ok_or_else(insecure)?;
+        if !security.owned_by_me() {
+            return Err(insecure());
+        }
+        if !security.private_to_me() {
+            sys::make_private(dir)
+                .map_err(|e| format!("{} could not be made private: {e}", dir.display()))?;
+            match sys::of_path(dir) {
+                Some(security) if security.private_to_me() => {}
+                _ => return Err(insecure()),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create private env directory: {e}"))
+    }
+}
+
+/// Lane-scoped private temporary `--env-file` deleted automatically on [`Drop`].
 ///
 /// Prevents authenticated proxy URLs (`proxy_auth_token`) and child secrets from
 /// ever appearing on `docker run` / `container run` CLI argv (`ps`).
@@ -32,26 +129,22 @@ pub struct EphemeralEnvFile {
 
 impl EphemeralEnvFile {
     pub fn create(lane_id: &str, entries: &[(String, String)]) -> Result<Self, String> {
-        let clean_lane: String = lane_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .take(32)
-            .collect();
+        let dir = ephemeral_env_dir();
+        Self::create_in_dir(&dir, lane_id, entries)
+    }
+
+    pub(crate) fn create_in_dir(
+        dir: &Path,
+        lane_id: &str,
+        entries: &[(String, String)],
+    ) -> Result<Self, String> {
+        ensure_private_env_dir(dir)?;
+
+        let clean_lane = sanitize_env_lane_id(lane_id);
         let seq = ENV_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "waylode-env-{}-{}-{seq}.env",
-            if clean_lane.is_empty() {
-                "lane"
-            } else {
-                clean_lane.as_str()
-            },
+            clean_lane,
             std::process::id()
         ));
 
@@ -79,12 +172,46 @@ impl EphemeralEnvFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts
             .open(&path)
             .map_err(|e| format!("failed to create ephemeral env file: {e}"))?;
+
+        #[cfg(windows)]
+        {
+            use crate::win_private::sys;
+            let enforce_file_dacl = || -> Result<(), String> {
+                let security = sys::of_path(&path)
+                    .ok_or_else(|| format!("failed to inspect DACL of {}", path.display()))?;
+                if !security.owned_by_me() {
+                    return Err(format!("{} is not owned by this user", path.display()));
+                }
+                if !security.private_to_me() {
+                    sys::make_private(&path).map_err(|e| {
+                        format!("failed to enforce DACL on {}: {e}", path.display())
+                    })?;
+                    match sys::of_path(&path) {
+                        Some(sec) if sec.private_to_me() => {}
+                        _ => {
+                            return Err(format!(
+                                "{} DACL verification failed after hardening",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = enforce_file_dacl() {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        }
+
         if let Err(e) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(format!("failed to write ephemeral env file: {e}"));
         }
@@ -396,5 +523,73 @@ mod tests {
         assert!(validate_container_args(&["run".into(), "--pid=host".into()]).is_err());
         assert!(validate_container_image("--privileged").is_err());
         assert!(validate_container_image("ubuntu:24.04").is_ok());
+    }
+
+    #[test]
+    fn ephemeral_env_file_uses_private_subdir_and_cleans_up_on_drop() {
+        let base =
+            std::env::temp_dir().join(format!("waylode-backend-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let private_dir = base.join("private-env");
+
+        let env_path = {
+            let env_file = EphemeralEnvFile::create_in_dir(
+                &private_dir,
+                "lane/alpha:1",
+                &[("PROXY_TOKEN".into(), "secret-123".into())],
+            )
+            .expect("create ephemeral env file");
+            assert_eq!(env_file.path.parent(), Some(private_dir.as_path()));
+            let name = env_file.path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("waylode-env-lane-alpha-1-"));
+            assert!(name.ends_with(".env"));
+            let content = std::fs::read_to_string(&env_file.path).unwrap();
+            assert_eq!(content, "PROXY_TOKEN=secret-123\n");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let dir_mode = std::fs::symlink_metadata(&private_dir).unwrap().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700, "private env dir must be 0o700");
+                let file_mode = std::fs::symlink_metadata(&env_file.path).unwrap().mode() & 0o777;
+                assert_eq!(file_mode, 0o600, "env file must be 0o600");
+            }
+
+            env_file.path.clone()
+        };
+
+        assert!(!env_path.exists(), "env file must be deleted on Drop");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_env_dir_rejects_symlink_and_open_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base =
+            std::env::temp_dir().join(format!("waylode-backend-perm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let open_dir = base.join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_env_dir(&open_dir).is_err(),
+            "0o755 directory must be rejected"
+        );
+
+        let target_dir = base.join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link_dir = base.join("link");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        assert!(
+            ensure_private_env_dir(&link_dir).is_err(),
+            "symlinked env dir must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
