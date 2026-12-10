@@ -50,6 +50,8 @@
     toWindowPoints,
     unreachableMessage,
     pageEventsReady,
+    type BrowserDomEdit,
+    type BrowserEditBatchResult,
     type BrowserElementPick,
     type BrowserSnapshotPreview,
     type HistoryStep,
@@ -59,6 +61,7 @@
   } from "../browser/browserSession";
   import {
     annotateSnapshotWithPicksBase64,
+    buildEditManifest,
     formatRichElementPrompt,
     type PickerCaptureMode,
   } from "../browser/elementPicker";
@@ -66,6 +69,7 @@
 
   let {
     tabId,
+    repoPath = null,
     onscreen = false,
     onTitle,
     initialUrl,
@@ -74,6 +78,8 @@
     onSendToAgent,
   }: {
     tabId: string;
+    /** Active repository/worktree path owning this browser session. */
+    repoPath?: string | null;
     /** This tab's pane is the one (or one of the split panes) on screen. */
     onscreen?: boolean;
     /** The page's title, for the tab strip. */
@@ -524,13 +530,58 @@
     }
   }
 
+  let effectiveRepoPath = $derived(repoPath ?? $currentRepoPath);
+
+  async function applyPickEdits(edits: BrowserDomEdit[]): Promise<BrowserEditBatchResult | undefined> {
+    if (!opened || !picking || capturing || inspecting) return undefined;
+    capturing = true;
+    error = null;
+    let outcome: BrowserEditBatchResult | undefined;
+    try {
+      await send(async () => {
+        if (!opened || !picking) return;
+        const result = await browserIpc.applyEditBatch(tabId, edits, effectiveRepoPath);
+        outcome = result;
+        if (!disposed && picking && result.snapshot) {
+          pickPreview = result.snapshot;
+          pickSnapshotVersion++;
+        }
+      });
+    } finally {
+      if (!disposed) capturing = false;
+    }
+    return outcome;
+  }
+
+  async function resetPickEdits(): Promise<BrowserSnapshotPreview | undefined> {
+    if (!opened || !picking || capturing || inspecting) return undefined;
+    capturing = true;
+    error = null;
+    let fresh: BrowserSnapshotPreview | undefined;
+    try {
+      await send(async () => {
+        if (!opened || !picking) return;
+        const snapshot = await browserIpc.resetEdits(tabId, effectiveRepoPath);
+        fresh = snapshot;
+        if (!disposed && picking) {
+          pickPreview = snapshot;
+          pickSnapshotVersion++;
+        }
+      });
+    } finally {
+      if (!disposed) capturing = false;
+    }
+    return fresh;
+  }
+
   async function confirmPickSend(payload: {
     picks: BrowserElementPick[];
     captureMode: PickerCaptureMode;
     note: string;
     includeStyles: boolean;
+    stagedEdits?: BrowserDomEdit[];
   }) {
-    const { picks, captureMode, note, includeStyles } = payload;
+    const { picks, captureMode, note, includeStyles, stagedEdits = [] } = payload;
     if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
     const snapshot = pickPreview;
     inspecting = true;
@@ -556,14 +607,31 @@
           }
         }
       }
+      let editManifestPath: string | null = null;
+      let manifestSaveError: string | null = null;
+      if (stagedEdits.length > 0 && effectiveRepoPath) {
+        try {
+          const manifest = buildEditManifest(picks, stagedEdits, {
+            note,
+            snapshotPath: imagePath,
+          });
+          editManifestPath = await browserIpc.saveEditManifest(effectiveRepoPath, tabId, manifest);
+        } catch (cause) {
+          manifestSaveError = describeError(cause, "browser");
+        }
+      }
       const prompt = formatRichElementPrompt(imagePath, picks, {
         note,
         includeStyles,
         includeAncestors: includeStyles,
+        editManifestPath,
+        stagedEdits,
       });
       if (!disposed) {
         cancelPickElement();
-        if (cropSaveError) {
+        if (manifestSaveError) {
+          error = `Sent edits inline; couldn't write edit manifest: ${manifestSaveError}`;
+        } else if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
         if (prompt) onSendToAgent(prompt);
@@ -779,6 +847,8 @@
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
         onInspectPoint={inspectPickPoint}
+        onApplyEdits={applyPickEdits}
+        onResetEdits={resetPickEdits}
         onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
         onRefreshSnapshot={refreshPickSnapshot}
         onCancel={cancelPickElement}

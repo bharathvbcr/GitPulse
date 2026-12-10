@@ -374,4 +374,53 @@ describe("termination event and local server discovery", () => {
       ["cmd_browser_discover_local_servers", { repoPath: null }],
     ]);
   });
+
+  it("invokes staged live-preview edit commands with expected payloads", async () => {
+    invoke.mockClear();
+    const edits = [
+      {
+        id: "e1",
+        selector: "button#deploy",
+        kind: "text" as const,
+        value: "Ship now",
+        original_value: "Deploy now",
+      },
+      {
+        id: "e2",
+        selector: "button#deploy",
+        kind: "style" as const,
+        property: "padding-left",
+        value: "16px",
+        original_value: "12px",
+      },
+    ];
+    const manifest = {
+      version: 1,
+      page_url: "http://localhost:5173/dashboard",
+      targets: [
+        {
+          selector: "button#deploy",
+          short_selector: "button#deploy",
+          tag: "button",
+        },
+      ],
+      edits,
+      snapshot_path: "/tmp/repo/.gitpulse/browser-edits/snap.png",
+      note: "Tighten CTA copy",
+    };
+
+    await browserIpc.applyEditBatch("t1", edits, "/tmp/repo");
+    await browserIpc.applyEditBatch("t1", edits);
+    await browserIpc.resetEdits("t1", "/tmp/repo");
+    await browserIpc.resetEdits("t1");
+    await browserIpc.saveEditManifest("/tmp/repo", "t1", manifest);
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_browser_apply_edit_batch", { id: "t1", edits, repoPath: "/tmp/repo" }],
+      ["cmd_browser_apply_edit_batch", { id: "t1", edits, repoPath: null }],
+      ["cmd_browser_reset_edits", { id: "t1", repoPath: "/tmp/repo" }],
+      ["cmd_browser_reset_edits", { id: "t1", repoPath: null }],
+      ["cmd_browser_save_edit_manifest", { repoPath: "/tmp/repo", id: "t1", manifest }],
+    ]);
+  });
 });

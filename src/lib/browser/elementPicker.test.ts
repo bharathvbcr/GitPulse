@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatPickedElementReference, type BrowserComputedStyles, type BrowserElementPick } from "./browserSession";
 import {
+  ALLOWED_EDIT_ATTRIBUTES,
   annotateSnapshotWithPicksBase64,
+  buildEditManifest,
   computeBoxModelOverlays,
   computeContentBoxSize,
   computeDistanceGuides,
@@ -12,9 +14,17 @@ import {
   formatComputedStylesCss,
   formatElementDetailsText,
   formatRichElementPrompt,
+  formatStagedEditLabel,
+  isAllowedEditAttribute,
+  isSafeEditAttributeValue,
+  isSafeStyleValue,
   isSameElementNode,
+  isSensitivePickInput,
   pickDisplayLabel,
   rectToOverlayPercent,
+  removeStagedEdit,
+  stagedEditKey,
+  upsertStagedEdit,
 } from "./elementPicker";
 
 const baseStyles: BrowserComputedStyles = {
@@ -485,5 +495,153 @@ describe("canvas crop and annotation helpers", () => {
     expect(strokeRect).toHaveBeenCalledTimes(1);
     expect(fillText).toHaveBeenCalledWith("1", expect.any(Number), expect.any(Number));
     expect(fillText).toHaveBeenCalledWith("#1 button#deploy", expect.any(Number), expect.any(Number));
+  });
+});
+
+describe("staged live-preview edit helpers", () => {
+  it("detects sensitive password/credential inputs", () => {
+    expect(
+      isSensitivePickInput(
+        makePick({
+          tag: "input",
+          attributes: [{ name: "type", value: "password" }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isSensitivePickInput(
+        makePick({
+          tag: "input",
+          attributes: [{ name: "autocomplete", value: "current-password" }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isSensitivePickInput(
+        makePick({
+          tag: "input",
+          attributes: [{ name: "autocomplete", value: "one-time-code" }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isSensitivePickInput(
+        makePick({
+          tag: "input",
+          attributes: [{ name: "type", value: "text" }],
+        }),
+      ),
+    ).toBe(false);
+    expect(isSensitivePickInput(makePick())).toBe(false);
+  });
+
+  it("enforces allowlisted attributes and safe URL / CSS values", () => {
+    expect(ALLOWED_EDIT_ATTRIBUTES).toContain("aria-label");
+    expect(isAllowedEditAttribute("aria-label")).toBe(true);
+    expect(isAllowedEditAttribute("placeholder")).toBe(true);
+    expect(isAllowedEditAttribute("data-testid")).toBe(true);
+    expect(isAllowedEditAttribute("data-state")).toBe(true);
+    expect(isAllowedEditAttribute("onclick")).toBe(false);
+    expect(isAllowedEditAttribute("src")).toBe(false);
+    expect(isAllowedEditAttribute("srcdoc")).toBe(false);
+    expect(isAllowedEditAttribute("style")).toBe(false);
+
+    expect(isSafeEditAttributeValue("/dashboard")).toBe(true);
+    expect(isSafeEditAttributeValue("https://example.com")).toBe(true);
+    expect(isSafeEditAttributeValue("javascript:alert(1)")).toBe(false);
+    expect(isSafeEditAttributeValue("vbscript:msgbox(1)")).toBe(false);
+    expect(isSafeEditAttributeValue("data:text/html,<script>alert(1)</script>")).toBe(false);
+
+    expect(isSafeStyleValue("16px")).toBe(true);
+    expect(isSafeStyleValue("rgb(37, 99, 235)")).toBe(true);
+    expect(isSafeStyleValue("url(javascript:alert(1))")).toBe(false);
+    expect(isSafeStyleValue("expression(alert(1))")).toBe(false);
+    expect(isSafeStyleValue("16px; color: red")).toBe(false);
+    expect(isSafeStyleValue("16px\ncolor: red")).toBe(false);
+  });
+
+  it("upserts, deduplicates, reverts no-ops, removes, and formats staged edits", () => {
+    const textEdit = {
+      id: "edit-text-1",
+      selector: "button#deploy",
+      kind: "text" as const,
+      value: "Ship now",
+      original_value: "Deploy now",
+    };
+    const styleEdit = {
+      id: "edit-style-1",
+      selector: "button#deploy",
+      kind: "style" as const,
+      property: "padding-left",
+      value: "16px",
+      original_value: "12px",
+    };
+
+    expect(stagedEditKey(textEdit)).toBe("button#deploy|||text|");
+    expect(stagedEditKey(styleEdit)).toBe("button#deploy|||style|padding-left");
+
+    let staged = upsertStagedEdit([], textEdit);
+    staged = upsertStagedEdit(staged, styleEdit);
+    expect(staged).toHaveLength(2);
+
+    // Updating the same key replaces in place without duplicating
+    staged = upsertStagedEdit(staged, { ...textEdit, value: "Launch now" });
+    expect(staged).toHaveLength(2);
+    expect(staged[0]?.value).toBe("Launch now");
+    expect(formatStagedEditLabel(staged[0]!)).toBe('button#deploy text="Launch now"');
+    expect(formatStagedEditLabel(staged[1]!)).toBe("button#deploy padding-left: 16px");
+
+    // Reverting to original_value removes the edit automatically
+    staged = upsertStagedEdit(staged, { ...textEdit, value: "Deploy now" });
+    expect(staged).toHaveLength(1);
+    expect(staged[0]?.property).toBe("padding-left");
+
+    // Explicit removeStagedEdit by edit id
+    staged = removeStagedEdit(staged, staged[0]!.id);
+    expect(staged).toHaveLength(0);
+  });
+
+  it("builds a worktree edit manifest and formats it into the single-line agent prompt", () => {
+    const pick = makePick();
+    const edits = [
+      {
+        id: "e1",
+        selector: pick.selector,
+        kind: "text" as const,
+        value: "Ship now",
+        original_value: "Deploy now",
+      },
+      {
+        id: "e2",
+        selector: pick.selector,
+        kind: "style" as const,
+        property: "font-size",
+        value: "16px",
+        original_value: "14px",
+      },
+    ];
+    const manifest = buildEditManifest([pick], edits, {
+      snapshotPath: "/tmp/repo/.gitpulse/browser-edits/snap.png",
+      note: "Make CTA larger",
+    });
+    expect(manifest.version).toBe(1);
+    expect(manifest.page_url).toBe(pick.url);
+    expect(manifest.targets).toHaveLength(1);
+    expect(manifest.targets[0]?.selector).toBe(pick.selector);
+    expect(manifest.edits).toEqual(edits);
+    expect(manifest.snapshot_path).toBe("/tmp/repo/.gitpulse/browser-edits/snap.png");
+    expect(manifest.note).toBe("Make CTA larger");
+
+    const prompt = formatRichElementPrompt("/tmp/repo/.gitpulse/browser-edits/crop.png", [pick], {
+      note: "Apply these staged tweaks",
+      editManifestPath: "/tmp/repo/.gitpulse/browser-edits/browser-edit-manifest-1.json",
+      stagedEdits: edits,
+    });
+    expect(prompt).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(prompt.endsWith(" ")).toBe(true);
+    expect(prompt).toContain("@/tmp/repo/.gitpulse/browser-edits/crop.png");
+    expect(prompt).toContain("@/tmp/repo/.gitpulse/browser-edits/browser-edit-manifest-1.json");
+    expect(prompt).toContain('Edits(2): button#deploy.cta.primary text="Ship now"; button#deploy.cta.primary font-size: 16px');
+    expect(prompt).toContain("Note: Apply these staged tweaks");
   });
 });
