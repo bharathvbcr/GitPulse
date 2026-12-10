@@ -27,6 +27,8 @@
   import {
     flattenRows,
     folderToggleAction,
+    type BranchRow,
+    type FlatRow,
     type FolderHeaderRow,
     type SectionHeaderRow,
     type TagRow,
@@ -77,7 +79,6 @@
     GitBranch,
     GitCompare,
     GitMerge,
-    MoreHorizontal,
     Pencil,
     Plus,
     Search,
@@ -134,11 +135,6 @@
   // spelling is the one the reduced-motion rules in app.css switch off.
   const ROW_MOTION =
     "transition-[color,background-color] duration-(--gp-dur-instant) ease-(--gp-ease-effect)";
-  // The hover-revealed controls and the status dots they replace crossfade in
-  // one spot, so they share one timing, and a revealed button's own hover
-  // fill moves with its fade instead of snapping.
-  const REVEAL_MOTION =
-    "transition-[opacity,color,background-color] duration-(--gp-dur-instant) ease-(--gp-ease-effect)";
   // Fill and ring of a branch or tag row, at rest and under the pointer. Every
   // state takes one step on hover: the checked-out, selected and keyboard rows
   // used to change nothing, and they are the rows hovered most. Text colour
@@ -234,6 +230,19 @@
   let visibleRows = $derived(allRows.slice(win.start, win.end));
   let totalHeight = $derived(totalRowHeight(rowOffsets));
   let offsetY = $derived(rowTop(rowOffsets, win.start));
+
+  function treeItemId(row: FlatRow): string {
+    return `branch-tree-item-${encodeURIComponent(row.key).replaceAll("%", "_")}`;
+  }
+
+  // Only expose aria-activedescendant when the active row is currently mounted
+  // inside the virtualized window so screen readers never resolve a dangling ID
+  // after scrolling, filtering, collapsing folders, or switching repositories.
+  let activeDescendantId = $derived(
+    selectedIndex >= win.start && selectedIndex < win.end && selectedIndex < allRows.length
+      ? treeItemId(allRows[selectedIndex])
+      : undefined,
+  );
 
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
@@ -434,12 +443,23 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    // Native buttons own Enter/Space. The list must not turn a copy or merge
-    // click into history selection just because a row was previously selected.
-    if (e.target instanceof HTMLButtonElement && (e.key === "Enter" || e.key === " ")) return;
+    if (
+      (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) &&
+      selectedIndex >= 0 &&
+      selectedIndex < allRows.length
+    ) {
+      const row = allRows[selectedIndex];
+      if (row.kind === "branch") {
+        openBranchMenu(e, row.branch, document.getElementById(treeItemId(row)));
+      } else if (row.kind === "tag") {
+        openTagMenu(e, row.tag, document.getElementById(treeItemId(row)));
+      }
+      return;
+    }
     if (e.key === "Escape") {
       if (query || menu) {
         e.preventDefault();
+        applyFilter.cancel();
         query = "";
         debouncedQuery = "";
         // Tree-level Escape: focus is already in the list, so no restore.
@@ -447,15 +467,47 @@
       }
       return;
     }
-    if (e.target instanceof HTMLInputElement) return;
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === "c" &&
+      !window.getSelection()?.toString() &&
+      selectedIndex >= 0 &&
+      selectedIndex < allRows.length
+    ) {
+      const row = allRows[selectedIndex];
+      if (row.kind === "branch") {
+        e.preventDefault();
+        void copyText(row.branch.name);
+        return;
+      }
+      if (row.kind === "tag") {
+        e.preventDefault();
+        void copyText(row.tag.name);
+        return;
+      }
+    }
 
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      if (allRows.length === 0) return;
       selectedIndex = Math.min(allRows.length - 1, selectedIndex + 1);
       ensureVisible(selectedIndex);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      if (allRows.length === 0) return;
       selectedIndex = Math.max(0, selectedIndex - 1);
+      ensureVisible(selectedIndex);
+    } else if (e.key === "Home") {
+      if (allRows.length === 0) return;
+      e.preventDefault();
+      selectedIndex = 0;
+      ensureVisible(selectedIndex);
+    } else if (e.key === "End") {
+      if (allRows.length === 0) return;
+      e.preventDefault();
+      selectedIndex = allRows.length - 1;
       ensureVisible(selectedIndex);
     } else if (e.key === "Enter" || e.key === " ") {
       if (selectedIndex >= 0 && selectedIndex < allRows.length) {
@@ -479,8 +531,10 @@
       if (selectedIndex >= 0 && selectedIndex < allRows.length) {
         const row = allRows[selectedIndex];
         if (row.kind === "section-header" && isCollapsed(row.sectionId, row.section.kind)) {
+          e.preventDefault();
           toggle(row.sectionId, row.section.kind);
         } else if (row.kind === "folder-header" && isCollapsed(row.folderId, "local")) {
+          e.preventDefault();
           toggle(row.folderId, "local");
         }
       }
@@ -488,8 +542,10 @@
       if (selectedIndex >= 0 && selectedIndex < allRows.length) {
         const row = allRows[selectedIndex];
         if (row.kind === "section-header" && !isCollapsed(row.sectionId, row.section.kind)) {
+          e.preventDefault();
           toggle(row.sectionId, row.section.kind);
         } else if (row.kind === "folder-header" && !isCollapsed(row.folderId, "local")) {
+          e.preventDefault();
           toggle(row.folderId, "local");
         }
       }
@@ -545,26 +601,47 @@
     }
   }
 
-  function trackOpener(event: MouseEvent) {
+  function trackOpener(event: MouseEvent | KeyboardEvent) {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    openerEl = event.currentTarget instanceof HTMLElement ? event.currentTarget : active;
+    const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    // Tree items use aria-activedescendant with focus on the tree container,
+    // so hand focus back to the tree when a row opened the menu.
+    if (containerEl && ((target && containerEl.contains(target)) || active === containerEl)) {
+      openerEl = containerEl;
+    } else {
+      openerEl = target ?? active;
+    }
     menuIndex = -1;
   }
 
-  function openBranchMenu(e: MouseEvent, branch: BranchInfo) {
-    e.preventDefault();
-    e.stopPropagation();
-    createMenuOpen = false;
-    trackOpener(e);
-    menu = { x: e.clientX, y: e.clientY, branch };
+  function menuPoint(e: MouseEvent | KeyboardEvent, anchorEl?: HTMLElement | null): { x: number; y: number } {
+    if (e instanceof MouseEvent && (e.clientX > 0 || e.clientY > 0)) {
+      return { x: e.clientX, y: e.clientY };
+    }
+    const anchor = anchorEl ?? (e.currentTarget instanceof HTMLElement ? e.currentTarget : null);
+    const rect = anchor?.getBoundingClientRect();
+    return {
+      x: (rect?.left ?? 8) + Math.min(rect?.width ?? 0, 32),
+      y: rect?.bottom ?? 8,
+    };
   }
 
-  function openTagMenu(e: MouseEvent, tag: TagInfo) {
+  function openBranchMenu(e: MouseEvent | KeyboardEvent, branch: BranchInfo, anchorEl?: HTMLElement | null) {
     e.preventDefault();
     e.stopPropagation();
     createMenuOpen = false;
     trackOpener(e);
-    menu = { x: e.clientX, y: e.clientY, tag };
+    const { x, y } = menuPoint(e, anchorEl);
+    menu = { x, y, branch };
+  }
+
+  function openTagMenu(e: MouseEvent | KeyboardEvent, tag: TagInfo, anchorEl?: HTMLElement | null) {
+    e.preventDefault();
+    e.stopPropagation();
+    createMenuOpen = false;
+    trackOpener(e);
+    const { x, y } = menuPoint(e, anchorEl);
+    menu = { x, y, tag };
   }
 
   /**
@@ -1009,36 +1086,9 @@
   {/if}
 {/snippet}
 
-<!-- Per-row buttons. Hover/focus revealed in the multi-line rows, where they sit
-     in a right-edge rail over reserved space, so they never take width from
-     the name and never shift the layout when they appear. -->
-{#snippet branchActions(branch: BranchInfo, reveal: boolean)}
-  <button
-    type="button"
-    class="rounded-full text-textMuted hover:text-accent hover:bg-background focus-visible:outline-2 focus-visible:outline-accent shrink-0 {REVEAL_MOTION} {reveal
-      ? 'p-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-      : 'p-1'}"
-    onclick={() => void copyText(branch.name)}
-    title="Copy branch name"
-    aria-label="Copy branch name {branch.name}"
-  ><Copy size={12} /></button>
-  <button
-    type="button"
-    class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-background text-textMuted {REVEAL_MOTION} shrink-0"
-    onclick={(e) => {
-      e.stopPropagation();
-      openBranchMenu(e, branch);
-    }}
-    title="Branch actions"
-    aria-label="Branch actions"
-    aria-haspopup="menu"
-    aria-expanded={menu?.branch?.name === branch.name && !menu?.tag}
-  >
-    <MoreHorizontal size={12} />
-  </button>
-{/snippet}
-
-{#snippet branchRow(branch: BranchInfo, depth: number, isRowSelected: boolean)}
+{#snippet branchRow(row: BranchRow, globalIdx: number, isRowSelected: boolean)}
+  {@const branch = row.branch}
+  {@const depth = row.depth}
   {@const selected = $filterStore.selectedBranch === branch.name}
   {@const isPinned = pinnedNames.has(branch.name)}
   {@const leaf = branchLeafName(branch)}
@@ -1048,37 +1098,39 @@
     branch.commits_ahead_of_base === 0 &&
     !branch.is_current &&
     !branch.is_default}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
   <div
-    class="gp-cv-row relative w-full flex items-center gap-1.5 group {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
-      ? 'rounded-2xl'
+    id={treeItemId(row)}
+    role="treeitem"
+    tabindex="-1"
+    aria-level={depth + 2}
+    aria-selected={selected}
+    data-branch-name={branch.name}
+    onclick={() => {
+      selectedIndex = globalIdx;
+      selectRef(branch.name);
+    }}
+    ondblclick={() => checkoutName(checkoutNameFor(branch))}
+    oncontextmenu={(e) => {
+      selectedIndex = globalIdx;
+      openBranchMenu(e, branch);
+    }}
+    title={branchTooltip(branch, undefined, $interfaceStore.timestampStyle)}
+    class="gp-cv-row relative w-full flex items-center gap-1.5 group cursor-pointer {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
+      ? 'rounded-2xl pr-1'
       : 'rounded-full pr-1'} {branch.is_current
       ? 'text-accent font-semibold'
       : 'text-textPrimary'} {rowSurface(branch.is_current, selected, isRowSelected)}"
     style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 +
       depth * 12}px;"
   >
-    <button
-      type="button"
-      onclick={(e) => togglePin(branch.name, e)}
-      title={isPinned ? "Unpin branch" : "Pin branch to top"}
-      aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
-      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned ? 'text-warn opacity-100' : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
-    >
-      <Star size={11} class={isPinned ? "fill-warn" : ""} />
-    </button>
-    <button
-      type="button"
-      onclick={() => selectRef(branch.name)}
-      ondblclick={() => checkoutName(checkoutNameFor(branch))}
-      onkeydown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-          event.preventDefault();
-          event.stopPropagation();
-          checkoutName(checkoutNameFor(branch));
-        }
-      }}
-      oncontextmenu={(e) => openBranchMenu(e, branch)}
-      title={branchTooltip(branch, undefined, $interfaceStore.timestampStyle)}
+    {#if isPinned}
+      <span class="p-0.5 shrink-0 text-warn" aria-hidden="true">
+        <Star size={11} class="fill-warn" />
+      </span>
+    {/if}
+    <div
       class={rowLines === 3
         ? "flex-1 min-w-0 flex items-start gap-1.5 text-left pr-1"
         : rowLines === 2
@@ -1088,18 +1140,17 @@
       {#if multiLine}
         <!-- The glyph sits level with the name. Beside two lines it centres
              on the pair; beside three, centred would float it level with
-             line two, so the three-line button top-aligns it instead. -->
+             line two, so the three-line row top-aligns it instead. -->
         {@render branchGlyph(branch)}
         <span
           class="flex-1 min-w-0 flex flex-col justify-center {rowLines === 3 ? 'gap-1' : 'gap-0.5'}"
         >
           <!-- Line one is the name's alone. Nothing after it can outgrow a
                chip, so the name truncates at the width of the sidebar rather
-               than at whatever a row of buttons and counters left over.
-               Only this line reserves the action rail (`pr-11`): the rail sits
-               level with the name, so the reservation is constant and the name
-               never re-truncates when the actions appear on hover. -->
-          <span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">
+               than at whatever a row of counters left over. Only this line
+               reserves the right-edge status dot space (`pr-6`), so the name
+               never collides with the health/current indicators. -->
+          <span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-6">
             {@render branchIdentity(branch, leaf, false, false)}
           </span>
           <!-- Line two, flush left under the name, in descending order of
@@ -1109,8 +1160,8 @@
                An `ml-auto` here would right-align the tail,
                which on the common branch — no churn, no divergence — leaves
                it floating alone across an empty row. It runs the full width
-               of the row: the action rail is on line one, so nothing here
-               needs to make room for it.
+               of the row: the status dots are on line one, so nothing here
+               needs to make room for them.
                `overflow-hidden` is load-bearing, not tidiness: the numbers
                are all shrink-0, so on a sidebar dragged near its 264px
                minimum they would otherwise paint straight through the row's
@@ -1144,27 +1195,14 @@
       {:else}
         {@render branchIdentity(branch, leaf, true, true)}
       {/if}
-    </button>
+    </div>
     {#if multiLine}
-      <!-- Level with line one and clear of line two: 16px buttons (the copy
-           button drops to the menu button's p-0.5 here) centred on the name,
-           y 5–21, above line two's top at ~21.5 (~24.5 on three lines). At rest the status dots sit
-           at the row's right edge; on hover or focus they fade and the actions
-           take their place, so neither ever pushes the name. `top` is
-           measured inside the row's 1px transparent border (the gap that
-           keeps neighbouring outlines apart), so 4px here is y 5. -->
-      <div class="absolute right-1 top-[4px] h-4 flex items-center">
-        <span
-          class="absolute right-1.5 flex items-center gap-1 {REVEAL_MOTION} group-hover:opacity-0 group-focus-within:opacity-0"
-        >
-          <BranchHealthDot {branch} />
-          {#if branch.is_current}
-            <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs"></span>
-          {/if}
-        </span>
-        <span class="relative flex items-center gap-0.5">
-          {@render branchActions(branch, true)}
-        </span>
+      <!-- Status dots sit level with line one and clear of line two. -->
+      <div class="absolute right-1.5 top-[4px] h-4 flex items-center gap-1 pointer-events-none">
+        <BranchHealthDot {branch} />
+        {#if branch.is_current}
+          <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs" aria-hidden="true"></span>
+        {/if}
       </div>
     {:else}
       <div class="flex items-center gap-1 shrink-0 opacity-90">
@@ -1172,21 +1210,33 @@
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
         {#if branch.is_current}
-          <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs shrink-0"></span>
+          <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs shrink-0" aria-hidden="true"></span>
         {/if}
-        {@render branchActions(branch, false)}
       </div>
     {/if}
   </div>
 {/snippet}
 
-{#snippet tagRow(row: TagRow, isRowSelected: boolean)}
-  <button
-    type="button"
-    onclick={() => selectRef(row.tag.name)}
-    oncontextmenu={(e) => openTagMenu(e, row.tag)}
+{#snippet tagRow(row: TagRow, globalIdx: number, isRowSelected: boolean)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <div
+    id={treeItemId(row)}
+    role="treeitem"
+    tabindex="-1"
+    aria-level={2}
+    aria-selected={$filterStore.selectedBranch === row.tag.name}
+    data-tag-name={row.tag.name}
+    onclick={() => {
+      selectedIndex = globalIdx;
+      selectRef(row.tag.name);
+    }}
+    oncontextmenu={(e) => {
+      selectedIndex = globalIdx;
+      openTagMenu(e, row.tag);
+    }}
     title={tagTooltip(row.tag)}
-    class="gp-cv-row w-full px-2 rounded-full flex items-center gap-1.5 text-left {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {$filterStore.selectedBranch === row.tag.name
+    class="gp-cv-row w-full px-2 rounded-full flex items-center gap-1.5 text-left cursor-pointer {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {$filterStore.selectedBranch === row.tag.name
       ? 'text-accent'
       : 'text-textPrimary'} {rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
@@ -1203,16 +1253,25 @@
         >+{row.tag.commits_ahead_of_base}</span
       >
     {/if}
-  </button>
+  </div>
 {/snippet}
 
-{#snippet folderHeader(row: FolderHeaderRow, isRowSelected: boolean)}
+{#snippet folderHeader(row: FolderHeaderRow, globalIdx: number, isRowSelected: boolean)}
   {@const closed = isCollapsed(row.folderId, "local")}
-  <button
-    type="button"
-    onclick={() => toggle(row.folderId, "local")}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <div
+    id={treeItemId(row)}
+    role="treeitem"
+    tabindex="-1"
+    aria-level={row.depth + 2}
     aria-expanded={!closed}
-    class="gp-cv-row gp-label w-full flex items-center gap-1.5 hover:text-textPrimary {ROW_MOTION} select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
+    aria-selected={false}
+    onclick={() => {
+      selectedIndex = globalIdx;
+      toggle(row.folderId, "local");
+    }}
+    class="gp-cv-row gp-label w-full flex items-center gap-1.5 hover:text-textPrimary cursor-pointer {ROW_MOTION} select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px; padding-left: {8 + row.depth * 12}px"
   >
     {#if closed}
@@ -1222,16 +1281,25 @@
     {/if}
     {@render highlightedLabel(row.folder.label, debouncedQuery)}
     <span class="text-faint font-normal text-micro">({countFolder(row.folder)})</span>
-  </button>
+  </div>
 {/snippet}
 
-{#snippet sectionHeader(row: SectionHeaderRow, isRowSelected: boolean)}
+{#snippet sectionHeader(row: SectionHeaderRow, globalIdx: number, isRowSelected: boolean)}
   {@const closed = isCollapsed(row.sectionId, row.section.kind)}
-  <button
-    type="button"
-    onclick={() => toggle(row.sectionId, row.section.kind)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <div
+    id={treeItemId(row)}
+    role="treeitem"
+    tabindex="-1"
+    aria-level={1}
     aria-expanded={!closed}
-    class="gp-label w-full flex items-center gap-1 px-2 py-1 hover:text-textPrimary select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
+    aria-selected={false}
+    onclick={() => {
+      selectedIndex = globalIdx;
+      toggle(row.sectionId, row.section.kind);
+    }}
+    class="gp-label w-full flex items-center gap-1 px-2 py-1 hover:text-textPrimary cursor-pointer select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
   >
     {#if closed}
@@ -1250,26 +1318,14 @@
     {/if}
     <span class="truncate">{row.section.label}</span>
     <span class="font-normal text-faint">({row.section.branchCount})</span>
-  </button>
+  </div>
 {/snippet}
 
-<!-- Container with full keyboard navigation support -->
-<!--
-  Deliberately NOT a strict ARIA tree: correct semantics need treeitem/group
-  children with roving tabindex; faking it announces broken structure to
-  screen readers. Rows stay real buttons so native semantics carry instead.
--->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
-<!-- Justified: `tree` is a composite widget role, so it is *required* to be
-     focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
-     View). The rule models `tree` as non-interactive, which is wrong here;
-     removing the tabindex would make the branch list keyboard-unreachable. -->
+<!-- Outer landmark separates toolbar, search, and filters from the ARIA tree viewport -->
 <div
-  class="flex flex-col h-full focus:outline-hidden"
-  role="tree"
+  class="flex flex-col h-full"
+  role="region"
   aria-label="Branches"
-  tabindex="0"
-  onkeydown={handleKeydown}
 >
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
@@ -1354,6 +1410,15 @@
         type="text"
         bind:value={query}
         oninput={(e) => applyFilter(e.currentTarget.value)}
+        onkeydown={(e) => {
+          if (e.key === "Escape" && (query || menu)) {
+            e.preventDefault();
+            applyFilter.cancel();
+            query = "";
+            debouncedQuery = "";
+            closeMenu();
+          }
+        }}
         placeholder="Filter branches…"
         class="w-full bg-transparent text-xs text-textPrimary placeholder:text-faint focus:outline-hidden"
       />
@@ -1466,11 +1531,25 @@
 
   <!-- Virtual Scroller Container -->
   <div class="relative flex-1 min-h-0">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+  <!-- Justified: `tree` is a composite widget role, so it is required to be
+       focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
+       View) with aria-activedescendant pointing to the active treeitem. -->
   <div
     bind:this={containerEl}
     bind:clientHeight={viewportHeight}
     onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
-    class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
+    role="tree"
+    aria-label="Branch list"
+    aria-activedescendant={activeDescendantId}
+    tabindex="0"
+    onfocus={() => {
+      if (selectedIndex < 0 && allRows.length > 0) {
+        selectedIndex = Math.min(win.start, allRows.length - 1);
+      }
+    }}
+    onkeydown={handleKeydown}
+    class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll focus:outline-hidden {scrollerAir}"
   >
     {#if allRows.length === 0}
       <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
@@ -1485,13 +1564,13 @@
             {@const globalIdx = win.start + i}
             {@const isRowSelected = selectedIndex === globalIdx}
             {#if row.kind === "section-header"}
-              {@render sectionHeader(row, isRowSelected)}
+              {@render sectionHeader(row, globalIdx, isRowSelected)}
             {:else if row.kind === "folder-header"}
-              {@render folderHeader(row, isRowSelected)}
+              {@render folderHeader(row, globalIdx, isRowSelected)}
             {:else if row.kind === "branch"}
-              {@render branchRow(row.branch, row.depth, isRowSelected)}
+              {@render branchRow(row, globalIdx, isRowSelected)}
             {:else}
-              {@render tagRow(row, isRowSelected)}
+              {@render tagRow(row, globalIdx, isRowSelected)}
             {/if}
           {/each}
         </div>

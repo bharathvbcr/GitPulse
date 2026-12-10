@@ -142,8 +142,7 @@ if(params.has("check")) {
     // used to overflow at that width and paint numbers straight through the
     // row's edge; since the action rail moved to line one it fits there, and
     // the overflow case is measured at 280px below.
-    const branchRows = () => [...document.querySelectorAll(".gp-cv-row")]
-      .filter(r => r.querySelector('[aria-label^="Copy branch name"]'));
+    const branchRows = () => [...document.querySelectorAll('.gp-cv-row[role="treeitem"][data-branch-name]')];
     const lines = row => [...row.querySelector(".flex-col").children];
     // Rightmost pixel either line actually PAINTS: a child clipped by its
     // line cannot paint past that line's own edge.
@@ -165,18 +164,18 @@ if(params.has("check")) {
         && Math.round(r.getBoundingClientRect().height - r.querySelector(".flex-col").getBoundingClientRect().height)===12));
     check("headers stay one line while branch rows grow",
       [...document.querySelectorAll(".gp-cv-row")]
-        .filter(r => !r.querySelector('[aria-label^="Copy branch name"]'))
+        .filter(r => !r.hasAttribute("data-branch-name"))
         .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","spacious","two-line")));
-    // The action rail sits level with line one, so line one must end before
+    // The status dot container sits level with line one, so line one must end before
     // it and line two must start below it; line two then has the full row.
-    const rail = row => row.querySelector('[aria-label^="Copy branch name"]').parentElement.getBoundingClientRect();
+    const rail = row => row.querySelector(".absolute.right-1\\.5").getBoundingClientRect();
     const linePaintRight = line => {
       const edge = line.getBoundingClientRect().right;
       return Math.max(...[...line.children].map(c => Math.min(c.getBoundingClientRect().right, edge)));
     };
-    check("line one never paints under the hover actions",branchRows().every(row =>
+    check("line one never paints under the status dots",branchRows().every(row =>
       linePaintRight(lines(row)[0]) <= rail(row).left + 0.5));
-    check("line two runs below the hover actions, never under them",branchRows().every(row =>
+    check("line two runs below the status dots, never under them",branchRows().every(row =>
       lines(row)[1].getBoundingClientRect().top >= rail(row).bottom - 0.5));
     check("no row paints past its own edge",branchRows().every(row =>
       paintRight(row) <= row.getBoundingClientRect().right));
@@ -264,7 +263,7 @@ if(params.has("check")) {
       branchRows().every(r => r.scrollHeight <= r.clientHeight + 0.5 && stackOf(r) <= r.getBoundingClientRect().height));
     check("three lines are taller than two, and headers do not grow",
       threeLine > sidebarRowHeight("branch","spacious","two-line")
-      && [...document.querySelectorAll(".gp-cv-row")].filter(r => !r.querySelector('[aria-label^="Copy branch name"]'))
+      && [...document.querySelectorAll(".gp-cv-row")].filter(r => !r.hasAttribute("data-branch-name"))
           .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","spacious","three-line")));
     // Three distinct line boxes, stacked and not overlapping: a collapsed
     // line two (no churn) would still be a box, because min-h-lh holds it.
@@ -326,9 +325,9 @@ if(params.has("check")) {
     check("a clipped three-line row paints nothing past its edge",branchRows().every(row =>
       paintRight(row) <= row.getBoundingClientRect().right));
     sidebarWidth(0);
-    // The action rail sits level with line one and above line two.
-    const railThree = row => row.querySelector('[aria-label^="Copy branch name"]').parentElement.getBoundingClientRect();
-    check("the hover actions stay level with line one, clear of line two",branchRows().every(row =>
+    // The status dots sit level with line one and above line two.
+    const railThree = row => row.querySelector(".absolute.right-1\\.5").getBoundingClientRect();
+    check("the status dots stay level with line one, clear of line two",branchRows().every(row =>
       linePaintRight(lines(row)[0]) <= railThree(row).left + 0.5
       && lines(row)[1].getBoundingClientRect().top >= railThree(row).bottom - 0.5));
     // Hover motion, as the engine computes it: the source test proves the
@@ -346,18 +345,9 @@ if(params.has("check")) {
       instantMs > 0 && ms(rowMotion.transitionDuration).every(d => Math.abs(d - instantMs) < 0.5));
     check("a branch row's hover is not on Tailwind's slow-start default curve",
       !rowMotion.transitionTimingFunction.includes("cubic-bezier(0.4, 0, 0.2, 1)"));
-    const reveals = [
-      motionRow.querySelector('[aria-label="Pin branch to top"],[aria-label="Unpin branch"]'),
-      motionRow.querySelector('[aria-label^="Copy branch name"]'),
-      motionRow.querySelector('[aria-label="Branch actions"]'),
-      motionRow.querySelector(".absolute.right-1\\.5"),
-    ];
-    check("the row's reveals and status dots fade on the same timing as the row",
-      reveals.every(el => el && getComputedStyle(el).transitionProperty.split(", ").includes("opacity")
-        && ms(getComputedStyle(el).transitionDuration).every(d => Math.abs(d - instantMs) < 0.5)));
     document.documentElement.dataset.motion = "reduced";
-    check("reduced motion switches the row and its reveals off",
-      [motionRow, ...reveals].every(el => ms(getComputedStyle(el).transitionDuration).every(d => d === 0)));
+    check("reduced motion switches the row motion off",
+      ms(getComputedStyle(motionRow).transitionDuration).every(d => d === 0));
     delete document.documentElement.dataset.motion;
     // Every row state answers the pointer. Synthetic events cannot raise
     // :hover, so read the stylesheet instead: some emitted `:hover` rule must
@@ -372,11 +362,11 @@ if(params.has("check")) {
     };
     const currentRow = branchRows().find(r => r.className.includes("font-semibold"));
     const restRow = branchRows().find(r => r!==currentRow);
-    const restName = restRow?.querySelector('[aria-label^="Copy branch name"]').getAttribute("aria-label").replace("Copy branch name ","");
+    const restName = restRow?.dataset.branchName;
     check("a resting branch row answers hover with fill and ring",!!restRow && answersHover(restRow));
     check("the checked-out branch row answers hover with fill and ring",!!currentRow && answersHover(currentRow));
     filterStore.selectBranch(restName);await settle();
-    const pickedRow = branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${restName}"]`));
+    const pickedRow = branchRows().find(r => r.dataset.branchName === restName);
     check("a selected branch row answers hover with fill and ring",
       !!pickedRow && pickedRow.className.includes("bg-accent/10") && answersHover(pickedRow));
     filterStore.selectBranch(null);await settle();
@@ -388,16 +378,15 @@ if(params.has("check")) {
     // it rewrites `title` on every focus, which later checks read.
     const tipHost = document.createElement("div");document.body.append(tipHost);
     const tip = mount(Tooltip,{target:tipHost});await settle();
-    const nameButton = name => branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${name}"]`))?.querySelectorAll(":scope > button")[1];
+    const nameButton = name => branchRows().find(r => r.dataset.branchName === name);
     const tipShown = () => document.querySelector('[role="tooltip"]')?.textContent.trim() ?? "";
     const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
     const pointerTo = async (from,to) => {
-      if(from)from.dispatchEvent(new MouseEvent("mouseout",{bubbles:true,relatedTarget:to.closest(".gp-cv-row")}));
-      to.closest(".gp-cv-row").dispatchEvent(new MouseEvent("mouseover",{bubbles:true,relatedTarget:from}));
-      to.dispatchEvent(new MouseEvent("mouseover",{bubbles:true,relatedTarget:to.closest(".gp-cv-row")}));
+      if(from)from.dispatchEvent(new MouseEvent("mouseout",{bubbles:true,relatedTarget:to}));
+      to.dispatchEvent(new MouseEvent("mouseover",{bubbles:true,relatedTarget:from}));
       await pause(500);await settle();
     };
-    const [nameA, nameB] = branchRows().slice(0,2).map(r => r.querySelector('[aria-label^="Copy branch name"]').getAttribute("aria-label").replace("Copy branch name ",""));
+    const [nameA, nameB] = branchRows().slice(0,2).map(r => r.dataset.branchName);
     // A reader sweeps the list once, then rests on A while the data moves on.
     await pointerTo(null,nameButton(nameB));
     await pointerTo(nameButton(nameB),nameButton(nameA));
@@ -446,13 +435,15 @@ if(params.has("check")) {
     // checked-out branch is at the far end.
     current = "team-09/topic-3";
     branches = manyBranches();await repoStore.refresh();await settle();
-    const scroller = document.querySelector('[role="tree"] .will-change-scroll');
+    const tree = document.querySelector('[role="tree"]');
+    const scroller = tree;
     const inView = el => {const e = el.getBoundingClientRect(), s = scroller.getBoundingClientRect();return e.top >= s.top - 0.5 && e.bottom <= s.bottom + 0.5;};
     // The keyboard-selected row: headers, tags and branch rows all take
     // `bg-surfaceHover` when selected (the hover tint is the distinct
     // `hover:bg-surfaceHover` token).
     const selectedRow = () => scroller.querySelector(".bg-surfaceHover");
-    const tree = document.querySelector('[role="tree"]');
+    check("outer branch panel is a region landmark outside the tree",
+      !!document.querySelector('[role="region"][aria-label="Branches"]') && tree.getAttribute("aria-label")==="Branch list" && !tree.querySelector("button"));
     tree.focus();
     // The scroll that reveals a row may animate, so "in view" is awaited with
     // a bound rather than read once: a row that never arrives is the failure.
@@ -465,15 +456,20 @@ if(params.has("check")) {
       }
       return null;
     };
-    let revealed = 0, sawBranchRow = 0;const missed = [];
+    let revealed = 0, sawBranchRow = 0, activeDescendantOk = true;const missed = [];
     for (let i = 0; i < 38; i++) {
       tree.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,cancelable:true}));
       const sel = await arrives();
-      if (sel) {revealed++; if (sel.querySelector('[aria-label^="Copy branch name"]')) sawBranchRow++;}
+      if (sel) {
+        revealed++;
+        if (sel.hasAttribute("data-branch-name")) sawBranchRow++;
+        if (tree.getAttribute("aria-activedescendant") !== sel.id || !document.getElementById(sel.id)) activeDescendantOk = false;
+      }
       else {const s = selectedRow(), sr = scroller.getBoundingClientRect(), er = s?.getBoundingClientRect(); missed.push(`#${i}: ${s ? `${s.textContent.trim().slice(0,20)} ${Math.round(er.top-sr.top)}..${Math.round(er.bottom-sr.top)} of ${Math.round(sr.height)}` : "none rendered"}`);}
     }
     check(`ArrowDown keeps the selected row rendered and fully in view across mixed heights${revealed===38?"":` (${revealed}/38 in view, ${scroller.scrollHeight}/${scroller.clientHeight} scroll/client; ${missed.join("; ")})`}`,
       revealed===38 && sawBranchRow > 10 && scroller.scrollHeight > scroller.clientHeight * 2);
+    check("aria-activedescendant tracks each mounted treeitem during keyboard navigation", activeDescendantOk);
     let upRevealed = 0;const upMissed = [];
     for (let i = 0; i < 20; i++) {
       tree.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowUp",bubbles:true,cancelable:true}));
@@ -641,18 +637,21 @@ if(params.has("check")) {
     await unmount(wtPanel);wtHost.remove();
 
     check("visible merge entry point",button("Merge branches"));
-    await click("Copy branch name feature/branch-selection");
+    const rowFor = name => document.querySelector(`[role="treeitem"][data-branch-name="${CSS.escape(name)}"]`);
+    const menuFor = async (row) => {row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:150,clientY:260}));await settle();};
+    const sourceRow = rowFor("feature/branch-selection");
+    await menuFor(sourceRow);
+    await click("Copy name");
     check("copy preserves full branch path",copies.at(-1)==="feature/branch-selection");
     check("copy success is announced",get(toastStore).some(t=>t.message==="Copied feature/branch-selection"));
     check("copy leaves history filter unchanged",get(filterStore).selectedBranch===null);
-    document.querySelector('[role="tree"]').dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}));
-    const copyKey=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
-    button("Copy branch name main").dispatchEvent(copyKey);
-    check("row navigation does not consume copy button activation",!copyKey.defaultPrevented);
-    copyFailed=true;await click("Copy branch name main");
+    // Keyboard context menu shortcut opens actions for the active treeitem.
+    tree.focus();
+    const mainRow = rowFor("main");
+    mainRow.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:150,clientY:220}));await settle();
+    copyFailed=true;await click("Copy name");
     check("copy denial is reported",get(repoStore).error==="Couldn't copy to clipboard");
     copyFailed=false;repoStore.setError(null);
-    const sourceRow=[...document.querySelectorAll("button")].find(b=>b.title.startsWith("feature/branch-selection\n"));
     sourceRow.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:150,clientY:260}));await settle();
     // The merge dialog is its own chunk now, so its first open lands after the
     // import resolves. Wait on the dialog itself (bounded by waitFor), not a sleep.
@@ -675,8 +674,6 @@ if(params.has("check")) {
     // --- delete, tags and create: the prompts that guard a write ----------
     const prompt = () => get(promptState)?.options;
     const answer = async value => {completePrompt(value);await settle();await settle();};
-    const rowFor = name => [...document.querySelectorAll("button")].find(b=>b.title.startsWith(`${name}\n`));
-    const menuFor = async (row) => {row.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:150,clientY:260}));await settle();};
     const target = "feature/keyboard-navigation";
     await menuFor(rowFor(target));await click("Delete…");
     check("deleting a branch asks first and writes nothing until answered",prompt()?.title==="Delete branch"&&prompt()?.message===`Delete branch ${target}?`&&branchDeletes.length===0);
@@ -724,7 +721,7 @@ if(params.has("check")) {
       {name:"v0.9",commit_id:"b".repeat(40),commits_ahead_of_base:5,commits_behind_base:0,compared_to:null},
       {name:"v0.8",commit_id:"c".repeat(40),commits_ahead_of_base:0,commits_behind_base:2,compared_to:"main"}];
     await repoStore.refresh();await settle();
-    const tagsHeader=()=>[...document.querySelectorAll("button[aria-expanded]")].find(b=>/^Tags\s*\(/.test(b.textContent.trim()));
+    const tagsHeader=()=>[...document.querySelectorAll('[role="treeitem"][aria-expanded]')].find(b=>/^Tags\s*\(/.test(b.textContent.trim()));
     if(tagsHeader()?.getAttribute("aria-expanded")==="false"){tagsHeader().click();await settle();}
     const tagRowFor=name=>[...document.querySelectorAll(".gp-cv-row")].find(r=>r.textContent.trim().startsWith(name));
     check("a compared tag holding work off the base shows how far ahead it is",tagRowFor("v1.0")?.querySelector('span[title="3 commits not in main"]')?.textContent.trim()==="+3");
