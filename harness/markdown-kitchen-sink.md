@@ -30,6 +30,7 @@ Heading named "App" — its id must not shadow the app's `#app`.
 
 - [ ] task open
 - [x] task done
+  - [ ] nested open task
 
 Term
 : Definition of the term.
