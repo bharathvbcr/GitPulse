@@ -45,6 +45,24 @@ export interface TurnCheckpointList {
   truncated: boolean;
 }
 
+export interface TurnCheckpointFile {
+  path: string;
+  old_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface TurnCheckpointFileList {
+  id: string;
+  against: string | null;
+  base_commit: string;
+  commit: string;
+  files: TurnCheckpointFile[];
+  truncated: boolean;
+}
+
 export interface TurnCheckpointDiff {
   id: string;
   against: string | null;
@@ -74,12 +92,52 @@ export async function listTurnCheckpoints(
   return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
 }
 
+export async function listTurnCheckpointFiles(
+  repoPath: string,
+  id: string,
+  against: string | null = null,
+): Promise<TurnCheckpointFileList> {
+  return invoke<TurnCheckpointFileList>("cmd_list_turn_checkpoint_files", {
+    repoPath,
+    id,
+    against,
+  });
+}
+
 export async function diffTurnCheckpoint(
   repoPath: string,
   id: string,
   against: string | null = null,
+  filePath: string | null = null,
 ): Promise<TurnCheckpointDiff> {
-  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
+  const args: { repoPath: string; id: string; against: string | null; filePath?: string } = {
+    repoPath,
+    id,
+    against,
+  };
+  if (filePath !== null) {
+    args.filePath = filePath;
+  }
+  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", args);
+}
+
+/**
+ * Returns true when a `restoreTurnCheckpoint` rejection indicates the worktree
+ * has uncommitted user changes and requires an explicit `force: true` retry.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const text =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+        ? err.message
+        : String(err ?? "");
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("force=true") ||
+    lower.includes("uncommitted changes") ||
+    lower.includes("working tree became dirty")
+  );
 }
 
 export async function restoreTurnCheckpoint(

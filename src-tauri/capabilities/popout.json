@@ -222,6 +222,7 @@
     "allow-cmd-list-repo-files",
     "allow-cmd-list-submodules",
     "allow-cmd-list-tags",
+    "allow-cmd-list-turn-checkpoint-files",
     "allow-cmd-list-turn-checkpoints",
     "allow-cmd-list-worktrees",
     "allow-cmd-load-conflict-proposal",

@@ -7410,7 +7410,7 @@ fn turn_checkpoints(a: TurnCheckpointsArgs) -> Value {
     use crate::engine::turn_checkpoint as tc;
     let refused = |error: String| json!({ "ok": false, "error": error, "checkpoints": [] });
     match a.id.as_deref() {
-        Some(id) => match tc::diff_turn_checkpoint(&a.repo_path, id, a.against.as_deref()) {
+        Some(id) => match tc::diff_turn_checkpoint(&a.repo_path, id, a.against.as_deref(), None) {
             Ok(diff) => json!({ "ok": true, "error": "", "diff": diff }),
             Err(error) => refused(error),
         },

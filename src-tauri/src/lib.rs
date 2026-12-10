@@ -760,6 +760,7 @@ pub fn run() {
             cmd_list_tags,
             cmd_get_reflog,
             cmd_list_turn_checkpoints,
+            cmd_list_turn_checkpoint_files,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
             cmd_non_standard_ref_inventory,
