@@ -890,7 +890,7 @@
       outline,
       $repoStore.selectedFilePath ||
         (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
+          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId, $repoStore.branches)}`
           : $repoStore.selectedCommitId
             ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
             : "Diff"),
@@ -1932,8 +1932,14 @@
   // decorations, older pages, the hover card's reads) from the same stores.
   const historyRows = $derived($graphStore.rows);
 
+  const comparingLabel = $derived(
+    compareBase !== null && currentCommitId
+      ? compareLabel(compareBase, currentCommitId, $repoStore.branches)
+      : null,
+  );
   /** What the rail's change line says is on screen. */
   const changeLabel = $derived.by(() => {
+    if (comparingLabel) return comparingLabel;
     const commitId = currentCommitId;
     if (!commitId) {
       return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
@@ -1945,9 +1951,6 @@
     if (details?.id === commitId) return commitLabel(details.summary);
     return shortHash(commitId);
   });
-  const comparingLabel = $derived(
-    compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
-  );
 
   const reviewCommentBatches = $derived(
     partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }),

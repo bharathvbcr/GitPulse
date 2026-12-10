@@ -121,9 +121,41 @@ export function resolveRowAction(
   return { kind: "compare", base: armedBase, target: commitId };
 }
 
-/** `abc1234..def5678`, the comparison as git would spell it. */
-export function compareLabel(base: string, target: string): string {
-  return `${base.slice(0, 7)}..${target.slice(0, 7)}`;
+export interface CompareBranchRef {
+  name: string;
+  tip_commit_id: string;
+  is_current?: boolean;
+  is_remote?: boolean;
+}
+
+function compareEndpointLabel(
+  oid: string,
+  branches?: readonly CompareBranchRef[],
+): string {
+  if (branches && branches.length > 0) {
+    let best: CompareBranchRef | null = null;
+    for (const branch of branches) {
+      if (!branch.tip_commit_id || !sameCommit(branch.tip_commit_id, oid)) continue;
+      if (branch.is_current && !branch.is_remote) {
+        best = branch;
+        break;
+      }
+      if (!best || (best.is_remote && !branch.is_remote)) {
+        best = branch;
+      }
+    }
+    if (best) return best.name;
+  }
+  return oid.slice(0, 7);
+}
+
+/** `main..feature` or `abc1234..def5678`, the comparison as git would spell it. */
+export function compareLabel(
+  base: string,
+  target: string,
+  branches?: readonly CompareBranchRef[],
+): string {
+  return `${compareEndpointLabel(base, branches)}..${compareEndpointLabel(target, branches)}`;
 }
 
 /**
