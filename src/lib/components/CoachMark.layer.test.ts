@@ -3,6 +3,8 @@ import { render } from "svelte/server";
 import CoachMark from "./CoachMark.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { LAYERS } from "../ui/layers";
+import { productTour } from "../tools/productTour";
+import { closeSetupWizard, onboardingStore } from "../tools/onboardingStore";
 
 /**
  * A coach mark floats over the shell. It is mounted as the shell column's
@@ -11,9 +13,9 @@ import { LAYERS } from "../ui/layers";
  * shows. The card owns its float, so a caller's placement classes
  * (`bottom-10 right-6`) only ever say where, never whether.
  */
-function rootTag(): string {
+function renderCoachMark(): string {
   resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: true, native_material: false, liquid_glass: false, high_refresh: false });
-  const body = render(CoachMark, {
+  return render(CoachMark, {
     props: {
       id: "coach-test-layer",
       title: "Command Palette",
@@ -22,12 +24,20 @@ function rootTag(): string {
       class: "bottom-10 right-6",
     },
   }).body;
+}
+
+function rootTag(): string {
+  const body = renderCoachMark();
   const match = body.match(/<div[^>]*role="tooltip"[^>]*>/);
   expect(match, "the coach mark rendered").not.toBeNull();
   return match![0];
 }
 
-afterEach(() => resetHostPlatformForTests());
+afterEach(() => {
+  resetHostPlatformForTests();
+  productTour.closeForSession();
+  closeSetupWizard();
+});
 
 describe("coach mark layer", () => {
   it("floats out of the layout flow", () => {
@@ -40,5 +50,22 @@ describe("coach mark layer", () => {
     const tag = rootTag();
     expect(tag).toContain(`z-index: ${LAYERS.TOUR}`);
     expect(tag).not.toMatch(/\bz-\d+\b/);
+  });
+
+  it("does not pulse its icon badge", () => {
+    const body = renderCoachMark();
+    expect(body).not.toContain("animate-pulse");
+  });
+
+  it("stays hidden while ProductTour is open", () => {
+    productTour.open();
+    const body = renderCoachMark();
+    expect(body).not.toContain('role="tooltip"');
+  });
+
+  it("stays hidden while SetupWizard is open", () => {
+    onboardingStore.wizard.update((w) => ({ ...w, open: true }));
+    const body = renderCoachMark();
+    expect(body).not.toContain('role="tooltip"');
   });
 });

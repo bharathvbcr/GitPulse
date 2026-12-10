@@ -35,7 +35,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "full-agentic",
     name: "Full Agentic",
-    summary: "Every view, surface, Mavi, DevMap, Manvi, and live background worker enabled.",
+    summary: "Includes agent sessions, shared tasks, and code map tools.",
     disabledFeatures: [],
     prefsPatch: {
       hiddenViews: [],
@@ -50,7 +50,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "pure-git",
     name: "Pure Git",
-    summary: "Worktrees, commits, diffs, and Insights pulse without agent planes or AI policy chrome.",
+    summary: "Commits, diffs, worktrees, and history without AI panels.",
     disabledFeatures: ["view:mavi", "surface:agents"],
     prefsPatch: {
       hiddenViews: [],
@@ -62,7 +62,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "minimal",
     name: "Minimal",
-    summary: "Distraction-free Explorer and History graph with minimal status bar and background fetch paused.",
+    summary: "Distraction-free explorer and history with minimal chrome.",
     disabledFeatures: [
       "view:mavi",
       "view:insights",

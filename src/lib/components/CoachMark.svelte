@@ -8,6 +8,10 @@
   // Floats over the shell: it is mounted after the status bar in the shell
   // column, so in flow it would push that bar up while it shows.
   import { LAYERS } from "../ui/layers";
+  import { productTour } from "../tools/productTour";
+  import { onboardingStore } from "../tools/onboardingStore";
+
+  const setupWizard = onboardingStore.wizard;
 
   let {
     id,
@@ -31,13 +35,14 @@
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
   let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
+  let blockedByOverlay = $derived($productTour.open || $setupWizard.open);
 
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
   }
 </script>
 
-{#if !isSeen}
+{#if !isSeen && !blockedByOverlay}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"
@@ -47,7 +52,7 @@
     aria-label={title}
   >
     <div class="flex items-start gap-2.5">
-      <div class="p-1.5 rounded-full bg-accent/15 text-accent shrink-0 mt-0.5 animate-pulse">
+      <div class="p-1.5 rounded-full bg-accent/15 text-accent shrink-0 mt-0.5">
         <Sparkles size={13} />
       </div>
 
