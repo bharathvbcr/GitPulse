@@ -1524,7 +1524,10 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
      * sync: an incomplete catch-up still leaves the events already on disk
      * worth showing.
      */
-    catchUp: async (repoPath: string): Promise<CatchUp | null> => {
+    catchUp: async (
+      repoPath: string,
+      options?: { force?: boolean },
+    ): Promise<CatchUp | null> => {
       if (!repoPath) return null;
       // catchUp is the existing repo-open entry point, so activating here keeps
       // every current consumer compatible while switching the public
@@ -1533,9 +1536,11 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       const run = beginCatchUpRun(repoPath);
       let summary: CatchUp | null = null;
       try {
-        summary = await invokeFn<CatchUp>("cmd_catch_up", {
+        const args: { repoPath: string; force?: boolean } = {
           repoPath: run.repoPath,
-        });
+        };
+        if (options?.force) args.force = true;
+        summary = await invokeFn<CatchUp>("cmd_catch_up", args);
         if (!isCurrentCatchUpRun(run)) return summary;
         mutateCatchUpBucket(run, (bucket) => ({ ...bucket, catchUp: summary }));
       } catch (e) {

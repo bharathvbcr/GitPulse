@@ -13,6 +13,7 @@ pub(crate) mod scope;
 pub(crate) mod skip;
 #[cfg(all(test, unix))]
 mod storm;
+pub(crate) mod transcript_watch;
 #[cfg(test)]
 mod turn_ref_tests;
 pub(crate) mod vouch;
@@ -142,6 +143,8 @@ pub struct WatcherState {
     /// Whether sessions created through this state are interactive tab watches
     /// or background scan watches.
     mode: common_hub::SubscriptionMode,
+    /// Embedded transcript root watcher for the active trusted repository.
+    transcript_watcher: std::sync::Arc<transcript_watch::TranscriptWatcher>,
 }
 
 impl Default for WatcherState {
@@ -150,6 +153,7 @@ impl Default for WatcherState {
             sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
             common_hub: std::sync::Arc::new(common_hub::CommonDirHub::new()),
             mode: common_hub::SubscriptionMode::Tab,
+            transcript_watcher: std::sync::Arc::new(transcript_watch::TranscriptWatcher::new()),
         }
     }
 }
@@ -158,11 +162,16 @@ impl WatcherState {
     /// Creates a sibling [`WatcherState`] for background scan watches that
     /// shares this state's [`common_hub::CommonDirHub`] so tab and scan watches
     /// reuse one `common_dir` stream per repository family.
+    ///
+    /// The sibling gets its own idle transcript watcher: only interactive tab
+    /// watches (`start_watch`) register an active repository, so a scan
+    /// state's `unwatch_all` must never tear down the tab's transcript watch.
     pub(crate) fn new_scan_sibling(&self) -> Self {
         Self {
             sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
             common_hub: std::sync::Arc::clone(&self.common_hub),
             mode: common_hub::SubscriptionMode::Scan,
+            transcript_watcher: std::sync::Arc::new(transcript_watch::TranscriptWatcher::new()),
         }
     }
 
@@ -1950,7 +1959,8 @@ pub fn start_watch(
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
     let ended_app = app.clone();
-    start_watch_scoped_with_ended(
+    let gone_transcript = Arc::clone(&state.transcript_watcher);
+    let key = start_watch_scoped_with_ended(
         state,
         repo_path,
         scope,
@@ -1960,6 +1970,7 @@ pub fn start_watch(
             }
         },
         move |payload| {
+            gone_transcript.unregister_repo(&payload.path);
             if let Err(e) = gone_app.emit("repo-gone", &payload) {
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }
@@ -1969,7 +1980,13 @@ pub fn start_watch(
                 log::warn!(target: "watcher", "watch-ended emit failed for {}: {e}", payload.path);
             }
         },
-    )
+    )?;
+    // Watch transcript roots only when the active repository is trusted so
+    // untrusted checkouts never trigger background ingest passes.
+    if crate::engine::git_cli::validate_repo(&key).is_ok() {
+        state.transcript_watcher.set_active_repo(Some(key.clone()));
+    }
+    Ok(key)
 }
 
 /// [`start_watch_observed`] for a caller that does not need `repo-gone`.
@@ -2266,8 +2283,9 @@ pub(crate) fn take_matching_sessions(
     let mut retired = Vec::new();
     // Pass 1: exact matches against map keys. Covers the healthy case where
     // canonicalization still works.
-    for key in keys {
-        if let Some(session) = guard.remove(&key) {
+    for key in &keys {
+        state.transcript_watcher.unregister_repo(key);
+        if let Some(session) = guard.remove(key) {
             retired.push(session);
         }
     }
@@ -2285,11 +2303,13 @@ pub(crate) fn take_matching_sessions(
         })
         .map(|(key, _)| key.clone())
         .collect();
-    for key in stale {
-        if let Some(session) = guard.remove(&key) {
+    for key in &stale {
+        state.transcript_watcher.unregister_repo(key);
+        if let Some(session) = guard.remove(key) {
             retired.push(session);
         }
     }
+    state.transcript_watcher.unregister_repo(repo_path);
     Ok(retired)
 }
 
@@ -2346,6 +2366,7 @@ where
 }
 
 pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
+    state.transcript_watcher.stop_all();
     let retired = state
         .lock_sessions()?
         .drain()
