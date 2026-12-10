@@ -177,8 +177,8 @@ const PANES_KEY = "gitpulse.mavi.panes";
 /** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
 export const MAX_MAVI_PANES = 4;
 
-/** Maximum loaded timelines kept in memory (active panes plus a small LRU buffer of recently hidden threads). */
-export const MAX_LOADED_TIMELINES = 8;
+/** Maximum number of off-pane timelines kept in memory; older ones evict and replay on reopen. */
+export const MAX_OFF_PANE_TIMELINES = 4;
 
 /** Fallback flush interval (ms) when `document.hidden` pauses `requestAnimationFrame`. */
 const HIDDEN_FLUSH_MS = 16;
@@ -294,11 +294,11 @@ class MaviStore {
   #pendingEntries = new Map<string, MaviEntry[]>();
   #flushFrame: number | null = null;
   #flushTimer: ReturnType<typeof setTimeout> | null = null;
-  #lru: string[] = [];
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #suppressFlushOnce = new Set<string>();
   #loads = new Map<string, Promise<void>>();
+  #timelineOrder = new Set<string>();
   #init: Promise<void> | null = null;
 
   /**
@@ -424,6 +424,50 @@ class MaviStore {
     }
   }
 
+  /** Marks `key` as the most recently used timeline in the off-pane LRU cache. */
+  #touchTimeline(key: string): void {
+    this.#timelineOrder.delete(key);
+    this.#timelineOrder.add(key);
+  }
+
+  /**
+   * Evicts the least-recently-used off-pane timelines past `MAX_OFF_PANE_TIMELINES`.
+   * Threads shown in any pane or currently replaying in `#loading` / `#loads` are
+   * never evicted; evicted timelines replay transparently from `maviClient.events`
+   * on reopen, so their frame-batched `#pendingEntries` are dropped with them.
+   */
+  #evictTimelines(): void {
+    const shown = new Set<string>();
+    for (const pane of this.panes) {
+      if (pane.key) shown.add(pane.key);
+    }
+    for (const key of this.#loads.keys()) shown.add(key);
+    const candidates: string[] = [];
+    for (const key of this.#timelineOrder) {
+      if (!(key in this.timelines)) {
+        this.#timelineOrder.delete(key);
+        continue;
+      }
+      if (shown.has(key) || this.#loading.has(key)) continue;
+      candidates.push(key);
+    }
+    for (const key of Object.keys(this.timelines)) {
+      if (!this.#timelineOrder.has(key) && !shown.has(key) && !this.#loading.has(key)) {
+        candidates.unshift(key);
+      }
+    }
+    let excess = candidates.length - MAX_OFF_PANE_TIMELINES;
+    for (const key of candidates) {
+      if (excess <= 0) break;
+      delete this.timelines[key];
+      this.#buffer.delete(key);
+      const record = this.record(key);
+      if (record?.sessionId) this.#pendingEntries.delete(record.sessionId);
+      this.#timelineOrder.delete(key);
+      excess -= 1;
+    }
+  }
+
   /**
    * Shows `key` in a pane and focuses it. A thread already on screen keeps
    * its pane (two composers on one conversation would race each other); else
@@ -434,7 +478,9 @@ class MaviStore {
     const pane = shown ?? (paneId ? this.panes.find((p) => p.id === paneId) : undefined) ?? this.focusedPane;
     pane.key = key;
     this.focusedPaneId = pane.id;
+    this.#touchTimeline(key);
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   focusPane(paneId: string): void {
@@ -469,7 +515,7 @@ class MaviStore {
     const index = this.panes.findIndex((p) => p.id === paneId);
     if (index < 0) return;
     const closedKey = this.panes[index]!.key;
-    if (closedKey) this.#touchLru(closedKey);
+    if (closedKey) this.#touchTimeline(closedKey);
     if (this.panes.length === 1) {
       this.panes[0]!.key = null;
       this.#persistPanes();
@@ -489,7 +535,7 @@ class MaviStore {
     if (!pane || pane.key === null) return;
     const prevKey = pane.key;
     pane.key = null;
-    this.#touchLru(prevKey);
+    this.#touchTimeline(prevKey);
     this.#persistPanes();
     this.#evictTimelines();
   }
@@ -615,56 +661,6 @@ class MaviStore {
     }
   }
 
-  #touchLru(key: string): void {
-    const idx = this.#lru.indexOf(key);
-    if (idx >= 0) this.#lru.splice(idx, 1);
-    this.#lru.push(key);
-  }
-
-  #removeLru(key: string): void {
-    const idx = this.#lru.indexOf(key);
-    if (idx >= 0) this.#lru.splice(idx, 1);
-  }
-
-  /**
-   * Evicts least-recently-used hidden timelines past `MAX_LOADED_TIMELINES`,
-   * keeping threads displayed in `this.panes` or currently replaying in `#loads`.
-   */
-  #evictTimelines(): void {
-    const loadedKeys = Object.keys(this.timelines);
-    if (loadedKeys.length <= MAX_LOADED_TIMELINES) return;
-
-    const pinned = new Set<string>();
-    for (const pane of this.panes) {
-      if (pane.key) pinned.add(pane.key);
-    }
-    for (const key of this.#loads.keys()) pinned.add(key);
-    for (const key of this.#loading) pinned.add(key);
-
-    for (const key of loadedKeys) {
-      if (!this.#lru.includes(key)) this.#lru.unshift(key);
-    }
-
-    let loadedCount = loadedKeys.length;
-    for (let i = 0; i < this.#lru.length && loadedCount > MAX_LOADED_TIMELINES; ) {
-      const key = this.#lru[i]!;
-      if (!(key in this.timelines)) {
-        this.#lru.splice(i, 1);
-        continue;
-      }
-      if (pinned.has(key)) {
-        i += 1;
-        continue;
-      }
-      delete this.timelines[key];
-      this.#buffer.delete(key);
-      const record = this.record(key);
-      if (record?.sessionId) this.#pendingEntries.delete(record.sessionId);
-      this.#lru.splice(i, 1);
-      loadedCount -= 1;
-    }
-  }
-
   #applyBufferedEntries(sessionId: string, entries: MaviEntry[]): void {
     const record = this.recordFor(sessionId);
     if (!record) return;
@@ -751,7 +747,6 @@ class MaviStore {
    */
   async open(key: string, paneId?: string): Promise<void> {
     this.#place(key, paneId);
-    this.#touchLru(key);
     this.#evictTimelines();
     const record = this.record(key);
     if (!record) return;
@@ -765,7 +760,7 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    this.#touchLru(key);
+    this.#touchTimeline(key);
     if (this.timelines[key] || !record.sessionId) {
       if (!this.timelines[key]) this.timelines[key] = emptyThread();
       this.#evictTimelines();
@@ -806,6 +801,7 @@ class MaviStore {
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
       if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      if (!this.paneShowing(record.key)) this.#evictTimelines();
     }
   }
 
@@ -853,9 +849,9 @@ class MaviStore {
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
+    this.#touchTimeline(record.key);
     this.#persist();
     this.#place(record.key, paneId);
-    this.#touchLru(record.key);
     this.#evictTimelines();
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
@@ -898,15 +894,17 @@ class MaviStore {
     }
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    this.#touchLru(key);
+    this.#touchTimeline(key);
     if (record.conversationId) {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.
       this.timelines[key] = emptyThread();
+      this.#touchTimeline(key);
       await this.#load(record);
     } else {
       if (!this.timelines[key]) this.timelines[key] = emptyThread();
+      this.#touchTimeline(key);
       const timeline = this.timelines[key]!;
       // Sequence numbers, turns and cost restart with the new host session;
       // this run's turns stay above it.
@@ -993,8 +991,8 @@ class MaviStore {
     }
     this.summaries[summary.id] = summary;
     this.timelines[key] = emptyThread();
+    this.#touchTimeline(key);
     this.#place(key, paneId);
-    this.#touchLru(key);
     this.#evictTimelines();
     await this.#load(this.record(key) ?? record);
     // A thread adopted under a placeholder title takes its first prompt's.
@@ -1067,6 +1065,7 @@ class MaviStore {
       await this.#ensureLoaded(from);
       this.#flushPendingForSession(from.sessionId);
       text = buildClientTranscript(this.timelines[fromKey]);
+      this.#evictTimelines();
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
@@ -1296,7 +1295,7 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
-    this.#removeLru(key);
+    this.#timelineOrder.delete(key);
     this.#suppressFlushOnce.delete(key);
     if (this.diffOrigin?.threadKey === key) this.diffOrigin = null;
     if (record?.sessionId) {
