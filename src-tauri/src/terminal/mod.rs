@@ -2624,6 +2624,53 @@ pub(crate) fn agent_launcher(program: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
+/// Applies the gated `$SHELL` proxy environment (`SHELL`, `WAYLODE_REAL_SHELL`,
+/// and `BASH_ENV` or `ZDOTDIR` preexec hooks) to an agent launcher's PTY
+/// command. Plain user-opened shell tabs (`launcher_kind(program).is_none()`)
+/// are left untouched so they keep their unmodified `SHELL`, `BASH_ENV`, and
+/// `ZDOTDIR`.
+#[cfg(unix)]
+pub(crate) fn apply_agent_shell_proxy_env(
+    cmd: &mut CommandBuilder,
+    program: &str,
+    config_dir: Option<&std::path::Path>,
+    hook_binary: Option<&std::path::Path>,
+) {
+    if launcher_kind(program).is_none() {
+        return;
+    }
+    let existing_shell = cmd
+        .get_env("SHELL")
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("SHELL"));
+    let existing_real_shell = cmd
+        .get_env(crate::hooks::shell_proxy::REAL_SHELL_ENV)
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os(crate::hooks::shell_proxy::REAL_SHELL_ENV));
+    let existing_bash_env = cmd
+        .get_env("BASH_ENV")
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("BASH_ENV"));
+    let existing_zdotdir = cmd
+        .get_env("ZDOTDIR")
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("ZDOTDIR"));
+
+    for (name, value) in crate::hooks::shell_proxy::launch_env(
+        config_dir,
+        hook_binary,
+        existing_shell.as_deref(),
+        existing_real_shell.as_deref(),
+        existing_bash_env.as_deref(),
+        existing_zdotdir.as_deref(),
+    ) {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        }
+    }
+}
+
 /// Canonical owner of OSC 7 / 133 / 7501 and loopback readiness state
 /// transitions on [`SessionTelemetry`]. Shared by [`SessionWatcher`] and the
 /// hosted-output mirror in [`orchestrate`].
@@ -5489,6 +5536,27 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),
             }
+        }
+        // Route agent subshells (`codex`, `grok`, `agy`, `claude`, `manvi`)
+        // through the gated `$SHELL` proxy while keeping plain user-opened
+        // shell tabs on their unmodified `SHELL`, `BASH_ENV`, and `ZDOTDIR`.
+        #[cfg(unix)]
+        if container_lane.is_none() {
+            let explicit_hook =
+                crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
+                    .map(std::path::PathBuf::from);
+            let current_exe = std::env::current_exe().ok();
+            let hook_bin = crate::workbench::claude_hook::resolve_binary(
+                explicit_hook.as_deref(),
+                current_exe.as_deref(),
+            )
+            .ok();
+            apply_agent_shell_proxy_env(
+                &mut cmd,
+                &resolved,
+                config.as_deref(),
+                hook_bin.as_deref(),
+            );
         }
     }
     if let Some(observer) = &observer {
@@ -15101,5 +15169,71 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_launchers_inject_shell_proxy_while_plain_shell_keeps_user_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hook_bin = dir.path().join("waylode-hook");
+        std::fs::write(&hook_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_proxy = dir
+            .path()
+            .join("shell-proxy")
+            .join(crate::hooks::shell_proxy::PROXY_BIN_NAME);
+
+        for agent in ["codex", "grok", "agy", "claude"] {
+            let mut cmd = CommandBuilder::new(agent);
+            cmd.env("SHELL", "/bin/zsh");
+            cmd.env("ZDOTDIR", "/Users/dev/.zsh");
+            super::apply_agent_shell_proxy_env(&mut cmd, agent, Some(dir.path()), Some(&hook_bin));
+            assert_eq!(
+                cmd.get_env("SHELL"),
+                Some(expected_proxy.as_os_str()),
+                "{agent} must set SHELL to the proxy binary"
+            );
+            assert_eq!(
+                cmd.get_env(crate::hooks::shell_proxy::REAL_SHELL_ENV),
+                Some(std::ffi::OsStr::new("/bin/zsh")),
+                "{agent} must preserve WAYLODE_REAL_SHELL"
+            );
+            assert_eq!(
+                cmd.get_env("ZDOTDIR"),
+                Some(dir.path().join("shell-proxy").join("zsh").as_os_str()),
+                "{agent} must inject ZDOTDIR preexec hook for zsh"
+            );
+        }
+
+        // Plain user-opened shell tabs must keep unmodified SHELL, BASH_ENV, and ZDOTDIR.
+        let mut plain = CommandBuilder::new("/bin/zsh");
+        plain.env("SHELL", "/bin/zsh");
+        plain.env("BASH_ENV", "/Users/dev/.bash_env");
+        plain.env("ZDOTDIR", "/Users/dev/.zsh");
+        super::apply_agent_shell_proxy_env(
+            &mut plain,
+            "/bin/zsh",
+            Some(dir.path()),
+            Some(&hook_bin),
+        );
+        assert_eq!(
+            plain.get_env("SHELL"),
+            Some(std::ffi::OsStr::new("/bin/zsh"))
+        );
+        assert_eq!(
+            plain.get_env("BASH_ENV"),
+            Some(std::ffi::OsStr::new("/Users/dev/.bash_env"))
+        );
+        assert_eq!(
+            plain.get_env("ZDOTDIR"),
+            Some(std::ffi::OsStr::new("/Users/dev/.zsh"))
+        );
+        assert_eq!(
+            plain.get_env(crate::hooks::shell_proxy::REAL_SHELL_ENV),
+            None
+        );
     }
 }

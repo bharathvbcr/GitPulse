@@ -53,6 +53,15 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // A gated `$SHELL` proxy invocation (`waylode-hook shell-proxy ...` or via
+    // the `waylode-shell-proxy` symlink) evaluates `-c` commands through
+    // `gate_child_command` and then `exec`s `WAYLODE_REAL_SHELL`. Like the
+    // lease wrapper, it must not start a hook deadline or install hook signal
+    // handlers before becoming the user's real shell.
+    #[cfg(unix)]
+    if let Some(code) = hooks::shell_proxy::maybe_run() {
+        std::process::exit(code);
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();
