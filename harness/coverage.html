@@ -139,7 +139,14 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
 
       const wait = () => new Promise(resolve => setTimeout(resolve, 120));
       const visible = selector => [...document.querySelectorAll(selector)].filter(node => node.getBoundingClientRect().width > 0);
-      const button = name => visible("button").find(node => (node.getAttribute("aria-label") || node.getAttribute("title") || node.textContent.trim()) === name);
+      const describedText = node => {
+        const id = node.getAttribute("aria-describedby");
+        return id ? (document.getElementById(id)?.textContent?.trim() ?? "") : "";
+      };
+      const button = name => visible("button").find(node => {
+        const label = node.getAttribute("aria-label") || node.textContent.trim();
+        return label === name || node.getAttribute("title") === name || describedText(node) === name;
+      });
       const prompt = () => document.querySelector('textarea[aria-label="Coverage agent prompt"]').value;
       const until = async test => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(); if (!test()) throw new Error("Fixture condition timed out"); };
       const choose = async (label, value) => {

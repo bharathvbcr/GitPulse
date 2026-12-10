@@ -51,6 +51,7 @@
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
+  import VisuallyHidden from "./lib/components/VisuallyHidden.svelte";
   import {
     COMMIT_FILTER_SECTION,
     FOCUS_PAGE_SEARCH_EVENT,
@@ -1823,11 +1824,11 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
         data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
-        <Bug size={14} />
+        <Bug size={14} aria-hidden="true" />
+        <VisuallyHidden>Open Diagnostics</VisuallyHidden>
         {#if diagnosticErrorCount > 0}
           <span
             class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
@@ -1835,6 +1836,7 @@
           >
             {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}
           </span>
+          <VisuallyHidden> {diagnosticErrorCount === 1 ? "error" : "errors"}</VisuallyHidden>
         {/if}
       </button>
       {/if}

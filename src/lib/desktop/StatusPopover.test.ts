@@ -19,7 +19,7 @@ describe("compact status popover", () => {
     expect(body).toContain("fetched 4 min ago");
     expect(body).toContain('class="caption');
     expect(body).not.toContain('>last fetch<');
-    expect(body).not.toContain('aria-label="2 stashes"');
+    expect(body).not.toContain("Stashes");
     expect(body).not.toContain('aria-label="Go"');
     expect(body).not.toContain('aria-label="Tools"');
     expect(body).not.toContain('aria-label="Command palette"');
@@ -35,9 +35,14 @@ describe("compact status popover", () => {
   });
   it("shows review metrics and the primary action without expanding the details", () => {
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
-    expect(body).toContain('aria-label="12 changed"');
-    expect(body).toContain('aria-label="4 staged"');
-    expect(body).toContain('aria-label="0 conflicts"');
+    expect(body).toMatch(/Changed[\s\S]*?<strong[^>]*>(?:<!--[^>]*-->)*12(?:<!--[^>]*-->)*<\/strong>/);
+    expect(body).toMatch(/Staged[\s\S]*?<strong[^>]*>(?:<!--[^>]*-->)*4(?:<!--[^>]*-->)*<\/strong>/);
+    expect(body).toMatch(/Conflicts[\s\S]*?<strong[^>]*>(?:<!--[^>]*-->)*0(?:<!--[^>]*-->)*<\/strong>/);
+    expect(body).not.toContain('aria-label="12 changed"');
+    expect(body).not.toContain('aria-label="4 staged"');
+    expect(body).not.toContain('aria-label="0 conflicts"');
+    expect(body).not.toContain('aria-label="Choose repository"');
+    expect(body).toContain(", choose repository");
     expect(body).toContain("Review changes");
     expect(body).toContain("ahead");
     expect(body).not.toContain('id="status-details"');
@@ -45,7 +50,8 @@ describe("compact status popover", () => {
   });
   it("keeps missing values distinct from a clean working tree", () => {
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("unavailable"), onaction: () => {} } });
-    expect(body).toContain('aria-label="Unknown changed"');
+    expect(body).toMatch(/Changed[\s\S]*?<span[^>]*class="sr-only"[^>]*>(?:<!--[^>]*-->)*Unknown(?:<!--[^>]*-->)*<\/span>(?:<!--[^>]*-->)*<span[^>]*aria-hidden="true"[^>]*>—<\/span>/);
+    expect(body).not.toContain('aria-label="Unknown changed"');
     expect(body).toContain("Status unavailable");
     expect(body).toContain("Try again");
     expect(body).not.toContain("All changes committed");

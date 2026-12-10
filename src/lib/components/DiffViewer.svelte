@@ -260,6 +260,7 @@
   import { shortHash } from "../format";
   import type { CompareFiles } from "../diff/compareTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
+  import VisuallyHidden from "./VisuallyHidden.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
   import {
@@ -2548,12 +2549,11 @@
         data-size="sm"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >
-        <History size={13} />
-        <span class="hidden sm:inline">Turns</span>
+        <History size={13} aria-hidden="true" />
+        <span class="sr-only sm:not-sr-only">Turns</span><VisuallyHidden> checkpoints</VisuallyHidden>
       </button>
     {/if}
 
@@ -3384,13 +3384,12 @@
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
               data-variant="ghost"
             >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+              <span><span aria-hidden="true">↑ </span>+{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}<VisuallyHidden> context lines above hunk</VisuallyHidden></span>
             </button>
           {/if}
           {#if hunkMeta.canExpandBelow}
@@ -3399,13 +3398,12 @@
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
               title="Expand context lines below"
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
               data-variant="ghost"
             >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+              <span><span aria-hidden="true">↓ </span>+{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}<VisuallyHidden> context lines below hunk</VisuallyHidden></span>
             </button>
           {/if}
         {/if}
@@ -3595,13 +3593,12 @@
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
               data-variant="ghost"
             >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+              <span><span aria-hidden="true">↑ </span>+{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}<VisuallyHidden> context lines above hunk</VisuallyHidden></span>
             </button>
           {/if}
           {#if hunkMeta.canExpandBelow}
@@ -3610,13 +3607,12 @@
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
               title="Expand context lines below"
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
               data-variant="ghost"
             >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+              <span><span aria-hidden="true">↓ </span>+{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}<VisuallyHidden> context lines below hunk</VisuallyHidden></span>
             </button>
           {/if}
         {/if}

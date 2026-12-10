@@ -10,6 +10,7 @@
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
+  import VisuallyHidden from "./VisuallyHidden.svelte";
 
   let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
     repoPath: string | null;
@@ -39,6 +40,8 @@
   let failure = $state<FailureCopy | null>(null);
   const uid = $props.id();
   const focusId = `coverage-focus-${uid}`;
+  const runDescId = `coverage-run-desc-${uid}`;
+  const copyDescId = `coverage-copy-desc-${uid}`;
   let notice = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let launchController: AbortController | undefined;
@@ -120,13 +123,14 @@
       class="gp-btn"
       data-variant="primary"
       data-size="sm"
-      aria-label={`Run in ${PROVIDER_LABELS[launcher]}`}
+      aria-describedby={runDescId}
       title="Runs in Waylode’s terminal with this repository as the working directory"
       disabled={!repoPath || launching}
       onclick={() => void runAgent(launcher)}
     >
-      {#if launching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if} {actionLabel}
+      {#if launching}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{:else}<Terminal size={12} aria-hidden="true" />{/if} {actionLabel}
     </button>
+    <VisuallyHidden id={runDescId}>Run in {PROVIDER_LABELS[launcher]}</VisuallyHidden>
     <button
       type="button"
       class="gp-btn"
@@ -134,11 +138,12 @@
       title="Copy the prompt for an agent session you already have open"
       disabled={!repoPath || copying}
       onclick={() => void copyPrompt()}
-      aria-label={copied ? "Agent prompt copied" : "Copy agent prompt"}
+      aria-describedby={copyDescId}
     >
-      {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+      {#if copying}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{:else if copied}<Check size={12} aria-hidden="true" />{:else}<Clipboard size={12} aria-hidden="true" />{/if}
       {copied ? "Copied" : "Copy prompt"}
     </button>
+    <VisuallyHidden id={copyDescId}>{copied ? "Agent prompt copied" : "Copy agent prompt"}</VisuallyHidden>
     {#if focus}
       <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
         <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />

@@ -62,7 +62,7 @@ export async function runHealthChecks(ctx) {
     rule_id: "betterleaks.github-pat", rule_name: "github-pat", path: `src/secret-${i}.env`, line: i + 1,
     confidence: "high", location: "tracked", secret_group: i + 1,
   });
-  const runButton = () => agentBar().querySelector('button[aria-label^="Run "]');
+  const runButton = () => [...agentBar().querySelectorAll("button")].find(node => node.textContent.trim() === "Run");
   // Run asks for repository trust (cmd_repository_trust, terminal/launchRequests.ts
   // `ensureTrusted`) before it files its request on the launch channel (d6ee10745),
   // so the request lands after that round trip, not on the click's own tick. Wait
@@ -170,13 +170,13 @@ export async function runHealthChecks(ctx) {
     await startLaunch();
     check("the channel is free for the next launch after an aborted one", () => get(terminalLaunchRequests) !== null);
     terminalLaunchRequests.take(REPO).complete(); await wait();
-    button("Copy health agent prompt").click(); await wait();
+    button("Copy prompt").click(); await wait();
     check("Copy prompt copies the prompt for this repository", () => copied.at(-1).includes(REPO));
-    await until(() => !!button("Copy health agent prompt"));
+    await until(() => !!button("Copy prompt"));
     const execBefore = document.execCommand;
     setClipboard(async () => { throw new Error("fixture denied"); });
     document.execCommand = () => false;
-    button("Copy health agent prompt").click(); await wait();
+    button("Copy prompt").click(); await wait();
     check("a refused prompt copy says so and opens the preview to copy from", () =>
       has(agentBar(), "Couldn't copy the prompt. Open Preview prompt and copy it from there.") && !!agentBar().querySelector('button[aria-expanded="true"]'));
     document.execCommand = execBefore;

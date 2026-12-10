@@ -307,7 +307,7 @@
           ["alpha", "beta", "gamma", "bad name"].every((name) => row(name).querySelectorAll("td")[3].textContent.trim() === "5"));
         check("kinds read as names and every row has a labelled action", () =>
           row("alpha").textContent.includes("Claude Code")
-          && rows().every((item) => item.querySelector("[data-testid=agents-row-actions] button[aria-label]")));
+          && rows().every((item) => item.querySelector("[data-testid=agents-row-actions] button[aria-describedby]")));
         check("the main checkout and an empty session name are not sessions", () =>
           rows().length === 5 && !rows().some((item) => item.textContent.includes("GitPulse") && item.textContent.includes("main")));
 
@@ -369,7 +369,7 @@
         compact.click();
         await settle();
 
-        row("alpha").querySelector("[aria-label='Show terminal for alpha']").click();
+        row("alpha").querySelector("[data-testid=agents-row-actions] button[data-action='terminal']").click();
         await until(() => revealed === 1, "showing the row's terminal did not reveal it");
         check("showing a live row's terminal returns to the tab that hosts it and reveals that terminal", () =>
           get(interfaceStore).globalSurface === "repository" && revealed === 1 && get(repoStore).currentPath === MAIN);

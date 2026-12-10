@@ -32,8 +32,13 @@ describe("CoverageViewer", () => {
 
   it("offers agent prompting independently of scan and MANVI availability", () => {
     const { body } = render(CoverageViewer);
+    expect(body).toContain("Generate coverage");
+    expect(body).toContain("Copy prompt");
     expect(body).toContain("Copy agent prompt");
     expect(body).toContain("Run in Claude Code");
+    expect(body).toContain("aria-describedby=");
+    expect(body).not.toContain('aria-label="Run in Claude Code"');
+    expect(body).not.toContain('aria-label="Copy agent prompt"');
     expect(body).toContain("Coverage coding agent");
     expect(body).toContain("Codex");
     expect(body).toContain("Grok");

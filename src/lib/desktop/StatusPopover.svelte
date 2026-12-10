@@ -3,6 +3,7 @@
   import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
   import Logo from "../components/Logo.svelte";
   import LauncherIcon from "../components/LauncherIcon.svelte";
+  import VisuallyHidden from "../components/VisuallyHidden.svelte";
   import type { TabKind } from "../terminal/tabs";
   import { formatAge } from "../storage/format";
   import type { MenuState } from "./menuState";
@@ -138,10 +139,10 @@
       <div class="mark" aria-hidden="true"><Logo size={24} variant="badge" /></div>
       <div class="identity">
         <button class="repository" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
-          aria-expanded={choosing} aria-label="Choose repository" title={snapshot?.activePath ?? "Waylode"}>
-          <span>{card?.repository ?? "Waylode"}</span>
+          aria-expanded={choosing} title={snapshot?.activePath ?? "Waylode"}>
+          <span>{card?.repository ?? "Waylode"}</span><VisuallyHidden>, choose repository</VisuallyHidden>
           {#if snapshot && snapshot.repositories.length > 1}
-            <ChevronDown size={13} class={choosing ? "expanded" : ""} />
+            <ChevronDown size={13} class={choosing ? "expanded" : ""} aria-hidden="true" />
           {/if}
         </button>
         <div class="branch" title={card?.branch}><GitBranch size={12} /><span>{card?.branch || "Menu bar companion"}</span></div>
@@ -401,9 +402,9 @@
             <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
               class:zero={metric.value === 0} class:unknown={metric.value == null}
               disabled={!enabled(metric.action) || !metric.value}
-              aria-label={`${metric.value ?? "Unknown"} ${metric.label.toLowerCase()}`} onclick={() => act(metric.action)}>
-              <span class="metric-label"><metric.icon size={12} />{metric.label}</span>
-              <strong>{metric.value ?? "—"}</strong>
+              onclick={() => act(metric.action)}>
+              <span class="metric-label"><metric.icon size={12} aria-hidden="true" />{metric.label}</span>
+              <strong>{#if metric.value != null}{metric.value}{:else}<VisuallyHidden>Unknown</VisuallyHidden><span aria-hidden="true">—</span>{/if}</strong>
             </button>
           {/each}
         </div>
@@ -434,9 +435,9 @@
           <div class="details" id="status-details" tabindex="0" role="region" aria-label="Repository details"
             transition:slide={{ duration: motion }}>
             <div class="detail-actions">
-              <button class="gp-btn w-full justify-start" data-size="md" aria-label={`${card.stashes ?? "Unknown"} stashes`}
+              <button class="gp-btn w-full justify-start" data-size="md"
                 disabled={!enabled("section:work:overview") || !card.stashes} onclick={() => act("section:work:overview")}>
-                <Archive size={13} /><span>Stashes</span><strong class="ml-auto tabular-nums">{card.stashes ?? "—"}</strong>
+                <Archive size={13} aria-hidden="true" /><span>Stashes</span><strong class="ml-auto tabular-nums">{#if card.stashes != null}{card.stashes}{:else}<VisuallyHidden>Unknown</VisuallyHidden><span aria-hidden="true">—</span>{/if}</strong>
               </button>
               <button class="gp-btn w-full justify-start" data-size="md" aria-label="Command palette" disabled={!enabled("palette")} onclick={() => act("palette")}>
                 <Command size={13} /><span>Command palette</span>

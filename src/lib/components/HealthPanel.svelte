@@ -135,6 +135,11 @@
   import type { CodeintelDeadSymbol, CodeintelStatus } from "../codeintel/types";
   import Skeleton from "./Skeleton.svelte";
   import MissingToolNotice from "./MissingToolNotice.svelte";
+  import VisuallyHidden from "./VisuallyHidden.svelte";
+
+  const uid = $props.id();
+  const healthRunDescId = `health-run-desc-${uid}`;
+  const healthCopyDescId = `health-copy-desc-${uid}`;
 
   /** Headlines of the two failures whose reason is the scanner's or the model's own text. */
   const SCAN_FAILED = describeFailure({ verb: "scan", object: "this repository" }, "").headline;
@@ -1395,26 +1400,28 @@
         data-variant="primary"
         data-size="sm"
         bind:this={agentRunButton}
-        aria-label={`Run ${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`}
+        aria-describedby={healthRunDescId}
         title="Runs in Waylode’s terminal with this repository as the working directory"
         disabled={!agentPrompt || agentLaunching}
         onclick={() => void runHealthAgent()}
       >
-        {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
+        {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{:else}<Terminal size={12} aria-hidden="true" />{/if}
         Run
       </button>
+      <VisuallyHidden id={healthRunDescId}>Run {agentActionLabel} in {PROVIDER_LABELS[agentLauncher]}</VisuallyHidden>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+        aria-describedby={healthCopyDescId}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+        {#if agentCopied}<Check size={12} aria-hidden="true" />{:else}<Clipboard size={12} aria-hidden="true" />{/if}
         {agentCopied ? "Copied" : "Copy prompt"}
       </button>
+      <VisuallyHidden id={healthCopyDescId}>{agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}</VisuallyHidden>
       <button
         type="button"
         class="gp-btn ml-auto shrink-0"

@@ -51,6 +51,7 @@
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
+  import VisuallyHidden from "./VisuallyHidden.svelte";
   import { formatAge } from "../storage/format";
   import { tick, untrack } from "svelte";
   import { repoStore } from "../stores/repoStore";
@@ -113,6 +114,8 @@
     searchMaviRows,
     type AgentRepoGroup,
   } from "../agents/viewModel";
+
+  const uid = $props.id();
 
   /** "Couldn't <verb> <object>. <Reason>." for a toast or an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -1141,7 +1144,7 @@
         </div>
         {#if !trayCollapsed}
           <ul role="list" class="mt-2 flex flex-col gap-1 max-h-56 overflow-y-auto">
-            {#each attentionTrayRows as row (row.id)}
+            {#each attentionTrayRows as row, bannerIndex (row.id)}
               {@const tone = attentionTone(row)}
               {@const attTs = attentionTimestamp(row)}
               {@const primaryAction = agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher)[0]}
@@ -1190,23 +1193,25 @@
                 </div>
                 <div class="flex items-center gap-1 shrink-0 ml-auto">
                   {#if primaryAction}
+                    {@const primaryDescId = `${uid}-primary-desc-${bannerIndex}-${primaryAction.kind}`}
                     <button
                       type="button"
                       class="gp-btn"
                       data-size="sm"
                       data-action={primaryAction.kind}
-                      aria-label={primaryAction.ariaLabel}
+                      aria-describedby={primaryDescId}
                       title={primaryAction.title}
                       disabled={primaryAction.kind === "start" && starting !== null}
                       onclick={() => runAction(primaryAction)}
                     >
-                      {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if primaryAction.kind === "task"}<ListChecks size={11} />
-                      {:else if primaryAction.kind === "start"}<Play size={11} />
-                      {:else if primaryAction.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
+                      {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} aria-hidden="true" />
+                      {:else if primaryAction.kind === "task"}<ListChecks size={11} aria-hidden="true" />
+                      {:else if primaryAction.kind === "start"}<Play size={11} aria-hidden="true" />
+                      {:else if primaryAction.kind === "review"}<FileDiff size={11} aria-hidden="true" />
+                      {:else}<FolderOpen size={11} aria-hidden="true" />{/if}
+                      <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span><VisuallyHidden> {primaryAction.targetSuffix}</VisuallyHidden>
                     </button>
+                    <VisuallyHidden id={primaryDescId}>{primaryAction.description}</VisuallyHidden>
                   {/if}
                   {#if isInformationalRow(row)}
                     <button
@@ -1463,22 +1468,24 @@
                 </span>
                 <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
                   {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
+                    {@const actionDescId = `${uid}-action-desc-${index}-${action.kind}`}
                     <button
                       type="button"
                       class="gp-btn" data-size="sm"
                       data-action={action.kind}
-                      aria-label={action.ariaLabel}
+                      aria-describedby={actionDescId}
                       title={action.title}
                       disabled={action.kind === "start" && starting !== null}
                       onclick={() => runAction(action)}
                     >
-                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if action.kind === "task"}<ListChecks size={11} />
-                      {:else if action.kind === "start"}<Play size={11} />
-                      {:else if action.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
+                      {#if action.kind === "terminal"}<SquareTerminal size={11} aria-hidden="true" />
+                      {:else if action.kind === "task"}<ListChecks size={11} aria-hidden="true" />
+                      {:else if action.kind === "start"}<Play size={11} aria-hidden="true" />
+                      {:else if action.kind === "review"}<FileDiff size={11} aria-hidden="true" />
+                      {:else}<FolderOpen size={11} aria-hidden="true" />{/if}
+                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span><VisuallyHidden> {action.targetSuffix}</VisuallyHidden>
                     </button>
+                    <VisuallyHidden id={actionDescId}>{action.description}</VisuallyHidden>
                   {/each}
                 </span>
                   </span>

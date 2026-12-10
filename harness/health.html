@@ -411,11 +411,18 @@
             [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
               .map(option => option.textContent.trim()).join(",")
               === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage");
-          check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () =>
-            !!agentBar().querySelector('button[aria-label^="Run "]')
-              && !!agentBar().querySelector('button[aria-label="Copy health agent prompt"]')
+          check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () => {
+            const buttons = [...agentBar().querySelectorAll("button")];
+            const hasDescribed = (label, prefix) => buttons.some(node => {
+              if (node.textContent.trim() !== label) return false;
+              const descId = node.getAttribute("aria-describedby");
+              return !!descId && (root.querySelector(`#${CSS.escape(descId)}`)?.textContent ?? "").startsWith(prefix);
+            });
+            return hasDescribed("Run", "Run ")
+              && hasDescribed("Copy prompt", "Copy health agent prompt")
               && !!agentBar().querySelector('button[aria-expanded]')
-              && has(header(), "Fix with Manvi"));
+              && has(header(), "Fix with Manvi");
+          });
           check("the agent bar does not clip its controls", () =>
             agentBar().scrollWidth <= agentBar().clientWidth + 1);
 

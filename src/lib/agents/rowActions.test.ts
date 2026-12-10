@@ -39,7 +39,8 @@ describe("an agent checkout with nothing of this window in it", () => {
     // The layout names Claude, so Claude starts, whatever the dock's default.
     expect(start.launcher).toBe("claude");
     expect(start.label).toBe("Start Claude Code");
-    expect(start.ariaLabel).toContain(row.session);
+    expect(start.targetSuffix).toContain(row.session);
+    expect(start.description).toContain(row.checkoutPath);
     expect(start.target).toBe(row);
   });
 
@@ -106,9 +107,9 @@ describe("rows with a terminal or a run keep their moves", () => {
     const row = only(plane.rows, (item) => item.taskRunId === "run-1");
     const [terminal, taskAction] = agentRowActions(row, null, "shell");
     expect(terminal.label).toBe("Show terminal");
-    expect(terminal.ariaLabel).toBe(`Show terminal for ${row.session}`);
+    expect(terminal.targetSuffix).toBe(`for ${row.session}`);
     expect(taskAction.label).toBe("Open task");
-    expect(taskAction.ariaLabel).toBe(`Open task for ${row.session}`);
+    expect(taskAction.targetSuffix).toBe(`for ${row.session}`);
   });
 });
 
@@ -125,7 +126,13 @@ describe("a child agent process", () => {
     const actions = agentRowActions(child, parent, "shell");
     expect(actions.map((action) => action.kind)).toEqual(["terminal", "task", "checkout"]);
     expect(actions[0].label).toBe("Show parent terminal");
+    expect(actions[0].targetSuffix).toBe(`for ${parent.session}`);
+    expect(actions[0].description).toContain(parent.session);
+    expect(actions[0].description).toContain(child.session);
     expect(actions[0].target).toBe(parent);
+    expect(actions[1].label).toBe("Open parent task");
+    expect(actions[1].targetSuffix).toBe(`for ${parent.session}`);
+    expect(actions[1].description).toContain(parent.session);
     expect(actions[1].target).toBe(parent);
     // Never offered a start: the child is already an agent working there.
     expect(actions.some((action) => action.kind === "start")).toBe(false);
