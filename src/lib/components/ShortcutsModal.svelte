@@ -114,10 +114,13 @@
         ...sectionShortcutRows($featureStore.disabled),
         ...(surfaceDisabled("fleet", $featureStore.disabled)
           ? []
-          : [{ keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" }]),
+          : [{ keys: ["⌘", "⇧", "L"], description: "Open the Fleet dashboard" }]),
         ...(surfaceDisabled("agents", $featureStore.disabled)
           ? []
           : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
+        ...(surfaceDisabled("tasks", $featureStore.disabled)
+          ? []
+          : [{ keys: ["⌘", "⇧", "T"], description: "Open Tasks" }]),
         ...(elementHidden("terminal", $featureStore.disabled)
           ? []
           : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),

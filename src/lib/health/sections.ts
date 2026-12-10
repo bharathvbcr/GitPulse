@@ -124,6 +124,13 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
   },
+]);
+
+/**
+ * Machine-wide host diagnostics rendered in the workspace-scoped Fleet -> Host
+ * Diagnostics tab rather than inside per-repository Health scans.
+ */
+export const HOST_DIAGNOSTIC_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   {
     id: "terminal-incidents",
     label: "Terminal incidents",
@@ -136,7 +143,8 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+  },
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
@@ -153,7 +161,11 @@ export function healthSectionHeadingId(id: string): string {
   return `health-heading-${id}`;
 }
 
-/** Catalog lookup. Returns null for an id the catalog does not carry. */
+/** Catalog lookup across per-repository Health sections and workspace Host Diagnostics sections. */
 export function healthSection(id: string): HealthSectionSpec | null {
-  return HEALTH_SECTIONS.find((section) => section.id === id) ?? null;
+  return (
+    HEALTH_SECTIONS.find((section) => section.id === id) ??
+    HOST_DIAGNOSTIC_SECTIONS.find((section) => section.id === id) ??
+    null
+  );
 }

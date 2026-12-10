@@ -12,6 +12,7 @@
   import { sectionAttention, viewAttention, type AttentionContext } from "../views/viewAttention";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
+  import { tick } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -118,36 +119,58 @@
   }
 
   /**
-   * Arrow keys move between views, and only the selected view is in the tab
-   * order. Down enters the active view's sections; Up from a section comes
-   * back here (`ViewSectionTabs`' `onExitUp`).
+   * Arrow keys move focus across view buttons; Enter/Space activates the
+   * focused view. Down enters the active view's inline sections, or opens the
+   * section flyout for an inactive view with multiple sections (Alt+ArrowDown
+   * also opens it). Escape closes an open flyout and restores focus to the
+   * triggering view button.
    */
   function onKeydown(event: KeyboardEvent) {
     if (!(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-view-button")) return;
-    if (event.key === "ArrowDown") {
+    const buttons = [...(scroller?.querySelectorAll<HTMLElement>("[data-view-button]") ?? [])];
+    const focusedIndex = buttons.indexOf(event.target);
+    const focusedView = event.target.getAttribute("data-view-id") as ViewTab | null;
+
+    if (event.key === "Escape" && flyoutView) {
       event.preventDefault();
-      sectionTabs?.focusActive();
+      event.stopPropagation();
+      closeFlyout(true);
       return;
     }
-    const current = navItems.findIndex((item) => item.id === activeTab);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (!focusedView || focusedView === activeTab) {
+        sectionTabs?.focusActive();
+        return;
+      }
+      if (enabledSections(focusedView).length > 1) {
+        const group = event.target.closest<HTMLElement>("[data-view-group]") ?? event.target;
+        void openFlyoutFor(focusedView, group, event.target, true);
+      }
+      return;
+    }
+    if (event.altKey) return;
+    const current = focusedIndex >= 0 ? focusedIndex : navItems.findIndex((item) => item.id === activeTab);
     const move = handleTablistKeydown(event.key, current, navItems.length);
     if (!move) return;
     event.preventDefault();
-    const target = navItems[move.index];
-    if (!target) return;
-    selectTab(target.id);
+    if (flyoutView) closeFlyout();
     focusViewButton(move.index);
   }
 
-  // ---- the hover flyout ------------------------------------------------------
-  // Intent before it opens, grace before it closes: a pointer crossing the
+  // ---- the section flyout (hover, keyboard, touch) ---------------------------
+  // Intent before hover opens, grace before it closes: a pointer crossing the
   // header on its way somewhere else should not flash four panels, and the gap
   // between a pill and its flyout must not close the flyout under the pointer.
+  // Keyboard (ArrowDown / Alt+ArrowDown) and touch tap open immediately.
   const OPEN_DELAY_MS = 120;
   const CLOSE_GRACE_MS = 220;
 
   let flyoutView: ViewTab | null = $state(null);
   let flyoutAnchor: HTMLElement | null = $state(null);
+  let flyoutTrigger: HTMLElement | null = null;
+  let flyoutEl: HTMLDivElement | undefined = $state();
+  let lastPointerType: string = "";
   let openTimer: ReturnType<typeof setTimeout> | undefined;
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -157,34 +180,74 @@
     openTimer = closeTimer = undefined;
   }
 
-  function closeFlyout() {
+  function closeFlyout(restoreFocus = false) {
     clearTimers();
+    const trigger = flyoutTrigger;
     flyoutView = null;
     flyoutAnchor = null;
+    flyoutTrigger = null;
+    if (restoreFocus && trigger?.isConnected) {
+      trigger.focus();
+    }
   }
 
-  /** Touch has no hover: a tap is a click, which opens the view. */
+  async function openFlyoutFor(
+    view: ViewTab,
+    anchor: HTMLElement | null,
+    trigger: HTMLElement | null,
+    focusFirst: boolean,
+  ) {
+    clearTimers();
+    flyoutView = view;
+    flyoutAnchor = anchor;
+    flyoutTrigger = trigger;
+    if (focusFirst) {
+      await tick();
+      const first = flyoutEl?.querySelector<HTMLElement>(".gp-view-flyout-item");
+      first?.focus();
+    }
+  }
+
   function isHoverPointer(event: PointerEvent): boolean {
     return event.pointerType === "mouse" || event.pointerType === "pen";
+  }
+
+  function onViewPointerDown(event: PointerEvent) {
+    lastPointerType = event.pointerType;
+  }
+
+  function onViewClick(event: MouseEvent, item: ViewNavItem, active: boolean, hasSections: boolean) {
+    const isTouch = lastPointerType === "touch";
+    lastPointerType = "";
+    if (isTouch && !active && hasSections && flyoutView !== item.id) {
+      const btn = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+      const group = btn?.closest<HTMLElement>("[data-view-group]") ?? btn;
+      void openFlyoutFor(item.id, group, btn, false);
+      return;
+    }
+    selectTab(item.id);
   }
 
   function onGroupEnter(event: PointerEvent, view: ViewTab) {
     if (!isHoverPointer(event)) return;
     clearTimers();
     if (view === activeTab || enabledSections(view).length < 2) {
-      if (flyoutView) closeTimer = setTimeout(closeFlyout, CLOSE_GRACE_MS);
+      if (flyoutView) closeTimer = setTimeout(() => closeFlyout(), CLOSE_GRACE_MS);
       return;
     }
     const anchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const trigger = anchor?.querySelector<HTMLElement>("[data-view-button]") ?? null;
     if (flyoutView) {
       // Already reading flyouts: move straight to this one.
       flyoutView = view;
       flyoutAnchor = anchor;
+      flyoutTrigger = trigger;
       return;
     }
     openTimer = setTimeout(() => {
       flyoutView = view;
       flyoutAnchor = anchor;
+      flyoutTrigger = trigger;
     }, OPEN_DELAY_MS);
   }
 
@@ -192,7 +255,7 @@
     if (!isHoverPointer(event)) return;
     clearTimeout(openTimer);
     clearTimeout(closeTimer);
-    closeTimer = setTimeout(closeFlyout, CLOSE_GRACE_MS);
+    closeTimer = setTimeout(() => closeFlyout(), CLOSE_GRACE_MS);
   }
 
   function onFlyoutEnter() {
@@ -203,11 +266,12 @@
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      closeFlyout();
+      closeFlyout(true);
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(".gp-view-flyout-item")];
+    if (items.length === 0) return;
     const at = items.indexOf(document.activeElement as HTMLElement);
     const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
     event.preventDefault();
@@ -285,6 +349,7 @@
         <button
           type="button"
           data-view-button
+          data-view-id={item.id}
           aria-current={active ? "page" : undefined}
           aria-controls={active ? VIEW_PANE_ID : undefined}
           aria-describedby={guide ? tipGuideDescId(guideKey) : undefined}
@@ -295,7 +360,8 @@
           data-active-view={active ? "true" : "false"}
           data-active={active ? "true" : "false"}
           data-tip-guide={active ? guideKey : undefined}
-          onclick={() => selectTab(item.id)}
+          onpointerdown={onViewPointerDown}
+          onclick={(event) => onViewClick(event, item, active, hasSections)}
           class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1.5 {tabClass(item, active)}"
         >
           {#if macos && active}
@@ -338,6 +404,7 @@
        it; the pointer handlers keep it open while it is under the pointer. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={flyoutEl}
     use:portal={"body"}
     use:popover={flyoutPlacement} out:popoverExit
     data-view-flyout={view}

@@ -47,7 +47,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
@@ -70,6 +70,7 @@
    * `tally` or `fleetPulse`, both of which carry what they could not count.
    */
   import {
+    Activity,
     Boxes,
     CircleAlert,
     Clock,
@@ -137,6 +138,18 @@
   import FleetSparkline from "./FleetSparkline.svelte";
   import FleetTotals, { type FleetTotal } from "./FleetTotals.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import PageBody from "./PageBody.svelte";
+  import HealthSection from "./health/HealthSection.svelte";
+  import HostLoadSection from "./health/HostLoadSection.svelte";
+  import HostReliefSection from "./health/HostReliefSection.svelte";
+  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
+  import { healthSectionDomId } from "../health/sections";
+  import {
+    consumeHostDiagnosticsFocus,
+    fleetTab,
+    hostDiagnosticsFocus,
+    setFleetTab,
+  } from "../fleet/fleetSection";
 
   /** "Couldn't <verb> <object>. <Reason>", the one template for an error toast. */
   function failureLine(verb: string, object: string, err: unknown): string {
@@ -609,7 +622,19 @@
    * Every branch bails on a modifier or a text field. A shortcut that steals a
    * keystroke from an input is worse than no shortcut.
    */
+  $effect(() => {
+    if (!active || $fleetTab !== "diagnostics") return;
+    const target = $hostDiagnosticsFocus;
+    if (!target) return;
+    void tick().then(() => {
+      if (!consumeHostDiagnosticsFocus(target)) return;
+      const el = document.getElementById(healthSectionDomId(target));
+      el?.scrollIntoView?.({ block: "start" });
+    });
+  });
+
   function onGridKeydown(event: KeyboardEvent) {
+    if ($fleetTab !== "repositories") return;
     if (isImeComposition(event)) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target as HTMLElement | null;
@@ -725,6 +750,36 @@
       </div>
     </div>
 
+    <div class="flex items-center gap-1" role="tablist" aria-label="Fleet sections">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={$fleetTab === "repositories"}
+        class="gp-chip cursor-pointer"
+        data-kind="label"
+        data-tone={$fleetTab === "repositories" ? "accent" : "neutral"}
+        data-testid="fleet-tab-repositories"
+        onclick={() => setFleetTab("repositories")}
+      >
+        <LayoutGrid size={12} />
+        <span>Repositories</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={$fleetTab === "diagnostics"}
+        class="gp-chip cursor-pointer"
+        data-kind="label"
+        data-tone={$fleetTab === "diagnostics" ? "accent" : "neutral"}
+        data-testid="fleet-tab-diagnostics"
+        onclick={() => setFleetTab("diagnostics")}
+      >
+        <Activity size={12} />
+        <span>Host Diagnostics</span>
+      </button>
+    </div>
+
+    {#if $fleetTab === "repositories"}
     {#if $fleetStore.snapshotError}
       {@const unread = describeFailure(
         { verb: "read", object: "worktrees, agent sessions, commit history or last activity for any repository" },
@@ -743,8 +798,25 @@
          — but only when there is something it could not count, which is what
          let five cards become one line. -->
     <FleetTotals totals={totalStrip} />
+    {/if}
   </header>
 
+  {#if $fleetTab === "diagnostics"}
+    <div
+      class="flex-1 min-h-0 overflow-auto"
+      role="tabpanel"
+      aria-label="Host Diagnostics"
+      data-testid="fleet-diagnostics-panel"
+    >
+      <PageBody>
+        <TerminalIncidentsSection />
+        <HealthSection id="host-load">
+          <HostLoadSection />
+          <HostReliefSection />
+        </HealthSection>
+      </PageBody>
+    </div>
+  {:else}
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
     <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
@@ -1123,7 +1195,7 @@
                     <span class="flex items-center gap-1 text-micro text-textMuted">
                       {#if row.branch}
                         <GitBranch size={9} class="shrink-0" />
-                        <span class="truncate max-w-40">{row.branch}</span>
+                        <span class="truncate max-w-40" data-width-cap="branch label">{row.branch}</span>
                         <span aria-hidden="true">·</span>
                       {/if}
                       <span class="truncate">{row.headline}</span>
@@ -1485,4 +1557,5 @@
       {/if}
     {/if}
   </div>
+  {/if}
 </div>

@@ -21,6 +21,23 @@ import { getTaskRun, type TaskRun } from "./client";
 const pending = writable<string | null>(null);
 export const taskOpenRequest = { subscribe: pending.subscribe };
 
+export type TaskScopeRequest = { readonly kind: "global" } | { readonly kind: "repository"; readonly path: string };
+const pendingScope = writable<TaskScopeRequest | null>(null);
+export const taskScopeRequest = { subscribe: pendingScope.subscribe };
+
+/** Opens the single global Tasks surface, optionally scoped to a repository path. */
+export function requestTaskScope(repoPath: string | null): void {
+  pendingScope.set(repoPath ? { kind: "repository", path: repoPath } : { kind: "global" });
+  interfaceStore.setGlobalSurface("tasks");
+}
+
+/** Takes the pending scope request, if it still matches `expected`. */
+export function consumeTaskScopeRequest(expected: TaskScopeRequest): boolean {
+  if (get(pendingScope) !== expected) return false;
+  pendingScope.set(null);
+  return true;
+}
+
 /** The store's id grammar (dc-store `Input::id`), checked before it is queued. */
 export function isTaskId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);

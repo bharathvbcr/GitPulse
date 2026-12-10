@@ -10,7 +10,7 @@
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
-  import { isCaseInsensitiveFs } from "../repos/paths";
+  import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { copyText } from "../desktop/clipboard";
@@ -55,7 +55,7 @@
   import TaskOrganizePanel from "./TaskOrganizePanel.svelte";
   import { createSuggestWatch, suggestSignature } from "../workbench/suggestFreshness";
   import WavePanel from "./WavePanel.svelte";
-  import { consumeTaskOpen, taskOpenRequest } from "../workbench/taskOpen";
+  import { consumeTaskOpen, consumeTaskScopeRequest, taskOpenRequest, taskScopeRequest } from "../workbench/taskOpen";
   import { parseQuickAddDue, quickAddDraft, type QuickAddMode, type QuickAddResult } from "../workbench/taskQuickAdd";
   import { removeFromColumns, restoreSummary, restoreTasks } from "../workbench/taskDelete";
   import { joinAgentCopies, MAX_AGENT_COPY_TASKS, wrapSavedBriefForAgent } from "../workbench/taskCompose";
@@ -130,6 +130,9 @@
   }
   const [sendScope, receiveScope] = crossfade(liquidSelection());
   let scope = $state<Scope>({ kind: "global" });
+  /** Whether the global board's repository-scope chip is tracking `$repoStore.currentPath`. */
+  let syncedRepoScope = $state(false);
+  let repoScopeRevision = 0;
   let repositories = $state<Repository[]>([]), workspaces = $state<WorkspaceCard[]>([]);
   let repositoryCursor = $state<string | null>(null), workspaceCursor = $state<string | null>(null);
   let repositoryTotal = $state(0), workspaceTotal = $state(0);
@@ -1185,6 +1188,82 @@
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,
   // then takes the request so it is opened exactly once.
+  async function applyRepositoryScopeByPath(path: string) {
+    const ticket = ++repoScopeRevision;
+    const existing = repositories.find((repo) => sameRepo(repo.identity_key, path, pathOpts));
+    if (existing) {
+      scope = { kind: "repository", id: existing.id };
+      return;
+    }
+    try {
+      const repo = await registerRepository(path);
+      if (disposed || ticket !== repoScopeRevision || !repo?.id) return;
+      if (!repositories.some((entry) => entry.id === repo.id)) {
+        repositories = [...repositories, repo];
+      }
+      scope = { kind: "repository", id: repo.id };
+    } catch (cause) {
+      if (!disposed && ticket === repoScopeRevision) {
+        error = failure("scope", "tasks to the active repository", cause);
+      }
+    }
+  }
+  const activeRepoPath = $derived($repoStore.currentPath);
+  const activeRepoRecord = $derived(
+    activeRepoPath ? repositories.find((repo) => sameRepo(repo.identity_key, activeRepoPath, pathOpts)) ?? null : null,
+  );
+  const scopedToActiveRepo = $derived(
+    !repositoryPath && Boolean(activeRepoPath) && scope.kind === "repository" && (
+      (activeRepoRecord !== null && scope.id === activeRepoRecord.id) || syncedRepoScope
+    ),
+  );
+  function toggleActiveRepoScope() {
+    if (!activeRepoPath) return;
+    if (scopedToActiveRepo) {
+      syncedRepoScope = false;
+      scope = { kind: "global" };
+      return;
+    }
+    syncedRepoScope = true;
+    void applyRepositoryScopeByPath(activeRepoPath);
+  }
+  // Keep the repository-scope chip synced when the user switches active
+  // repository tabs while scoped to the active repository.
+  $effect(() => {
+    const path = activeRepoPath;
+    if (repositoryPath || !syncedRepoScope || !initialized || !active) return;
+    untrack(() => {
+      if (!path) {
+        syncedRepoScope = false;
+        scope = { kind: "global" };
+      } else {
+        void applyRepositoryScopeByPath(path);
+      }
+    });
+  });
+  // If the user explicitly picks another scope from the rail, stop auto-syncing.
+  $effect(() => {
+    if (!syncedRepoScope) return;
+    if (scope.kind !== "repository") {
+      syncedRepoScope = false;
+    } else if (activeRepoRecord && scope.id !== activeRepoRecord.id) {
+      syncedRepoScope = false;
+    }
+  });
+  $effect(() => {
+    const req = $taskScopeRequest;
+    if (!req || !acceptsOpenRequests || !active || !initialized) return;
+    untrack(() => {
+      if (!consumeTaskScopeRequest(req)) return;
+      if (req.kind === "global") {
+        syncedRepoScope = false;
+        scope = { kind: "global" };
+      } else {
+        syncedRepoScope = Boolean(activeRepoPath && sameRepo(req.path, activeRepoPath, pathOpts));
+        void applyRepositoryScopeByPath(req.path);
+      }
+    });
+  });
   $effect(() => {
     const id = $taskOpenRequest;
     if (!id || !acceptsOpenRequests || !active || !initialized || busy) return;
@@ -3046,6 +3125,22 @@
         {#if inProgressCount > 0}<span class="gp-chip" data-kind="label" data-tone="accent">{inProgressCount} in progress</span>{/if}
         <!-- A repository's board has no navigator, so this is its one way to
              the boards for every task and for its workspaces. -->
+        {#if !repositoryPath && activeRepoPath}
+          <button
+            type="button"
+            class="gp-chip cursor-pointer"
+            data-kind="label"
+            data-tone={scopedToActiveRepo ? "accent" : "neutral"}
+            data-testid="task-board-repo-scope"
+            aria-pressed={scopedToActiveRepo}
+            title={scopedToActiveRepo
+              ? `Showing tasks for ${displayName(activeRepoPath)}. Click to show all workspaces.`
+              : `Filter tasks to the active repository (${displayName(activeRepoPath)}).`}
+            onclick={toggleActiveRepoScope}
+          >
+            {scopedToActiveRepo ? displayName(activeRepoPath) : `Repository: ${displayName(activeRepoPath)}`}
+          </button>
+        {/if}
         {#if repositoryPath}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="task-board-all" title="Open the Tasks board for every repository and workspace" onclick={() => interfaceStore.setGlobalSurface("tasks")}>All tasks</button>{/if}
       {/snippet}
       {#snippet actions()}

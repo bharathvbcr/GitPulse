@@ -54,12 +54,13 @@ describe("destination guides", () => {
     expect(tipGuideDescId("work:remote")).toBe("gitpulse-view-guide-work-remote");
   });
 
-  it("keeps Work's F10 and Code's digit chord on the view cards", () => {
-    expect(destinationGuide("work")?.shortcut).toBe("F10");
-    expect(destinationGuide("code")?.shortcut).toBe("⌥⌘1");
+  it("keeps Work's and Code's digit chords aligned with header order on the view cards", () => {
+    expect(destinationGuide("work")?.shortcut).toBe("⌥⌘1");
+    expect(destinationGuide("mavi")?.shortcut).toBe("⌥⌘2");
+    expect(destinationGuide("code")?.shortcut).toBe("⌥⌘3");
     // Windows and Linux bind Ctrl+Shift, not a translation of the macOS chord.
-    expect(destinationGuide("code", "windows")?.shortcut).toBe("Ctrl+Shift+1");
-    expect(destinationGuide("work", "linux")?.shortcut).toBe("F10");
+    expect(destinationGuide("code", "windows")?.shortcut).toBe("Ctrl+Shift+3");
+    expect(destinationGuide("work", "linux")?.shortcut).toBe("Ctrl+Shift+1");
     expect(destinationGuide("work:overview", "macos", { activeView: "work" })?.shortcut).toBe("⌥1");
     expect(destinationGuide("work:remote", "macos", { activeView: "work" })?.shortcut).toBe("⌥2");
     // Resolve folded into Policy, so it has no card and no chord of its own.
@@ -75,7 +76,7 @@ describe("destination guides", () => {
     expect(destinationGuide("work:remote")?.shortcut).toBeNull();
     expect(destinationGuide("work:remote", "macos", { activeView: "work" })?.shortcut).toBe("⌥2");
     // A view's own chord is global, so it stays whatever is open.
-    expect(destinationGuide("code", "macos", { activeView: "history" })?.shortcut).toBe("⌥⌘1");
+    expect(destinationGuide("code", "macos", { activeView: "history" })?.shortcut).toBe("⌥⌘3");
   });
 
   it("prints only a chord that selects the card's own section, whatever is turned off", () => {

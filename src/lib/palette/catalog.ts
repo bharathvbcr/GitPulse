@@ -31,6 +31,8 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
+import { requestTaskScope } from "../workbench/taskOpen";
+import { openHostDiagnostics } from "../fleet/fleetSection";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -293,8 +295,11 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   return withFeatureReasons([
     { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },
     { id: "clone_repo", label: "Clone repository…", description: "Clone a remote repository to a local folder", category: "Repositories", icon: Download, closeBefore: true, disabledReason: host.onClone ? undefined : "Cloning is unavailable in this window.", action: () => host.onClone?.() },
-    { id: "tasks", label: "Open Tasks — global and workspace Kanban boards", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setGlobalSurface("tasks") },
-    { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
+    { id: "tasks", label: "Open Tasks — global and workspace Kanban boards", keywords: "tasks kanban board issues bugs features global workspace", category: "Workspace", icon: LayoutGrid, shortcut: "⌘⇧T", action: () => interfaceStore.setGlobalSurface("tasks") },
+    { id: "tasks:current-repo", label: "Open Tasks for current repository", description: state.currentPath ? `Open the Tasks board filtered to ${displayName(state.currentPath)}.` : "Open a repository first.", keywords: "tasks repository kanban board issues bugs features current repo", category: "Workspace", icon: LayoutGrid, disabledReason: unavailable, action: () => requestTaskScope(state.currentPath) },
+    { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, shortcut: "⌘⇧L", action: () => interfaceStore.setFleetOpen(true) },
+    { id: "fleet:host-load", label: "Open Host Load — machine memory pressure, agents and relief", description: "Fleet → Host Diagnostics · Machine-wide memory pressure, running agent sessions, and relief controls.", keywords: "host load diagnostics memory pressure swap cpu thermal governor relief", category: "Workspace", icon: LayoutGrid, action: () => openHostDiagnostics("host-load") },
+    { id: "fleet:terminal-incidents", label: "Open Terminal Incidents — killed sessions and recovery offers", description: "Fleet → Host Diagnostics · Terminal sessions ended from outside Waylode and durable session recovery.", keywords: "terminal incidents killed sessions oom signal crash reopen diagnostics", category: "Workspace", icon: Terminal, action: () => openHostDiagnostics("terminal-incidents") },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
     { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
