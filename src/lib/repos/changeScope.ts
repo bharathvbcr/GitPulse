@@ -76,8 +76,8 @@ export function readRepoChange(value: unknown): RepoChange | null {
 }
 
 export interface RepoChangeTargets {
-  /** Repository state: every event. No path means the current repository. */
-  repoState(path: string | undefined): void;
+  /** Repository state: every event. No path means the current repository; `change` scopes the refresh facet (null: all). */
+  repoState(path: string | undefined, change: RepoChange | null): void;
   /** Each metric applies its own dependency to `change` (null: all). */
   metrics(path: string, change: RepoChange | null): void;
   codeIndex(path: string): void;
@@ -94,7 +94,7 @@ export function routeRepoChange(
   blocked: boolean,
   targets: RepoChangeTargets,
 ): void {
-  targets.repoState(path);
+  targets.repoState(path, change);
   if (!path || blocked) return;
   targets.metrics(path, change);
   if (!change || dependsOnWorktreeContent(change)) targets.codeIndex(path);
