@@ -74,14 +74,6 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CARGO_MANIFEST = "src-tauri/Cargo.toml";
-// Its own workspace, Cargo.lock and target dir: not a member of src-tauri.
-const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
-// Likewise its own workspace, Cargo.lock and target dir.
-const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
-// A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
-const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
-// Standalone path crate under src-tauri/crates with its own Cargo.lock and target dir (mobile FFI).
-const PROTOCOL_MANIFEST = "src-tauri/crates/waylode-protocol/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -384,68 +376,26 @@ export const GATES = [
     why: "Unix-only #[ignore]d burst test; asserts 1 passed so a rename cannot pass with zero tests run",
   },
   {
-    id: "worktree-fmt",
-    name: "Worktree crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", WORKTREE_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${WORKTREE_MANIFEST} -- --check`],
+    id: "rust-crates-fmt",
+    name: "Standalone Rust crates format check",
+    program: "bun",
+    args: ["run", "check:rust-crates:fmt"],
+    covers: ["bun run check:rust-crates:fmt"],
   },
   {
-    id: "worktree-clippy",
-    name: "Worktree crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${WORKTREE_MANIFEST} --locked --all-targets -- -D warnings`],
+    id: "rust-crates-clippy",
+    name: "Standalone Rust crates lint (clippy)",
+    program: "bun",
+    args: ["run", "check:rust-crates:clippy"],
+    covers: ["bun run check:rust-crates:clippy"],
   },
   {
-    id: "worktree-tests",
-    name: "Worktree crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${WORKTREE_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-  },
-  {
-    id: "gate-proxy-fmt",
-    name: "Gate proxy crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", GATE_PROXY_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${GATE_PROXY_MANIFEST} -- --check`],
-  },
-  {
-    id: "gate-proxy-clippy",
-    name: "Gate proxy crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${GATE_PROXY_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "gate-proxy-tests",
-    name: "Gate proxy crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-  },
-  {
-    id: "vt-fmt",
-    name: "Terminal state crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", VT_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${VT_MANIFEST} -- --check`],
-  },
-  {
-    id: "vt-clippy",
-    name: "Terminal state crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", VT_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${VT_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "vt-tests",
-    name: "Terminal state crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-    why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
+    id: "rust-crates-tests",
+    name: "Standalone Rust crates tests",
+    program: "bun",
+    args: ["run", "check:rust-crates:test"],
+    covers: ["bun run check:rust-crates:test"],
+    why: "scripts/check-rust-crates.mjs runs every standalone crate eligible for the host OS (waylode-gate-proxy, waylode-vt and waylode-protocol everywhere, waylode-worktree on Unix only) with --locked and --no-fail-fast; the waylode-vt forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched, which CI and a normal local build have",
   },
   {
     id: "go-vet-test",
@@ -462,27 +412,6 @@ export const GATES = [
     args: ["scripts/gusset-check.mjs", "--vet-and-test", "--gusset"],
     covers: ["go vet -tags gusset ./...", "go test -race -tags gusset -count=1 ./..."],
     why: "uses gusset-check's sibling discovery, temporary go.work, and cgo-env.sh; exits 2 when DevCouncil or gusset checkouts are absent",
-  },
-  {
-    id: "protocol-fmt",
-    name: "Protocol crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", PROTOCOL_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${PROTOCOL_MANIFEST} -- --check`],
-  },
-  {
-    id: "protocol-clippy",
-    name: "Protocol crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", PROTOCOL_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${PROTOCOL_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "protocol-tests",
-    name: "Protocol crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", PROTOCOL_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${PROTOCOL_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

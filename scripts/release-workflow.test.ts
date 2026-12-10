@@ -173,9 +173,9 @@ describe("release workflow contracts", () => {
     expect(activeTestRuns).toContain("bun run design:gate");
     expect(activeTestRuns.indexOf("bun run design:gate")).toBeLessThan(activeTestRuns.indexOf("bun run check"));
     const rustExtras = job("tests-rust-extras");
-    expect(rustExtras).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(rustExtras).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(rustExtras).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    expect(rustExtras).toContain("run: bun run check:rust-crates:fmt");
+    expect(rustExtras).toContain("run: bun run check:rust-crates:clippy");
+    expect(rustExtras).toContain("run: bun run check:rust-crates:test");
     const rustShards = job("tests-rust");
     expect(rustShards).toContain("cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3");
     const complete = job("tests-complete");
