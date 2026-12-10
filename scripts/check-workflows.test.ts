@@ -284,6 +284,89 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  it("instruments all standalone companion crates with --branch and enforces non-zero line floors", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const lines = coverage.split("\n");
+
+    // Never allow a zero-floor bypass in coverage.yml.
+    expect(coverage).not.toMatch(/--rust-lines\s+0(?:\.0+)?(?:\s|$)/);
+
+    const companions = [
+      {
+        manifest: "crates/waylode-worktree/Cargo.toml",
+        workspace: "crates/waylode-worktree",
+        lcov: "worktree-lcov.info",
+        summary: "worktree-coverage-summary.txt",
+        artifact: "worktree-lcov",
+      },
+      {
+        manifest: "crates/waylode-gate-proxy/Cargo.toml",
+        workspace: "crates/waylode-gate-proxy",
+        lcov: "gate-proxy-lcov.info",
+        summary: "gate-proxy-coverage-summary.txt",
+        artifact: "gate-proxy-lcov",
+      },
+      {
+        manifest: "src-tauri/crates/waylode-vt/Cargo.toml",
+        workspace: "src-tauri/crates/waylode-vt",
+        lcov: "vt-lcov.info",
+        summary: "vt-coverage-summary.txt",
+        artifact: "vt-lcov",
+      },
+    ];
+
+    // Every --summary-only invocation must pass --no-run so tests are not rerun.
+    const summaryLines = lines.filter((line) => line.includes("--summary-only"));
+    expect(summaryLines.length).toBeGreaterThanOrEqual(companions.length + 1);
+    for (const line of summaryLines) {
+      expect(line).toContain("--no-run");
+    }
+
+    for (const crate of companions) {
+      expect(coverage, `rust-cache includes ${crate.workspace}`).toContain(`            ${crate.workspace}`);
+
+      const lcovLine = lines.find(
+        (line) =>
+          line.includes("cargo llvm-cov") &&
+          line.includes(`--manifest-path ${crate.manifest}`) &&
+          line.includes("--lcov"),
+      );
+      expect(lcovLine, `missing --lcov step for ${crate.workspace}`).toBeDefined();
+      expect(lcovLine).toContain("--branch");
+      expect(lcovLine).toContain("--locked");
+      expect(lcovLine).toContain(`--output-path ${crate.lcov}`);
+      expect(lcovLine).toContain("--test-threads=1");
+
+      const summaryLine = lines.find(
+        (line) =>
+          line.includes("cargo llvm-cov") &&
+          line.includes(`--manifest-path ${crate.manifest}`) &&
+          line.includes("--summary-only"),
+      );
+      expect(summaryLine, `missing --summary-only step for ${crate.workspace}`).toBeDefined();
+      expect(summaryLine).toContain("--branch");
+      expect(summaryLine).toContain("--locked");
+      expect(summaryLine).toContain("--no-run");
+      expect(summaryLine).toContain(`> ${crate.summary}`);
+
+      const floorLine = lines.find(
+        (line) =>
+          line.includes("scripts/check-coverage-floor.mjs") &&
+          line.includes(`--rust ${crate.lcov}`),
+      );
+      expect(floorLine, `missing floor check for ${crate.workspace}`).toBeDefined();
+      const floorMatch = /--rust-lines\s+(\d+(?:\.\d+)?)/.exec(floorLine!);
+      expect(floorMatch, `missing --rust-lines threshold for ${crate.workspace}`).not.toBeNull();
+      expect(Number(floorMatch![1]), `floor for ${crate.workspace} must be > 0`).toBeGreaterThan(0);
+
+      expect(coverage, `artifact upload for ${crate.artifact}`).toContain(`name: ${crate.artifact}`);
+      expect(coverage, `step summary includes ${crate.summary}`).toContain(`cat ${crate.summary}`);
+    }
+  });
+
   // The release gate refuses a commit unless this job is green on its push run, so a
   // limit the job can overrun is a limit nothing can release through. Measured on
   // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89

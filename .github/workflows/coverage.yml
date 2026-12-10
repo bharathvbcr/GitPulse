@@ -91,6 +91,8 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # Saved after a red or cancelled run too: the cache is written only
           # by a green job otherwise, and an instrumented build is the
@@ -274,13 +276,62 @@ jobs:
           }
 
       - name: Validate Worktree LCOV
-        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
+        # Measured baseline >= 75.49% lines; enforce 70% floor so coverage regressions fail CI.
+        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 70
 
       - name: Upload Worktree Crate Coverage Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: worktree-lcov
           path: worktree-lcov.info
+          if-no-files-found: error
+
+      - name: Generate Gate Proxy Crate Coverage (LCOV + summary)
+        run: |
+          cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path gate-proxy-lcov.info -- --test-threads=1
+          cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --summary-only --no-run > gate-proxy-coverage-summary.txt
+          cat gate-proxy-coverage-summary.txt
+
+      - name: Verify Gate Proxy LCOV Was Produced
+        run: |
+          test -f gate-proxy-lcov.info || {
+            echo "gate-proxy-lcov.info missing — cargo llvm-cov did not emit lcov";
+            exit 1;
+          }
+
+      - name: Validate Gate Proxy LCOV
+        # Measured baseline 94.58% lines (262/277); enforce 85% floor.
+        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust gate-proxy-lcov.info --rust-lines 85
+
+      - name: Upload Gate Proxy Crate Coverage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gate-proxy-lcov
+          path: gate-proxy-lcov.info
+          if-no-files-found: error
+
+      - name: Generate VT Crate Coverage (LCOV + summary)
+        run: |
+          cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path vt-lcov.info -- --test-threads=1
+          cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --summary-only --no-run > vt-coverage-summary.txt
+          cat vt-coverage-summary.txt
+
+      - name: Verify VT LCOV Was Produced
+        run: |
+          test -f vt-lcov.info || {
+            echo "vt-lcov.info missing — cargo llvm-cov did not emit lcov";
+            exit 1;
+          }
+
+      - name: Validate VT LCOV
+        # Measured baseline 98.06% lines (556/567); enforce 90% floor.
+        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust vt-lcov.info --rust-lines 90
+
+      - name: Upload VT Crate Coverage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vt-lcov
+          path: vt-lcov.info
           if-no-files-found: error
 
       - name: Report Coverage Summary
@@ -296,6 +347,16 @@ jobs:
             echo "#### Rust (\`cargo llvm-cov\` — \`crates/waylode-worktree\`)"
             echo '```'
             cat worktree-coverage-summary.txt
+            echo '```'
+            echo
+            echo "#### Rust (\`cargo llvm-cov\` — \`crates/waylode-gate-proxy\`)"
+            echo '```'
+            cat gate-proxy-coverage-summary.txt
+            echo '```'
+            echo
+            echo "#### Rust (\`cargo llvm-cov\` — \`src-tauri/crates/waylode-vt\`)"
+            echo '```'
+            cat vt-coverage-summary.txt
             echo '```'
             echo
             echo "#### Frontend"

@@ -100,6 +100,24 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Companion Rust crate coverage
+
+`.github/workflows/coverage.yml` measures line and branch coverage (`cargo llvm-cov --branch` on the pinned nightly toolchain `nightly-2026-10-05` with `llvm-tools-preview`) and enforces non-zero line floors for all three standalone companion crates. Run them locally after generating `coverage/lcov.info` (`bun run coverage`):
+
+```bash
+# crates/waylode-worktree (floor: 70% lines)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 70
+
+# crates/waylode-gate-proxy (floor: 85% lines)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path gate-proxy-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust gate-proxy-lcov.info --rust-lines 85
+
+# src-tauri/crates/waylode-vt (floor: 90% lines)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path vt-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust vt-lcov.info --rust-lines 90
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
