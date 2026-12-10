@@ -1,21 +1,81 @@
-import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import {
+  derivePairingSafetyCode,
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
+type StepVisualState = "completed" | "active" | "pending";
+
+function StepRow({ label, status }: { label: string; status: StepVisualState }) {
+  return (
+    <View style={styles.stepRow}>
+      <View style={styles.stepIconWrap}>
+        {status === "completed" ? (
+          <View style={styles.stepCheckBadge}>
+            <Text style={styles.stepCheckMark}>✓</Text>
+          </View>
+        ) : status === "active" ? (
+          <ActivityIndicator size="small" color={colors.accent} />
+        ) : (
+          <View style={styles.stepPendingDot} />
+        )}
+      </View>
+      <Text
+        style={[
+          styles.stepLabel,
+          status === "active" && styles.stepLabelActive,
+          status === "pending" && styles.stepLabelPending,
+        ]}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
+
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const {
+    state,
+    deviceKeys,
+    pairedHost,
+    pairingStatus,
+    pairHost,
+    cancelPairing,
+    unpairHost,
+    revokeDevice,
+  } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const isEnrolling =
+    pairingStatus.step === "registering" ||
+    pairingStatus.step === "awaiting_approval" ||
+    pairingStatus.step === "connecting";
+
+  const derivedSafetyCode = useMemo(() => {
+    if (!pendingPair) return pairingStatus.safetyCode ?? null;
+    try {
+      return derivePairingSafetyCode(pendingPair.host_id, pendingPair.host_x25519_pub_b64);
+    } catch {
+      return null;
+    }
+  }, [pendingPair, pairingStatus.safetyCode]);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
@@ -28,27 +88,84 @@ export default function PairAndDevicesScreen() {
     }
   };
 
+  const handleStartEnrollment = async () => {
+    if (!pendingPair) return;
+    setError(null);
+    try {
+      await pairHost(pendingPair);
+      setPendingPair(null);
+      setManualInput("");
+    } catch (e) {
+      if (e instanceof Error && e.message === "Pairing cancelled.") {
+        return;
+      }
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCancel = () => {
+    cancelPairing();
+    setPendingPair(null);
+    setError(null);
+  };
+
+  const step1State: StepVisualState =
+    pairingStatus.step === "registering"
+      ? "active"
+      : pairingStatus.step === "awaiting_approval" ||
+          pairingStatus.step === "connecting" ||
+          pairingStatus.step === "connected"
+        ? "completed"
+        : "pending";
+
+  const step2State: StepVisualState =
+    pairingStatus.step === "awaiting_approval"
+      ? "active"
+      : pairingStatus.step === "connecting" || pairingStatus.step === "connected"
+        ? "completed"
+        : "pending";
+
+  const step3State: StepVisualState =
+    pairingStatus.step === "connecting"
+      ? "active"
+      : pairingStatus.step === "connected"
+        ? "completed"
+        : "pending";
+
+  const connectionTone =
+    state.connectionState === "connected"
+      ? colors.success
+      : state.connectionState === "revoked"
+        ? colors.danger
+        : colors.accent;
+
+  const activeError = error ?? (pairingStatus.step === "error" ? pairingStatus.error ?? null : null);
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
+      {/* 1. Hardware Key Identity Card (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
         {deviceKeys ? (
           <>
-            <Text style={styles.mono}>Device ID: {deviceKeys.device_id}</Text>
-            <Text style={styles.mono}>
-              Backend: {deviceKeys.key_storage_backend} (
-              {deviceKeys.hardware_backed ? "Hardware-Backed" : "TEE Fallback"})
-            </Text>
-            <Text style={styles.mono}>
-              P-256 Approval Pub: {deviceKeys.approval_pub_p256_b64.slice(0, 24)}…
-            </Text>
-            <Text style={styles.mono}>
-              Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…
-            </Text>
+            <View style={styles.kvBox}>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvLabel}>Device ID</Text>
+                <Text style={styles.kvValue} numberOfLines={1}>
+                  {deviceKeys.device_id}
+                </Text>
+              </View>
+              <View style={styles.kvDivider} />
+              <View style={styles.kvRow}>
+                <Text style={styles.kvLabel}>Backend</Text>
+                <Text style={styles.kvValueRight}>
+                  {deviceKeys.key_storage_backend} (
+                  {deviceKeys.hardware_backed ? "Hardware-Backed" : "TEE Fallback"})
+                </Text>
+              </View>
+            </View>
             <Text style={styles.hint}>
-              Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore
-              and never cross the JS bridge.
+              Private keys stay in Secure Enclave / StrongBox and never cross the JS bridge.
             </Text>
           </>
         ) : (
@@ -58,74 +175,159 @@ export default function PairAndDevicesScreen() {
         )}
       </View>
 
-      {/* QR Pairing & Safety-Code Verification */}
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>Pair Desktop Host (Safety-Code Verified)</Text>
-        {!scannerOpen ? (
+      {/* Active Paired Desktop Host Status Card */}
+      {pairedHost && !isEnrolling && (
+        <View style={styles.card}>
+          <View style={styles.cardHeaderRow}>
+            <Text style={styles.sectionTitleNoMargin}>Active Paired Host</Text>
+            <View style={[styles.statusPill, { borderColor: connectionTone }]}>
+              <View style={[styles.statusDot, { backgroundColor: connectionTone }]} />
+              <Text style={[styles.statusText, { color: connectionTone }]}>
+                {state.connectionState}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.kvBox}>
+            <View style={styles.kvRow}>
+              <Text style={styles.kvLabel}>Host</Text>
+              <Text style={styles.kvValue} numberOfLines={1}>
+                {pairedHost.hostLabel ?? pairedHost.hostId}
+              </Text>
+            </View>
+            <View style={styles.kvDivider} />
+            <View style={styles.kvRow}>
+              <Text style={styles.kvLabel}>Host ID</Text>
+              <Text style={styles.kvValue} numberOfLines={1}>
+                {pairedHost.hostId}
+              </Text>
+            </View>
+            {pairedHost.relayUrl && (
+              <>
+                <View style={styles.kvDivider} />
+                <View style={styles.kvRow}>
+                  <Text style={styles.kvLabel}>Relay</Text>
+                  <Text style={styles.kvValueAccent} numberOfLines={1}>
+                    {pairedHost.relayUrl}
+                  </Text>
+                </View>
+              </>
+            )}
+          </View>
           <Pressable
-            style={styles.primaryBtn}
-            onPress={async () => {
-              if (!permission?.granted) {
-                await requestPermission();
-              }
-              setScannerOpen(true);
+            style={styles.unpairBtn}
+            onPress={() => {
+              void unpairHost();
             }}
           >
-            <Text style={styles.btnText}>Scan Desktop Pairing QR</Text>
+            <Text style={styles.revokeText}>Unpair Host</Text>
           </Pressable>
-        ) : (
-          <View style={styles.cameraWrap}>
-            <CameraView
-              style={styles.camera}
-              barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-              onBarcodeScanned={(event: { data: string }) => handleParsedQr(event.data)}
+        </View>
+      )}
+
+      {/* 2. QR Pairing & Safety-Code Verification Card */}
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Pair Desktop Host (Safety-Code Verified)</Text>
+
+        {!pendingPair && !isEnrolling && (
+          <>
+            {!scannerOpen ? (
+              <Pressable
+                style={styles.primaryBtn}
+                onPress={async () => {
+                  if (!permission?.granted) {
+                    await requestPermission();
+                  }
+                  setScannerOpen(true);
+                }}
+              >
+                <Text style={styles.primaryBtnText}>Scan Desktop Pairing QR</Text>
+              </Pressable>
+            ) : (
+              <View style={styles.cameraWrap}>
+                <CameraView
+                  style={styles.camera}
+                  barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+                  onBarcodeScanned={(event: { data: string }) => handleParsedQr(event.data)}
+                />
+                <Pressable style={styles.cancelOutlineBtn} onPress={() => setScannerOpen(false)}>
+                  <Text style={styles.btnText}>Close Scanner</Text>
+                </Pressable>
+              </View>
+            )}
+
+            <TextInput
+              style={styles.input}
+              value={manualInput}
+              onChangeText={setManualInput}
+              placeholder="Or paste pairing JSON payload..."
+              placeholderTextColor={colors.textDim}
+              autoCapitalize="none"
+              autoCorrect={false}
             />
-            <Pressable style={styles.cancelBtn} onPress={() => setScannerOpen(false)}>
-              <Text style={styles.btnText}>Close Scanner</Text>
-            </Pressable>
-          </View>
-        )}
-
-        <TextInput
-          style={styles.input}
-          value={manualInput}
-          onChangeText={setManualInput}
-          placeholder="Or paste pairing JSON payload..."
-          placeholderTextColor={colors.textDim}
-        />
-        <Pressable
-          style={styles.secondaryBtn}
-          onPress={() => handleParsedQr(manualInput)}
-          disabled={!manualInput.trim()}
-        >
-          <Text style={styles.btnText}>Verify Pairing Payload</Text>
-        </Pressable>
-
-        {pendingPair && (
-          <View style={styles.safetyBox}>
-            <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
-            <Text style={styles.safetyCode}>{pendingPair.safety_code}</Text>
-            <Text style={styles.mono}>Host: {pendingPair.host_id}</Text>
-            <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
             <Pressable
-              style={styles.confirmBtn}
-              onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
-              }}
+              style={[styles.secondaryBtn, !manualInput.trim() && styles.btnDisabled]}
+              onPress={() => handleParsedQr(manualInput)}
+              disabled={!manualInput.trim()}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnText}>Verify Pairing Payload</Text>
+            </Pressable>
+          </>
+        )}
+
+        {(pendingPair || isEnrolling) && (
+          <View style={styles.safetyBox}>
+            <View style={styles.safetyHeader}>
+              <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
+              <Text style={styles.safetyCode}>{derivedSafetyCode ?? "--- ---"}</Text>
+              <Text style={styles.safetySubtitle}>Derived locally from host X25519 key</Text>
+            </View>
+
+            <View style={styles.kvBoxDark}>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvMonoLabel}>Host:</Text>
+                <Text style={styles.kvValue} numberOfLines={1}>
+                  {pendingPair?.host_id ?? pairingStatus.hostId ?? "unknown"}
+                </Text>
+              </View>
+              <View style={styles.kvDivider} />
+              <View style={styles.kvRow}>
+                <Text style={styles.kvMonoLabel}>Relay:</Text>
+                <Text style={styles.kvValueAccent} numberOfLines={1}>
+                  {pendingPair?.relay_url ?? pairingStatus.relayUrl ?? ""}
+                </Text>
+              </View>
+            </View>
+
+            {isEnrolling || pairingStatus.step === "connected" ? (
+              <View style={styles.stepsContainer}>
+                <StepRow label="Device & X25519 key registered" status={step1State} />
+                <StepRow label="Waiting for desktop host approval..." status={step2State} />
+                <StepRow label="Open encrypted Noise IK tunnel" status={step3State} />
+              </View>
+            ) : (
+              <Pressable
+                style={[styles.confirmBtn, !deviceKeys && styles.btnDisabled]}
+                onPress={() => void handleStartEnrollment()}
+                disabled={!deviceKeys}
+              >
+                <Text style={styles.confirmBtnText}>
+                  {pairingStatus.step === "error"
+                    ? "Retry Pairing"
+                    : "Safety Code Matches — Complete Pairing"}
+                </Text>
+              </Pressable>
+            )}
+
+            <Pressable style={styles.cancelOutlineBtn} onPress={handleCancel}>
+              <Text style={styles.btnText}>Cancel Pairing</Text>
             </Pressable>
           </View>
         )}
 
-        {statusMessage && <Text style={styles.success}>{statusMessage}</Text>}
-        {error && <Text style={styles.error}>{error}</Text>}
+        {activeError && <Text style={styles.error}>{activeError}</Text>}
       </View>
 
-      {/* Paired Devices & Revocation UI */}
+      {/* 3. Paired Devices & Revocation Card */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>
           Paired Devices ({state.pairedDevices.length})
@@ -134,14 +336,20 @@ export default function PairAndDevicesScreen() {
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
           state.pairedDevices.map((device) => (
-            <View key={device.device_id} style={styles.deviceRow}>
+            <View key={device.device_id} style={styles.deviceCard}>
               <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName}>
+                <Text style={styles.deviceName} numberOfLines={1}>
                   {device.name} ({device.kind})
                 </Text>
-                <Text style={styles.mono}>{device.device_id}</Text>
-                <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
+                <Text style={styles.mono} numberOfLines={1}>
+                  {device.device_id}
+                </Text>
+                <Text style={styles.deviceMeta}>
+                  {device.revoked
+                    ? "REVOKED"
+                    : device.hardware_backed
+                      ? "Hardware P-256"
+                      : "Software/TEE"}
                 </Text>
               </View>
               {!device.revoked && (
@@ -162,102 +370,283 @@ export default function PairAndDevicesScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg, paddingBottom: 48 },
+  content: { padding: spacing.lg, paddingBottom: 48, gap: spacing.md },
   card: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.lg,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  cardHeaderRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  sectionTitle: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.accent,
+    textTransform: "uppercase",
+    letterSpacing: 0.8,
+  },
+  sectionTitleNoMargin: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.accent,
+    textTransform: "uppercase",
+    letterSpacing: 0.8,
+  },
+  kvBox: {
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  kvBoxDark: {
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.md,
     padding: spacing.md,
-    marginBottom: spacing.md,
+    gap: spacing.sm,
   },
-  sectionTitle: {
+  kvRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  kvDivider: {
+    height: 1,
+    backgroundColor: colors.border,
+    opacity: 0.6,
+  },
+  kvLabel: {
+    fontSize: 13,
+    color: colors.textMuted,
+  },
+  kvMonoLabel: {
+    fontFamily: "Courier",
     fontSize: 12,
-    fontWeight: "800",
-    color: colors.accent,
-    textTransform: "uppercase",
-    marginBottom: spacing.sm,
+    color: colors.textMuted,
   },
-  mono: { fontFamily: "Courier", fontSize: 12, color: colors.text, marginBottom: 3 },
-  hint: { fontSize: 12, color: colors.textMuted, marginTop: 4, lineHeight: 17 },
+  kvValue: {
+    fontFamily: "Courier",
+    fontSize: 12,
+    color: colors.text,
+    flexShrink: 1,
+    textAlign: "right",
+  },
+  kvValueRight: {
+    fontFamily: "Courier",
+    fontSize: 12,
+    color: colors.text,
+    flex: 1,
+    textAlign: "right",
+  },
+  kvValueAccent: {
+    fontFamily: "Courier",
+    fontSize: 12,
+    color: colors.accent,
+    flexShrink: 1,
+    textAlign: "right",
+  },
+  mono: { fontFamily: "Courier", fontSize: 12, color: colors.textMuted },
+  hint: { fontSize: 12, color: colors.textMuted, lineHeight: 17 },
+  statusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 3,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  statusText: {
+    fontSize: 11,
+    fontWeight: "700",
+    textTransform: "uppercase",
+  },
   primaryBtn: {
     backgroundColor: colors.accent,
+    minHeight: 44,
     paddingVertical: spacing.md,
-    borderRadius: radii.sm,
+    borderRadius: radii.md,
     alignItems: "center",
-    marginBottom: spacing.sm,
+    justifyContent: "center",
+  },
+  primaryBtnText: {
+    color: colors.bg,
+    fontWeight: "700",
+    fontSize: 14,
   },
   secondaryBtn: {
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
+    minHeight: 44,
     paddingVertical: spacing.sm + 2,
-    borderRadius: radii.sm,
+    borderRadius: radii.md,
     alignItems: "center",
-    marginTop: spacing.xs,
+    justifyContent: "center",
   },
-  cancelBtn: {
-    backgroundColor: colors.danger,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
+  cancelOutlineBtn: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    minHeight: 44,
+    paddingVertical: spacing.sm + 2,
+    borderRadius: radii.md,
     alignItems: "center",
-    marginTop: spacing.xs,
+    justifyContent: "center",
   },
   confirmBtn: {
     backgroundColor: colors.success,
+    minHeight: 44,
     paddingVertical: spacing.md,
-    borderRadius: radii.sm,
+    borderRadius: radii.md,
     alignItems: "center",
-    marginTop: spacing.sm,
+    justifyContent: "center",
   },
-  btnText: { color: colors.text, fontWeight: "700", fontSize: 14 },
-  cameraWrap: { marginBottom: spacing.sm },
+  confirmBtnText: {
+    color: colors.bg,
+    fontWeight: "700",
+    fontSize: 14,
+  },
+  unpairBtn: {
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    minHeight: 40,
+    borderRadius: radii.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  btnDisabled: {
+    opacity: 0.5,
+  },
+  btnText: { color: colors.text, fontWeight: "600", fontSize: 14 },
+  cameraWrap: { gap: spacing.sm },
   camera: { height: 220, borderRadius: radii.md, overflow: "hidden" },
   input: {
     backgroundColor: colors.bg,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radii.sm,
+    borderRadius: radii.md,
     color: colors.text,
-    padding: spacing.sm,
+    padding: spacing.md,
     fontSize: 13,
   },
   safetyBox: {
-    marginTop: spacing.md,
-    backgroundColor: colors.infoBg,
+    backgroundColor: colors.bg,
     borderWidth: 1,
-    borderColor: colors.info,
-    borderRadius: radii.md,
-    padding: spacing.md,
+    borderColor: colors.accent,
+    borderRadius: radii.lg,
+    padding: spacing.lg,
+    gap: spacing.md,
   },
-  safetyTitle: { color: colors.info, fontWeight: "800", fontSize: 13 },
+  safetyHeader: {
+    alignItems: "center",
+    gap: spacing.xs,
+  },
+  safetyTitle: {
+    color: colors.text,
+    fontWeight: "600",
+    fontSize: 14,
+    textAlign: "center",
+  },
   safetyCode: {
     fontFamily: "Courier",
-    fontSize: 26,
-    fontWeight: "800",
-    color: colors.text,
+    fontSize: 32,
+    fontWeight: "700",
+    color: colors.accent,
     letterSpacing: 4,
-    marginVertical: spacing.sm,
+    paddingVertical: spacing.xs,
   },
-  success: { color: colors.success, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
-  error: { color: colors.danger, fontSize: 12, marginTop: spacing.sm },
-  deviceRow: {
+  safetySubtitle: {
+    fontSize: 11,
+    color: colors.textMuted,
+    textAlign: "center",
+  },
+  stepsContainer: {
+    gap: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  stepRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+  },
+  stepIconWrap: {
+    width: 20,
+    height: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepCheckBadge: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: colors.success,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepCheckMark: {
+    color: colors.bg,
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  stepPendingDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: colors.textDim,
+  },
+  stepLabel: {
+    fontSize: 14,
+    color: colors.text,
+    flex: 1,
+  },
+  stepLabelActive: {
+    color: colors.accent,
+    fontWeight: "600",
+  },
+  stepLabelPending: {
+    color: colors.textMuted,
+  },
+  error: { color: colors.danger, fontSize: 12, lineHeight: 17 },
+  deviceCard: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingVertical: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+    gap: spacing.md,
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    padding: spacing.md,
   },
-  deviceInfo: { flex: 1 },
-  deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  deviceInfo: { flex: 1, gap: 2 },
+  deviceName: { color: colors.text, fontWeight: "600", fontSize: 15 },
+  deviceMeta: { fontSize: 11, color: colors.textDim },
   revokeBtn: {
     backgroundColor: colors.dangerBg,
     borderWidth: 1,
     borderColor: colors.danger,
-    borderRadius: radii.sm,
+    borderRadius: radii.md,
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
+    paddingVertical: spacing.sm,
   },
-  revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
+  revokeText: { color: colors.danger, fontWeight: "700", fontSize: 13 },
 });

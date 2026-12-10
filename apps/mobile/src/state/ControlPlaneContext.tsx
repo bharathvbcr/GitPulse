@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -15,14 +24,27 @@ import {
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
 import {
+  enrollMobileDevice,
+  type PairingStatus,
+} from "../client/relayEnrollment";
+import {
+  derivePairingSafetyCode,
   type ApprovalTicket,
+  type PairingQrPayload,
   type SessionSnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import {
+  createSecurePairedHostStorage,
+  type PairedHostStorage,
+} from "./pairedHostStorage";
+import {
+  registerApprovalNotificationPresentation,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -30,10 +52,20 @@ import {
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
 
+export type { PairingStatus };
+
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
+  readonly pairedHost: PairedRelayHost | null;
+  readonly pairingStatus: PairingStatus;
   readonly client: ControlPlaneClient;
+  readonly pairHost: (
+    payload: PairingQrPayload,
+    options?: { deviceName?: string },
+  ) => Promise<PairedRelayHost>;
+  readonly cancelPairing: () => void;
+  readonly unpairHost: () => Promise<void>;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -61,47 +93,99 @@ const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null)
 
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
-  pairedHost = null,
+  pairedHost: initialPairedHostProp,
+  pairedHostStorage,
   children,
 }: {
   relayWsBaseUrl?: string;
   pairedHost?: PairedRelayHost | null;
+  pairedHostStorage?: PairedHostStorage;
   children: ReactNode;
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
 
-  const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
-  const deviceIdRef = useRef("mobile-pending");
-  const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
-  const hostEpochRef = useRef(0);
+  const storage = useMemo<PairedHostStorage>(
+    () => pairedHostStorage ?? createSecurePairedHostStorage(),
+    [pairedHostStorage],
+  );
 
-  pairedHostRef.current = pairedHost;
+  const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const [pairedHostState, setPairedHostState] = useState<PairedRelayHost | null>(
+    initialPairedHostProp ?? null,
+  );
+  const [pairedHostLoaded, setPairedHostLoaded] = useState<boolean>(
+    initialPairedHostProp !== undefined,
+  );
+  const [pairingStatus, setPairingStatus] = useState<PairingStatus>({ step: "idle" });
+
+  const deviceIdRef = useRef("mobile-pending");
+  const pairedHostRef = useRef<PairedRelayHost | null>(pairedHostState);
+  const hostEpochRef = useRef(0);
+  const pairingAbortRef = useRef<AbortController | null>(null);
+
+  pairedHostRef.current = pairedHostState;
+
+  // Sync controlled prop updates when tests or callers explicitly supply pairedHost.
+  useEffect(() => {
+    if (initialPairedHostProp !== undefined) {
+      setPairedHostState(initialPairedHostProp);
+      setPairedHostLoaded(true);
+    }
+  }, [initialPairedHostProp]);
+
+  // Restore persisted PairedRelayHost from OS-backed secure storage on startup.
+  useEffect(() => {
+    if (initialPairedHostProp !== undefined) {
+      return;
+    }
+    let active = true;
+    storage
+      .load()
+      .then((loaded) => {
+        if (active) {
+          setPairedHostState(loaded);
+          setPairedHostLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setPairedHostLoaded(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialPairedHostProp, storage]);
+
+  const activeRelayWsUrl = pairedHostState?.relayUrl ?? relayWsBaseUrl;
+  assertSecureRelayUrl(activeRelayWsUrl);
 
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
-        relayBaseUrl: relayWsBaseUrl,
+        relayBaseUrl: activeRelayWsUrl,
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
       }),
-    [relayWsBaseUrl],
+    [activeRelayWsUrl],
   );
 
   const client = useMemo(
     () =>
       new ControlPlaneClient({
-        relayWsBaseUrl,
+        relayWsBaseUrl: activeRelayWsUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [activeRelayWsUrl, deviceKeys?.device_id, relayTransport],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
 
   useEffect(() => {
     hostEpochRef.current = client.getState().hostEpoch;
+    setState(client.getState());
     const unsub = client.subscribe((next) => {
       hostEpochRef.current = next.hostEpoch;
       setState(next);
@@ -127,6 +211,149 @@ export function ControlPlaneProvider({
       active = false;
     };
   }, []);
+
+  // Automatically connect once both hardware deviceKeys and persisted pairedHost are ready;
+  // cleanly disconnect on unpair, host switch, or unmount.
+  useEffect(() => {
+    if (!deviceKeys || !pairedHostLoaded || !pairedHostState) {
+      return;
+    }
+    client.connect();
+    return () => {
+      client.disconnect();
+    };
+  }, [client, deviceKeys, pairedHostLoaded, pairedHostState]);
+
+  // Reflect tunnel connection completion in pairingStatus.
+  useEffect(() => {
+    if (state.connectionState === "connected") {
+      setPairingStatus((prev) =>
+        prev.step === "connecting" ? { ...prev, step: "connected" } : prev,
+      );
+    }
+  }, [state.connectionState]);
+
+  const cancelPairing = useCallback(() => {
+    pairingAbortRef.current?.abort();
+    pairingAbortRef.current = null;
+    setPairingStatus({ step: "idle" });
+  }, []);
+
+  const pairHost = useCallback(
+    async (
+      payload: PairingQrPayload,
+      options?: { deviceName?: string },
+    ): Promise<PairedRelayHost> => {
+      if (!deviceKeys) {
+        const msg = "Hardware device keys are still initializing. Try again in a moment.";
+        setPairingStatus({ step: "error", hostId: payload.host_id, relayUrl: payload.relay_url, error: msg });
+        throw new Error(msg);
+      }
+
+      const safetyCode = derivePairingSafetyCode(payload.host_id, payload.host_x25519_pub_b64);
+      if (payload.safety_code !== safetyCode) {
+        const msg = `Safety code mismatch for host ${payload.host_id}.`;
+        setPairingStatus({
+          step: "error",
+          hostId: payload.host_id,
+          hostLabel: payload.host_label,
+          relayUrl: payload.relay_url,
+          safetyCode,
+          error: msg,
+        });
+        throw new Error(msg);
+      }
+
+      pairingAbortRef.current?.abort();
+      const abortController = new AbortController();
+      pairingAbortRef.current = abortController;
+
+      const enrollmentTransport =
+        payload.relay_url === activeRelayWsUrl
+          ? relayTransport
+          : createNoiseRelayTransport({
+              relayBaseUrl: payload.relay_url,
+              getDeviceId: () => deviceIdRef.current,
+              getPairedHost: () => pairedHostRef.current,
+              getHostEpoch: () => hostEpochRef.current,
+            });
+
+      if (!enrollmentTransport.fetchJson) {
+        throw new Error("Relay HTTP transport is unavailable.");
+      }
+
+      setPairingStatus({
+        step: "registering",
+        hostId: payload.host_id,
+        hostLabel: payload.host_label,
+        relayUrl: payload.relay_url,
+        safetyCode,
+      });
+
+      try {
+        const enrolledHost = await enrollMobileDevice({
+          payload,
+          deviceKeys,
+          fetchJson: enrollmentTransport.fetchJson,
+          deviceName: options?.deviceName,
+          signal: abortController.signal,
+          onStep: (step) => {
+            setPairingStatus({
+              step,
+              hostId: payload.host_id,
+              hostLabel: payload.host_label,
+              relayUrl: payload.relay_url,
+              safetyCode,
+            });
+          },
+        });
+
+        setPairingStatus({
+          step: "connecting",
+          hostId: enrolledHost.hostId,
+          hostLabel: enrolledHost.hostLabel,
+          relayUrl: enrolledHost.relayUrl,
+          safetyCode,
+        });
+
+        await storage.save(enrolledHost);
+        pairedHostRef.current = enrolledHost;
+        setPairedHostState(enrolledHost);
+        setPairedHostLoaded(true);
+        return enrolledHost;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (abortController.signal.aborted) {
+          setPairingStatus({ step: "idle" });
+        } else {
+          setPairingStatus({
+            step: "error",
+            hostId: payload.host_id,
+            hostLabel: payload.host_label,
+            relayUrl: payload.relay_url,
+            safetyCode,
+            error: message,
+          });
+        }
+        throw err;
+      } finally {
+        if (pairingAbortRef.current === abortController) {
+          pairingAbortRef.current = null;
+        }
+      }
+    },
+    [activeRelayWsUrl, deviceKeys, relayTransport, storage],
+  );
+
+  const unpairHost = useCallback(async () => {
+    pairingAbortRef.current?.abort();
+    pairingAbortRef.current = null;
+    client.disconnect();
+    await storage.clear();
+    pairedHostRef.current = null;
+    setPairedHostState(null);
+    setPairingStatus({ step: "idle" });
+  }, [client, storage]);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
   // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
@@ -190,7 +417,12 @@ export function ControlPlaneProvider({
     () => ({
       state,
       deviceKeys,
+      pairedHost: pairedHostState,
+      pairingStatus,
       client,
+      pairHost,
+      cancelPairing,
+      unpairHost,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +480,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, pairedHostState, pairingStatus, client, pairHost, cancelPairing, unpairHost],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

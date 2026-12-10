@@ -6,10 +6,12 @@ import {
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
+import { derivePairingSafetyCode } from "./safetyCode";
 
 export {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  derivePairingSafetyCode,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
   type SignedApprovalDecision,
@@ -250,6 +252,7 @@ export interface PairedDeviceInfo {
 export interface PairingQrPayload {
   readonly v: 1;
   readonly host_id: string;
+  readonly host_label?: string;
   readonly relay_url: string;
   readonly host_x25519_pub_b64: string;
   readonly pairing_token: string;
@@ -479,9 +482,9 @@ const SAFETY_CODE_RE = /^\d{3}-\d{3}$/;
 /**
  * Validates and parses a QR pairing payload scanned on Pair screen.
  *
- * SECURITY: pairing must not be wired to enrollment until the phone derives the
- * safety code itself from the host key (host_x25519_pub_b64). Today safety_code
- * is read from the same untrusted payload, so showing it proves nothing.
+ * SECURITY: derives the safety code deterministically from `(host_id, host_x25519_pub_b64)`
+ * using `derivePairingSafetyCode` (matching `waylode-protocol`) and rejects any QR payload
+ * whose `safety_code` does not match the derived value.
  * `nowMs` is injectable for tests.
  */
 export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): PairingQrPayload {
@@ -532,6 +535,16 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   }
   if (!SAFETY_CODE_RE.test(obj.safety_code as string)) {
     throw invalid("safety_code", "must look like 123-456");
+  }
+  const derivedSafetyCode = derivePairingSafetyCode(
+    obj.host_id as string,
+    obj.host_x25519_pub_b64 as string,
+  );
+  if (obj.safety_code !== derivedSafetyCode) {
+    throw invalid(
+      "safety_code",
+      `does not match the key-derived safety code for host "${obj.host_id as string}"`,
+    );
   }
   const exp = obj.expires_at_ms;
   if (typeof exp !== "number" || !Number.isSafeInteger(exp)) {
