@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import { buildRebasePlan, moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -29,7 +29,7 @@ describe("rebasePlanProblem against the table the backend and real git are also 
 });
 
 describe("rebasePlanProblem", () => {
-  const plan = (...actions: Array<"Pick" | "Squash" | "Fixup" | "Drop" | "Reword">) =>
+  const plan = (...actions: PlannerAction[]) =>
     actions.map((action, index) => ({ id: `c${index}00000000`, action }));
 
   it("refuses a squash or fixup with only drops (or nothing) before it", () => {
@@ -43,9 +43,25 @@ describe("rebasePlanProblem", () => {
     expect(rebasePlanProblem(plan("Pick", "Squash"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Squash"))).toBeNull();
     expect(rebasePlanProblem(plan("Reword", "Fixup"))).toBeNull();
+    expect(rebasePlanProblem(plan("Edit", "Squash"))).toBeNull();
+    expect(rebasePlanProblem(plan("Drop", "Edit", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Drop", "Pick", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Drop"))).toBeNull();
     expect(rebasePlanProblem([])).toBeNull();
+  });
+});
+
+describe("buildRebasePlan", () => {
+  it("keeps all commits beyond 12 and applies initialAction to targetCommitId", () => {
+    const commits = Array.from({ length: 18 }, (_, i) => ({
+      id: `commit-${i}`,
+      summary: `msg ${i}`,
+    }));
+    const plan = buildRebasePlan(commits, "commit-14", "Edit");
+    expect(plan).toHaveLength(18);
+    expect(plan[14]).toEqual({ id: "commit-14", action: "Edit", summary: "msg 14" });
+    expect(plan[0]?.action).toBe("Pick");
+    expect(plan[17]?.action).toBe("Pick");
   });
 });
 

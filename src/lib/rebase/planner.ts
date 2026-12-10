@@ -1,16 +1,29 @@
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
-export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword" | "Edit";
 
 export interface RebaseStep {
   commit_id: string;
-  action: "Pick" | "Squash" | "Fixup" | "Drop" | { Reword: string };
+  action: "Pick" | "Squash" | "Fixup" | "Drop" | "Edit" | { Reword: string };
 }
 
 export interface PlannerItem {
   id: string;
   action: PlannerAction;
   summary: string;
+}
+
+/** One commit returned by `cmd_list_rebase_range` (oldest-first). */
+export interface RebaseRangeCommit {
+  id: string;
+  summary: string;
+}
+
+/** Optional pre-targeting payload when opening the rebase modal from a commit row. */
+export interface RebaseLaunchRequest {
+  onto?: string;
+  targetCommitId?: string;
+  initialAction?: PlannerAction;
 }
 
 /**
@@ -24,17 +37,36 @@ export function seedRebasePlan(commits: VisualCommitRow[], window = 12): Planner
 }
 
 /**
+ * Builds an oldest-first interactive rebase plan from the backend `onto..HEAD`
+ * commit range, optionally pre-applying an action to a targeted commit.
+ */
+export function buildRebasePlan(
+  commits: readonly RebaseRangeCommit[],
+  targetCommitId?: string,
+  initialAction?: PlannerAction,
+): PlannerItem[] {
+  return commits.map((c) => ({
+    id: c.id,
+    action:
+      targetCommitId && initialAction && c.id === targetCommitId
+        ? initialAction
+        : "Pick",
+    summary: c.summary,
+  }));
+}
+
+/**
  * Why a plan cannot run, or null when it can. A squash or fixup folds into the
  * nearest kept commit before it; a dropped commit is not one. With only drops
  * ahead of it there is nothing to fold into but the onto commit itself, which
  * git refuses ("cannot 'squash' without a previous commit") and which the
- * backend rejects with the same rule, so the dialog stops it first. Pick and
- * reword keep a commit.
+ * backend rejects with the same rule, so the dialog stops it first. Pick,
+ * reword, and edit keep a commit.
  */
 export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>): string | null {
   let hasKeptCommit = false;
   for (const item of items) {
-    if (item.action === "Pick" || item.action === "Reword") {
+    if (item.action === "Pick" || item.action === "Reword" || item.action === "Edit") {
       hasKeptCommit = true;
     } else if ((item.action === "Squash" || item.action === "Fixup") && !hasKeptCommit) {
       return `Can't ${item.action.toLowerCase()} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;

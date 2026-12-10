@@ -45,3 +45,11 @@ describe("RebaseModal scroll edge", () => {
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });
 });
+
+describe("RebaseModal dynamic range and Edit support", () => {
+  it("loads the full onto..HEAD range from the backend and exposes Edit", () => {
+    expect(source).toContain("repoStore.listRebaseRange");
+    expect(source).toContain('<option value="Edit">edit</option>');
+    expect(source).toContain('list="rebase-onto-options"');
+  });
+});

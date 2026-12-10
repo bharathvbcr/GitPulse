@@ -567,7 +567,40 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
             vec!["git", "checkout", "--detach", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
+            vec!["git", "commit", "-m", "A\n\nB", "--amend"],
+            vec!["git", "cherry-pick", "--abort"],
+            vec!["git", "checkout", "-f", "main"],
+            vec!["git", "branch", "-f", "main", "HEAD"],
+            vec!["git", "checkout", "main"],
+        ]
+    );
+}
+
+#[test]
+fn rebase_planned_commands_supports_edit_step() {
+    let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
+    let path = dir.path().to_str().unwrap();
+    let planned = rebase_planned_commands(
+        path,
+        &base,
+        &[
+            RebaseStep {
+                commit_id: c_a.clone(),
+                action: crate::engine::git_writer::RebaseActionKind::Edit,
+            },
+            RebaseStep {
+                commit_id: c_b.clone(),
+                action: crate::engine::git_writer::RebaseActionKind::Pick,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        planned,
+        vec![
+            vec!["git", "checkout", "--detach", &base],
+            vec!["git", "cherry-pick", &c_a],
+            vec!["git", "cherry-pick", &c_b],
             vec!["git", "cherry-pick", "--abort"],
             vec!["git", "checkout", "-f", "main"],
             vec!["git", "branch", "-f", "main", "HEAD"],

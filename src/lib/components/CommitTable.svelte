@@ -81,6 +81,23 @@
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import GraphClipNotice from "./GraphClipNotice.svelte";
+  import type { RebaseLaunchRequest } from "../rebase/planner";
+
+  let {
+    onRebaseRequest,
+  }: {
+    onRebaseRequest?: (request: RebaseLaunchRequest) => void;
+  } = $props();
+
+  function handleRebaseRequest(request: RebaseLaunchRequest) {
+    if (onRebaseRequest) {
+      onRebaseRequest(request);
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: request }));
+    }
+  }
 
   let isLoadingMore = $state(false);
 
@@ -171,6 +188,7 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   let filteredRows = $derived($graphStore.rows);
+  let rowById = $derived(new Map(filteredRows.map((r) => [r.id, r])));
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -1035,6 +1053,8 @@
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            grandparentId={row.parent_ids?.[0] ? (rowById.get(row.parent_ids[0])?.parent_ids?.[0] ?? null) : null}
+            onRebaseRequest={handleRebaseRequest}
           />
         {/each}
       </div>

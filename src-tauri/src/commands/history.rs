@@ -3,6 +3,16 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Lists the commits in `<onto_commit>..HEAD` oldest-first for the interactive
+/// rebase modal, bounded by `MAX_REPLAY_COMMITS`. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_list_rebase_range(
+    repo_path: String,
+    onto_commit: String,
+) -> Result<Vec<crate::engine::RebaseRangeCommit>, IpcError> {
+    off_thread(move || GitWriter::list_rebase_range(&repo_path, &onto_commit)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_rebase_interactive(
     repo_path: String,
@@ -260,23 +270,7 @@ pub(super) fn rebase_planned_commands(
     }
     // Mirror of the writer's own input validations, so a sequence it would
     // refuse never reaches the gate or the subprocess layer.
-    if let Some(first) = steps.first() {
-        if matches!(
-            first.action,
-            crate::engine::git_writer::RebaseActionKind::Squash
-                | crate::engine::git_writer::RebaseActionKind::Fixup
-        ) {
-            return Err(format!(
-                "Cannot '{}' commit {} without a previous commit to combine into",
-                match first.action {
-                    crate::engine::git_writer::RebaseActionKind::Squash => "squash",
-                    _ => "fixup",
-                },
-                first.commit_id
-            )
-            .into());
-        }
-    }
+    crate::engine::git_writer::validate_rebase_plan(steps)?;
     for step in steps {
         validate_oid_or_revision(&step.commit_id)?;
     }
@@ -293,9 +287,12 @@ pub(super) fn rebase_planned_commands(
         onto_commit.into(),
     ]];
 
+    let mut last_kept_message: Option<String> = None;
+
     for step in steps {
         match &step.action {
             crate::engine::git_writer::RebaseActionKind::Pick
+            | crate::engine::git_writer::RebaseActionKind::Edit
             | crate::engine::git_writer::RebaseActionKind::Reword(_) => {
                 planned.push(vec![
                     "git".into(),
@@ -315,18 +312,32 @@ pub(super) fn rebase_planned_commands(
             crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
         match &step.action {
-            // Squash folds into the picked commit keeping its message;
-            // Fixup keeps it too, discarding the folded commit's own.
-            crate::engine::git_writer::RebaseActionKind::Squash
-            | crate::engine::git_writer::RebaseActionKind::Fixup => {
+            crate::engine::git_writer::RebaseActionKind::Pick
+            | crate::engine::git_writer::RebaseActionKind::Edit => {
+                last_kept_message = Some(git_text(
+                    &repo,
+                    &["log", "-1", "--format=%B", &step.commit_id],
+                )?);
+            }
+            crate::engine::git_writer::RebaseActionKind::Squash => {
+                let folded = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let combined = crate::engine::rebase_state::compose_squash_message(
+                    last_kept_message.as_deref().unwrap_or(""),
+                    &folded,
+                );
+                planned.push(commit_amend_argv(&combined, true));
+                last_kept_message = Some(combined);
+            }
+            crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(commit_amend_argv("", true));
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                 let message = reworded_message(&original, new_msg);
                 planned.push(commit_amend_argv(&message, true));
+                last_kept_message = Some(message);
             }
-            _ => {}
+            crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
     }
 

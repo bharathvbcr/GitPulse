@@ -22,6 +22,9 @@
     Undo2,
     Hash,
     RotateCcw,
+    Pencil,
+    Layers,
+    Trash2,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -38,6 +41,7 @@
   import type { RefItem } from "../graph/graphDecorations";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
+  import type { PlannerAction, RebaseLaunchRequest } from "../rebase/planner";
 
   let {
     row,
@@ -50,6 +54,8 @@
     onFocusRow,
     onBlurRow,
     suspect = null,
+    grandparentId = null,
+    onRebaseRequest,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -83,7 +89,31 @@
      * and window), and it goes when that answer does.
      */
     suspect?: SuspectMark | null;
+    /** First parent of `row.parent_ids[0]`, used as `onto` for squash/fixup into parent. */
+    grandparentId?: string | null;
+    /** Opens the interactive rebase modal pre-targeted to this commit. */
+    onRebaseRequest?: (request: RebaseLaunchRequest) => void;
   } = $props();
+
+  const firstParentId = $derived(row.parent_ids?.[0] ?? null);
+
+  function launchRebase(initialAction?: PlannerAction) {
+    closeMenu();
+    const isFoldIntoParent = initialAction === "Squash" || initialAction === "Fixup";
+    const onto = isFoldIntoParent
+      ? (grandparentId ?? (firstParentId ? `${firstParentId}~1` : row.id))
+      : (firstParentId ?? row.id);
+    const request: RebaseLaunchRequest = {
+      onto,
+      targetCommitId: row.id,
+      ...(initialAction ? { initialAction } : {}),
+    };
+    if (onRebaseRequest) {
+      onRebaseRequest(request);
+    } else if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: request }));
+    }
+  }
 
   let isCopied = $state(false);
   let isMenuOpen = $state(false);
@@ -505,6 +535,58 @@
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
     </button>
+    <div class="gp-menu-sep" role="separator"></div>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => launchRebase()}
+    >
+      <GitMerge size={12} class="text-textMuted" />
+      <span>Interactive rebase from here…</span>
+    </button>
+    {#if firstParentId}
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => launchRebase("Reword")}
+      >
+        <Pencil size={12} class="text-textMuted" />
+        <span>Reword commit…</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => launchRebase("Edit")}
+      >
+        <Pencil size={12} class="text-textMuted" />
+        <span>Edit commit…</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => launchRebase("Squash")}
+      >
+        <Layers size={12} class="text-textMuted" />
+        <span>Squash into parent…</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => launchRebase("Fixup")}
+      >
+        <Layers size={12} class="text-textMuted" />
+        <span>Fixup into parent…</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => launchRebase("Drop")}
+      >
+        <Trash2 size={12} class="text-textMuted" />
+        <span>Drop commit…</span>
+      </button>
+    {/if}
+    <div class="gp-menu-sep" role="separator"></div>
     <button
       role="menuitem"
       class="gp-menu-item"
