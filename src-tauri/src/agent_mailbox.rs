@@ -41,11 +41,13 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest message stored directly in a mailbox file, in bytes of UTF-8.
@@ -71,7 +73,17 @@ const TEMP_TTL: Duration = Duration::from_secs(60);
 pub(crate) const WAITER_STALE: Duration = Duration::from_secs(10);
 /// How often a waiter shows it is alive.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(2);
-/// How often a waiter looks for a message. A directory read, not a busy loop.
+/// How often a broker-connected waiter refreshes its on-disk waiter file mtime
+/// (must stay below [`WAITER_STALE`] so out-of-process `listening()` checks
+/// still see the waiter as live). Refreshing uses `set_modified` on the open
+/// handle with zero `read_dir` or `flock` calls.
+#[cfg(unix)]
+pub(crate) const SOCKET_HEARTBEAT: Duration = Duration::from_secs(5);
+/// Backoff before retrying `approval-broker.sock` after it was absent, at
+/// capacity, or closed mid-wait.
+#[cfg(unix)]
+const SOCKET_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+/// How often a waiter looks for a message in filesystem fallback mode.
 pub(crate) const POLL: Duration = Duration::from_millis(250);
 /// Why a wait that ended with only refused envelopes pending says it was declined.
 const PAUSED_AT_HOP_LIMIT: &str =
@@ -253,6 +265,432 @@ impl HumanIssuanceLedger {
 pub(crate) fn process_human_issuance_ledger() -> &'static HumanIssuanceLedger {
     static LEDGER: OnceLock<HumanIssuanceLedger> = OnceLock::new();
     LEDGER.get_or_init(HumanIssuanceLedger::new)
+}
+
+/// Maximum number of idle session slots retained in [`MailboxWakeRegistry`]
+/// before evicting slots with zero active waiters.
+const MAX_WAKE_SESSION_SLOTS: usize = MAX_SESSIONS * 4;
+
+/// Why a [`MailboxWakeRegistry::wait_for_event`] call returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MailboxWakeKind {
+    /// A new message was deposited (or hinted) for this session.
+    Deposit,
+    /// `turn_epoch` advanced past the waiter's `registered_epoch`.
+    EpochBump,
+    /// More than [`MAX_WAITERS_PER_SESSION`] socket waiters connected for this
+    /// session and this waiter is among the oldest displaced ones.
+    Displaced,
+    /// The wait slice elapsed without a new event.
+    Timeout,
+    /// The control-plane broker is shutting down.
+    Shutdown,
+    /// [`MAX_WAITERS_TOTAL`] concurrent socket waiters are already active.
+    AtCapacity,
+}
+
+/// Snapshot returned by [`MailboxWakeRegistry::wait_for_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MailboxWakeEvent {
+    pub(crate) kind: MailboxWakeKind,
+    pub(crate) seq: u64,
+    pub(crate) epoch: u64,
+}
+
+#[derive(Debug)]
+struct SessionWakeState {
+    seq: u64,
+    epoch: u64,
+    last_kind: MailboxWakeKind,
+    shutting_down: bool,
+    active_waiters: Vec<u64>,
+    displaced_waiters: HashSet<u64>,
+}
+
+impl Default for SessionWakeState {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            epoch: 0,
+            last_kind: MailboxWakeKind::Timeout,
+            shutting_down: false,
+            active_waiters: Vec::new(),
+            displaced_waiters: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SessionWakeSlot {
+    state: Mutex<SessionWakeState>,
+    cvar: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct WakeRegistryIndex {
+    next_waiter_id: u64,
+    total_waiters: usize,
+    shutting_down: bool,
+    sessions: HashMap<(PathBuf, String), Arc<SessionWakeSlot>>,
+}
+
+/// In-process per-session notification registry for pushing mailbox wakeups
+/// over `approval-broker.sock` without idle filesystem polling.
+///
+/// Lock discipline: `index` is never held while locking a `SessionWakeSlot`,
+/// so deadlock between the registry index and per-session condvars is impossible.
+#[derive(Debug, Default)]
+pub(crate) struct MailboxWakeRegistry {
+    index: Mutex<WakeRegistryIndex>,
+}
+
+impl MailboxWakeRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot_for(&self, scope: &Path, session_uuid: &str) -> Arc<SessionWakeSlot> {
+        let key = (scope.to_path_buf(), session_uuid.to_ascii_lowercase());
+        let mut idx = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = idx.sessions.get(&key) {
+            return existing.clone();
+        }
+        if idx.sessions.len() >= MAX_WAKE_SESSION_SLOTS {
+            idx.sessions.retain(|_, slot| {
+                !slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_waiters
+                    .is_empty()
+            });
+        }
+        let slot = Arc::new(SessionWakeSlot::default());
+        idx.sessions.insert(key, slot.clone());
+        slot
+    }
+
+    /// Signals all waiters for `(scope, session_uuid)` that a message was
+    /// deposited on disk (or an out-of-process wake hint arrived).
+    pub(crate) fn notify_deposit(&self, scope: &Path, session_uuid: &str) {
+        let slot = self.slot_for(scope, session_uuid);
+        let mut state = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.seq = state.seq.saturating_add(1);
+        state.last_kind = MailboxWakeKind::Deposit;
+        slot.cvar.notify_all();
+    }
+
+    /// Signals all waiters for `(scope, session_uuid)` that `turn_epoch`
+    /// advanced to `new_epoch` on disk.
+    pub(crate) fn notify_epoch_bump(&self, scope: &Path, session_uuid: &str, new_epoch: u64) {
+        let slot = self.slot_for(scope, session_uuid);
+        let mut state = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.seq = state.seq.saturating_add(1);
+        if new_epoch > state.epoch {
+            state.epoch = new_epoch;
+        }
+        state.last_kind = MailboxWakeKind::EpochBump;
+        slot.cvar.notify_all();
+    }
+
+    /// Whether at least one live socket waiter is currently blocked on
+    /// `(scope, session_uuid)` in this process.
+    pub(crate) fn has_active_waiters(&self, scope: &Path, session_uuid: &str) -> bool {
+        let key = (scope.to_path_buf(), session_uuid.to_ascii_lowercase());
+        let slot = {
+            let idx = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            idx.sessions.get(&key).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let has = !slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_waiters
+            .is_empty();
+        has
+    }
+
+    /// Number of currently active socket waiters across all sessions.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn active_waiter_count(&self) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_waiters
+    }
+
+    /// Wakes every blocked waiter with [`MailboxWakeKind::Shutdown`].
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn shutdown(&self) {
+        let slots: Vec<Arc<SessionWakeSlot>> = {
+            let mut idx = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            idx.shutting_down = true;
+            idx.sessions.values().cloned().collect()
+        };
+        for slot in slots {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.shutting_down = true;
+            slot.cvar.notify_all();
+        }
+    }
+
+    /// Blocks until a deposit, epoch bump, displacement, shutdown, peer EOF,
+    /// or `timeout` occurs for `(scope, session_uuid)`.
+    ///
+    /// Bounded globally to [`MAX_WAITERS_TOTAL`] concurrent waiters; the
+    /// `(MAX_WAITERS_TOTAL + 1)`-th caller returns [`MailboxWakeKind::AtCapacity`]
+    /// immediately without blocking. When more than [`MAX_WAITERS_PER_SESSION`]
+    /// waiters attach to the same session, the oldest waiter(s) are immediately
+    /// woken with [`MailboxWakeKind::Displaced`].
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wait_for_event(
+        &self,
+        scope: &Path,
+        session_uuid: &str,
+        registered_epoch: u64,
+        since_seq: Option<u64>,
+        skip_disk_check: bool,
+        timeout: Duration,
+        mut peer_disconnected: impl FnMut() -> bool,
+    ) -> MailboxWakeEvent {
+        let key = session_uuid.to_ascii_lowercase();
+        let (waiter_id, slot) = {
+            let mut idx = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if idx.shutting_down {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Shutdown,
+                    seq: 0,
+                    epoch: 0,
+                };
+            }
+            if idx.total_waiters >= MAX_WAITERS_TOTAL {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::AtCapacity,
+                    seq: 0,
+                    epoch: 0,
+                };
+            }
+            idx.total_waiters += 1;
+            idx.next_waiter_id = idx.next_waiter_id.saturating_add(1);
+            let waiter_id = idx.next_waiter_id;
+            let map_key = (scope.to_path_buf(), key.clone());
+            let slot = idx
+                .sessions
+                .entry(map_key)
+                .or_insert_with(|| Arc::new(SessionWakeSlot::default()))
+                .clone();
+            (waiter_id, slot)
+        };
+
+        struct WaiterSlotGuard<'a> {
+            registry: &'a MailboxWakeRegistry,
+            slot: Arc<SessionWakeSlot>,
+            waiter_id: u64,
+        }
+        impl Drop for WaiterSlotGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut state = self
+                        .slot
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.active_waiters.retain(|&id| id != self.waiter_id);
+                    state.displaced_waiters.remove(&self.waiter_id);
+                }
+                let mut idx = self
+                    .registry
+                    .index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                idx.total_waiters = idx.total_waiters.saturating_sub(1);
+            }
+        }
+        let _guard = WaiterSlotGuard {
+            registry: self,
+            slot: slot.clone(),
+            waiter_id,
+        };
+
+        let target_seq = {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutting_down {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Shutdown,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            state.active_waiters.push(waiter_id);
+            if state.active_waiters.len() > MAX_WAITERS_PER_SESSION {
+                let displace_count = state.active_waiters.len() - MAX_WAITERS_PER_SESSION;
+                let oldest: Vec<u64> = state.active_waiters[..displace_count].to_vec();
+                for old_id in oldest {
+                    state.displaced_waiters.insert(old_id);
+                }
+                slot.cvar.notify_all();
+            }
+            if state.epoch > registered_epoch {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::EpochBump,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            if let Some(since) = since_seq {
+                if state.seq > since {
+                    let kind = match state.last_kind {
+                        MailboxWakeKind::EpochBump => MailboxWakeKind::EpochBump,
+                        _ => MailboxWakeKind::Deposit,
+                    };
+                    return MailboxWakeEvent {
+                        kind,
+                        seq: state.seq,
+                        epoch: state.epoch,
+                    };
+                }
+                since
+            } else {
+                state.seq
+            }
+        };
+
+        // Close the subscribe race once (only on the initial wait when `since_seq`
+        // is `None` and no refused envelope is already known to be sitting on disk):
+        // if a deposit or epoch bump landed between the hook's initial claim and
+        // socket registration, wake immediately without sleeping.
+        if since_seq.is_none() && !skip_disk_check {
+            let probe_mailbox = Mailbox::new(scope.to_path_buf());
+            if let Ok(disk_epoch) = probe_mailbox.turn_epoch(&key) {
+                if disk_epoch > registered_epoch {
+                    return MailboxWakeEvent {
+                        kind: MailboxWakeKind::EpochBump,
+                        seq: target_seq,
+                        epoch: disk_epoch,
+                    };
+                }
+            }
+            if probe_mailbox.has_unclaimed(&key).unwrap_or(false) {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Deposit,
+                    seq: target_seq,
+                    epoch: registered_epoch,
+                };
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        let liveness_slice = Duration::from_millis(250);
+        let mut state = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if state.shutting_down {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Shutdown,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            if state.displaced_waiters.contains(&waiter_id) {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Displaced,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            if state.epoch > registered_epoch {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::EpochBump,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            if state.seq > target_seq {
+                let kind = match state.last_kind {
+                    MailboxWakeKind::EpochBump => MailboxWakeKind::EpochBump,
+                    _ => MailboxWakeKind::Deposit,
+                };
+                return MailboxWakeEvent {
+                    kind,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            if peer_disconnected() {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Timeout,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return MailboxWakeEvent {
+                    kind: MailboxWakeKind::Timeout,
+                    seq: state.seq,
+                    epoch: state.epoch,
+                };
+            }
+            let slice = liveness_slice.min(deadline - now);
+            let (next_state, _) = slot
+                .cvar
+                .wait_timeout(state, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+        }
+    }
+}
+
+/// Process-wide in-memory mailbox wakeup registry shared between `Mailbox`
+/// writers and the in-process `ApprovalBroker` server.
+pub(crate) fn process_mailbox_wake_registry() -> &'static MailboxWakeRegistry {
+    static REGISTRY: OnceLock<MailboxWakeRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(MailboxWakeRegistry::new)
+}
+
+#[cfg(test)]
+static TEST_REGULAR_FILES_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_LOCK_SESSION_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_regular_files_calls() -> u64 {
+    TEST_REGULAR_FILES_CALLS.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock_session_calls() -> u64 {
+    TEST_LOCK_SESSION_CALLS.load(Ordering::SeqCst)
 }
 
 /// Verifies whether a `HumanConfirmed` mailbox envelope was genuinely issued
@@ -816,8 +1254,16 @@ pub(crate) struct Mailbox {
     /// checking the in-process ledger; `at_default()` also checks the live
     /// control-plane broker over its read-only socket query).
     verifier: Option<Arc<dyn HumanIssuanceVerifier>>,
+    /// Optional explicit in-memory wakeup registry (defaults to
+    /// [`process_mailbox_wake_registry`]).
+    wake_registry: Option<Arc<MailboxWakeRegistry>>,
+    /// Optional explicit broker socket path override (used by tests; when
+    /// `None` and `query_broker_socket` is `true`, uses the default broker
+    /// socket path).
+    broker_socket: Option<PathBuf>,
     /// Whether this mailbox is the default config-dir mailbox eligible to query
-    /// `approval-broker.sock` for cross-process `HumanConfirmed` verification.
+    /// `approval-broker.sock` for cross-process `HumanConfirmed` verification
+    /// and push mailbox wakeups.
     query_broker_socket: bool,
 }
 
@@ -837,6 +1283,8 @@ impl Mailbox {
             root,
             ledger: None,
             verifier: None,
+            wake_registry: None,
+            broker_socket: None,
             query_broker_socket: false,
         }
     }
@@ -849,6 +1297,8 @@ impl Mailbox {
             root,
             ledger: None,
             verifier: Some(verifier),
+            wake_registry: None,
+            broker_socket: None,
             query_broker_socket: false,
         }
     }
@@ -862,8 +1312,24 @@ impl Mailbox {
             root,
             ledger: Some(ledger),
             verifier: Some(verifier),
+            wake_registry: None,
+            broker_socket: None,
             query_broker_socket: false,
         }
+    }
+
+    /// Attaches an isolated [`MailboxWakeRegistry`] (used by tests).
+    #[cfg(test)]
+    pub(crate) fn with_wake_registry(mut self, registry: Arc<MailboxWakeRegistry>) -> Self {
+        self.wake_registry = Some(registry);
+        self
+    }
+
+    /// Routes socket wakeups and hints to an explicit broker socket path (used by tests).
+    #[cfg(test)]
+    pub(crate) fn with_broker_socket(mut self, socket_path: PathBuf) -> Self {
+        self.broker_socket = Some(socket_path);
+        self
     }
 
     /// The mailbox beside the notification socket, in GitPulse's configuration
@@ -874,9 +1340,65 @@ impl Mailbox {
                 root: dir.join("agent-mailbox"),
                 ledger: None,
                 verifier: None,
+                wake_registry: None,
+                broker_socket: None,
                 query_broker_socket: true,
             })
             .ok_or_else(|| MailboxError::Io("There is no GitPulse configuration directory.".into()))
+    }
+
+    fn wake_registry_ref(&self) -> &MailboxWakeRegistry {
+        match &self.wake_registry {
+            Some(registry) => registry.as_ref(),
+            None => process_mailbox_wake_registry(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn effective_broker_socket(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.broker_socket {
+            return Some(path.clone());
+        }
+        if self.query_broker_socket {
+            return crate::alerts::approval_broker::default_socket_path();
+        }
+        None
+    }
+
+    fn notify_deposit(&self, session_uuid: &str) {
+        let registry = self.wake_registry_ref();
+        let had_in_process_waiter = registry.has_active_waiters(&self.root, session_uuid);
+        registry.notify_deposit(&self.root, session_uuid);
+        #[cfg(unix)]
+        if !had_in_process_waiter {
+            if let Some(sock_path) = self.effective_broker_socket() {
+                crate::alerts::approval_broker::hint_mailbox_wake_via_socket(
+                    &sock_path,
+                    session_uuid,
+                    false,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = had_in_process_waiter;
+    }
+
+    fn notify_epoch_bump(&self, session_uuid: &str, new_epoch: u64) {
+        let registry = self.wake_registry_ref();
+        let had_in_process_waiter = registry.has_active_waiters(&self.root, session_uuid);
+        registry.notify_epoch_bump(&self.root, session_uuid, new_epoch);
+        #[cfg(unix)]
+        if !had_in_process_waiter {
+            if let Some(sock_path) = self.effective_broker_socket() {
+                crate::alerts::approval_broker::hint_mailbox_wake_via_socket(
+                    &sock_path,
+                    session_uuid,
+                    true,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = had_in_process_waiter;
     }
 
     fn record_human_issuance(
@@ -998,6 +1520,8 @@ impl Mailbox {
     }
 
     fn lock_session(&self, session_uuid: &str) -> Result<AdvisoryLock, MailboxError> {
+        #[cfg(test)]
+        TEST_LOCK_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
         self.ensure_root()?;
         let locks_dir = self.root.join(".locks");
         private_dir(&locks_dir)?;
@@ -1523,6 +2047,9 @@ impl Mailbox {
         if provenance == EnvelopeProvenance::HumanConfirmed {
             self.record_human_issuance(&key, request_id, normalized.as_ref(), created);
         }
+        drop(_session_lock);
+        drop(_in_proc);
+        self.notify_deposit(&key);
         Ok(Deposit {
             request_id: request_id.to_owned(),
             created_at_ms: created,
@@ -2026,17 +2553,27 @@ impl Mailbox {
         Ok(())
     }
 
+    /// Reads the current `turn_epoch` for `session` (`0` when no turn has bumped it yet).
+    pub(crate) fn turn_epoch(&self, session: &str) -> Result<u64, MailboxError> {
+        let key = session_key(session)?;
+        self.read_u64_counter(".epochs", &key)
+    }
+
     /// Increments `turn_epoch` on a new user turn (`UserPromptSubmit` /
     /// `PreInvocation`), displacing any lingering `Stop` waiters from earlier
     /// turns and resetting the per-turn continuation counter to `0`.
     pub(crate) fn bump_turn_epoch(&self, session: &str) -> Result<u64, MailboxError> {
         let key = session_key(session)?;
-        let _session_lock = self.lock_session(&key)?;
-        let now = SystemTime::now();
-        let next = self.read_u64_counter(".epochs", &key)?.saturating_add(1);
-        self.write_u64_counter(".epochs", &key, next, now)?;
-        self.write_u64_counter(".continuations", &key, 0, now)?;
-        self.write_u64_counter(".stop_continued", &key, 0, now)?;
+        let next = {
+            let _session_lock = self.lock_session(&key)?;
+            let now = SystemTime::now();
+            let next = self.read_u64_counter(".epochs", &key)?.saturating_add(1);
+            self.write_u64_counter(".epochs", &key, next, now)?;
+            self.write_u64_counter(".continuations", &key, 0, now)?;
+            self.write_u64_counter(".stop_continued", &key, 0, now)?;
+            next
+        };
+        self.notify_epoch_bump(&key, next);
         Ok(next)
     }
 
@@ -2047,16 +2584,20 @@ impl Mailbox {
     /// to `0`, and returns `Ok(true)`.
     pub(crate) fn begin_user_turn(&self, session: &str) -> Result<bool, MailboxError> {
         let key = session_key(session)?;
-        let _session_lock = self.lock_session(&key)?;
-        let now = SystemTime::now();
-        if self.read_u64_counter(".stop_continued", &key)? > 0 {
+        let bumped = {
+            let _session_lock = self.lock_session(&key)?;
+            let now = SystemTime::now();
+            if self.read_u64_counter(".stop_continued", &key)? > 0 {
+                self.write_u64_counter(".stop_continued", &key, 0, now)?;
+                return Ok(false);
+            }
+            let next = self.read_u64_counter(".epochs", &key)?.saturating_add(1);
+            self.write_u64_counter(".epochs", &key, next, now)?;
+            self.write_u64_counter(".continuations", &key, 0, now)?;
             self.write_u64_counter(".stop_continued", &key, 0, now)?;
-            return Ok(false);
-        }
-        let next = self.read_u64_counter(".epochs", &key)?.saturating_add(1);
-        self.write_u64_counter(".epochs", &key, next, now)?;
-        self.write_u64_counter(".continuations", &key, 0, now)?;
-        self.write_u64_counter(".stop_continued", &key, 0, now)?;
+            next
+        };
+        self.notify_epoch_bump(&key, bumped);
         Ok(true)
     }
 
@@ -2150,9 +2691,19 @@ impl Mailbox {
         })
     }
 
-    /// Whether a hook is waiting on this session right now, by the beats its
-    /// waiters leave.
+    /// Whether a hook is waiting on this session right now, either via a live
+    /// broker socket connection in this process or by the beats its waiters
+    /// leave on disk.
     pub(crate) fn listening(&self, session: &str, now: SystemTime) -> bool {
+        if let Ok(key) = session_key(session) {
+            if age(now, SystemTime::now()) <= WAITER_STALE
+                && self
+                    .wake_registry_ref()
+                    .has_active_waiters(&self.root, &key)
+            {
+                return true;
+            }
+        }
         self.session_path(session).is_ok_and(|dir| {
             regular_files(&dir)
                 .iter()
@@ -2256,33 +2807,95 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
         let mut last_beat = Instant::now();
+        #[cfg(unix)]
+        let mut last_seq: Option<u64> = None;
+        #[cfg(unix)]
+        let mut next_socket_try: Option<Instant> = None;
+        let mut need_disk_check = true;
+        let mut last_refused = false;
         loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
-            }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
+            if need_disk_check {
+                if let Some(reason) = waiter.displaced_reason()? {
+                    return Ok(EnvelopeWait::Declined(reason));
+                }
+                // One lock acquisition both claims the first acceptable envelope (skipping any
+                // `accept` refuses, such as a peer message at its hop limit) and notes whether a
+                // refused one is pending, so the two cannot disagree.
+                let (mut claimed, refused) =
+                    self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
+                if let Some(envelope) = claimed.pop() {
+                    return Ok(EnvelopeWait::Message(envelope));
+                }
+                last_refused = refused;
             }
             let spent = started.elapsed();
             if spent >= limit {
                 // Refused envelopes do not end the wait early (an acceptable one may still
                 // arrive), but one still pending at the limit is reported as paused.
-                return Ok(if refused {
+                return Ok(if last_refused {
                     EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into())
                 } else {
                     EnvelopeWait::TimedOut
                 });
             }
+            let remaining = limit - spent;
+
+            #[cfg(unix)]
+            if let Some(sock_path) = self.effective_broker_socket() {
+                let can_try = next_socket_try.is_none_or(|at| Instant::now() >= at);
+                if can_try {
+                    use crate::alerts::approval_broker::{
+                        wait_mailbox_event_via_socket, MailboxSocketEvent,
+                    };
+                    let wait_slice = remaining.min(SOCKET_HEARTBEAT);
+                    match wait_mailbox_event_via_socket(
+                        &sock_path,
+                        &key,
+                        waiter.registered_epoch,
+                        last_seq,
+                        last_refused,
+                        wait_slice,
+                    ) {
+                        Ok(reply) => {
+                            next_socket_try = None;
+                            match reply.event {
+                                MailboxSocketEvent::Deposit
+                                | MailboxSocketEvent::EpochChanged
+                                | MailboxSocketEvent::Displaced => {
+                                    last_seq = Some(reply.seq);
+                                    need_disk_check = true;
+                                    continue;
+                                }
+                                MailboxSocketEvent::Timeout => {
+                                    last_seq = Some(reply.seq);
+                                    // Refresh only the already-open waiter file mtime: zero
+                                    // `read_dir` sweeps and zero `flock` acquisitions while idle.
+                                    if last_beat.elapsed() >= HEARTBEAT {
+                                        waiter.beat();
+                                        last_beat = Instant::now();
+                                    }
+                                    need_disk_check = false;
+                                    continue;
+                                }
+                                MailboxSocketEvent::BrokerShutdown
+                                | MailboxSocketEvent::AtCapacity => {
+                                    next_socket_try = Some(Instant::now() + SOCKET_RETRY_BACKOFF);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            next_socket_try = Some(Instant::now() + SOCKET_RETRY_BACKOFF);
+                        }
+                    }
+                }
+            }
+
             if last_beat.elapsed() >= HEARTBEAT {
                 waiter.beat();
                 last_beat = Instant::now();
             }
-            std::thread::sleep(POLL.min(limit - spent));
+            std::thread::sleep(POLL.min(remaining));
+            need_disk_check = true;
         }
     }
 }
@@ -2621,6 +3234,8 @@ impl Drop for Waiter {
 /// Regular files directly in `dir` with their modification times, at most
 /// [`SCAN_LIMIT`] entries looked at.
 fn regular_files(dir: &Path) -> Vec<(String, SystemTime)> {
+    #[cfg(test)]
+    TEST_REGULAR_FILES_CALLS.fetch_add(1, Ordering::SeqCst);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
