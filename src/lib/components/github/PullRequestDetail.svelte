@@ -25,6 +25,8 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PreReviewDrawer from "../PreReviewDrawer.svelte";
+  import { Bot } from "@lucide/svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -178,6 +180,7 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let preReviewOpen = $state(false);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -326,8 +329,19 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-edge bg-surface/70 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+          <button
+            type="button"
+            class="gp-btn {preReviewOpen ? 'border-accent/65 bg-accent/15 text-accent font-semibold' : 'border-accent/35 bg-accent/10 text-accent'}"
+            data-size="sm"
+            aria-pressed={preReviewOpen}
+            data-testid="pr-pre-review-agent"
+            onclick={() => (preReviewOpen = !preReviewOpen)}
+          >
+            <Bot size={13} />
+            <span>Pre-review agent</span>
+          </button>
+          {#if prComments.length > 0}
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
               {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
             </span>
@@ -361,17 +375,33 @@
             >
               Clear
             </button>
+          {/if}
+        </div>
+        <div class="flex min-h-0 gap-2 {preReviewOpen ? 'items-stretch' : 'flex-col'}">
+          <div class="min-w-0 flex-1">
+            <UnifiedPatchView
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onRemoveComment={removePrComment}
+            />
           </div>
-        {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+          {#if preReviewOpen}
+            <div class="flex w-[360px] max-w-[44%] shrink-0 flex-col max-h-[640px] overflow-hidden rounded-lg border border-edge">
+              <PreReviewDrawer
+                {repoPath}
+                scopeKey={reviewScopeKey}
+                diffText={diff.patch}
+                prNumber={number}
+                autoStart={true}
+                onClose={() => (preReviewOpen = false)}
+              />
+            </div>
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}

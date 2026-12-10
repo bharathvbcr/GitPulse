@@ -52,6 +52,7 @@ pub mod apple;
 pub mod commit_brief;
 pub mod discovery;
 pub mod http;
+pub mod pre_review_agent;
 pub mod prompt;
 
 use crate::ipc_error::CommandError;
@@ -258,6 +259,7 @@ pub enum Feature {
     /// instead of inheriting dependency-plan estimates.
     CoverageReport,
     SessionSummary,
+    PreReview,
 }
 
 impl Feature {
@@ -269,12 +271,15 @@ impl Feature {
             Feature::HealthFix => "health-fix",
             Feature::CoverageReport => "coverage-report",
             Feature::SessionSummary => "session-summary",
+            Feature::PreReview => "pre-review",
         }
     }
 
     fn max_output_tokens(self) -> i64 {
         match self {
-            Feature::HealthFix | Feature::CoverageReport => MAX_ADVISORY_OUTPUT_TOKENS,
+            Feature::HealthFix | Feature::CoverageReport | Feature::PreReview => {
+                MAX_ADVISORY_OUTPUT_TOKENS
+            }
             Feature::CommitMessage
             | Feature::ExplainCommit
             | Feature::BranchName
@@ -703,6 +708,25 @@ fn run(
     build: impl Fn(usize) -> Result<Turn, String>,
 ) -> Result<AiGeneration, CommandError> {
     run_with(feature, repo_path, route, build, || discovery::sweep(None))
+}
+
+/// Executes a single bounded prompt turn for an internal AI feature such as
+/// [`pre_review_agent`], reusing Waylode's route, budgeting, and harness logic.
+pub(crate) fn run_turn_for_feature(
+    feature: Feature,
+    repo_path: &str,
+    route: Route,
+    system: String,
+    user: String,
+) -> Result<AiGeneration, CommandError> {
+    run(feature, repo_path, route, move |budget| {
+        let budgeted = prompt::budget_text(&user, budget.max(8_192));
+        Ok(Turn {
+            system: system.clone(),
+            user: budgeted.text.clone(),
+            diff: budgeted,
+        })
+    })
 }
 
 /// [`run`] with the discovery sweep injected, so a test can prove a Claude
@@ -1330,7 +1354,7 @@ const BRANCH_DIFF_CAP: usize = 256 * 1024;
 /// The work in progress as one diff: staged, unstaged, and a header per
 /// untracked file (new files are most of what a fresh branch is about, and
 /// `git diff` never mentions them). Every read is capped.
-fn working_diff(repo_path: &str) -> Result<String, CommandError> {
+pub(crate) fn working_diff(repo_path: &str) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     let diff = |args: &[&str]| git_text_capped(&repo, args, BRANCH_DIFF_CAP).map(|(text, _)| text);
     let staged = diff(&["diff", "--cached", "--no-color", "--no-ext-diff", "-U3"])?;

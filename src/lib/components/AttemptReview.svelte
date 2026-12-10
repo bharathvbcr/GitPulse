@@ -3,6 +3,8 @@
   import type { TaskRun } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Toggle from "./Toggle.svelte";
+  import PreReviewDrawer from "./PreReviewDrawer.svelte";
+  import { Bot } from "@lucide/svelte";
   import { readAttemptReview, recordAttemptReview, reviewSummary, setReviewGate, type AttemptReview, type ReviewDecision } from "../workbench/attemptReview";
   import { attemptDirtyFiles, mergeAttemptWorktree, openAttemptDiff, reviewAttemptUncommitted, type AttemptDiffOpening } from "../workbench/attemptWorktree";
   import { plural } from "../format";
@@ -14,7 +16,9 @@
   let dirty = $state<number | null>(null);
   let opening = $state<AttemptDiffOpening | null>(null);
   let landed = $state("");
+  let preReviewOpen = $state(false);
   let disposed = false;
+  const attemptReviewScopeKey = $derived(`attempt:${run.cwd}:${run.id}:${view?.head_oid ?? ""}`);
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -88,7 +92,34 @@
       {#if dirty === null || dirty > 0}
         <button class="gp-btn" type="button" onclick={viewUncommitted} disabled={busy} data-testid="attempt-view-uncommitted" title={dirty === null ? "The uncommitted files couldn't be counted." : "Opens the files this run left uncommitted. The review does not cover them."}>Uncommitted files{dirty === null ? "" : ` (${dirty})`}</button>
       {/if}
+      {#if hasCommits || (dirty !== null && dirty > 0)}
+        <button
+          class="gp-btn {preReviewOpen ? 'border-accent/65 bg-accent/15 text-accent font-semibold' : 'border-accent/35 bg-accent/10 text-accent'}"
+          type="button"
+          aria-pressed={preReviewOpen}
+          onclick={() => (preReviewOpen = !preReviewOpen)}
+          disabled={busy}
+          data-testid="attempt-pre-review-agent"
+          title="Run read-only multi-pass pre-review agent on this run's changes"
+        >
+          <Bot size={13} />
+          <span>Pre-review agent</span>
+        </button>
+      {/if}
     </div>
+    {#if preReviewOpen}
+      <div class="w-full max-h-[480px] overflow-hidden rounded-lg border border-edge">
+        <PreReviewDrawer
+          repoPath={run.cwd}
+          scopeKey={attemptReviewScopeKey}
+          baseOid={hasCommits ? view.base_oid : null}
+          headOid={hasCommits ? view.head_oid : null}
+          label={`run ${run.id.slice(0, 8)}`}
+          autoStart={true}
+          onClose={() => (preReviewOpen = false)}
+        />
+      </div>
+    {/if}
     {#each notices as notice}<div class="gp-notice" data-tone="warn" role="alert" data-testid="attempt-diff-notice">{notice}</div>{/each}
     <Toggle checked={view.gate_on === true} disabled={busy || view.gate_on === null} label="Require a review before agent runs are merged in this repository" onchange={(next) => void toggle(next)} />
     {#if view.gate_error}<div class="gp-notice" data-tone="unknown" role="alert">Couldn't check whether reviews are required, so merges of agent runs are refused. {view.gate_error}</div>{/if}
