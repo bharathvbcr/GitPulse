@@ -275,7 +275,7 @@ pub(crate) fn run_remote(
     }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
+    let args = ssh_args(host, remote, true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
 }
@@ -347,8 +347,39 @@ pub(crate) fn parse_remote_fingerprint_answer(
 }
 
 /// The full ssh argument list for running `remote` on `host`.
-pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+///
+/// When `shared` is `true` and a verified private control directory is
+/// available, connection-sharing options (`ControlMaster=auto`,
+/// `ControlPath=<dir>/%C`, `ControlPersist=10`) are appended before `--` so
+/// bursts of Mavi batch calls reuse a warm connection. Long-lived streaming
+/// agent sessions pass `shared = false` so they never become or hold open a
+/// master.
+pub(crate) fn ssh_args(host: &str, remote: &str, shared: bool) -> Vec<String> {
+    let control_dir = shared
+        .then(|| crate::runner::ssh::system_control_dir().ok())
+        .flatten();
+    ssh_args_with_control_dir(host, remote, control_dir.as_deref())
+}
+
+/// Pure variant of [`ssh_args`] accepting an explicit verified `control_dir`,
+/// used for deterministic testing without touching the host filesystem.
+pub(crate) fn ssh_args_with_control_dir(
+    host: &str,
+    remote: &str,
+    control_dir: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(dir) = control_dir {
+        let persist = crate::runner::transport::DEFAULT_CONTROL_PERSIST_SECS;
+        for option in [
+            "ControlMaster=auto".to_string(),
+            format!("ControlPath={}/%C", dir.display()),
+            format!("ControlPersist={persist}"),
+        ] {
+            args.push("-o".into());
+            args.push(option);
+        }
+    }
     args.push("--".into());
     args.push(host.to_owned());
     args.push(remote.to_owned());
@@ -558,7 +589,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script(dir), true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -801,7 +832,7 @@ mod tests {
 
     #[test]
     fn the_destination_follows_a_double_dash() {
-        let args = ssh_args("devbox", "true");
+        let args = ssh_args("devbox", "true", false);
         let at = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[at + 1], "devbox");
         assert!(args.contains(&"BatchMode=yes".to_string()));
@@ -874,16 +905,50 @@ mod tests {
 
     #[test]
     fn every_call_refuses_agent_x11_and_local_command_forwarding() {
-        let args = ssh_args("devbox", "true");
-        for option in [
-            "ForwardAgent=no",
-            "ForwardX11=no",
-            "PermitLocalCommand=no",
-            "ClearAllForwardings=yes",
+        for args in [
+            ssh_args("devbox", "true", false),
+            ssh_args_with_control_dir("devbox", "true", Some(Path::new("/tmp/wl-1000"))),
         ] {
-            let at = args.iter().position(|a| a == option).expect(option);
-            assert_eq!(args[at - 1], "-o", "{option}");
-            assert!(at < args.iter().position(|a| a == "--").unwrap());
+            for option in [
+                "ForwardAgent=no",
+                "ForwardX11=no",
+                "PermitLocalCommand=no",
+                "ClearAllForwardings=yes",
+            ] {
+                let at = args.iter().position(|a| a == option).expect(option);
+                assert_eq!(args[at - 1], "-o", "{option}");
+                assert!(at < args.iter().position(|a| a == "--").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn batch_ssh_args_enable_multiplexing_while_streaming_omits_control_options() {
+        let batch = ssh_args_with_control_dir("devbox", "true", Some(Path::new("/tmp/wl-1000")));
+        let dashes = batch.iter().position(|a| a == "--").unwrap();
+        for expected in [
+            "ControlMaster=auto",
+            "ControlPath=/tmp/wl-1000/%C",
+            "ControlPersist=10",
+        ] {
+            let at = batch
+                .iter()
+                .position(|a| a == expected)
+                .unwrap_or_else(|| panic!("{expected} missing in {batch:?}"));
+            assert_eq!(batch[at - 1], "-o", "{expected}");
+            assert!(at < dashes, "{expected} must precede -- in {batch:?}");
+        }
+
+        for streaming in [
+            ssh_args("devbox", "true", false),
+            ssh_args_with_control_dir("devbox", "true", None),
+        ] {
+            for forbidden in ["ControlMaster", "ControlPath", "ControlPersist"] {
+                assert!(
+                    !streaming.iter().any(|a| a.contains(forbidden)),
+                    "{forbidden} must not appear in streaming args: {streaming:?}"
+                );
+            }
         }
     }
 
