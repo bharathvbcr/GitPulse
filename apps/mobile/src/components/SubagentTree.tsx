@@ -2,7 +2,11 @@ import { StyleSheet, Text, View } from "react-native";
 import type { SubagentSummary } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function SubagentTree({ subagents }: { subagents: readonly SubagentSummary[] }) {
+export function SubagentTree({
+  subagents,
+}: {
+  subagents: readonly (SubagentSummary & { readonly attention_observed?: boolean })[];
+}) {
   if (subagents.length === 0) {
     return null;
   }

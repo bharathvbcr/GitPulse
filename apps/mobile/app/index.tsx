@@ -20,7 +20,7 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "attention", label: "Attention" },
   { id: "gaps", label: "Gaps" },
   { id: "claude", label: "Claude" },
-  { id: "antigravity", label: "Antigravity" },
+  { id: "agy", label: "Antigravity" },
   { id: "codex", label: "Codex" },
   { id: "manvi", label: "Manvi" },
 ];

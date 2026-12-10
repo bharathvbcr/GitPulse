@@ -250,6 +250,14 @@ function normalizeRequestUri(urlOrPath: string): string {
   return `${parsed.pathname}${parsed.search}`;
 }
 
+function parseHostEpochFromStreamId(streamId: string): number | null {
+  const idx = streamId.lastIndexOf(":");
+  if (idx < 0 || idx === streamId.length - 1) return null;
+  const parsed = Number(streamId.slice(idx + 1));
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
 /**
  * Fail-closed Noise `IK` (`GPTF` v1) + Ed25519 request-signed `ControlPlaneTransport`.
  *
@@ -257,9 +265,10 @@ function normalizeRequestUri(urlOrPath: string): string {
  * - Enforces non-loopback `https://` / `wss://` only (`http://` / `ws://` strictly for
  *   `127.0.0.1`, `localhost`, `[::1]`).
  * - Signs every relay HTTP request and WebSocket upgrade with Ed25519 via `WaylodeCrypto.signRelayRequest`.
- * - Completes a 2-step Noise `IK` handshake (`noise_ik_init` -> `noise_ik_resp` ->
- *   `tunnelHandshakeComplete`) bound to `(stream_id = "<host_id>:<host_epoch>", host_epoch)`
- *   and a 1024-bit sliding replay window in Rust `TunnelSession`.
+ * - Completes a 2-step Noise `IK` handshake wrapped inside `GPTF` v1 `OuterFrame` envelopes
+ *   (`class: "control"`, `seq: 0`, `msg1` -> `msg2` -> `tunnelHandshakeComplete`) bound to
+ *   `(stream_id = "<host_id>:<host_epoch>", host_epoch)` and a 1024-bit sliding replay window
+ *   in Rust `TunnelSession`.
  * - Never sends or accepts unencrypted `ControlPlaneEvent` JSON on the wire.
  */
 export function createNoiseRelayTransport(
@@ -329,7 +338,7 @@ export function createNoiseRelayTransport(
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
-      let messageHandler: ((event: { data: string }) => void) | null = null;
+      let messageHandler: EncryptedTunnelSocket["onmessage"] = null;
       let closeHandler: ((event: { code: number; reason?: string }) => void) | null = null;
       let errorHandler: ((error: unknown) => void) | null = null;
 
@@ -489,18 +498,18 @@ export function createNoiseRelayTransport(
             activeHostId = activeHost.hostId;
             tunnelReady = false;
 
-            const initPayload: Record<string, unknown> = {
+            const hsFrame1: OuterFrame = {
               v: 1,
-              type: "noise_ik_init",
+              frame_id: `${streamId}:hs1`,
               stream_id: streamId,
+              seq: 0,
               from_device: deviceId,
               to_devices: [activeHost.hostId],
-              handshake_init_b64: init.handshake_init_b64,
+              ttl_sec: 30,
+              class: "control",
+              ciphertext_b64: init.handshake_init_b64,
             };
-            if (activeHost.deviceCertJson) {
-              initPayload.certificate_b64 = utf8ToBase64(activeHost.deviceCertJson);
-            }
-            socket.send(JSON.stringify(initPayload));
+            socket.send(JSON.stringify(hsFrame1));
           };
 
           void setupTunnel().catch((err) => {
@@ -521,50 +530,8 @@ export function createNoiseRelayTransport(
           }
           const rec = parsed as Record<string, unknown>;
 
-          if (rec.type === "noise_ik_resp") {
-            const respStreamId = typeof rec.stream_id === "string" ? rec.stream_id : "";
-            const msg2B64 =
-              typeof rec.handshake_resp_b64 === "string"
-                ? rec.handshake_resp_b64
-                : typeof rec.msg2_b64 === "string"
-                  ? rec.msg2_b64
-                  : "";
-            if (
-              !tunnelSessionId ||
-              tunnelReady ||
-              (respStreamId && respStreamId !== activeStreamId) ||
-              !msg2B64
-            ) {
-              failClosedClose(
-                1011,
-                "noise_ik_resp_invalid",
-                new Error("Fail-closed: Invalid or mismatched noise_ik_resp."),
-              );
-              return;
-            }
-            void crypto
-              .tunnelHandshakeComplete(tunnelSessionId, msg2B64)
-              .then(async (res) => {
-                assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
-                if (closed) return;
-                tunnelReady = true;
-                openHandler?.();
-                await flushOutbound();
-              })
-              .catch((err) => {
-                failClosedClose(1011, "noise_ik_handshake_complete_failed", err);
-              });
-            return;
-          }
-
           if (rec.v === 1 && typeof rec.ciphertext_b64 === "string") {
             const frame = parsed as OuterFrame;
-            if (!tunnelSessionId || !tunnelReady) {
-              errorHandler?.(
-                new Error("Fail-closed: Received GPTF OuterFrame before Noise IK completed."),
-              );
-              return;
-            }
             if (frame.stream_id !== activeStreamId) {
               errorHandler?.(
                 new Error(
@@ -581,11 +548,64 @@ export function createNoiseRelayTransport(
               );
               return;
             }
+
+            if (!tunnelReady) {
+              if (
+                !tunnelSessionId ||
+                frame.class !== "control" ||
+                frame.seq !== 0 ||
+                !frame.ciphertext_b64
+              ) {
+                failClosedClose(
+                  1011,
+                  "noise_ik_resp_invalid",
+                  new Error(
+                    "Fail-closed: Received invalid GPTF OuterFrame before Noise IK completed.",
+                  ),
+                );
+                return;
+              }
+              void crypto
+                .tunnelHandshakeComplete(tunnelSessionId, frame.ciphertext_b64)
+                .then(async (res) => {
+                  assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
+                  if (closed) return;
+                  tunnelReady = true;
+                  openHandler?.();
+                  await flushOutbound();
+                })
+                .catch((err) => {
+                  failClosedClose(1011, "noise_ik_handshake_complete_failed", err);
+                });
+              return;
+            }
+
+            if (!tunnelSessionId) {
+              errorHandler?.(
+                new Error("Fail-closed: Noise IK session missing during transport decrypt."),
+              );
+              return;
+            }
+
+            const hostEpoch = parseHostEpochFromStreamId(frame.stream_id);
+            const outerFrameMeta =
+              hostEpoch !== null && Number.isSafeInteger(frame.seq) && frame.seq >= 0
+                ? {
+                    hostEpoch,
+                    seq: frame.seq,
+                    streamId: frame.stream_id,
+                    fromDevice: frame.from_device,
+                  }
+                : undefined;
+
             void crypto
               .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
               .then((ptB64) => {
                 if (!closed) {
-                  messageHandler?.({ data: base64ToUtf8(ptB64) });
+                  messageHandler?.({
+                    data: base64ToUtf8(ptB64),
+                    outerFrame: outerFrameMeta,
+                  });
                 }
               })
               .catch((err) => {
@@ -660,7 +680,7 @@ export function createNoiseRelayTransport(
         get onmessage() {
           return messageHandler;
         },
-        set onmessage(handler: ((event: { data: string }) => void) | null) {
+        set onmessage(handler: EncryptedTunnelSocket["onmessage"]) {
           messageHandler = handler;
         },
         get onclose() {

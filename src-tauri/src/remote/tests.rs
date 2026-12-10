@@ -59,7 +59,7 @@ use waylode_protocol::crypto::{
     ed25519_public_from_secret, sign_approval_decision_software, sign_steering_confirm_software,
     verify_relay_request, x25519_public_from_secret, RevocationPolicy,
 };
-use waylode_protocol::wire::MAX_CERT_TTL_SECS;
+use waylode_protocol::wire::{GPTF_VERSION, MAX_CERT_TTL_SECS};
 use waylode_protocol::ProtocolError;
 
 fn now_secs() -> i64 {
@@ -864,6 +864,199 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+async fn tunnel_accepts_mobile_noise_ik_outer_frame_handshake_and_exchanges_events() {
+    let now = now_secs();
+    let (id_seed, identity_pub, _mob_p256, mob_x_secret, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x46u8; 32];
+    let host_x_secret = [0x56u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let host_ed_pub = ed25519_public_from_secret(&host_ed_seed);
+    let host_cert = issue_device_certificate(
+        &id_seed,
+        "host-mac-1",
+        DeviceKind::Desktop,
+        "Mac Studio",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 7);
+    host_mgr.enroll_device_cert(mob_cert.clone());
+    assert!(!host_mgr.has_session(&mob_cert.device_id));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let rev_list_for_mobile =
+        issue_revocation_list(&id_seed, 5, now - 30, now + 3600, vec![]).unwrap();
+    let mob_device_id = mob_cert.device_id.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut src) = ws.split();
+
+        let stream_id = "host-mac-1:7";
+        let policy = RevocationPolicy::Enforced {
+            list: &rev_list_for_mobile,
+            min_version: rev_list_for_mobile.version,
+        };
+        let mut mob_hs = NoiseHandshake::new_initiator(
+            &mob_x_secret,
+            &host_cert,
+            &identity_pub,
+            policy,
+            now,
+            stream_id,
+            7,
+        )
+        .unwrap();
+        let msg1 = mob_hs.write_message(&[]).unwrap();
+
+        // Send Noise IK msg1 wrapped in GPTF v1 OuterFrame (class: control, seq: 0)
+        let hs1 = OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:hs1"),
+            stream_id: stream_id.into(),
+            seq: 0,
+            from_device: mob_device_id.clone(),
+            to_devices: vec!["host-mac-1".into()],
+            ttl_sec: 30,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&msg1),
+        };
+        sink.send(Message::Text(serde_json::to_string(&hs1).unwrap().into()))
+            .await
+            .unwrap();
+
+        // Host replies with msg2 wrapped in GPTF v1 OuterFrame (class: control, seq: 0)
+        let hs2_raw = src.next().await.unwrap().unwrap().into_text().unwrap();
+        let hs2: OuterFrame = serde_json::from_str(&hs2_raw).unwrap();
+        assert_eq!(hs2.v, GPTF_VERSION);
+        assert_eq!(hs2.class, FrameClass::Control);
+        assert_eq!(hs2.seq, 0);
+        assert_eq!(hs2.stream_id, stream_id);
+        assert_eq!(hs2.from_device, "host-mac-1");
+        assert_eq!(hs2.to_devices, vec![mob_device_id.clone()]);
+
+        let msg2 = base64::engine::general_purpose::STANDARD
+            .decode(&hs2.ciphertext_b64)
+            .unwrap();
+        assert!(mob_hs.read_message(&msg2).unwrap().is_empty());
+        let mut mob_session = mob_hs.into_transport().unwrap();
+
+        // Exchange encrypted ControlPlaneEvent: snapshot_resync_req -> inbox_snapshot
+        let req_bytes = serde_json::to_vec(&ControlPlaneEvent::SnapshotResyncReq {
+            request_id: "resync_hs_1".into(),
+        })
+        .unwrap();
+        let ct = mob_session.encrypt(&req_bytes).unwrap();
+        let req_frame = OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:1"),
+            stream_id: stream_id.into(),
+            seq: mob_session.send_seq(),
+            from_device: mob_device_id,
+            to_devices: vec!["host-mac-1".into()],
+            ttl_sec: 30,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&ct),
+        };
+        sink.send(Message::Text(
+            serde_json::to_string(&req_frame).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let snap_raw = src.next().await.unwrap().unwrap().into_text().unwrap();
+        let snap_outer: OuterFrame = serde_json::from_str(&snap_raw).unwrap();
+        assert_eq!(snap_outer.stream_id, stream_id);
+        let snap_ct = base64::engine::general_purpose::STANDARD
+            .decode(&snap_outer.ciphertext_b64)
+            .unwrap();
+        let snap_pt = mob_session.decrypt(&snap_ct).unwrap();
+        let snap_event: ControlPlaneEvent = serde_json::from_slice(&snap_pt).unwrap();
+        match snap_event {
+            ControlPlaneEvent::InboxSnapshot {
+                host_epoch,
+                open_approvals,
+                ..
+            } => {
+                assert_eq!(host_epoch, 7);
+                assert_eq!(open_approvals.len(), 1);
+                assert_eq!(open_approvals[0].ticket_id, "tk-hs-1");
+            }
+            other => panic!("expected InboxSnapshot after handshake, got {other:?}"),
+        }
+
+        sink.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_GOING_AWAY),
+            reason: "test_complete".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![ApprovalTicket {
+        ticket_id: "tk-hs-1".into(),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-hs-1".into(),
+        dedup_key: "sess-hs-1:deadbeef".into(),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "cargo test" }),
+        cwd: "/repo".into(),
+        input_sha256: "0".repeat(64),
+        summary: Some("cargo test".into()),
+        repo_label: Some("GitPulse".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    }]);
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 7,
+        after_seq: 0,
+    };
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot_provider,
+        Some(&inbound_tx),
+        None,
+        shutdown_rx,
+    )
+    .await;
+
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::GoingAway(_)));
+    assert!(mgr_arc.lock().unwrap().has_session(&mob_cert.device_id));
+    let (from_dev, ev) = inbound_rx.try_recv().unwrap();
+    assert_eq!(from_dev, mob_cert.device_id);
+    assert!(matches!(
+        ev,
+        ControlPlaneEvent::SnapshotResyncReq { request_id } if request_id == "resync_hs_1"
+    ));
 }
 
 // ---------------------------------------------------------------------------
