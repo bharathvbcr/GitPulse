@@ -1078,6 +1078,7 @@ jobs:
       - name: Upload Checksums And SBOMs To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.RELEASE_MANIFEST_SIGNING_KEY }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
         run: node scripts/release-state.mjs attest
@@ -1190,7 +1191,7 @@ jobs:
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
+            echo "$installers, both SBOMs, the canonical SHA-256 manifest, and its detached Ed25519 signature (SHA256SUMS.txt.sig) have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded, verified against every asset digest, and validated against the pinned Ed25519 public key, and the tag, commit, draft ID, and changelog notes agree."
             echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

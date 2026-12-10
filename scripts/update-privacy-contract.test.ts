@@ -7,8 +7,9 @@ import { describe, expect, it } from "vitest";
  *
  * That is a claim about the check path, and it is checkable from the source:
  * the git tag listing must be a repo-less, config-isolated invocation against
- * the project's own upstream URL, and the published-release HEAD probe must
- * disable `~/.curlrc` and confine every hop to HTTPS.
+ * the project's own upstream URL, and the published-release HTTP probes must
+ * run in-process through `reqwest` with the shared `rustls` config, HTTPS-only
+ * transport, bounded redirects and timeouts, and no credential headers.
  */
 const updates = readFileSync(new URL("../src-tauri/src/updates/mod.rs", import.meta.url), "utf8");
 const processEnv = readFileSync(
@@ -35,8 +36,9 @@ describe("update check privacy contract", () => {
   const gitCmdBody = bodyOf(updates, "fn build_isolated_git_command_in(");
   const probeBody = bodyOf(updates, "fn release_is_published_with_timeout(");
   const seamBody = bodyOf(processEnv, "pub(crate) fn build_capture_command_in(");
-  const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
+  const releaseClientBody = bodyOf(release, "fn release_http_client(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
+  const httpGetBody = bodyOf(release, "pub(crate) fn http_get_bytes_with_timeout(");
 
   it("runs the check outside any repository", () => {
     // A repo-scoped invocation would put the user's repository path on the
@@ -91,15 +93,23 @@ describe("update check privacy contract", () => {
     expect(entryBody).toContain("CHECK_TOTAL_TIMEOUT");
   });
 
-  it("hardens the curl HEAD probe against ~/.curlrc, protocol downgrade, redirect loops and truncation", () => {
-    expect(curlHeadBody).toContain('["-q", "-sI", "-L"]');
-    expect(curlHeadBody).toContain("CURL_HTTPS_ONLY");
-    expect(curlHeadBody).toContain('"--max-redirs"');
-    expect(curlHeadBody).toContain('"--connect-timeout"');
-    expect(curlHeadBody).toContain('"--max-time"');
-    expect(httpHeadBody).toContain('require_complete("curl head")');
-    for (const leak of ["-H", "--header", "-u", "--user", "--netrc", "Authorization", "token"]) {
-      expect(curlHeadBody, `curl HEAD args must not carry ${leak}`).not.toContain(leak);
+  it("hardens the in-process reqwest release probe against protocol downgrade, redirect loops, timeouts, and credential leaks", () => {
+    expect(releaseClientBody).toContain("relay_tls_client_config()");
+    expect(releaseClientBody).toContain(".use_preconfigured_tls(");
+    expect(releaseClientBody).toContain(".https_only(true)");
+    expect(releaseClientBody).toContain(".redirect(reqwest::redirect::Policy::limited(");
+    expect(releaseClientBody).toContain(".timeout(timeout)");
+    expect(releaseClientBody).toContain(".connect_timeout(connect_timeout)");
+    expect(httpHeadBody).toContain("release_http_client(timeout)");
+    expect(httpHeadBody).toContain('starts_with("https://")');
+    expect(httpGetBody).toContain("release_http_client(timeout)");
+    expect(httpGetBody).toContain('starts_with("https://")');
+    expect(probeBody).toContain("http_head_ok_with_timeout");
+    expect(probeBody).toContain("http_get_bytes_with_timeout");
+    for (const body of [releaseClientBody, httpHeadBody, httpGetBody]) {
+      for (const leak of ["curl", "Authorization", "bearer_auth", "basic_auth", "default_headers", "token"]) {
+        expect(body, `reqwest release probe must not carry ${leak}`).not.toContain(leak);
+      }
     }
   });
 });

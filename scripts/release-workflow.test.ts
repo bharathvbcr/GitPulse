@@ -2,12 +2,12 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
-import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
+import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, signChecksumsManifest, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
@@ -404,18 +404,24 @@ it("opens the bundled installers in verify, with the tools the runner image alre
  */
 function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const signingKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const publicKeyBase64 = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64");
   const checksumsName = supplementNames("1.2.3").checksums;
+  const checksumsSigName = supplementNames("1.2.3").checksumsSignature;
   const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
       expectedAssetNames("1.2.3")
-        .filter((name) => name !== checksumsName)
+        .filter((name) => name !== checksumsName && name !== checksumsSigName)
         .map((name) => ({ name, digest: rawDigest(name) })),
     ),
     "utf8",
   );
-  const stubBytes = (name: string) => (name === checksumsName ? sumsBytes : rawBytes(name));
+  const sumsSigBytes = Buffer.from(signChecksumsManifest(sumsBytes.toString("utf8"), signingKeyPem), "utf8");
+  const stubBytes = (name: string) =>
+    name === checksumsName ? sumsBytes : name === checksumsSigName ? sumsSigBytes : rawBytes(name);
   const digest = (name: string) => `sha256:${createHash("sha256").update(stubBytes(name)).digest("hex")}`;
   let release: Record<string, unknown> = {
     id: 42, tag_name: "v1.2.3", name: "Waylode v1.2.3", target_commitish: commit, draft: true, prerelease: false,
@@ -433,6 +439,7 @@ function boundedCallsInFinalize(): number {
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
+      publicKey: publicKeyBase64,
       binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
@@ -491,10 +498,12 @@ it("attaches checksums and SBOMs after every installer is published and before f
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(attest).toContain("RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.RELEASE_MANIFEST_SIGNING_KEY }}");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain("SHA256SUMS.txt.sig");
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {

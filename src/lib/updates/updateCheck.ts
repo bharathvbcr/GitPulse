@@ -13,6 +13,9 @@ import { APP_VERSION } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
 import { describeError } from "../ui/copy/describeFailure";
+import { isBetaVersion } from "./version";
+
+export { isBetaVersion };
 
 /** Upstream repository URL shared by update links and Help menu links. */
 export const REPOSITORY_URL = "https://github.com/bharathvbcr/GitPulse";
@@ -75,13 +78,6 @@ export function createRecheckGate(now: () => number, minMs: number = UPDATE_RECH
     last = t;
     return true;
   };
-}
-
-const BETA_VERSION_RE = /^\d+\.\d+\.\d+-beta\.[1-9]\d*$/;
-
-/** Whether `version` is a `-beta.N` prerelease string. */
-export function isBetaVersion(version: string): boolean {
-  return BETA_VERSION_RE.test(version.trim());
 }
 
 /**
@@ -170,7 +166,7 @@ export function formatChecksumsCommand(result: UpdateCheck, os: string): string 
     return `grep "${asset}" "${manifest}" | sha256sum -c -`;
   }
   if (os === "windows") {
-    return `Get-FileHash ".\\${asset}" -Algorithm SHA256`;
+    return `(Get-FileHash ".\\${asset}" -Algorithm SHA256).Hash -eq ((Select-String -Path ".\\${manifest}" -SimpleMatch "  ${asset}").Line.Split()[0])`;
   }
   return null;
 }

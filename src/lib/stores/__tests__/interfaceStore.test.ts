@@ -1518,4 +1518,47 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
       vi.resetModules();
     }
   });
+
+  it("defaults includeBetaUpdates to true on -beta.N builds when unset while honoring explicit false and keeping checkForUpdates opt-in", async () => {
+    const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      // 1. Fresh install on a -beta.N build (no stored includeBetaUpdates key).
+      const freshStorage = memoryStorage({});
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: freshStorage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const modFresh = await import("../interfaceStore");
+      expect(modFresh.defaultIncludeBetaUpdates("0.2.0-beta.2")).toBe(true);
+      expect(modFresh.defaultIncludeBetaUpdates("0.2.0")).toBe(false);
+      expect(modFresh.defaultIncludeBetaUpdates("unknown")).toBe(false);
+      const freshPrefs = get(modFresh.interfaceStore);
+      expect(freshPrefs.checkForUpdates).toBe(false);
+      expect(freshPrefs.includeBetaUpdates).toBe(modFresh.defaultIncludeBetaUpdates());
+
+      // 2. Explicit stored `includeBetaUpdates: false` must be preserved even on -beta.N builds.
+      const optedOutStorage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({
+          checkForUpdates: false,
+          includeBetaUpdates: false,
+        }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: optedOutStorage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const modOptOut = await import("../interfaceStore");
+      const optedOutPrefs = get(modOptOut.interfaceStore);
+      expect(optedOutPrefs.checkForUpdates).toBe(false);
+      expect(optedOutPrefs.includeBetaUpdates).toBe(false);
+    } finally {
+      if (restoreWindow) Object.defineProperty(globalThis, "window", restoreWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
 });

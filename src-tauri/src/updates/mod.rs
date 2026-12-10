@@ -14,10 +14,13 @@
 //!     `GIT_CONFIG_NOSYSTEM=1`, `credential.helper` and `http.extraHeader`
 //!     blanked), while preserving standard proxy/TLS environment variables.
 //!
-//! A tag is only a candidate. It is announced once its release is *published*,
-//! confirmed by one bounded `HEAD` of the release's checksum asset
-//! ([`release_marker_asset`]), because the release workflow runs for many
-//! minutes after a tag is pushed and may never finish.
+//! A tag is only a candidate. It is announced once its release is *published*
+//! and cryptographically verified: an in-process `reqwest` probe confirms the
+//! release's checksum asset ([`release_marker_asset`]) is public, fetches both
+//! `Waylode_<version>_SHA256SUMS.txt` and `Waylode_<version>_SHA256SUMS.txt.sig`,
+//! and verifies the detached Ed25519 signature against the pinned public key
+//! ([`RELEASE_MANIFEST_PUBLIC_KEY_BASE64`]). Missing, tampered, or unsigned
+//! manifests fail closed (`checked: false`).
 //!
 //! It is deliberately *opt-in*: nothing here runs until the user turns the
 //! preference on or presses "Check now". The frontend owns that gate; this
@@ -32,10 +35,25 @@
 
 use crate::engine::process;
 use crate::ipc_error::CommandError;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Pinned Ed25519 public key (32 raw bytes, standard base64) used to verify
+/// detached `Waylode_<version>_SHA256SUMS.txt.sig` signatures before announcing
+/// a release. Kept in lockstep with `RELEASE_MANIFEST_PUBLIC_KEY_BASE64` in
+/// `scripts/release-state.mjs` and paired with GitHub Actions secret
+/// `RELEASE_MANIFEST_SIGNING_KEY`.
+pub const RELEASE_MANIFEST_PUBLIC_KEY_BASE64: &str = "MTONa7JhiG8/0Tb1PMXJxF8Qb6JsLoAmng1sZkEWRME=";
+
+/// Maximum size accepted when downloading `Waylode_<version>_SHA256SUMS.txt` (256 KiB).
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Maximum size accepted when downloading `Waylode_<version>_SHA256SUMS.txt.sig` (1 KiB).
+const MAX_SIGNATURE_BYTES: usize = 1024;
 
 /// Upstream repository, taken from `Cargo.toml`'s `repository` field so the
 /// URL cannot drift from the package metadata.
@@ -182,7 +200,7 @@ pub fn classify_install_method(
                 if has_dpkg_package {
                     return "linux_deb";
                 }
-                if has_rpm_db && !has_dpkg_db {
+                if has_rpm_db {
                     return "linux_rpm";
                 }
                 if has_dpkg_db {
@@ -204,12 +222,34 @@ pub fn classify_install_method(
     }
 }
 
+/// Returns true when `dpkg_info_dir` contains a Waylode package list file,
+/// either single-arch (`waylode.list`) or multi-arch (`waylode:<arch>.list`,
+/// e.g. `waylode:amd64.list` or `waylode:arm64.list`).
+fn has_dpkg_waylode_list(dpkg_info_dir: &Path) -> bool {
+    if dpkg_info_dir.join("waylode.list").exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dpkg_info_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "waylode.list" || (name.starts_with("waylode:") && name.ends_with(".list")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects how the running Waylode executable was installed on this host.
 /// Read-only and subprocess-free.
 pub fn detect_install_method() -> &'static str {
     let exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
-    let has_dpkg_package = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+    let has_dpkg_package = has_dpkg_waylode_list(Path::new("/var/lib/dpkg/info"));
     let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
     let has_rpm_db =
         Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
@@ -226,8 +266,9 @@ pub fn detect_install_method() -> &'static str {
 
 /// Exact release asset filename matching `scripts/check-release-assets.mjs`
 /// for `(version, os, arch, install_method)`, or `None` when no installer
-/// asset applies (e.g. a dev build, an unsupported arch, or a beta `.rpm`
-/// which the release workflow omits because RPM forbids `-` in versions).
+/// asset applies (e.g. a dev build, an unknown Linux install, an unsupported
+/// arch, or a beta `.rpm` which the release workflow omits because RPM forbids
+/// `-` in versions).
 pub fn recommended_asset_for(
     version: Version,
     os: &str,
@@ -247,7 +288,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.x86_64.rpm"))
             }
         }
-        ("linux", "x86_64", _) => Some(format!("Waylode_{version}_amd64.deb")),
+        ("linux", "x86_64", "linux_deb") => Some(format!("Waylode_{version}_amd64.deb")),
         ("linux", "aarch64", "linux_appimage") => {
             Some(format!("Waylode_{version}_aarch64.AppImage"))
         }
@@ -258,7 +299,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.aarch64.rpm"))
             }
         }
-        ("linux", "aarch64", _) => Some(format!("Waylode_{version}_arm64.deb")),
+        ("linux", "aarch64", "linux_deb") => Some(format!("Waylode_{version}_arm64.deb")),
         ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
         ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
         _ => None,
@@ -272,6 +313,16 @@ pub fn release_checksums_url(tag: &str, version: Version) -> String {
         REPOSITORY_URL.trim_end_matches(".git"),
         crate::github::percent_encode_tag(tag),
         release_marker_asset(version)
+    )
+}
+
+/// Direct download URL for a release's detached Ed25519 manifest signature.
+pub fn release_signature_url(tag: &str, version: Version) -> String {
+    format!(
+        "{}/releases/download/{}/{}",
+        REPOSITORY_URL.trim_end_matches(".git"),
+        crate::github::percent_encode_tag(tag),
+        release_signature_asset(version)
     )
 }
 
@@ -565,20 +616,124 @@ pub fn release_marker_asset(version: Version) -> String {
     format!("Waylode_{version}_SHA256SUMS.txt")
 }
 
-/// Whether the release for `tag` is published: its checksum asset answers an
-/// anonymous request, which a draft's assets do not.
+/// Name of the detached Ed25519 signature asset for [`release_marker_asset`].
+pub fn release_signature_asset(version: Version) -> String {
+    format!("Waylode_{version}_SHA256SUMS.txt.sig")
+}
+
+/// Parses the pinned Ed25519 release verifying key from
+/// [`RELEASE_MANIFEST_PUBLIC_KEY_BASE64`].
+pub fn pinned_release_verifying_key() -> Result<VerifyingKey, String> {
+    parse_ed25519_public_key_base64(RELEASE_MANIFEST_PUBLIC_KEY_BASE64)
+}
+
+fn parse_ed25519_public_key_base64(encoded: &str) -> Result<VerifyingKey, String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| format!("invalid pinned Ed25519 public key encoding: {e}"))?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "pinned Ed25519 public key must be 32 bytes, got {}",
+            v.len()
+        )
+    })?;
+    let key = VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| format!("invalid pinned Ed25519 public key: {e}"))?;
+    if key.is_weak() {
+        return Err("pinned Ed25519 public key is a weak low-order point".into());
+    }
+    Ok(key)
+}
+
+/// Verifies a detached base64-encoded Ed25519 signature over the exact bytes
+/// of `Waylode_<version>_SHA256SUMS.txt`. Rejects empty, malformed, unsigned,
+/// or tampered manifests.
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<(), String> {
+    if manifest_bytes.is_empty() {
+        return Err("release checksums manifest is empty".into());
+    }
+    let trimmed = signature_text.trim();
+    if trimmed.is_empty() {
+        return Err("release checksums signature is empty".into());
+    }
+    let sig_raw = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("release checksums signature is not valid base64: {e}"))?;
+    let sig_bytes: [u8; 64] = sig_raw.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "release checksums signature must be 64 bytes, got {}",
+            v.len()
+        )
+    })?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify_strict(manifest_bytes, &signature)
+        .map_err(|_| "release checksums manifest Ed25519 signature verification failed".to_string())
+}
+
+type ReleaseAssetHead<'a> = &'a dyn Fn(&str, Duration) -> Result<bool, CommandError>;
+type ReleaseAssetFetcher<'a> =
+    &'a dyn Fn(&str, Duration, usize) -> Result<Option<Vec<u8>>, CommandError>;
+
+/// Confirms a release is published AND its checksums manifest carries a valid
+/// Ed25519 signature under `verifying_key`, using injectable transport closures
+/// so the full decision flow is unit-testable offline.
+fn verify_published_release_with(
+    checksums_url: &str,
+    signature_url: &str,
+    timeout: Duration,
+    verifying_key: &VerifyingKey,
+    head: ReleaseAssetHead<'_>,
+    get: ReleaseAssetFetcher<'_>,
+) -> Result<bool, CommandError> {
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    if !head(checksums_url, remaining())? {
+        return Ok(false);
+    }
+    let Some(manifest_bytes) = get(checksums_url, remaining(), MAX_MANIFEST_BYTES)? else {
+        return Err(CommandError::from(
+            "release checksums manifest disappeared after HEAD confirmation",
+        ));
+    };
+    let Some(sig_bytes) = get(signature_url, remaining(), MAX_SIGNATURE_BYTES)? else {
+        return Err(CommandError::from(
+            "release checksums manifest is missing its Ed25519 signature (.sig)",
+        ));
+    };
+    let sig_text = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| CommandError::from("release checksums signature is not valid UTF-8"))?;
+    verify_manifest_signature(&manifest_bytes, sig_text, verifying_key)
+        .map_err(CommandError::from)?;
+    Ok(true)
+}
+
+/// Whether the release for `tag` is published and its `SHA256SUMS.txt`
+/// manifest verifies against the pinned Ed25519 public key.
 ///
-/// A pushed tag says nothing about that. The release workflow runs for many
-/// minutes after the tag lands, may fail, and publishes only when green, so
-/// announcing every tag told every user about builds nobody could install (and
-/// a mistaken `v9.0.0` stayed announced until someone deleted it).
+/// A pushed tag says nothing about publication, and an unsigned or tampered
+/// manifest must fail closed (`Err` -> `checked: false`) rather than announce
+/// an unverified release.
 fn release_is_published_with_timeout(
     tag: &str,
     version: Version,
     timeout: Duration,
 ) -> Result<bool, CommandError> {
-    let url = release_checksums_url(tag, version);
-    crate::tool_install::release::http_head_ok_with_timeout(&url, timeout)
+    let checksums_url = release_checksums_url(tag, version);
+    let signature_url = release_signature_url(tag, version);
+    let verifying_key = pinned_release_verifying_key().map_err(CommandError::from)?;
+    verify_published_release_with(
+        &checksums_url,
+        &signature_url,
+        timeout,
+        &verifying_key,
+        &crate::tool_install::release::http_head_ok_with_timeout,
+        &crate::tool_install::release::http_get_bytes_with_timeout,
+    )
 }
 
 /// Runs a probe against a shared wall-clock deadline so stacked probes cannot
@@ -2540,5 +2695,219 @@ mod tests {
         assert_eq!(stable.channel, "stable");
         assert!(!stable.update_available);
         assert_eq!(stable.checksums_url, None);
+    }
+
+    #[test]
+    fn multi_arch_dpkg_list_and_dual_db_rpm_and_unknown_linux_are_classified_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_dpkg_waylode_list(dir.path()));
+
+        // Unrelated package list does not trigger waylode detection.
+        std::fs::write(dir.path().join("waylode-other.list"), "").unwrap();
+        assert!(!has_dpkg_waylode_list(dir.path()));
+
+        // Multi-arch Debian/Ubuntu package list (`waylode:amd64.list`) is detected.
+        std::fs::write(dir.path().join("waylode:amd64.list"), "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_waylode_list(dir.path()));
+
+        let dir_arm = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_arm.path().join("waylode:arm64.list"),
+            "/usr/bin/waylode\n",
+        )
+        .unwrap();
+        assert!(has_dpkg_waylode_list(dir_arm.path()));
+
+        // Dual-database RPM host (RPM + dpkg installed, no waylode dpkg list) => linux_rpm.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                false,
+                true,
+                true,
+            ),
+            "linux_rpm"
+        );
+
+        // Debian/Ubuntu host with rpm also installed, but waylode dpkg list present => linux_deb.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                true,
+                true,
+                true,
+            ),
+            "linux_deb"
+        );
+
+        // Unknown Linux install (no AppImage, no dpkg/rpm db) => unknown, and recommends None.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/local/bin/waylode")),
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            "unknown"
+        );
+        let stable = parse_version("1.5.0").unwrap();
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "unknown"),
+            None
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "unknown"),
+            None
+        );
+    }
+
+    #[test]
+    fn pinned_release_key_matches_release_state_script_and_verifies_ed25519_signatures() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        // Pinned production key must parse cleanly and match scripts/release-state.mjs.
+        pinned_release_verifying_key().expect("pinned release public key must be valid");
+        let release_state_script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/release-state.mjs"),
+        )
+        .expect("read scripts/release-state.mjs");
+        assert!(
+            release_state_script.contains(RELEASE_MANIFEST_PUBLIC_KEY_BASE64),
+            "scripts/release-state.mjs must pin the exact same Ed25519 public key"
+        );
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let manifest = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Waylode_1.5.0_amd64.deb\n";
+        let sig = signing_key.sign(manifest);
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
+        );
+
+        assert!(verify_manifest_signature(manifest, &sig_b64, &verifying_key).is_ok());
+
+        // Tampered manifest must fail.
+        let tampered = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  Waylode_1.5.0_amd64.deb\n";
+        assert!(verify_manifest_signature(tampered, &sig_b64, &verifying_key).is_err());
+
+        // Wrong verifying key must fail.
+        let other_key = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        assert!(verify_manifest_signature(manifest, &sig_b64, &other_key).is_err());
+
+        // Empty or malformed signature must fail.
+        assert!(verify_manifest_signature(manifest, "", &verifying_key).is_err());
+        assert!(
+            verify_manifest_signature(manifest, "not-valid-base64!!!", &verifying_key).is_err()
+        );
+        assert!(verify_manifest_signature(manifest, "AAAA", &verifying_key).is_err());
+    }
+
+    #[test]
+    fn release_publication_probe_requires_valid_signature_and_fails_closed_on_unsigned_or_tampered()
+    {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let manifest = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Waylode_1.5.0_universal.dmg\n";
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(signing_key.sign(manifest).to_bytes())
+        );
+        let sums_url = "https://github.com/bharathvbcr/GitPulse/releases/download/v1.5.0/Waylode_1.5.0_SHA256SUMS.txt";
+        let sig_url = "https://github.com/bharathvbcr/GitPulse/releases/download/v1.5.0/Waylode_1.5.0_SHA256SUMS.txt.sig";
+
+        // Valid signed release => Ok(true).
+        let ok = verify_published_release_with(
+            sums_url,
+            sig_url,
+            Duration::from_secs(5),
+            &verifying_key,
+            &|_, _| Ok(true),
+            &|url, _, _| {
+                if url == sums_url {
+                    Ok(Some(manifest.to_vec()))
+                } else {
+                    Ok(Some(sig_b64.as_bytes().to_vec()))
+                }
+            },
+        );
+        assert_eq!(ok.unwrap(), true);
+
+        // Unpublished draft (HEAD 404) => Ok(false).
+        let unpublished = verify_published_release_with(
+            sums_url,
+            sig_url,
+            Duration::from_secs(5),
+            &verifying_key,
+            &|_, _| Ok(false),
+            &|_, _, _| panic!("must not GET when HEAD returned 404"),
+        );
+        assert_eq!(unpublished.unwrap(), false);
+
+        // Unsigned release (missing .sig => 404) => Err (fails closed as checked: false).
+        let unsigned = verify_published_release_with(
+            sums_url,
+            sig_url,
+            Duration::from_secs(5),
+            &verifying_key,
+            &|_, _| Ok(true),
+            &|url, _, _| {
+                if url == sums_url {
+                    Ok(Some(manifest.to_vec()))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        assert!(unsigned.is_err(), "unsigned release must fail closed");
+
+        // Evaluate propagates unsigned/tampered error as checked: false (never announces update).
+        let listing = line("v1.5.0");
+        let check = evaluate("1.4.0", &listing, &|_, _| {
+            verify_published_release_with(
+                sums_url,
+                sig_url,
+                Duration::from_secs(5),
+                &verifying_key,
+                &|_, _| Ok(true),
+                &|url, _, _| {
+                    if url == sums_url {
+                        Ok(Some(b"tampered manifest\n".to_vec()))
+                    } else {
+                        Ok(Some(sig_b64.as_bytes().to_vec()))
+                    }
+                },
+            )
+        });
+        assert!(!check.checked);
+        assert!(!check.update_available);
+        assert!(
+            check.error.as_deref().unwrap_or("").contains("signature"),
+            "{:?}",
+            check.error
+        );
+    }
+
+    #[test]
+    fn release_is_published_with_timeout_does_not_require_curl_on_path() {
+        let v = parse_version("1.5.0").unwrap();
+        let err = release_is_published_with_timeout("v1.5.0", v, Duration::ZERO)
+            .expect_err("zero timeout must fail closed without invoking curl");
+        assert!(
+            !err.message().contains("curl"),
+            "probe must not depend on external curl: {}",
+            err.message()
+        );
     }
 }

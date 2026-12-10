@@ -1,27 +1,40 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, signChecksumsManifest, validateSbomDocuments, verifyChecksumsManifest, verifyChecksumsSignature, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
+const { privateKey: testSigningKeyObj, publicKey: testPublicKeyObj } = generateKeyPairSync("ed25519");
+const testSigningKeyPem = testSigningKeyObj.export({ type: "pkcs8", format: "pem" }).toString();
+const testPublicKeyBase64 = testPublicKeyObj.export({ type: "spki", format: "der" }).subarray(-32).toString("base64");
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
 const checksumsAssetName = supplementNames("1.2.3").checksums;
+const checksumsSigAssetName = supplementNames("1.2.3").checksumsSignature;
 const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
   formatChecksumsManifest(
     expectedAssetNames("1.2.3")
-      .filter((name) => name !== checksumsAssetName)
+      .filter((name) => name !== checksumsAssetName && name !== checksumsSigAssetName)
       .map((name) => ({ name, digest: rawStubDigest(name) })),
   ),
   "utf8",
 );
+const canonicalSumsSigBytes = Buffer.from(
+  signChecksumsManifest(canonicalSumsBytes.toString("utf8"), testSigningKeyPem),
+  "utf8",
+);
 /** The bytes the stub download writes for an asset; the draft's size and digest describe exactly these. */
-const stubBytes = (name: string) => (name === checksumsAssetName ? canonicalSumsBytes : rawStubBytes(name));
+const stubBytes = (name: string) =>
+  name === checksumsAssetName
+    ? canonicalSumsBytes
+    : name === checksumsSigAssetName
+      ? canonicalSumsSigBytes
+      : rawStubBytes(name);
 const stubDigest = (name: string) => `sha256:${createHash("sha256").update(stubBytes(name)).digest("hex")}`;
 function draft() {
   return {id: 42, tag_name: tag, name: `Waylode ${tag}`, target_commitish: commit, draft: true, prerelease: false,
@@ -236,7 +249,7 @@ describe("remote release lifecycle", () => {
     const finLegacy = {...draft(), name: `GitPulse ${tag}`};
     const fin = fixture({release: finLegacy});
     const deps = bundleDeps();
-    expect(runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "release notes", ...deps}, fin.run).release_id).toBe("42");
+    expect(runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "release notes", publicKey: testPublicKeyBase64, ...deps}, fin.run).release_id).toBe("42");
     expect(fin.patches).toHaveLength(1);
     expect(JSON.parse(fin.patches[0])).toMatchObject({tag_name: tag, name: `Waylode ${tag}`, body: "release notes"});
   });
@@ -558,21 +571,30 @@ describe("remote release lifecycle", () => {
   it("checks the prepared release ID before uploads", () => {
     expect(() => runReleaseStage({...options, stage: "check", releaseId: "43"}, fixture().run)).toThrow(/ID changed/);
   });
-  const finalize = {...options, stage: "finalize", releaseId: "42", notes: "notes\n".repeat(9_000), ...bundleDeps()};
+  const finalize = {...options, stage: "finalize", releaseId: "42", notes: "notes\n".repeat(9_000), publicKey: testPublicKeyBase64, ...bundleDeps()};
   it("round trips large notes without environment variables and leaves a draft", () => {
     expect(runReleaseStage(finalize, fixture().run).stage).toBe("finalize");
   });
-  it("downloads and opens every bundled installer plus SHA256SUMS.txt before the notes are written, and reports what was not opened", () => {
+  it("downloads and opens every bundled installer plus SHA256SUMS.txt and its Ed25519 signature before the notes are written, and reports what was not opened", () => {
     const order: string[] = [];
     const {run} = fixture();
     const spy: Runner = (program, args, input) => { if (args[3] === "PATCH") order.push("patch"); return run(program, args, input); };
     const deps = bundleDeps({order});
     const result = runReleaseStage({...finalize, ...deps}, spy);
-    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
+    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName, checksumsSigAssetName].sort());
     expect(order).toEqual(["inspect", "patch"]);
     expect(deps.inspected[0].binaries).toEqual(binaries);
     expect(result.bundles).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
+  });
+  it("refuses tampered or mismatched Ed25519 signatures on SHA256SUMS.txt during finalize", () => {
+    const { publicKey: otherPub } = generateKeyPairSync("ed25519");
+    const otherPubBase64 = otherPub.export({ type: "spki", format: "der" }).subarray(-32).toString("base64");
+    const {run, patches} = fixture();
+    const deps = bundleDeps();
+    expect(() => runReleaseStage({...finalize, ...deps, publicKey: otherPubBase64}, run)).toThrow(/Ed25519 signature verification failed/);
+    expect(deps.inspected).toHaveLength(0);
+    expect(patches).toHaveLength(0);
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
     // 1. Metadata mismatch (stale SHA256SUMS.txt on draft) fails fast with 0 downloads and 0 patches.
@@ -812,7 +834,7 @@ describe("remote release lifecycle", () => {
 
 describe("attest stage", () => {
   const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
-  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
+  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms, signingKey: testSigningKeyPem, publicKey: testPublicKeyBase64};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
   function installersOnly(extra: {id: number, name: string}[] = []) {
@@ -823,14 +845,27 @@ describe("attest stage", () => {
   }
   const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
 
-  it("uploads both SBOMs and a SHA-256 manifest covering every installer and SBOM", () => {
+  it("uploads both SBOMs, a SHA-256 manifest covering every installer and SBOM, and its Ed25519 signature", () => {
     const {run, calls} = fixture({release: installersOnly()});
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
-    expect(posted).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(posted).toEqual([names.spdx, names.cargo, names.checksums, names.checksumsSignature]);
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+    const sigCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksumsSignature)));
+    expect(sigCall).toContain("Content-Type: text/plain");
+  });
+
+  it("refuses to attest without a valid Ed25519 signing key matching the pinned public key", () => {
+    const {run, calls} = fixture({release: installersOnly()});
+    expect(() => runReleaseStage({...attest, signingKey: ""}, run)).toThrow(/RELEASE_MANIFEST_SIGNING_KEY/);
+    expect(uploads(calls)).toHaveLength(0);
+
+    const { privateKey: wrongKey } = generateKeyPairSync("ed25519");
+    const wrongPem = wrongKey.export({ type: "pkcs8", format: "pem" }).toString();
+    expect(() => runReleaseStage({...attest, signingKey: wrongPem}, run)).toThrow(/Ed25519 signature verification failed/);
+    expect(uploads(calls)).toHaveLength(0);
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
@@ -847,7 +882,7 @@ describe("attest stage", () => {
       return run(program, args, input);
     };
     runReleaseStage(attest, spy);
-    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums, names.checksumsSignature]);
     for (const upload of seen) {
       expect(upload.source).not.toBe("-");
       expect(path.isAbsolute(upload.source)).toBe(true);
@@ -857,6 +892,11 @@ describe("attest stage", () => {
     expect(seen[0].bytes).toBe(sboms.spdx);
     expect(seen[1].bytes).toBe(sboms.cargo);
     expect(seen[2].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+    expect(() => verifyChecksumsSignature({
+      manifestText: seen[2].bytes,
+      signatureText: seen[3].bytes,
+      publicKeyBase64: testPublicKeyBase64,
+    })).not.toThrow();
   });
 
   it("removes the upload body file when GitHub refuses the upload", () => {
@@ -988,7 +1028,7 @@ describe("attest stage", () => {
     runReleaseStage(attest, run);
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deleted.sort()).toEqual(["repos/owner/repo/releases/assets/900", "repos/owner/repo/releases/assets/901"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(uploads(calls)).toHaveLength(4);
   });
 
   it("recovers on rerun when an interrupted upload left a starter supplement with null digest", () => {
@@ -1001,7 +1041,7 @@ describe("attest stage", () => {
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deleted).toEqual(["repos/owner/repo/releases/assets/902"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(uploads(calls)).toHaveLength(4);
   });
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
@@ -1013,7 +1053,7 @@ describe("attest stage", () => {
 
     const flaky = fixture({release: installersOnly(), flakyUploads: 2});
     expect(runReleaseStage(attest, flaky.run).release_id).toBe("42");
-    expect(uploads(flaky.calls)).toHaveLength(5);
+    expect(uploads(flaky.calls)).toHaveLength(6);
     const deletedIds = flaky.calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deletedIds).toHaveLength(2);
     // Never deleted any installer ID (1..12).
