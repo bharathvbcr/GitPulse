@@ -38,6 +38,8 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    AuditExport,
+    AuditExportCsv,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +71,18 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::AuditExport => ExportFormat {
+                title: "Export audit log",
+                filter: "Audit log JSON",
+                extension: "json",
+                default_stem: "gitpulse-audit-export",
+            },
+            ExportKind::AuditExportCsv => ExportFormat {
+                title: "Export audit log (CSV)",
+                filter: "Audit log CSV",
+                extension: "csv",
+                default_stem: "gitpulse-audit-export",
             },
         }
     }
@@ -311,16 +325,23 @@ mod export_tests {
 
     #[test]
     fn the_kind_arrives_in_snake_case() {
-        let kinds: Vec<ExportKind> =
-            serde_json::from_str(r#"["terminal_output","theme","pulse_card"]"#).expect("parse");
+        let kinds: Vec<ExportKind> = serde_json::from_str(
+            r#"["terminal_output","theme","pulse_card","audit_export","audit_export_csv"]"#,
+        )
+        .expect("parse");
         assert_eq!(
             kinds,
             vec![
                 ExportKind::TerminalOutput,
                 ExportKind::Theme,
-                ExportKind::PulseCard
+                ExportKind::PulseCard,
+                ExportKind::AuditExport,
+                ExportKind::AuditExportCsv,
             ]
         );
+        let csv = plan_export(ExportKind::AuditExportCsv, "audit.csv", 10).expect("plan");
+        assert_eq!(csv.format.extension, "csv");
+        assert_eq!(csv.file_name, "audit.csv");
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());
     }
 }
