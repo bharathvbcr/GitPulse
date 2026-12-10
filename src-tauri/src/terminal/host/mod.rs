@@ -32,6 +32,11 @@ const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
 const TRANSCRIPTS_DIR: &str = "transcripts";
 
+/// Default on-disk directory where saved terminal transcripts live.
+pub(crate) fn default_transcripts_dir() -> Option<PathBuf> {
+    default_dir().map(|dir| dir.join(TRANSCRIPTS_DIR))
+}
+
 /// The host directory in Waylode's config directory.
 pub fn default_dir() -> Option<PathBuf> {
     crate::tool_config::default_config_dir().map(|dir| dir.join("pty-host"))

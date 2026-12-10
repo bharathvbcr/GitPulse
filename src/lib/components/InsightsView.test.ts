@@ -16,6 +16,7 @@ describe("InsightsView", () => {
       "health",
       "storage",
       "host",
+      "search",
     ]);
   });
 
@@ -37,6 +38,7 @@ describe("InsightsView", () => {
       "loadHealth",
       "loadStorage",
       "loadHost",
+      "loadSearch",
     ]) {
       expect(source).toContain(`${loader}: ViewLoader`);
       expect(source).toContain(`load={${loader}}`);

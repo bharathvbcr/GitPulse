@@ -54,7 +54,7 @@ pub mod snapshots;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
-mod transcripts;
+pub(crate) mod transcripts;
 #[cfg(windows)]
 pub mod win_conpty;
 #[cfg(feature = "gui")]

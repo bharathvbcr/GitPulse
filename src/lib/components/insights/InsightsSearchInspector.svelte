@@ -5,24 +5,44 @@
     ChevronDown,
     ChevronRight,
     FileCode,
+    GitCompare,
     Pause,
     Play,
     RefreshCw,
     Search,
+    Terminal,
+    X,
   } from "@lucide/svelte";
   import {
+    checkpointIdFromDocId,
+    filterHitsBySourceKind,
     formatPayloadBytes,
     getMcpInspectorRecent,
     getMcpInspectorStats,
     parseHighlightedSnippet,
-    searchTranscriptFts,
+    relativeFilePathForRepo,
+    searchTranscriptFtsAcrossRepos,
     type McpCallRecord,
     type McpInspectorSnapshot,
     type McpInspectorStats,
-    type TranscriptFtsHit,
+    type RepoSearchTarget,
+    type ScopedTranscriptFtsHit,
+    type SearchScope,
+    type SourceKindFilter,
   } from "../../insights/searchInspector";
-  import { currentRepoPath } from "../../stores/repoStore";
+  import {
+    diffTurnCheckpoint,
+    type TurnCheckpointDiff,
+  } from "../../diff/turnCheckpoints";
+  import {
+    readSavedTranscript,
+    transcriptNotices,
+    transcriptPlainText,
+    type SavedTranscript,
+  } from "../../terminal/savedTranscript";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
+  import UnifiedPatchView from "../UnifiedPatchView.svelte";
 
   let { initialTab = "fts" }: { initialTab?: "fts" | "mcp" } = $props();
 
@@ -31,10 +51,28 @@
 
   // FTS5 search state
   let query = $state("");
+  let scope = $state<SearchScope>("current");
+  let sourceFilter = $state<SourceKindFilter>("all");
   let ftsLoading = $state(false);
   let ftsError = $state<string | null>(null);
-  let hits = $state<TranscriptFtsHit[]>([]);
+  let hits = $state<ScopedTranscriptFtsHit[]>([]);
+  let backfillPending = $state(false);
   let hasSearched = $state(false);
+
+  // Inline inspection drawers (checkpoint diff or saved session transcript)
+  let activeCheckpoint = $state<{
+    hit: ScopedTranscriptFtsHit;
+    checkpointId: string;
+    loading: boolean;
+    error: string | null;
+    diff: TurnCheckpointDiff | null;
+  } | null>(null);
+
+  let activeTranscript = $state<{
+    hit: ScopedTranscriptFtsHit;
+    loading: boolean;
+    result: SavedTranscript | null;
+  } | null>(null);
 
   // MCP inspector state
   let toolFilter = $state("");
@@ -51,6 +89,30 @@
       ? Object.entries(stats.by_tool).sort((a, b) => b[1].calls - a[1].calls || a[0].localeCompare(b[0]))
       : [],
   );
+
+  const filteredHits = $derived(filterHitsBySourceKind(hits, sourceFilter));
+  const openRepoTargets = $derived.by<RepoSearchTarget[]>(() => {
+    const tabs = $repoStore.openTabs ?? [];
+    if (tabs.length > 0) {
+      return tabs.map((t) => ({
+        path: t.path,
+        label: t.label || t.name,
+        family: t.family ?? null,
+      }));
+    }
+    return $currentRepoPath ? [{ path: $currentRepoPath }] : [];
+  });
+  const canSearch = $derived(
+    Boolean(query.trim()) &&
+      (scope === "all" ? openRepoTargets.length > 0 : Boolean($currentRepoPath)),
+  );
+
+  const SOURCE_FILTER_OPTIONS: readonly { id: SourceKindFilter; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "transcript", label: "Transcripts" },
+    { id: "ledger", label: "Ledger" },
+    { id: "turn_checkpoint", label: "Checkpoints" },
+  ];
 
   $effect(() => {
     void initialTab;
@@ -75,17 +137,102 @@
 
   async function handleFtsSearch(event: SubmitEvent) {
     event.preventDefault();
-    const repo = $currentRepoPath;
-    if (!repo || !query.trim()) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    const targets: RepoSearchTarget[] =
+      scope === "all"
+        ? openRepoTargets
+        : $currentRepoPath
+          ? [
+              openRepoTargets.find((t) => t.path === $currentRepoPath) ?? {
+                path: $currentRepoPath,
+              },
+            ]
+          : [];
+    if (targets.length === 0) return;
+
     ftsLoading = true;
     ftsError = null;
     try {
-      hits = await searchTranscriptFts(repo, query.trim(), 30);
+      const result = await searchTranscriptFtsAcrossRepos(targets, trimmed, 30);
+      hits = result.hits;
+      backfillPending = result.backfillPending;
       hasSearched = true;
+      if (result.hits.length === 0 && result.errors.length > 0) {
+        ftsError = formatError(result.errors[0].error);
+      }
     } catch (err) {
       ftsError = formatError(err);
     } finally {
       ftsLoading = false;
+    }
+  }
+
+  async function openHitFileDiff(hit: ScopedTranscriptFtsHit) {
+    if (!hit.file_path) return;
+    const relPath = relativeFilePathForRepo(hit.repoPath, hit.file_path);
+    if ($currentRepoPath && hit.repoPath !== $currentRepoPath) {
+      await repoStore.openRepo(hit.repoPath, {
+        onReady: () => {
+          void repoStore.selectFileDiff(relPath, false);
+        },
+      });
+      return;
+    }
+    await repoStore.selectFileDiff(relPath, false);
+  }
+
+  async function openHitCheckpointDiff(hit: ScopedTranscriptFtsHit) {
+    const checkpointId = checkpointIdFromDocId(hit.doc_id);
+    if (!checkpointId) return;
+    activeTranscript = null;
+    activeCheckpoint = {
+      hit,
+      checkpointId,
+      loading: true,
+      error: null,
+      diff: null,
+    };
+    try {
+      const diff = await diffTurnCheckpoint(hit.repoPath, checkpointId, null);
+      if (activeCheckpoint?.checkpointId === checkpointId) {
+        activeCheckpoint = {
+          hit,
+          checkpointId,
+          loading: false,
+          error: null,
+          diff,
+        };
+      }
+    } catch (err) {
+      if (activeCheckpoint?.checkpointId === checkpointId) {
+        activeCheckpoint = {
+          hit,
+          checkpointId,
+          loading: false,
+          error: formatError(err),
+          diff: null,
+        };
+      }
+    }
+  }
+
+  async function openHitTranscript(hit: ScopedTranscriptFtsHit) {
+    if (!hit.session_id) return;
+    activeCheckpoint = null;
+    activeTranscript = {
+      hit,
+      loading: true,
+      result: null,
+    };
+    const result = await readSavedTranscript(hit.session_id, { redact: true });
+    if (activeTranscript?.hit.doc_id === hit.doc_id) {
+      activeTranscript = {
+        hit,
+        loading: false,
+        result,
+      };
     }
   }
 
@@ -120,7 +267,11 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="insights-search-inspector" aria-label="Session Search and MCP Call Inspector">
+<section
+  class="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3"
+  data-testid="insights-search-inspector"
+  aria-label="Session Search and MCP Call Inspector"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="gp-segmented" role="group" aria-label="Insights diagnostics tool">
       <button
@@ -147,6 +298,31 @@
         <span>MCP Call Inspector</span>
       </button>
     </div>
+
+    {#if tab === "fts"}
+      <div class="gp-segmented" role="group" aria-label="Search repository scope">
+        <button
+          type="button"
+          class="gp-seg-btn"
+          aria-pressed={scope === "current"}
+          data-active={scope === "current"}
+          data-testid="fts-scope-current"
+          onclick={() => (scope = "current")}
+        >
+          Current repository
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn"
+          aria-pressed={scope === "all"}
+          data-active={scope === "all"}
+          data-testid="fts-scope-all"
+          onclick={() => (scope = "all")}
+        >
+          All open repositories ({openRepoTargets.length})
+        </button>
+      </div>
+    {/if}
   </header>
 
   {#if tab === "fts"}
@@ -154,7 +330,7 @@
       <input
         type="search"
         class="gp-field flex-1"
-        placeholder="Which agent session touched auth.rs and why?"
+        placeholder={'Try "auth.rs" retry or "oauth" OR billing'}
         bind:value={query}
         aria-label="Search agent session transcripts and activity"
         data-testid="fts-search-input"
@@ -164,7 +340,7 @@
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        disabled={ftsLoading || !$currentRepoPath || !query.trim()}
+        disabled={ftsLoading || !canSearch}
         data-testid="fts-search-btn"
       >
         <Search size={11} />
@@ -172,17 +348,52 @@
       </button>
     </form>
 
+    <div class="flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center gap-1.5 flex-wrap" role="group" aria-label="Filter results by source kind">
+        {#each SOURCE_FILTER_OPTIONS as option (option.id)}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant={sourceFilter === option.id ? "primary" : "ghost"}
+            aria-pressed={sourceFilter === option.id}
+            data-testid={`fts-filter-${option.id}`}
+            onclick={() => (sourceFilter = option.id)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+      {#if hasSearched}
+        <span class="text-micro text-textMuted font-mono" data-testid="fts-hit-count">
+          {filteredHits.length} {filteredHits.length === 1 ? "hit" : "hits"}
+        </span>
+      {/if}
+    </div>
+
+    {#if backfillPending}
+      <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="fts-backfill-notice">
+        Backfill is still catching up with older ledger history. Run search again to index the next batch.
+      </div>
+    {/if}
+
     {#if ftsError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{ftsError}</div>
-    {:else if hasSearched && hits.length === 0}
-      <p class="text-meta text-textMuted" data-testid="fts-empty">No matching session transcripts or activity records.</p>
-    {:else if hits.length > 0}
-      <ul class="flex flex-col gap-2 max-h-80 overflow-y-auto" data-testid="fts-results">
-        {#each hits as hit (`${hit.doc_id}:${hit.session_id}`)}
-          <li class="gp-card p-2.5 bg-background/40 flex flex-col gap-1" data-testid="fts-hit-row">
-            <div class="flex items-center justify-between gap-2 text-micro">
-              <div class="flex items-center gap-1.5 min-w-0">
+    {:else if hasSearched && filteredHits.length === 0}
+      <p class="text-meta text-textMuted" data-testid="fts-empty">
+        No matching session transcripts or activity records.
+      </p>
+    {:else if filteredHits.length > 0}
+      <ul class="flex flex-col gap-2" data-testid="fts-results">
+        {#each filteredHits as hit (`${hit.anchorPath}:${hit.doc_id}:${hit.session_id}`)}
+          {@const checkpointId = hit.source_kind === "turn_checkpoint" ? checkpointIdFromDocId(hit.doc_id) : null}
+          <li class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="fts-hit-row">
+            <div class="flex items-center justify-between gap-2 text-micro flex-wrap">
+              <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
                 <span class="gp-chip" data-tone="accent">{hit.source_kind}</span>
+                {#if scope === "all"}
+                  <span class="gp-chip" data-tone="neutral">{hit.repoLabel}</span>
+                {/if}
                 <span class="font-mono text-textPrimary truncate">{hit.session_id}</span>
                 {#if hit.file_path}
                   <span class="inline-flex items-center gap-1 font-mono text-textMuted truncate">
@@ -191,8 +402,11 @@
                   </span>
                 {/if}
               </div>
-              <span class="font-mono text-textMuted shrink-0">Relevance {hit.score.toFixed(2)} · {hit.timestamp}</span>
+              <span class="font-mono text-textMuted shrink-0">
+                Relevance {hit.score.toFixed(2)} · {hit.timestamp}
+              </span>
             </div>
+
             <p class="text-xs text-textPrimary leading-relaxed">
               {#each parseHighlightedSnippet(hit.snippet) as part, idx (`${idx}`)}
                 {#if part.highlighted}
@@ -202,9 +416,127 @@
                 {/if}
               {/each}
             </p>
+
+            <div class="flex items-center gap-1.5 flex-wrap">
+              {#if hit.file_path}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="fts-action-file"
+                  onclick={() => void openHitFileDiff(hit)}
+                >
+                  <FileCode size={11} />
+                  <span>Open diff</span>
+                </button>
+              {/if}
+              {#if checkpointId}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="fts-action-checkpoint"
+                  onclick={() => void openHitCheckpointDiff(hit)}
+                >
+                  <GitCompare size={11} />
+                  <span>Checkpoint diff</span>
+                </button>
+              {/if}
+              {#if hit.session_id}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="fts-action-transcript"
+                  onclick={() => void openHitTranscript(hit)}
+                >
+                  <Terminal size={11} />
+                  <span>Inspect transcript</span>
+                </button>
+              {/if}
+            </div>
           </li>
         {/each}
       </ul>
+    {/if}
+
+    {#if activeCheckpoint}
+      <div class="gp-card p-3 flex flex-col gap-2" data-testid="fts-checkpoint-drawer">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-xs font-mono text-textPrimary">
+            <GitCompare size={13} />
+            <span>Checkpoint {activeCheckpoint.checkpointId}</span>
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            aria-label="Close checkpoint diff"
+            onclick={() => (activeCheckpoint = null)}
+          >
+            <X size={12} />
+            <span>Close</span>
+          </button>
+        </div>
+        {#if activeCheckpoint.loading}
+          <p class="text-meta text-textMuted">Loading checkpoint diff…</p>
+        {:else if activeCheckpoint.error}
+          <div class="gp-notice text-meta" data-tone="danger" role="alert">
+            {activeCheckpoint.error}
+          </div>
+        {:else if activeCheckpoint.diff}
+          {#if activeCheckpoint.diff.truncated}
+            <div class="gp-notice text-meta" data-tone="warn">
+              Checkpoint patch was truncated at its byte bound.
+            </div>
+          {/if}
+          <UnifiedPatchView
+            patch={activeCheckpoint.diff.patch}
+            emptyMessage="No diff lines in this turn checkpoint."
+          />
+        {/if}
+      </div>
+    {/if}
+
+    {#if activeTranscript}
+      <div class="gp-card p-3 flex flex-col gap-2" data-testid="fts-transcript-drawer">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-xs font-mono text-textPrimary">
+            <Terminal size={13} />
+            <span>Session {activeTranscript.hit.session_id}</span>
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            aria-label="Close session transcript"
+            onclick={() => (activeTranscript = null)}
+          >
+            <X size={12} />
+            <span>Close</span>
+          </button>
+        </div>
+        {#if activeTranscript.loading}
+          <p class="text-meta text-textMuted">Loading saved terminal transcript…</p>
+        {:else if activeTranscript.result?.kind === "found"}
+          {@const notices = transcriptNotices(activeTranscript.result)}
+          {#each notices as notice (notice)}
+            <div class="gp-notice text-meta" data-tone="warn">{notice}</div>
+          {/each}
+          <pre
+            class="text-micro font-mono text-textPrimary bg-background/60 rounded p-2.5 max-h-72 overflow-auto whitespace-pre-wrap break-words"
+            data-testid="fts-transcript-body"
+          >{transcriptPlainText(activeTranscript.result.text) || "(empty transcript)"}</pre>
+        {:else if activeTranscript.result?.kind === "missing"}
+          <p class="text-meta text-textMuted">
+            No saved terminal transcript is available for session {activeTranscript.hit.session_id}.
+          </p>
+        {:else if activeTranscript.result}
+          <div class="gp-notice text-meta" data-tone="warn">
+            {activeTranscript.result.reason}
+          </div>
+        {/if}
+      </div>
     {/if}
   {:else}
     <div class="flex items-center justify-between gap-2 flex-wrap">

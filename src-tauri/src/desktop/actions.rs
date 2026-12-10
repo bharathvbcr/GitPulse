@@ -131,6 +131,7 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
             ("section:insights:health", "Health"),
             ("section:insights:storage", "Storage"),
             ("section:insights:host", "Host"),
+            ("section:insights:search", "Search"),
         ],
     },
 ];
@@ -398,10 +399,10 @@ mod tests {
         // Explorer (15), at 15 when Reflog folded into History › Graph (14),
         // at 14 when Work's Resolve folded into Policy (13), at 13 when
         // Policy's cards moved to Overview, Remote and Settings (12), and at
-        // 12 when History's Suspects folded into Graph as a list (11); the
-        // parity contract is what proves the number is the right one rather
-        // than just the current one.
-        assert_eq!(entries.len(), 11);
+        // 12 when History's Suspects folded into Graph as a list (11), and at
+        // 11 when Insights gained Search (12); the parity contract is what
+        // proves the number is the right one rather than just the current one.
+        assert_eq!(entries.len(), 12);
         let unique: std::collections::HashSet<_> = entries.iter().map(|(id, _)| id).collect();
         assert_eq!(unique.len(), entries.len());
         for (id, _) in entries {

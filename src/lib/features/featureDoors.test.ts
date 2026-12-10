@@ -163,10 +163,11 @@ describe("clamp keeps the persisted value", () => {
   it("chords count the sections the bar shows", () => {
     const chord = (code: string) => ({ alt: true, ctrl: false, meta: false, shift: false, code });
     const off = ["section:insights:coverage"];
-    expect(enabledSectionIds("insights", off)).toEqual(["pulse", "health", "storage", "host"]);
+    expect(enabledSectionIds("insights", off)).toEqual(["pulse", "health", "storage", "host", "search"]);
     expect(sectionForChord("insights", chord("Digit2"), off)?.id).toBe("health");
     expect(sectionForChord("insights", chord("Digit2"))?.id).toBe("coverage");
-    expect(sectionForChord("insights", chord("Digit5"), off)).toBeNull();
+    expect(sectionForChord("insights", chord("Digit5"), off)?.id).toBe("search");
+    expect(sectionForChord("insights", chord("Digit6"), off)).toBeNull();
   });
 });
 

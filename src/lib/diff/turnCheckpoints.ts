@@ -68,6 +68,7 @@ export interface TurnCheckpointSummary {
   additions: number;
   deletions: number;
   stats_complete: boolean;
+  file_paths?: string[];
   omissions: Omissions;
 }
 

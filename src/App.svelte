@@ -190,6 +190,7 @@
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
+  const loadSearchInspector = () => import("./lib/components/insights/InsightsSearchInspector.svelte");
   const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
@@ -2252,6 +2253,7 @@
                     loadHealth: loadHealthPanel,
                     loadStorage: loadStoragePanel,
                     loadHost: loadHostPanel,
+                    loadSearch: loadSearchInspector,
                   }}
                 />
               {/if}

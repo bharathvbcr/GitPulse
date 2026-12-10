@@ -61,6 +61,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     health: HeartPulse,
     storage: HardDrive,
     host: Gauge,
+    search: Search,
   },
 };
 

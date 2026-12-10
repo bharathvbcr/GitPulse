@@ -1443,6 +1443,9 @@ pub struct TurnCheckpointSummary {
     pub deletions: u64,
     /// False when the numstat was cut at its byte bound.
     pub stats_complete: bool,
+    /// Repo-relative paths touched in this checkpoint (from `git diff --numstat`).
+    #[serde(default)]
+    pub file_paths: Vec<String>,
     pub omissions: Omissions,
 }
 
@@ -1509,8 +1512,15 @@ fn parse_message(contents: &str) -> Parsed {
     parsed
 }
 
-/// `(files, additions, deletions, complete)` of `git diff --numstat base head`.
-fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool), String> {
+/// Maximum touched file paths kept per listed checkpoint summary.
+const MAX_NUMSTAT_PATHS: usize = 200;
+
+/// `(files, additions, deletions, complete, file_paths)` of `git diff --numstat base head`.
+fn numstat(
+    repo: &Path,
+    base: &str,
+    to: &str,
+) -> Result<(usize, u64, u64, bool, Vec<String>), String> {
     let (text, incomplete) = git_text_capped(
         repo,
         &[
@@ -1529,16 +1539,28 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     let mut files = 0usize;
     let mut additions = 0u64;
     let mut deletions = 0u64;
+    let mut file_paths = Vec::new();
     for line in text.lines() {
         let mut fields = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(_)) = (fields.next(), fields.next(), fields.next()) else {
+        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         files += 1;
         additions += add.parse::<u64>().unwrap_or(0);
         deletions += del.parse::<u64>().unwrap_or(0);
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && file_paths.len() < MAX_NUMSTAT_PATHS {
+            file_paths.push(trimmed.to_string());
+        }
     }
-    Ok((files, additions, deletions, incomplete.is_none()))
+    Ok((
+        files,
+        additions,
+        deletions,
+        incomplete.is_none(),
+        file_paths,
+    ))
 }
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
@@ -1591,8 +1613,8 @@ where
                     .map_err(|_| "a checkpoint has no parent to compare with".to_string())?,
             },
         };
-        let (files, additions, deletions, stats_complete) =
-            numstat(&repo, &base, &tip.oid).unwrap_or((0, 0, 0, false));
+        let (files, additions, deletions, stats_complete, file_paths) =
+            numstat(&repo, &base, &tip.oid).unwrap_or((0, 0, 0, false, Vec::new()));
         entries.push(TurnCheckpointSummary {
             id: tip.stamp.clone(),
             ref_name: tip.ref_name.clone(),
@@ -1608,6 +1630,7 @@ where
             additions,
             deletions,
             stats_complete,
+            file_paths,
             omissions: parsed.omissions,
         });
     }

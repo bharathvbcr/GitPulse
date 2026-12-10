@@ -235,6 +235,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "This machine's memory pressure, governor verdicts, memory protection, and terminal incident recovery across every repository.",
         paletteCommand: "Open Host — load, memory protection and terminal incidents",
       },
+      {
+        id: "search",
+        label: "Search",
+        summary:
+          "Cross-session provenance search across saved transcripts, ledger events, and turn checkpoints, plus live MCP call inspection.",
+        paletteCommand: "Open Search — search transcripts, ledger events and checkpoints",
+      },
     ],
   },
 };
