@@ -5,6 +5,8 @@ import type { ThreadRecord } from "./threads";
 const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key,
   sessionId: `s-${key}`,
+  backend: "claude",
+  launcherId: null,
   title: `T ${key}`,
   target: { kind: "local", root: "/r" },
   mode: "ask",

@@ -13,8 +13,16 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    acpLauncherProfiles,
+    backendBadgeTone,
+    backendIconKind,
+    backendShortLabel,
+    loadAcpLauncherProfiles,
+  } from "../../mavi/backends";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import LauncherIcon from "../LauncherIcon.svelte";
 
   let {
     onNew,
@@ -28,14 +36,22 @@
 
   let query = $state("");
 
+  $effect(() => {
+    if (maviStore.records.some((r) => r.backend === "acp")) {
+      void loadAcpLauncherProfiles();
+    }
+  });
+
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const profiles = $acpLauncherProfiles.profiles;
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = backendShortLabel(record.backend, record.launcherId, profiles).toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText} ${record.backend}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -116,13 +132,17 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const transcriptNote =
+      record.backend === "claude"
+        ? ". Claude Code keeps the conversation's transcript" +
+          (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : ".")
+        : ".";
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        transcriptNote,
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -248,7 +268,17 @@
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
+                  <span class="flex items-center justify-between gap-1.5 min-w-0">
+                    <span class="truncate text-xs text-textPrimary min-w-0">{record.title}</span>
+                    <span
+                      class="gp-chip mavi-backend-badge shrink-0 gap-1"
+                      data-tone={backendBadgeTone(record.backend)}
+                      data-testid="mavi-rail-backend-badge"
+                    >
+                      <LauncherIcon kind={backendIconKind(record.backend)} size={10} />
+                      <span class="truncate max-w-20 font-mono">{backendShortLabel(record.backend, record.launcherId, $acpLauncherProfiles.profiles)}</span>
+                    </span>
+                  </span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>

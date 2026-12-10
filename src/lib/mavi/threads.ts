@@ -9,7 +9,8 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import { isMaviBackend } from "./backends";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -20,6 +21,8 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  backend: MaviBackend;
+  launcherId: string | null;
   mode: string;
   model: string | null;
   conversationId: string | null;
@@ -81,6 +84,18 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const backend: MaviBackend = isMaviBackend(r.backend) ? r.backend : "claude";
+      const launcherId =
+        backend === "acp" && typeof r.launcherId === "string" && r.launcherId.trim().length > 0
+          ? r.launcherId.trim().slice(0, 64)
+          : null;
+      const validConversationId =
+        typeof r.conversationId === "string" &&
+        (backend === "claude"
+          ? /^[0-9a-f-]{36}$/i.test(r.conversationId)
+          : /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(r.conversationId))
+          ? r.conversationId
+          : null;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -89,9 +104,11 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        backend,
+        launcherId,
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: validConversationId,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,

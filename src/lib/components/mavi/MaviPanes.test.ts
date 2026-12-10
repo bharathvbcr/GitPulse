@@ -16,6 +16,8 @@ function record(key: string, title: string): ThreadRecord {
   return {
     key,
     sessionId: `mavi-${key}`,
+    backend: "claude",
+    launcherId: null,
     title,
     target: { kind: "local", root: `/repo/${key}` },
     mode: "ask",

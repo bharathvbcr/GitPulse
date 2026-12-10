@@ -5,6 +5,8 @@ import type { ThreadRecord, ThreadStatus } from "./threads";
 function rec(key: string, lastActivityAt: number): ThreadRecord {
   return {
     key,
+    backend: "claude",
+    launcherId: null,
     title: key,
     target: { kind: "local", root: `/repo/${key}` },
     mode: "ask",

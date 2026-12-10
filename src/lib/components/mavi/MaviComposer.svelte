@@ -53,6 +53,7 @@
     mode = "ask",
     remote = false,
     onChangeMode,
+    modeLockedReason = null,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -86,18 +87,20 @@
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    /** Shown as tooltip on a disabled mode pill when live switching is unsupported (Codex, ACP). */
+    modeLockedReason?: string | null;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: "claude" | "codex" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: "claude" | "codex" | "agy", model: string | null) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -141,20 +144,27 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
       claudeCatalogState?.status === "ready"
         ? claudeCatalogState.catalog.models
         : claudeCatalogState?.previous?.models;
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
     const agyModels =
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({ claude: claudeModels, codex: codexModels, agy: agyModels });
   });
 
   let slashCommands = $derived(
@@ -218,6 +228,7 @@
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
       void loadAgentModels("claude");
+      void loadAgentModels("codex");
       void loadAgentModels("agy");
     }
   });
@@ -556,7 +567,11 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy"
+            ? "Hand off to Antigravity"
+            : pendingHandoff.agent === "codex"
+              ? "New Codex thread"
+              : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -651,6 +666,15 @@
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
+            />
+          {:else if modeLockedReason}
+            <MaviModePicker
+              {mode}
+              place="above"
+              disabled={true}
+              disabledReason={modeLockedReason}
+              testId="mavi-composer-mode-pill"
+              onSelect={() => {}}
             />
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">

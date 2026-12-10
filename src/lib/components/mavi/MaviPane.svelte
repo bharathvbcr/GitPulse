@@ -56,8 +56,16 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import {
+    acpLauncherProfiles,
+    backendBadgeTone,
+    backendIconKind,
+    backendShortLabel,
+    loadAcpLauncherProfiles,
+  } from "../../mavi/backends";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import LauncherIcon from "../LauncherIcon.svelte";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
@@ -116,7 +124,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: "claude" | "codex" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +152,7 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviDefaultAgent | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -281,7 +289,7 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: "claude" | "codex" | "agy", nextModel: string | null) {
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -444,6 +452,11 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  $effect(() => {
+    if (record?.backend === "acp") {
+      void loadAcpLauncherProfiles();
+    }
+  });
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
@@ -607,6 +620,14 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            <span
+              class="gp-chip shrink-0 gap-1"
+              data-tone={backendBadgeTone(record.backend)}
+              data-testid="mavi-pane-backend-badge"
+            >
+              <LauncherIcon kind={backendIconKind(record.backend)} size={11} />
+              <span class="font-mono truncate max-w-28">{backendShortLabel(record.backend, record.launcherId, $acpLauncherProfiles.profiles)}</span>
+            </span>
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -715,7 +736,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, an ACP custom launcher, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -792,7 +813,8 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeMode={record.backend === "claude" ? (next, ack) => maviStore.setMode(record.key, next, ack) : undefined}
+            modeLockedReason={record.backend === "claude" ? null : "Permission mode is set at launch for Codex and ACP threads; end and resume to change it."}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}

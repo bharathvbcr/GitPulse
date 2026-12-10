@@ -209,7 +209,7 @@
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"
-                data-tone={opt.agent === "agy" ? "info" : "neutral"}
+                data-tone={opt.agent === "agy" ? "info" : opt.agent === "codex" ? "accent" : "neutral"}
               >
                 {opt.agentLabel}
               </span>

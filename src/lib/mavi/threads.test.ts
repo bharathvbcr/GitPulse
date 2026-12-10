@@ -16,6 +16,8 @@ const UUID = "0d235a3d-03cf-44a9-ad04-effb59321456";
 const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key,
   sessionId: "mavi-1",
+  backend: "claude",
+  launcherId: null,
   title: "Fix it",
   target: { kind: "local", root: "/r" },
   mode: "ask",
@@ -33,6 +35,95 @@ describe("thread records in storage", () => {
     const storage = new MemoryStorage();
     writeThreadRecords(storage, [record("old", { lastActivityAt: 1 }), record("new", { lastActivityAt: 9 })]);
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
+  });
+
+  it("defaults legacy records without backend/launcherId to claude/null and round-trips Codex & ACP threads", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "legacy-claude",
+          sessionId: null,
+          title: "Old thread",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: UUID,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "codex-1",
+          sessionId: null,
+          backend: "codex",
+          launcherId: null,
+          title: "Codex thread",
+          target: { kind: "local", root: "/r" },
+          mode: "edit",
+          model: "o3",
+          conversationId: "thr_codex_01",
+          createdAt: 2,
+          lastActivityAt: 2,
+          seenAt: 2,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "acp-1",
+          sessionId: null,
+          backend: "acp",
+          launcherId: "opencode-acp",
+          title: "ACP thread",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: "sess:acp-42",
+          createdAt: 3,
+          lastActivityAt: 3,
+          seenAt: 3,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "bad-backend",
+          sessionId: null,
+          backend: "unknown",
+          launcherId: "   ",
+          title: "Fallback",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: "not-a-uuid",
+          createdAt: 0,
+          lastActivityAt: 0,
+          seenAt: 0,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+
+    const parsed = readThreadRecords(storage);
+    expect(parsed.find((r) => r.key === "legacy-claude")).toMatchObject({
+      backend: "claude",
+      launcherId: null,
+      conversationId: UUID,
+    });
+    expect(parsed.find((r) => r.key === "codex-1")).toMatchObject({
+      backend: "codex",
+      launcherId: null,
+      conversationId: "thr_codex_01",
+    });
+    expect(parsed.find((r) => r.key === "acp-1")).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode-acp",
+      conversationId: "sess:acp-42",
+    });
+    expect(parsed.find((r) => r.key === "bad-backend")).toMatchObject({
+      backend: "claude",
+      launcherId: null,
+      conversationId: null,
+    });
   });
 
   it("drops unusable records and fields rather than repairing them", () => {
@@ -53,6 +144,8 @@ describe("thread records in storage", () => {
       {
         key: "loose",
         sessionId: null,
+        backend: "claude",
+        launcherId: null,
         title: "Untitled thread",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
         mode: "ask",

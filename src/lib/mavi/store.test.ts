@@ -42,13 +42,13 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string; launcherId?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, { backend: request.backend ?? "claude", target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -642,6 +642,83 @@ describe("maviStore", () => {
     expect(buildClientTranscript(tl)).toBe(
       "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
     );
+  });
+
+  it("creates, persists across reload, and resumes Codex and ACP threads with backend and launcherId", async () => {
+    const store = await freshStore();
+
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "codex",
+      mode: "edit",
+      model: "o3",
+      firstMessage: "Refactor store",
+    });
+    expect(host.started[0]).toMatchObject({ backend: "codex", repoPath: "/repo", mode: "edit", model: "o3" });
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex", launcherId: null });
+
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "acp",
+      launcherId: "opencode-acp",
+      mode: "ask",
+      firstMessage: "Audit tests",
+    });
+    expect(host.started[1]).toMatchObject({ backend: "acp", launcherId: "opencode-acp", repoPath: "/repo", mode: "ask" });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode-acp" });
+
+    // Save non-UUID conversation IDs and end both sessions.
+    host.status!(summary("s1", { backend: "codex", phase: "ended", conversation_id: "thr-codex-1" }));
+    host.status!(summary("s2", { backend: "acp", phase: "ended", conversation_id: "sess_acp_2" }));
+
+    // Reload from localStorage: neither thread falls back to Claude.
+    const reloaded = await freshStore();
+    expect(reloaded.record(codexKey)).toMatchObject({
+      backend: "codex",
+      launcherId: null,
+      conversationId: "thr-codex-1",
+    });
+    expect(reloaded.record(acpKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode-acp",
+      conversationId: "sess_acp_2",
+    });
+
+    // Resume passes backend and launcherId back to cmd_mavi_start.
+    await reloaded.resume(codexKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "codex", resume: "thr-codex-1", mode: "edit" });
+
+    await reloaded.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode-acp", resume: "sess_acp_2", mode: "ask" });
+  });
+
+  it("refuses live setMode on Codex and ACP threads, but allows updating mode once ended", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "codex",
+      mode: "ask",
+      firstMessage: "Check",
+    });
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "acp",
+      launcherId: "opencode-acp",
+      mode: "ask",
+      firstMessage: "Check ACP",
+    });
+
+    await expect(store.setMode(codexKey, "edit")).rejects.toThrow(/only supported for Claude Code/i);
+    await expect(store.setMode(acpKey, "edit")).rejects.toThrow(/only supported for Claude Code/i);
+    expect(host.setModes).toEqual([]);
+    expect(store.record(codexKey)?.mode).toBe("ask");
+    expect(store.record(acpKey)?.mode).toBe("ask");
+
+    // Once ended, changing mode updates the stored record for the next resume.
+    host.status!(summary("s1", { backend: "codex", phase: "ended" }));
+    await store.setMode(codexKey, "edit");
+    expect(store.record(codexKey)?.mode).toBe("edit");
+    expect(host.setModes).toEqual([]);
   });
 });
 

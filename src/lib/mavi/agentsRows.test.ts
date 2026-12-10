@@ -6,6 +6,8 @@ import type { MaviPhase } from "./types";
 const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key,
   sessionId: `s-${key}`,
+  backend: "claude",
+  launcherId: null,
   title: `Thread ${key}`,
   target: { kind: "local", root: "/code/app" },
   mode: "ask",

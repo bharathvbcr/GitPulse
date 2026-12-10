@@ -23,7 +23,7 @@ export interface SlashCommandItem {
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: "claude" | "codex" | "agy";
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
@@ -373,10 +373,11 @@ export function filterRepoFiles(
 
 /**
  * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * aliases/catalog, Codex's loaded catalog, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
@@ -387,6 +388,15 @@ export function buildAgentModelOptions(catalogs: {
       model: null,
       label: "Claude Code",
       detail: "Use Claude Code's default model",
+      isAgentDefault: true,
+    },
+    {
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
       isAgentDefault: true,
     },
     {
@@ -427,6 +437,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 

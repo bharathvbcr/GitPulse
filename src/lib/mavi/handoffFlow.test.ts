@@ -112,6 +112,8 @@ import { terminalSessions } from "../terminal/sessionRegistry";
 const record = (extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key: "k",
   sessionId: "mavi-1",
+  backend: "claude",
+  launcherId: null,
   title: "Fix it",
   target: { kind: "local", root: "/r" },
   mode: "ask",

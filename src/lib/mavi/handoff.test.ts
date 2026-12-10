@@ -19,6 +19,8 @@ const tab = (key: string, extra: Partial<TerminalSessionRecord> = {}): TerminalS
 const record = (extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key: "k",
   sessionId: null,
+  backend: "claude",
+  launcherId: null,
   title: "t",
   target: { kind: "local", root: "/r" },
   mode: "ask",
@@ -46,8 +48,16 @@ describe("terminalHolding", () => {
 });
 
 describe("canContinueInTerminal", () => {
-  it("offers the move only for a local thread with a saved conversation that is not already moved", () => {
+  it("offers the move only for a local Claude Code thread with a saved conversation that is not already moved", () => {
     expect(canContinueInTerminal(record())).toEqual({ ok: true });
+    expect(canContinueInTerminal(record({ backend: "codex" }))).toEqual({
+      ok: false,
+      reason: "Continue in terminal is only available for Claude Code threads.",
+    });
+    expect(canContinueInTerminal(record({ backend: "acp", launcherId: "custom-acp" }))).toEqual({
+      ok: false,
+      reason: "Continue in terminal is only available for Claude Code threads.",
+    });
     expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);

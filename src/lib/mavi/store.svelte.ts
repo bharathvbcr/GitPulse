@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -187,6 +188,8 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -574,10 +577,14 @@ class MaviStore {
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
+    const backend: MaviBackend = options.backend ?? "claude";
+    const launcherId = backend === "acp" ? (options.launcherId?.trim() || null) : null;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+    if (options.backend) request.backend = options.backend;
+    if (launcherId) request.launcherId = launcherId;
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     // The key exists before the agent does: the host names the agent's tabs by it.
@@ -591,6 +598,8 @@ class MaviStore {
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend: summary.backend ?? backend,
+      launcherId,
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -628,6 +637,8 @@ class MaviStore {
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+    if (record.backend && record.backend !== "claude") base.backend = record.backend;
+    if (record.backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
@@ -712,6 +723,8 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: summary.backend ?? "claude",
+        launcherId: null,
         mode: options.mode,
         model: null,
         conversationId: options.conversationId.toLowerCase(),
@@ -881,6 +894,9 @@ class MaviStore {
     const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
     if (record.mode === mode && (!live || summary?.mode === mode)) return;
     if (live && record.sessionId) {
+      if (record.backend !== "claude") {
+        throw new Error("Live permission mode switching is only supported for Claude Code threads.");
+      }
       const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
       const existing = this.summaries[updated.id];
       if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {

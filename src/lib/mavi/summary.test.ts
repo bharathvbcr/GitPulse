@@ -68,6 +68,8 @@ class MemoryStorage {
 const makeRecord = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   key,
   sessionId: "mavi-1",
+  backend: "claude",
+  launcherId: null,
   title: "Fix auth",
   target: { kind: "local", root: "/repo" },
   mode: "ask",
