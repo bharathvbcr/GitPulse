@@ -886,7 +886,7 @@ fn place_once(
         }
     }
     let created = current.is_none();
-    match query(store, "items.put", &Value::Object(input).to_string()) {
+    match super::put_item_with_provenance(store, &Value::Object(input).to_string()) {
         Ok(response) => Ok(Placed {
             outcome: if created {
                 Outcome::Created
@@ -1676,6 +1676,20 @@ pub(crate) fn import_briefs(
     })
 }
 
+/// Read-only lookup of a task's `work_issue_sync` state via `github_sync.get`.
+/// Fails soft to `null` when the task has no sync row or the store is on an
+/// older schema that refuses upgrades.
+fn lookup_issue_sync(store: &Store, task_id: &str) -> Value {
+    match query(
+        store,
+        "github_sync.get",
+        &json!({ "task_id": task_id }).to_string(),
+    ) {
+        Ok(response) => response.get("item").cloned().unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
 /// Board tasks for a repository, for an agent. Never registers anything.
 ///
 /// `items.list` without `archived` reads both sides (workbench schema 11), so
@@ -1718,12 +1732,21 @@ pub(crate) fn list_tasks(
     let tasks: Vec<Value> = items
         .iter()
         .map(|item| {
+            let issue_sync = item["id"]
+                .as_str()
+                .map(|id| lookup_issue_sync(store, id))
+                .unwrap_or(Value::Null);
             json!({
                 "item_id": item["id"], "title": item["title"], "status": item["status"],
                 "priority": item["priority"], "severity": item["severity"], "kind": item["kind"],
                 "owner": item["owner"], "labels": item["labels"], "due_at": item["due_at"],
                 "revision": item["revision"], "updated_at": item["updated_at"],
                 "archived": item["archived"], "completed_at": item["completed_at"],
+                "source_tracker": item.get("source_tracker").cloned().unwrap_or(Value::Null),
+                "external_key": item.get("external_key").cloned().unwrap_or(Value::Null),
+                "external_id": item.get("external_id").cloned().unwrap_or(Value::Null),
+                "external_url": item.get("external_url").cloned().unwrap_or(Value::Null),
+                "issue_sync": issue_sync,
             })
         })
         .collect();
@@ -1752,12 +1775,14 @@ pub(crate) fn get_task(
         "items.brief.get",
         &json!({"id": id, "expected_revision": item["revision"]}).to_string(),
     )?;
+    let issue_sync = lookup_issue_sync(store, &id);
     Ok(json!({
         "ok": true,
         "item_id": id,
         "repository": repository_summary(&repository),
         "task": item,
         "brief": brief["item"]["markdown"],
+        "issue_sync": issue_sync,
     }))
 }
 
@@ -2058,7 +2083,7 @@ pub(crate) fn complete_task(
             }
             input.insert("logs".into(), json!(joined));
         }
-        match query(store, "items.put", &Value::Object(input).to_string()) {
+        match super::put_item_with_provenance(store, &Value::Object(input).to_string()) {
             Ok(saved) => {
                 return Ok(response(
                     "updated",
@@ -2107,7 +2132,7 @@ pub(crate) fn annotate_task(
     let logs = append_log(item["logs"].as_str().unwrap_or_default(), block)
         .ok_or_else(|| WorkbenchError::new("invalid_input", "The task's logs are full."))?;
     input.insert("logs".into(), json!(logs));
-    Ok(query(store, "items.put", &Value::Object(input).to_string())?["item"].clone())
+    Ok(super::put_item_with_provenance(store, &Value::Object(input).to_string())?["item"].clone())
 }
 
 /// Bound on the reason an agent gives for deleting or merging a task.
@@ -2400,7 +2425,7 @@ fn record_and_delete(
             input.insert("request_id".into(), json!(format!("{request_id}-log")));
         }
         input.insert("logs".into(), json!(joined));
-        match query(store, "items.put", &Value::Object(input).to_string()) {
+        match super::put_item_with_provenance(store, &Value::Object(input).to_string()) {
             Ok(saved) => {
                 revision = saved["item"]["revision"].as_i64().ok_or_else(|| {
                     WorkbenchError::new(

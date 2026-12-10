@@ -131,6 +131,11 @@ const FACETS: &[Facet] = &[
         title: "Change blast radius",
         description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
     },
+    Facet {
+        name: "forge",
+        title: "Repository forge context",
+        description: "Read-only GitHub, GitLab, or Bitbucket pull/merge requests, issues, and CI workflow or pipeline runs for this repository. Gated by the integrations MCP family (\"mcp\": {\"integrations\": true} in tools.json).",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -776,6 +781,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "blast" => Ok(json!(crate::codeintel::blast::blast_report(
             repo, None, None, None
         ))),
+        "forge" => Ok(super::integrations::forge_context_document(repo)),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")

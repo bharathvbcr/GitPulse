@@ -144,6 +144,10 @@ export function buildWorkbenchTaskFromImport(
     acceptance_criteria: [],
     checklist: [],
     links: [],
+    source_tracker: imported.source_tracker,
+    external_key: imported.external_key,
+    external_id: imported.external_id,
+    external_url: imported.external_url || null,
   };
   return {
     ...taskWrite(imported.id, 0, draft),
