@@ -10,13 +10,16 @@
    * than one that may be offered again at the next launch, and says so.
    */
   import { onMount } from "svelte";
+  import { fade, scale } from "svelte/transition";
   import { AlertTriangle, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { modStore } from "../mods/modStore";
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { trapFocus } from "../ui/focusTrap";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
@@ -232,6 +235,21 @@
       toastStore.error("Couldn't leave safe mode: " + describeError(failure, "crash-report"));
     }
   }
+  let pressedOnScrim = false;
+  function onScrimPointerDown(event: PointerEvent) {
+    pressedOnScrim = event.target === event.currentTarget;
+  }
+  function onScrimClick(event: MouseEvent) {
+    const hit = pressedOnScrim && event.target === event.currentTarget;
+    pressedOnScrim = false;
+    if (hit && !busy) void resolve(false);
+  }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (busy || !isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void resolve(false);
+  }
 </script>
 
 {#if safeMode?.active}
@@ -267,13 +285,21 @@
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4"
+    tabindex="-1"
+    onpointerdown={onScrimPointerDown}
+    onclick={onScrimClick}
+    onkeydown={onDialogKeydown}
+    in:fade={backdropFade()}
+    out:fade={backdropFadeOut()}
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style="z-index: {LAYERS.MODAL}"
     data-testid="crash-report-dialog"
   >
     <div
       use:trapFocus={{ autofocus: false }}
-      class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
+      in:scale={cardScale()}
+      out:scale={cardScaleOut()}
+      class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs gp-gpu"
     >
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
         <div>

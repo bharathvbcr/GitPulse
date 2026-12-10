@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { fade, scale } from "svelte/transition";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { harnessStore, verdictLabel } from "../stores/harnessStore";
   import { currentRepoPath } from "../stores/repoStore";
@@ -32,7 +33,9 @@
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
   import { LAYERS } from "../ui/layers";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { trapFocus } from "../ui/focusTrap";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -231,6 +234,27 @@
       grantArgvPrefixes = "git push";
     }
     grantModalOpen = true;
+  }
+
+  function closeGrantModal() {
+    if (grantSubmitting) return;
+    grantModalOpen = false;
+  }
+
+  let pressedOnGrantScrim = false;
+  function onGrantScrimPointerDown(event: PointerEvent) {
+    pressedOnGrantScrim = event.target === event.currentTarget;
+  }
+  function onGrantScrimClick(event: MouseEvent) {
+    const hit = pressedOnGrantScrim && event.target === event.currentTarget;
+    pressedOnGrantScrim = false;
+    if (hit) closeGrantModal();
+  }
+  function onGrantKeydown(event: KeyboardEvent) {
+    if (grantSubmitting || !isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeGrantModal();
   }
 
   async function submitCapabilityGrant(event: SubmitEvent) {
@@ -664,17 +688,25 @@
 
 {#if grantModalOpen}
   <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
+    class="fixed inset-0 gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     role="dialog"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
     use:trapFocus
+    onpointerdown={onGrantScrimPointerDown}
+    onclick={onGrantScrimClick}
+    onkeydown={onGrantKeydown}
+    in:fade={backdropFade()}
+    out:fade={backdropFadeOut()}
   >
     <form
-      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
+      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float gp-gpu"
       onsubmit={submitCapabilityGrant}
+      in:scale={cardScale()}
+      out:scale={cardScaleOut()}
     >
       <div class="flex items-center justify-between gap-2">
         <h3 class="text-sm font-semibold text-textPrimary flex items-center gap-1.5">
@@ -686,7 +718,8 @@
           class="gp-icon-btn"
           data-size="sm"
           aria-label="Close capability grant modal"
-          onclick={() => (grantModalOpen = false)}
+          disabled={grantSubmitting}
+          onclick={closeGrantModal}
         >
           <X size={13} />
         </button>
@@ -740,7 +773,7 @@
       {/if}
 
       <div class="flex items-center justify-end gap-2 pt-1">
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
+        <button type="button" class="gp-btn" data-size="sm" disabled={grantSubmitting} onclick={closeGrantModal}>
           Cancel
         </button>
         <button

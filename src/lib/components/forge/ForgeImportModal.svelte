@@ -19,6 +19,7 @@
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
+  import { isDialogEscape } from "../../keyboard/dialogEscape";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
@@ -210,10 +211,36 @@
       busy = false;
     }
   }
+  function requestClose() {
+    if (busy) return;
+    onClose?.();
+  }
+
+  let pressedOnScrim = false;
+  function onScrimPointerDown(event: PointerEvent) {
+    pressedOnScrim = event.target === event.currentTarget;
+  }
+  function onScrimClick(event: MouseEvent) {
+    const hit = pressedOnScrim && event.target === event.currentTarget;
+    pressedOnScrim = false;
+    if (hit) requestClose();
+  }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (busy || !isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestClose();
+  }
 </script>
 
 {#if isOpen}
+  <!-- Justified: the scrim is a pointer-only dismiss target; Escape is handled
+       on the inner role="dialog" card. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    role="presentation"
+    onpointerdown={onScrimPointerDown}
+    onclick={onScrimClick}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
@@ -224,6 +251,8 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="forge-import-modal-title"
+      tabindex="-1"
+      onkeydown={onDialogKeydown}
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
@@ -257,7 +286,7 @@
               Linear / Jira
             </button>
           </div>
-          <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>
+          <button type="button" class="gp-icon-btn" aria-label="Close" disabled={busy} onclick={requestClose}>
             <X size={14} />
           </button>
         </div>

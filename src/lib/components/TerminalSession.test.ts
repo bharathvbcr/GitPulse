@@ -492,12 +492,23 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     source.indexOf('data-testid="bypass-decline"'),
   );
 
-  it("does not claim modality over the app, and names itself", () => {
+  it("claims modal alertdialog semantics, traps focus on decline, and declines on IME-safe Escape", () => {
     expect(prompt.length).toBeGreaterThan(0);
-    expect(source).not.toContain("aria-modal");
+    expect(prompt).toContain('bg-black/50');
     expect(prompt).toContain('role="alertdialog"');
+    expect(prompt).toContain('aria-modal="true"');
     expect(prompt).toContain("aria-labelledby=");
     expect(prompt).toContain("aria-describedby=");
+    expect(prompt).toContain('tabindex="-1"');
+    expect(prompt).toContain("use:trapFocus={{ initial: () => declineButton }}");
+    expect(prompt).toContain("onkeydown={onBypassKeydown}");
+    expect(source).toContain('import { isDialogEscape } from "../keyboard/dialogEscape";');
+    expect(source).toContain('import { trapFocus } from "../ui/focusTrap";');
+    const handlerStart = source.indexOf("function onBypassKeydown(");
+    expect(handlerStart).toBeGreaterThan(-1);
+    const handlerBody = source.slice(handlerStart, source.indexOf("\n  }", handlerStart));
+    expect(handlerBody).toContain("isDialogEscape(event)");
+    expect(handlerBody).toContain("declineBypass()");
   });
 
   it("focuses the safer answer, only for the tab being looked at", () => {

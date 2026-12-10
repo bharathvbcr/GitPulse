@@ -7,6 +7,7 @@
   } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
+  import { isDialogEscape } from "../../keyboard/dialogEscape";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
@@ -45,10 +46,36 @@
     await repoStore.openRepo(path);
     onClose?.();
   }
+  function requestClose() {
+    if (loading) return;
+    onClose?.();
+  }
+
+  let pressedOnScrim = false;
+  function onScrimPointerDown(event: PointerEvent) {
+    pressedOnScrim = event.target === event.currentTarget;
+  }
+  function onScrimClick(event: MouseEvent) {
+    const hit = pressedOnScrim && event.target === event.currentTarget;
+    pressedOnScrim = false;
+    if (hit) requestClose();
+  }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (loading || !isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestClose();
+  }
 </script>
 
 {#if isOpen}
+  <!-- Justified: the scrim is a pointer-only dismiss target; Escape is handled
+       on the inner role="dialog" card. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    role="presentation"
+    onpointerdown={onScrimPointerDown}
+    onclick={onScrimClick}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
@@ -59,6 +86,8 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="workspace-importer-title"
+      tabindex="-1"
+      onkeydown={onDialogKeydown}
       class="gp-card w-full max-w-2xl max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
@@ -68,7 +97,7 @@
         <h2 id="workspace-importer-title" class="text-sm font-semibold text-textPrimary">
           Import from Cursor / VS Code / GitKraken
         </h2>
-        <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>
+        <button type="button" class="gp-icon-btn" aria-label="Close" disabled={loading} onclick={requestClose}>
           <X size={14} />
         </button>
       </header>
