@@ -371,7 +371,7 @@ describe("TerminalPanel rendering", () => {
     // The old control was an unlabeled `0/32` icon button.
     expect(text).toMatch(/^All sessions \d+ open \/ \d+ limit$/);
     expect(text).not.toBe("0/32");
-    expect(headerSource).toContain('aria-controls="terminal-session-list"');
+    expect(headerSource).toContain('aria-controls={sessionListOpen ? "terminal-session-list" : undefined}');
     expect(source).toContain('data-testid="session-group"');
     expect(source).toContain("sessionListNotice");
     expect(source).not.toContain('aria-label="Terminal shortcuts"');

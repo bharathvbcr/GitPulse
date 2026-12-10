@@ -116,8 +116,11 @@ describe("DiagnosticsModal grouping", () => {
     expect(body.split("graph blew up").length - 1).toBe(1);
     expect(body).toContain("×3");
     expect(body).toContain("×2");
-    // The grouped card is a disclosure, closed until asked for.
-    expect(body).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-controls="diagnostic-occurrences-/);
+    // The grouped card is a disclosure, closed until asked for (aria-controls is
+    // omitted while the occurrence list is unmounted).
+    const disclosure = body.match(/<button[^>]*aria-expanded="false"[^>]*>/);
+    expect(disclosure).not.toBeNull();
+    expect(disclosure?.[0]).not.toContain("aria-controls=");
     expect(body).not.toContain('aria-label="Occurrences"');
     diagnostics.clear();
   });
@@ -135,6 +138,7 @@ describe("DiagnosticsModal grouping", () => {
 
   it("wires the disclosure to its occurrence list from the template", () => {
     expect(source).toContain("aria-expanded={open}");
+    expect(source).toContain("aria-controls={open ? `diagnostic-occurrences-${groupDomId(group.key)}` : undefined}");
     expect(source).toContain("groupDiagnostics(");
     expect(source).toContain("{#each group.entries as entry (entry.id)}");
   });

@@ -1534,7 +1534,7 @@
         type="button"
         onclick={() => (filtersPinned = !filtersOpen)}
         aria-expanded={filtersOpen}
-        aria-controls="file-tree-filters"
+        aria-controls={filtersOpen && !contentMode ? "file-tree-filters" : undefined}
         title="Sort and file-type filters"
         aria-label="Sort and file-type filters"
         class="gp-icon-btn {filtersOpen ? 'text-accent bg-accent/15' : ''}"

@@ -326,7 +326,7 @@
         data-tone="warn"
         data-testid="dock-session-limit"
         aria-expanded={sessionListOpen}
-        aria-controls="terminal-session-list"
+        aria-controls={sessionListOpen ? "terminal-session-list" : undefined}
         title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
         onclick={onToggleSessionList}
       >{sessionCountLabel}</button>
@@ -430,7 +430,7 @@
       role="menuitem"
       class="gp-menu-item"
       aria-expanded={sessionListOpen}
-      aria-controls="terminal-session-list"
+      aria-controls={sessionListOpen ? "terminal-session-list" : undefined}
       data-testid="terminal-session-count"
       title="Sessions across repositories"
       onclick={() => runItem(onToggleSessionList)}
