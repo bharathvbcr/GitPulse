@@ -204,4 +204,78 @@ describe("StatusBar", () => {
       interfaceStore.setGlobalSurface("repository");
     }
   });
+
+  it("guards the footer with container queries, overflow clipping, and segment spacing", () => {
+    const footer = source.match(/<footer[\s\S]*?class="([^"]+)"/)?.[1] ?? "";
+    const tokens = footer.split(/\s+/);
+    expect(tokens).toContain("@container");
+    expect(tokens).toContain("overflow-hidden");
+    expect(tokens).toContain("gap-3");
+  });
+
+  it("keeps left-segment badges unwrapped while letting the branch pill truncate first", () => {
+    const left = source.slice(
+      source.indexOf("<!-- Left Segment:"),
+      source.indexOf("<!-- Center Segment:"),
+    );
+    const leftContainer = left.match(/<div class="([^"]+)">/)?.[1]?.split(/\s+/) ?? [];
+    expect(leftContainer).toContain("min-w-0");
+    expect(leftContainer).toContain("overflow-hidden");
+
+    const branchPill = left.match(/<!-- Branch Pill -->[\s\S]*?<div[\s\S]*?class="([^"]+)"/)?.[1]?.split(/\s+/) ?? [];
+    expect(branchPill).toContain("min-w-0");
+    expect(branchPill).toContain("truncate");
+
+    const indicators = [
+      ["operationMarker", /<!-- Parked operation:[\s\S]*?<button[\s\S]*?class="([^"]+)"/],
+      ["ahead/behind", /<!-- Sync status[\s\S]*?<div[\s\S]*?class="([^"]+)"/],
+      ["divider", /{#if detail === "full"}\s*<span class="([^"]+)"/],
+      ["dirtyCount", /<!-- Working Tree Changes[\s\S]*?<button[\s\S]*?class="([^"]+)"/],
+      ["Clean", /{:else if detail === "full"}\s*<span class="([^"]+)"/],
+      ["conflictedCount", /<!-- Conflicts Indicator -->[\s\S]*?<button[\s\S]*?class="([^"]+)"/],
+    ] as const;
+
+    for (const [label, pattern] of indicators) {
+      const classes = left.match(pattern)?.[1]?.split(/\s+/) ?? [];
+      expect(classes, `${label} shrink-0`).toContain("shrink-0");
+      expect(classes, `${label} whitespace-nowrap`).toContain("whitespace-nowrap");
+    }
+  });
+
+  it("sheds center widgets and right-side text labels via container queries", () => {
+    const center = source.slice(
+      source.indexOf("<!-- Center Segment:"),
+      source.indexOf("<!-- Right Segment:"),
+    );
+    const centerContainer = center.match(/<div class="([^"]+)" data-waylode-slot="statusbar:center">/)?.[1]?.split(/\s+/) ?? [];
+    expect(centerContainer).toContain("hidden");
+    expect(centerContainer).toContain("@min-[960px]:flex");
+    expect(centerContainer).toContain("overflow-hidden");
+    expect(centerContainer).not.toContain("sm:flex");
+
+    const syncing = center.match(/<div class="([^"]+)" role="status">/)?.[1]?.split(/\s+/) ?? [];
+    expect(syncing).toContain("shrink-0");
+    expect(syncing).toContain("whitespace-nowrap");
+
+    const right = source.slice(source.indexOf("<!-- Right Segment:"));
+    const rightContainer = right.match(/<div class="([^"]+)" data-waylode-slot="statusbar:right">/)?.[1]?.split(/\s+/) ?? [];
+    expect(rightContainer).toContain("shrink-0");
+    expect(rightContainer).toContain("whitespace-nowrap");
+
+    const rightButtons = [
+      ["DND button", /data-testid="statusbar-dnd-toggle"[\s\S]*?class="([^"]+)"/],
+      ["Palette button", /data-tour="palette"[\s\S]*?class="([^"]+)"/],
+      ["Shortcuts button", /onclick=\{openShortcuts\}[\s\S]*?class="([^"]+)"/],
+    ] as const;
+    for (const [label, pattern] of rightButtons) {
+      const classes = right.match(pattern)?.[1]?.split(/\s+/) ?? [];
+      expect(classes, `${label} shrink-0`).toContain("shrink-0");
+      expect(classes, `${label} whitespace-nowrap`).toContain("whitespace-nowrap");
+    }
+
+    expect(right).toContain('<span class="hidden @min-[1080px]:inline">DND</span>');
+    expect(right).toContain('class="hidden @min-[1080px]:inline text-textMuted group-hover:text-textPrimary transition-colors">Palette</span>');
+    expect(right).toContain('class="hidden @min-[1080px]:inline text-textMuted group-hover:text-textPrimary transition-colors">Shortcuts</span>');
+    expect(right).not.toContain("md:inline");
+  });
 });
