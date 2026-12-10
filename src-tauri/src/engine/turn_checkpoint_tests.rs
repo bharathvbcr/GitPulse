@@ -1769,3 +1769,52 @@ fn restore_turn_checkpoint_files_restores_only_selected_paths_and_validates_boun
     );
     assert!(!root.join("src/added_later.txt").exists());
 }
+
+#[test]
+fn diff_turn_checkpoint_file_pairs_renames_and_redacts_secrets() {
+    let dir = init();
+    let tok = secret();
+    let base_body = (0..30)
+        .map(|i| format!("config line {i:02}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("old_cfg.txt"), &base_body).unwrap();
+    git_ok(dir.path(), &["add", "old_cfg.txt"]);
+    git_ok(dir.path(), &["commit", "-q", "-m", "add cfg"]);
+
+    // Rename old_cfg.txt -> new_cfg.txt (staged so tracked capture admits it)
+    // and embed a secret-like token in both the renamed file and tracked.txt.
+    std::fs::remove_file(dir.path().join("old_cfg.txt")).unwrap();
+    std::fs::write(
+        dir.path().join("new_cfg.txt"),
+        format!("{base_body}TOKEN={tok}\n"),
+    )
+    .unwrap();
+    git_ok(dir.path(), &["add", "new_cfg.txt"]);
+    std::fs::write(dir.path().join("tracked.txt"), format!("base\nAPI={tok}\n")).unwrap();
+
+    let r = rig(5_100_000);
+    let captured = take(&dir, &r.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+
+    // Even without passing old_path, rename pairing detects old_cfg.txt -> new_cfg.txt.
+    let renamed_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "new_cfg.txt", None).unwrap();
+    assert!(
+        renamed_diff.patch.contains("rename from old_cfg.txt")
+            && renamed_diff.patch.contains("rename to new_cfg.txt"),
+        "expected paired rename patch, got:\n{}",
+        renamed_diff.patch
+    );
+    assert!(renamed_diff.redacted, "expected secret redaction flag");
+    assert!(
+        !renamed_diff.patch.contains(&tok),
+        "raw secret leaked in renamed file diff"
+    );
+
+    // Tracked modified file is also redacted.
+    let tracked_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "tracked.txt", None).unwrap();
+    assert!(tracked_diff.redacted);
+    assert!(!tracked_diff.patch.contains(&tok));
+}
