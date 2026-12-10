@@ -107,6 +107,12 @@ describe("DiffFileRail", () => {
     const { body } = render(DiffFileRail, { props: props({ rail: nasty }) });
     expect(body).not.toContain("<script>alert(1)</script>");
   });
+
+  it("renders file rows at 24px height to meet WCAG 2.2 SC 2.5.8 minimum target size", () => {
+    const { body } = render(DiffFileRail, { props: props() });
+    expect(body).toContain("height: 24px;");
+    expect(body).not.toContain("height: 22px;");
+  });
 });
 
 describe("DiffFileRail tells its files apart", () => {

@@ -109,7 +109,7 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const ROW_HEIGHT = 24;
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
