@@ -33,7 +33,7 @@ use crate::alerts::approval_broker::{
     HookBrokerReply, RegisterApprovalRequest,
 };
 
-use super::{HookError, HookInput, HookOutput};
+use super::{HookError, HookInput, HookOutput, HostKind};
 
 /// Maximum time `permission-bridge` holds for a remote decision when the user
 /// is away from the desktop.
@@ -90,51 +90,144 @@ fn wait_limit(requested: Option<&str>) -> Duration {
         })
 }
 
-/// Renders a broker reply into Claude Code `PermissionRequest` stdout JSON, or
+/// Strictly minimal Cursor `PermissionRequest` / `preToolUse` decision object.
+/// `updatedInput` and `updatedPermissions` are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CursorPermissionOutput {
+    permission: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_message: Option<String>,
+}
+
+/// Strictly minimal unlocked Antigravity `PermissionRequest` / `PreToolUse` decision object.
+/// `updatedInput` and `updatedPermissions` are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AgyPermissionOutput {
+    decision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+fn deny_reason_text(reason: Option<&str>) -> String {
+    reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_DENY_MESSAGE)
+        .to_owned()
+}
+
+/// Renders a broker reply into Claude Code / Codex `PermissionRequest` stdout JSON, or
 /// `None` (empty stdout, exit `0`) for any bypass.
 pub fn render_reply(reply: &HookBrokerReply) -> Option<String> {
+    render_reply_for_host(reply, HostKind::Claude)
+}
+
+/// Renders a broker reply into host-specific stdout JSON for Claude Code, Codex,
+/// Cursor, or unlocked Antigravity, or `None` (empty stdout, exit `0`) for any bypass.
+///
+/// Strictly preserves the narrow carve-out: ONLY `AllowOnce`, `Deny`, or
+/// `DenyAndInterrupt` — NEVER `updatedInput`, `updatedPermissions`, or
+/// `addPermissionRuleOnAllow`.
+pub fn render_reply_for_host(reply: &HookBrokerReply, host: HostKind) -> Option<String> {
     match reply {
         HookBrokerReply::Bypass { .. } => None,
         HookBrokerReply::Decision {
             decision, reason, ..
-        } => {
-            let wire_decision = match decision {
-                ApprovalDecision::AllowOnce => ClaudePermissionDecision::Allow,
-                ApprovalDecision::Deny => ClaudePermissionDecision::Deny {
-                    message: reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(DEFAULT_DENY_MESSAGE)
-                        .to_owned(),
-                    interrupt: false,
-                },
-                ApprovalDecision::DenyAndInterrupt => ClaudePermissionDecision::Deny {
-                    message: reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(DEFAULT_DENY_MESSAGE)
-                        .to_owned(),
-                    interrupt: true,
-                },
-            };
-            let output = PermissionRequestHookOutput {
-                hook_specific_output: PermissionRequestSpecificOutput {
-                    hook_event_name: "PermissionRequest",
-                    decision: wire_decision,
-                },
-            };
-            serde_json::to_string(&output).ok()
-        }
+        } => match host {
+            HostKind::Claude | HostKind::Codex => {
+                let wire_decision = match decision {
+                    ApprovalDecision::AllowOnce => ClaudePermissionDecision::Allow,
+                    ApprovalDecision::Deny => ClaudePermissionDecision::Deny {
+                        message: deny_reason_text(reason.as_deref()),
+                        interrupt: false,
+                    },
+                    ApprovalDecision::DenyAndInterrupt => ClaudePermissionDecision::Deny {
+                        message: deny_reason_text(reason.as_deref()),
+                        interrupt: true,
+                    },
+                };
+                let output = PermissionRequestHookOutput {
+                    hook_specific_output: PermissionRequestSpecificOutput {
+                        hook_event_name: "PermissionRequest",
+                        decision: wire_decision,
+                    },
+                };
+                serde_json::to_string(&output).ok()
+            }
+            HostKind::Cursor => {
+                let output = match decision {
+                    ApprovalDecision::AllowOnce => CursorPermissionOutput {
+                        permission: "allow",
+                        user_message: None,
+                        agent_message: None,
+                    },
+                    ApprovalDecision::Deny | ApprovalDecision::DenyAndInterrupt => {
+                        let msg = deny_reason_text(reason.as_deref());
+                        CursorPermissionOutput {
+                            permission: "deny",
+                            user_message: Some(msg.clone()),
+                            agent_message: Some(msg),
+                        }
+                    }
+                };
+                serde_json::to_string(&output).ok()
+            }
+            HostKind::Antigravity => {
+                let output = match decision {
+                    ApprovalDecision::AllowOnce => AgyPermissionOutput {
+                        decision: "allow",
+                        reason: None,
+                    },
+                    ApprovalDecision::Deny | ApprovalDecision::DenyAndInterrupt => {
+                        AgyPermissionOutput {
+                            decision: "deny",
+                            reason: Some(deny_reason_text(reason.as_deref())),
+                        }
+                    }
+                };
+                serde_json::to_string(&output).ok()
+            }
+        },
     }
 }
 
-/// Builds the broker registration payload from parsed Claude hook stdin.
-/// Returns `None` when the invocation should bypass immediately without
-/// contacting any socket.
+fn effective_vendor_host(input: &HookInput) -> HostKind {
+    if input.is_antigravity() {
+        HostKind::Antigravity
+    } else if input.is_cursor {
+        HostKind::Cursor
+    } else {
+        input.host
+    }
+}
+
+/// Builds the broker registration payload from parsed hook stdin for Claude Code,
+/// Codex, Cursor, and unlocked Antigravity.
+///
+/// Locked Antigravity (`IDE <= 2.32.1` or `agy` CLI `1.x`) bypasses immediately
+/// without contacting any socket.
 pub fn build_request(input: &HookInput, wait: Duration) -> Option<RegisterApprovalRequest> {
-    if input.is_antigravity() || input.is_cursor {
+    let agy_unlocked = if input.is_antigravity() {
+        crate::workbench::agy_plugin::live_runtime_capabilities()
+            .pre_tool_use_canary
+            .enabled
+    } else {
+        false
+    };
+    build_request_with_agy_unlocked(input, wait, agy_unlocked)
+}
+
+/// Pure variant of [`build_request`] taking an explicit `agy_unlocked` flag so
+/// unit tests can verify both locked (`<= 2.32.1`) and unlocked (`> 2.32.1`)
+/// Antigravity payloads deterministically.
+pub fn build_request_with_agy_unlocked(
+    input: &HookInput,
+    wait: Duration,
+    agy_unlocked: bool,
+) -> Option<RegisterApprovalRequest> {
+    if input.is_antigravity() && !agy_unlocked {
         return None;
     }
     if input.session_id.trim().is_empty() || input.tool_name.trim().is_empty() {
@@ -148,8 +241,10 @@ pub fn build_request(input: &HookInput, wait: Duration) -> Option<RegisterApprov
         .clone()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    let host = effective_vendor_host(input);
     Some(RegisterApprovalRequest {
         session_id: input.session_id.clone(),
+        vendor: host.vendor_id().to_owned(),
         tool_name: input.tool_name.clone(),
         tool_input,
         cwd: input.cwd.clone(),
@@ -190,6 +285,7 @@ fn run_against_socket_with_trust_check(
         return None;
     }
     let request = build_request(input, wait)?;
+    let host = effective_vendor_host(input);
     #[cfg(unix)]
     {
         match crate::alerts::approval_broker::register_permission_via_socket(
@@ -197,7 +293,7 @@ fn run_against_socket_with_trust_check(
             &request,
             wait,
         ) {
-            Ok(reply) => render_reply(&reply),
+            Ok(reply) => render_reply_for_host(&reply, host),
             Err(err) => {
                 log::debug!(
                     target: "hook",
@@ -457,5 +553,98 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn render_reply_for_host_supports_claude_codex_cursor_and_antigravity_without_forbidden_fields()
+    {
+        let allow_reply = HookBrokerReply::Decision {
+            ticket_id: "tkt-1".into(),
+            decision: ApprovalDecision::AllowOnce,
+            reason: None,
+        };
+        let deny_reply = HookBrokerReply::Decision {
+            ticket_id: "tkt-2".into(),
+            decision: ApprovalDecision::Deny,
+            reason: Some("blocked by reviewer".into()),
+        };
+
+        for host in [
+            crate::hooks::HostKind::Claude,
+            crate::hooks::HostKind::Codex,
+            crate::hooks::HostKind::Cursor,
+            crate::hooks::HostKind::Antigravity,
+        ] {
+            let allow_json = render_reply_for_host(&allow_reply, host).expect("allow reply");
+            assert!(
+                !allow_json.contains("updatedInput") && !allow_json.contains("updatedPermissions"),
+                "{host:?}: forbidden field in {allow_json}"
+            );
+            let parsed_allow: Value = serde_json::from_str(&allow_json).unwrap();
+            match host {
+                crate::hooks::HostKind::Cursor => {
+                    assert_eq!(parsed_allow["permission"], json!("allow"));
+                }
+                crate::hooks::HostKind::Antigravity => {
+                    assert_eq!(parsed_allow["decision"], json!("allow"));
+                }
+                _ => {
+                    assert_eq!(
+                        parsed_allow["hookSpecificOutput"]["decision"]["behavior"],
+                        json!("allow")
+                    );
+                }
+            }
+
+            let deny_json = render_reply_for_host(&deny_reply, host).expect("deny reply");
+            assert!(
+                !deny_json.contains("updatedInput") && !deny_json.contains("updatedPermissions"),
+                "{host:?}: forbidden field in {deny_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_handles_codex_cursor_and_antigravity_canary_gate() {
+        let mut codex = sample_bash_input();
+        codex.tool_name = Some("shell_command".into());
+        codex.raw = json!({
+            "session_id": "sess-codex",
+            "cwd": "/tmp/repo",
+            "tool_name": "shell_command",
+            "tool_input": { "cmd": "cargo test" }
+        });
+        let req = build_request_with_agy_unlocked(&codex, Duration::from_secs(30), false)
+            .expect("codex request");
+        assert_eq!(req.vendor, "codex");
+
+        let mut cursor = sample_bash_input();
+        cursor.tool_name = Some("StrReplace".into());
+        cursor.raw = json!({
+            "conversation_id": "conv-cursor",
+            "cursor_version": "0.49.0",
+            "cwd": "/tmp/repo",
+            "tool_name": "StrReplace",
+            "tool_input": { "file_path": "/tmp/repo/src/main.rs" }
+        });
+        let req = build_request_with_agy_unlocked(&cursor, Duration::from_secs(30), false)
+            .expect("cursor request");
+        assert_eq!(req.vendor, "cursor");
+
+        let mut agy = sample_bash_input();
+        agy.tool_name = Some("run_command".into());
+        agy.raw = json!({
+            "session_id": "sess-agy",
+            "cwd": "/tmp/repo",
+            "tool_name": "run_command",
+            "tool_input": { "command": "ls -la" },
+            "antigravity_version": "2.33.0"
+        });
+        // Locked off when canary is false.
+        assert!(build_request_with_agy_unlocked(&agy, Duration::from_secs(30), false).is_none());
+        // Enabled when canary is true.
+        let req = build_request_with_agy_unlocked(&agy, Duration::from_secs(30), true)
+            .expect("unlocked agy request");
+        assert_eq!(req.vendor, "antigravity");
     }
 }

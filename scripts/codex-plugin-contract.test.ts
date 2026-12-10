@@ -92,6 +92,20 @@ describe("Codex peer-inbox push delivery", () => {
     }
     expect(commands("Stop")).toContain("waylode-hook deliver");
   });
+
+  it("wires native PreToolUse collision-guard and command-gate for Codex tools", () => {
+    const preToolUse = events().PreToolUse as Array<{ matcher?: string; hooks: Array<{ command: string }> }>;
+    const collision = preToolUse.find((entry) =>
+      entry.hooks.some((hook) => hook.command === "waylode-hook collision-guard"),
+    );
+    const gate = preToolUse.find((entry) =>
+      entry.hooks.some((hook) => hook.command === "waylode-hook command-gate"),
+    );
+    expect(collision?.matcher).toContain("apply_patch");
+    expect(collision?.matcher).toContain("edit_file");
+    expect(gate?.matcher).toContain("shell_command");
+    expect(gate?.matcher).toContain("exec_command");
+  });
 });
 
 describe("Codex marketplace and app-bundle discovery", () => {

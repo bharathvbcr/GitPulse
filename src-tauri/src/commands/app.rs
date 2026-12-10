@@ -157,6 +157,210 @@ pub struct SessionAlertsView {
     pub bridge_supported: bool,
 }
 
+/// Live enforcement status for one supported agent vendor in Settings > Agents > Agent Guards.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VendorGuardStatus {
+    pub vendor: &'static str,
+    pub display_name: &'static str,
+    /// `"native_hook"`, `"path_shim"`, or `"ungated"`.
+    pub tier: &'static str,
+    /// Human-readable enforcement badge label (e.g. `"Native Hook"`, `"PATH Shim (IDE <= 2.32.1)"`).
+    pub tier_label: String,
+    pub command_gate: bool,
+    pub collision_guard: bool,
+    pub signal_guard: bool,
+    pub approval_bridge: bool,
+    pub detail: String,
+}
+
+/// Combined live vendor protection matrix, Antigravity canary diagnostics, and
+/// shared regex guard rules surfaced to Settings > Agents > Agent Guards.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AgentGuardsStatusView {
+    pub vendors: Vec<VendorGuardStatus>,
+    pub antigravity_canary: crate::workbench::agy_plugin::AgyPreToolUseCanary,
+    pub guard_bin_ready: bool,
+    pub rules: crate::tool_config::GuardRulesConfig,
+}
+
+/// Computes the live cross-vendor guard status snapshot for all five supported
+/// agent vendors (Claude Code, Codex, Cursor, Antigravity, Grok).
+pub fn build_agent_guards_status() -> AgentGuardsStatusView {
+    let agy_caps = crate::workbench::agy_plugin::live_runtime_capabilities();
+    let canary = agy_caps.pre_tool_use_canary;
+    let hook_available = crate::workbench::claude_hook::for_launch("claude")
+        .binary()
+        .is_some();
+
+    #[cfg(unix)]
+    let guard_bin_ready = crate::tool_config::default_config_dir()
+        .as_deref()
+        .is_some_and(|cfg| {
+            if !crate::hooks::guard_wrapper::links_ready(cfg) {
+                if let Some(hook) = crate::workbench::claude_hook::for_launch("claude").binary() {
+                    let _ = crate::hooks::guard_wrapper::ensure_links(cfg, hook);
+                }
+            }
+            crate::hooks::guard_wrapper::links_ready(cfg)
+        });
+    #[cfg(not(unix))]
+    let guard_bin_ready = false;
+
+    let agy_tier = if canary.enabled {
+        ("native_hook", "Native Hook".to_owned())
+    } else if guard_bin_ready || cfg!(unix) {
+        let label = match canary.version_surface {
+            "cli" => "PATH Shim (agy CLI 1.x)".to_owned(),
+            _ => "PATH Shim (IDE <= 2.32.1)".to_owned(),
+        };
+        ("path_shim", label)
+    } else {
+        ("ungated", "Ungated".to_owned())
+    };
+
+    let grok_tier = if guard_bin_ready || cfg!(unix) {
+        ("path_shim", "PATH Shim".to_owned())
+    } else {
+        ("ungated", "Ungated".to_owned())
+    };
+
+    let vendors = vec![
+        VendorGuardStatus {
+            vendor: "claude",
+            display_name: "Claude Code",
+            tier: if hook_available { "native_hook" } else { "ungated" },
+            tier_label: if hook_available {
+                "Native Hook".to_owned()
+            } else {
+                "Ungated".to_owned()
+            },
+            command_gate: hook_available,
+            collision_guard: hook_available,
+            signal_guard: hook_available,
+            approval_bridge: hook_available,
+            detail: if hook_available {
+                "PreToolUse hooks injected on every Waylode launch and plugin session.".to_owned()
+            } else {
+                "waylode-hook binary not found; install or rebuild helper binaries.".to_owned()
+            },
+        },
+        VendorGuardStatus {
+            vendor: "codex",
+            display_name: "Codex",
+            tier: if hook_available { "native_hook" } else { "ungated" },
+            tier_label: if hook_available {
+                "Native Hook".to_owned()
+            } else {
+                "Ungated".to_owned()
+            },
+            command_gate: hook_available,
+            collision_guard: hook_available,
+            signal_guard: hook_available,
+            approval_bridge: hook_available,
+            detail: "Native PreToolUse command-gate & collision-guard via Waylode plugin hooks.json."
+                .to_owned(),
+        },
+        VendorGuardStatus {
+            vendor: "cursor",
+            display_name: "Cursor",
+            tier: if hook_available { "native_hook" } else { "ungated" },
+            tier_label: if hook_available {
+                "Native Hook".to_owned()
+            } else {
+                "Ungated".to_owned()
+            },
+            command_gate: hook_available,
+            collision_guard: hook_available,
+            signal_guard: hook_available,
+            approval_bridge: hook_available,
+            detail: "Native preToolUse command-gate & collision-guard via cursor-hooks.json."
+                .to_owned(),
+        },
+        VendorGuardStatus {
+            vendor: "antigravity",
+            display_name: "Antigravity",
+            tier: agy_tier.0,
+            tier_label: agy_tier.1,
+            command_gate: canary.enabled || agy_tier.0 == "path_shim",
+            collision_guard: canary.enabled,
+            signal_guard: canary.enabled || agy_tier.0 == "path_shim",
+            approval_bridge: canary.enabled,
+            detail: if canary.enabled {
+                "Unlocked via IDE > 2.32.1 + live passthrough canary; native PreToolUse active."
+                    .to_owned()
+            } else {
+                "PreToolUse locked off on IDE <= 2.32.1 / agy CLI 1.x; protected by guard-bin PATH shim."
+                    .to_owned()
+            },
+        },
+        VendorGuardStatus {
+            vendor: "grok",
+            display_name: "Grok",
+            tier: grok_tier.0,
+            tier_label: grok_tier.1,
+            command_gate: grok_tier.0 == "path_shim",
+            collision_guard: false,
+            signal_guard: grok_tier.0 == "path_shim",
+            approval_bridge: false,
+            detail: "Waylode-launched Grok PTY sessions route high-risk commands through guard-bin PATH shim."
+                .to_owned(),
+        },
+    ];
+
+    AgentGuardsStatusView {
+        vendors,
+        antigravity_canary: canary,
+        guard_bin_ready,
+        rules: crate::tool_config::guard_rules(),
+    }
+}
+
+/// Returns live per-vendor guard enforcement tiers, Antigravity canary
+/// diagnostics, and the shared regex guard rule table.
+#[tauri::command(async)]
+pub async fn cmd_agent_guards_status() -> Result<AgentGuardsStatusView, IpcError> {
+    off_thread(|| Ok(build_agent_guards_status())).await
+}
+
+/// Validates every regex rule using Rust's linear-time `regex` crate and
+/// atomically saves the shared guard rules to `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_agent_guards_save_rules(
+    rules: crate::tool_config::GuardRulesConfig,
+) -> Result<crate::tool_config::GuardRulesConfig, IpcError> {
+    off_thread(move || {
+        crate::tool_config::save_guard_rules(rules).map_err(CommandError::invalid_input)
+    })
+    .await
+}
+
+/// Lists all currently pending `ApprovalBroker` tickets across Claude Code,
+/// Codex, Cursor, and unlocked Antigravity sessions.
+#[tauri::command(async)]
+pub async fn cmd_approval_tickets_list(
+) -> Result<Vec<crate::alerts::approval_broker::ApprovalTicketSummary>, IpcError> {
+    off_thread(|| Ok(crate::alerts::approval_broker::desktop_broker().pending_tickets())).await
+}
+
+/// Resolves a pending `ApprovalBroker` ticket strictly in-process from a
+/// Desktop UI click (`allow_once`, `deny`, or `deny_and_interrupt`).
+#[tauri::command(async)]
+pub async fn cmd_approval_ticket_resolve(
+    ticket_id: String,
+    decision: crate::alerts::approval_broker::ApprovalDecision,
+    reason: Option<String>,
+) -> Result<crate::alerts::approval_broker::ResolveOutcome, IpcError> {
+    off_thread(move || {
+        let trimmed = ticket_id.trim();
+        if trimmed.is_empty() {
+            return Err(CommandError::invalid_input("ticket_id must not be empty"));
+        }
+        Ok(crate::alerts::approval_broker::desktop_broker()
+            .resolve_in_process(trimmed, decision, reason))
+    })
+    .await
+}
+
 /// What a terminal tab starts an agent CLI with, and which modes exist.
 ///
 /// The mode list travels with the settings rather than being written down in

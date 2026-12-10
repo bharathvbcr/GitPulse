@@ -531,6 +531,7 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            alerts::approval_broker::start_desktop_broker();
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1045,6 +1046,10 @@ pub fn run() {
             cmd_session_alerts,
             cmd_session_alerts_save,
             cmd_session_alerts_visible,
+            cmd_agent_guards_status,
+            cmd_agent_guards_save_rules,
+            cmd_approval_tickets_list,
+            cmd_approval_ticket_resolve,
             cmd_session_attention_standing,
             cmd_session_attention_answered,
             cmd_lappi_settings,

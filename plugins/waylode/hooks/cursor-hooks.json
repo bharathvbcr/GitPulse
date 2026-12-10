@@ -6,6 +6,18 @@
         "timeout": 5
       }
     ],
+    "preToolUse": [
+      {
+        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|StrReplace|Delete|edit_file|write_file)$",
+        "command": "waylode-hook collision-guard",
+        "timeout": 10
+      },
+      {
+        "matcher": "^(Bash|Shell|shell|run_terminal_cmd|exec_command)$",
+        "command": "waylode-hook command-gate",
+        "timeout": 10
+      }
+    ],
     "postToolUse": [
       {
         "command": "waylode-hook peer-inbox",

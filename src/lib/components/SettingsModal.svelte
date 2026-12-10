@@ -113,6 +113,7 @@
   import AppearanceSettings from "./AppearanceSettings.svelte";
   import FeatureSettings from "./FeatureSettings.svelte";
   import PermissionsSettings from "./PermissionsSettings.svelte";
+  import AgentGuardsSettings from "./AgentGuardsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
@@ -1742,6 +1743,11 @@
                       active={isOpen && activeSection === "agents"}
                       repoPath={$repoStore.currentPath}
                     />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-guards"])}>
+                  <div data-setting="agent-guards" hidden={!shown("agent-guards")}>
+                    <AgentGuardsSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>

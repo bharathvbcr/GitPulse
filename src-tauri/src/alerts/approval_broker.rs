@@ -140,13 +140,39 @@ pub fn dedup_key(session_id: &str, input_sha256: &str) -> String {
     format!("{}:{input_sha256}", session_id.to_ascii_lowercase())
 }
 
-/// Allowlist of Claude Code tools eligible for remote mobile approval (Opus A1-7).
-/// Interactive elicitation tools (`AskUserQuestion`, `ExitPlanMode`, etc.) must
-/// always bypass to the native terminal prompt.
+/// Allowlist of tools across Claude Code, Codex, Cursor, and unlocked Antigravity
+/// eligible for remote/Desktop approval (Opus A1-7). Interactive elicitation tools
+/// (`AskUserQuestion`, `ExitPlanMode`, etc.) must always bypass to the native
+/// terminal prompt.
 pub fn is_remote_approvable_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "Bash" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "WebFetch"
+        "Bash"
+            | "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "NotebookEdit"
+            | "WebFetch"
+            // Codex shell & edit tools
+            | "shell"
+            | "shell_command"
+            | "exec_command"
+            | "run_shell_command"
+            | "local_shell"
+            | "apply_patch"
+            | "create_file"
+            // Cursor & Antigravity shell & edit tools
+            | "Shell"
+            | "StrReplace"
+            | "Delete"
+            | "run_terminal_cmd"
+            | "run_command"
+            | "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_edit"
+            | "notebook_edit"
     ) || tool_name.starts_with("mcp__")
 }
 
@@ -655,6 +681,10 @@ pub fn default_presence_provider() -> Arc<dyn PresenceProvider> {
 
 /* ── Ticket model & resolution outcomes ──────────────────────────────────── */
 
+fn default_vendor() -> String {
+    "claude".to_owned()
+}
+
 /// Summary of an open approval ticket surfaced to Desktop AttentionInbox and
 /// mobile `inbox_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,6 +692,8 @@ pub struct ApprovalTicketSummary {
     pub ticket_id: String,
     pub host_id: String,
     pub session_id: String,
+    #[serde(default = "default_vendor")]
+    pub vendor: String,
     pub dedup_key: String,
     pub tool_name: String,
     pub tool_summary: String,
@@ -712,6 +744,8 @@ pub enum HookBrokerReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterApprovalRequest {
     pub session_id: String,
+    #[serde(default = "default_vendor")]
+    pub vendor: String,
     pub tool_name: String,
     pub tool_input: Value,
     #[serde(default)]
@@ -1256,10 +1290,16 @@ impl ApprovalBroker {
         let deadline = Instant::now() + wait_duration;
         let signal = Arc::new((Mutex::new(()), Condvar::new()));
 
+        let vendor = if req.vendor.trim().is_empty() {
+            default_vendor()
+        } else {
+            req.vendor.trim().to_ascii_lowercase()
+        };
         let summary = ApprovalTicketSummary {
             ticket_id: ticket_id.clone(),
             host_id: self.host_id.clone(),
             session_id: req.session_id.clone(),
+            vendor,
             dedup_key: dkey.clone(),
             tool_name: req.tool_name.clone(),
             tool_summary: req.tool_summary.clone(),
@@ -1861,6 +1901,58 @@ pub fn list_pending_tickets_via_socket(
         .map_err(|e| format!("malformed broker tickets: {e}"))
 }
 
+static DESKTOP_BROKER: std::sync::OnceLock<Arc<ApprovalBroker>> = std::sync::OnceLock::new();
+#[cfg(unix)]
+static DESKTOP_BROKER_SERVER: std::sync::OnceLock<Mutex<Option<ApprovalBrokerServer>>> =
+    std::sync::OnceLock::new();
+
+/// Returns the process-wide in-process Desktop [`ApprovalBroker`], initializing
+/// it lazily on first access.
+pub fn desktop_broker() -> Arc<ApprovalBroker> {
+    DESKTOP_BROKER
+        .get_or_init(|| {
+            let mailbox_root = crate::tool_config::default_config_dir()
+                .map(|d| d.join("agent-mailbox"))
+                .unwrap_or_else(|| std::env::temp_dir().join("waylode-agent-mailbox"));
+            let presence = default_presence_provider();
+            let keys = Arc::new(TrustedApprovalKeyStore::default());
+            Arc::new(ApprovalBroker::new("desktop", mailbox_root, presence, keys))
+        })
+        .clone()
+}
+
+/// Starts the Desktop [`ApprovalBroker`] and (on Unix) binds `approval-broker.sock`
+/// when available. Idempotent; safe to call at app startup.
+pub fn start_desktop_broker() {
+    let broker = desktop_broker();
+    #[cfg(unix)]
+    {
+        let slot = DESKTOP_BROKER_SERVER.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            if guard.is_none() {
+                if let Some(sock) = default_socket_path() {
+                    match ApprovalBrokerServer::bind_and_start(sock.clone(), broker) {
+                        Ok(server) => {
+                            *guard = Some(server);
+                        }
+                        Err(err) => {
+                            log::debug!(
+                                target: "alerts",
+                                "approval-broker.sock bind skipped ({}): {err}",
+                                sock.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = broker;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1920,6 +2012,7 @@ mod tests {
     fn bash_request(session: &str, cmd: &str) -> RegisterApprovalRequest {
         RegisterApprovalRequest {
             session_id: session.to_owned(),
+            vendor: "claude".to_owned(),
             tool_name: "Bash".to_owned(),
             tool_input: json!({"command": cmd}),
             cwd: "/repo".to_owned(),
