@@ -1407,13 +1407,13 @@
         type="button"
         class="gp-btn"
         data-size="sm"
+        data-testid="health-copy-prompt"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-        {agentCopied ? "Copied" : "Copy prompt"}
+        {#if agentCopied}<Check size={12} aria-hidden="true" />{:else}<Clipboard size={12} aria-hidden="true" />{/if}
+        {agentCopied ? "Copied" : "Copy prompt"}{" "}<span class="sr-only">for health agent</span>
       </button>
       <button
         type="button"

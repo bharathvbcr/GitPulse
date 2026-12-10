@@ -137,11 +137,11 @@
     <header>
       <div class="mark" aria-hidden="true"><Logo size={24} variant="badge" /></div>
       <div class="identity">
-        <button class="repository" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
-          aria-expanded={choosing} aria-label="Choose repository" title={snapshot?.activePath ?? "Waylode"}>
-          <span>{card?.repository ?? "Waylode"}</span>
+        <button class="repository" data-testid="status-repo-switcher" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
+          aria-expanded={choosing} title={snapshot?.activePath ?? "Waylode"}>
+          <span>{card?.repository ?? "Waylode"}</span><span class="sr-only">, choose repository</span>
           {#if snapshot && snapshot.repositories.length > 1}
-            <ChevronDown size={13} class={choosing ? "expanded" : ""} />
+            <ChevronDown size={13} aria-hidden="true" class={choosing ? "expanded" : ""} />
           {/if}
         </button>
         <div class="branch" title={card?.branch}><GitBranch size={12} /><span>{card?.branch || "Menu bar companion"}</span></div>
@@ -398,12 +398,17 @@
         </div>
         <div class="metrics" aria-label="Working tree counts">
           {#each metrics as metric}
-            <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
+            <button class="metric" data-testid={`status-metric-${metric.label.toLowerCase()}`}
+              class:attention={metric.label === "Conflicts" && !!metric.value}
               class:zero={metric.value === 0} class:unknown={metric.value == null}
               disabled={!enabled(metric.action) || !metric.value}
-              aria-label={`${metric.value ?? "Unknown"} ${metric.label.toLowerCase()}`} onclick={() => act(metric.action)}>
-              <span class="metric-label"><metric.icon size={12} />{metric.label}</span>
-              <strong>{metric.value ?? "—"}</strong>
+              onclick={() => act(metric.action)}>
+              <span class="metric-label"><metric.icon size={12} aria-hidden="true" />{metric.label}</span>
+              {#if metric.value == null}
+                <strong aria-hidden="true">—</strong>{" "}<span class="sr-only">Unknown</span>
+              {:else}
+                <strong>{metric.value}</strong>
+              {/if}
             </button>
           {/each}
         </div>
@@ -434,9 +439,14 @@
           <div class="details" id="status-details" tabindex="0" role="region" aria-label="Repository details"
             transition:slide={{ duration: motion }}>
             <div class="detail-actions">
-              <button class="gp-btn w-full justify-start" data-size="md" aria-label={`${card.stashes ?? "Unknown"} stashes`}
+              <button class="gp-btn w-full justify-start" data-size="md" data-testid="status-stashes"
                 disabled={!enabled("section:work:overview") || !card.stashes} onclick={() => act("section:work:overview")}>
-                <Archive size={13} /><span>Stashes</span><strong class="ml-auto tabular-nums">{card.stashes ?? "—"}</strong>
+                <Archive size={13} aria-hidden="true" /><span>Stashes</span>
+                {#if card.stashes == null}
+                  <strong class="ml-auto tabular-nums" aria-hidden="true">—</strong>{" "}<span class="sr-only">Unknown</span>
+                {:else}
+                  <strong class="ml-auto tabular-nums">{card.stashes}</strong>
+                {/if}
               </button>
               <button class="gp-btn w-full justify-start" data-size="md" aria-label="Command palette" disabled={!enabled("palette")} onclick={() => act("palette")}>
                 <Command size={13} /><span>Command palette</span>

@@ -165,7 +165,7 @@ export async function checkTaskMaterials(errors: string[]): Promise<{ name: stri
     await closed(".automation .settings");
     check(`${mode}: clicking the board dismisses Auto`, true);
 
-    click('button[aria-label="Inbox"]');
+    click('[data-testid="task-inbox-btn"]');
     await wait(() => !!document.querySelector(".inbox .empty"));
     material(`${mode} inbox`, ".inbox");
     click(".inbox > details > summary");
@@ -188,7 +188,7 @@ export async function checkTaskMaterials(errors: string[]): Promise<{ name: stri
         (find(`${notifyPanel} [data-testid="notify-unavailable"]`).textContent ?? "").trim().length > 0);
     }
     check(`${mode}: no surfaced transport errors`, !document.querySelector("#board [role=alert]"));
-    click('button[aria-label="Inbox"]');
+    click('[data-testid="task-inbox-btn"]');
     await closed(".inbox");
   }
   theme.value = "dark"; theme.dispatchEvent(new Event("change", { bubbles: true }));

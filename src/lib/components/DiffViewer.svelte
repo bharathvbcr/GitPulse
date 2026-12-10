@@ -2532,12 +2532,12 @@
         data-size="sm"
         aria-pressed={historyShowing}
         onclick={toggleHistory}
-        aria-label="Commit history"
         title="{historyShowing ? 'Back to the file list' : 'Commit history — pick or compare commits'} ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
         data-diff-history-toggle
+        data-testid="diff-history-toggle"
       >
-        <GitBranch size={13} />
-        <span class="hidden sm:inline">History</span>
+        <GitBranch size={13} aria-hidden="true" />
+        <span class="sr-only sm:not-sr-only">History</span>
       </button>
     {/if}
 
@@ -2548,12 +2548,12 @@
         data-size="sm"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
+        data-testid="diff-turns-toggle"
       >
-        <History size={13} />
-        <span class="hidden sm:inline">Turns</span>
+        <History size={13} aria-hidden="true" />
+        <span class="sr-only sm:not-sr-only">Turns</span>{" "}<span class="sr-only">checkpoints</span>
       </button>
     {/if}
 
