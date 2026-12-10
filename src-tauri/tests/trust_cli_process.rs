@@ -98,37 +98,7 @@ fn help_names_the_unattended_grant_to_a_person_and_never_to_an_agent() {
     }
 }
 
-#[cfg(feature = "gui")]
-mod desktop_build {
-    use super::*;
-
-    #[test]
-    fn trust_points_at_the_app_and_exits_1_in_every_form() {
-        for args in [
-            &["trust", "--list"][..],
-            &["trust", "/some/repo"][..],
-            &["trust", "--yes", "/some/repo"][..],
-            &["trust"][..],
-        ] {
-            let out = mcp(args, &[]);
-            assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
-            let place = if cfg!(target_os = "macos") {
-                "Mac"
-            } else {
-                "computer"
-            };
-            assert!(
-                stderr(&out).contains(&format!("Waylode app on this {place}")),
-                "{}",
-                stderr(&out)
-            );
-            assert!(stdout(&out).is_empty());
-        }
-    }
-}
-
-#[cfg(not(feature = "gui"))]
-mod headless_build {
+mod trust_commands {
     use super::*;
     use std::io::Write;
 
@@ -203,6 +173,9 @@ mod headless_build {
         let before = status_answer(&repo);
         assert!(before.contains("REPOSITORY_TRUST_REQUIRED"), "{before}");
         assert!(before.contains("waylode-mcp trust"), "{before}");
+        #[cfg(feature = "gui")]
+        assert!(before.contains("in Waylode and trust it"), "{before}");
+        #[cfg(not(feature = "gui"))]
         assert!(!before.contains("in Waylode and trust it"), "{before}");
 
         // No terminal: the interactive form refuses and records nothing.
@@ -215,20 +188,35 @@ mod headless_build {
         );
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
 
-        // An agent marker is refused before the terminal question is asked, and
-        // `--yes` does not get past it: the refusal does not name the flag, and
-        // nothing is recorded.
-        let agent = mcp(&["trust", &repo], &[("CLAUDECODE", "1")]);
-        assert_eq!(agent.status.code(), Some(1));
-        assert!(stderr(&agent).contains("CLAUDECODE"), "{}", stderr(&agent));
-        assert!(!stderr(&agent).contains("--yes"), "{}", stderr(&agent));
-        let agent_yes = mcp(&["trust", "--yes", &repo], &[("CODEX_SANDBOX", "seatbelt")]);
-        assert_eq!(agent_yes.status.code(), Some(1), "{}", stderr(&agent_yes));
-        assert!(
-            !stderr(&agent_yes).contains("--yes"),
-            "{}",
-            stderr(&agent_yes)
-        );
+        // Every agent marker is refused before the terminal question is asked,
+        // and `--yes` does not get past it: the refusal does not name the flag,
+        // and nothing is recorded.
+        for marker in waylode_lib::agent_env::AGENT_MARKERS {
+            let agent = mcp(&["trust", &repo], &[(marker, "1")]);
+            assert_eq!(agent.status.code(), Some(1), "{marker}: {}", stderr(&agent));
+            assert!(
+                stderr(&agent).contains(marker),
+                "{marker}: {}",
+                stderr(&agent)
+            );
+            assert!(
+                !stderr(&agent).contains("--yes"),
+                "{marker}: {}",
+                stderr(&agent)
+            );
+            let agent_yes = mcp(&["trust", "--yes", &repo], &[(marker, "1")]);
+            assert_eq!(
+                agent_yes.status.code(),
+                Some(1),
+                "{marker}: {}",
+                stderr(&agent_yes)
+            );
+            assert!(
+                !stderr(&agent_yes).contains("--yes"),
+                "{marker}: {}",
+                stderr(&agent_yes)
+            );
+        }
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
         // The error an agent reads when it calls a tool does not offer it either.
         let before_text = status_answer(&repo);
@@ -257,5 +245,97 @@ mod headless_build {
         let revoked = mcp(&["trust", "--revoke", &repo], &[]);
         assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
+    }
+
+    /// Standard GitHub Actions `actions/checkout` writes
+    /// `http.https://github.com/.extraheader` into `.git/config`. Read-only
+    /// collision checks must succeed on that checkout without prior trust.
+    #[test]
+    fn actions_checkout_extraheader_admits_read_only_collision_tools_without_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(init.success());
+        let commit = Command::new("git")
+            .args([
+                "-c",
+                "user.name=CI Fixture",
+                "-c",
+                "user.email=ci@fixture.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ])
+            .current_dir(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(commit.success());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))
+            .unwrap()
+            .write_all(
+                b"[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic ***\n",
+            )
+            .unwrap();
+        let repo = dir.path().to_str().unwrap();
+
+        for tool in [
+            "waylode_collision_risk",
+            "waylode_merge_conflicts",
+            "waylode_worktree_radar",
+        ] {
+            let out = mcp(&["call", tool, &format!("repo_path={repo}")], &[]);
+            let combined = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(out.status.code(), Some(0), "{tool}: {combined}");
+            assert!(
+                !combined.contains("REPOSITORY_TRUST_REQUIRED"),
+                "{tool}: {combined}"
+            );
+        }
+        assert!(
+            !dir.path().join(".git/gitpulse").exists(),
+            "read-only inert checks must not write under .git/gitpulse/"
+        );
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+mod headless_build {
+    use super::*;
+    use std::io::Write;
+
+    /// A headless build has no Waylode desktop app to open, so its refusal
+    /// names `waylode-mcp trust` and never points at the desktop app.
+    #[test]
+    fn the_headless_refusal_omits_the_desktop_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))
+            .unwrap()
+            .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+            .unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let out = mcp(
+            &["call", "waylode_status", &format!("repo_path={repo}")],
+            &[],
+        );
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(text.contains("REPOSITORY_TRUST_REQUIRED"), "{text}");
+        assert!(text.contains("waylode-mcp trust"), "{text}");
+        assert!(!text.contains("in Waylode and trust it"), "{text}");
+        assert!(!text.contains("--yes"), "{text}");
     }
 }

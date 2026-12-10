@@ -1512,8 +1512,11 @@ fn refusal_text(
         )
     } else {
         format!(
-            "{REQUIRED}: Open {} in Waylode and trust it before running repository commands.",
-            shown(&current.checkout.path)
+            "{REQUIRED}: Open {} in Waylode and trust it before running repository commands, \
+             or the person who owns this host can run {} in their own terminal. An agent must \
+             not run it.",
+            shown(&current.checkout.path),
+            trust_command(&current.checkout.path)
         )
     };
     if let Some(parent) = parent.filter(|_| headless) {
@@ -3098,17 +3101,28 @@ mod tests {
         );
         assert!(refused(&headless), "callers match on the marker");
 
+        let desktop = refusal_text(false, &current, false, None);
         assert_eq!(
-            refusal_text(false, &current, false, None),
+            desktop,
             format!(
-                "{REQUIRED}: Open {path} in Waylode and trust it before running repository commands."
+                "{REQUIRED}: Open {path} in Waylode and trust it before running repository \
+                 commands, or the person who owns this host can run `waylode-mcp trust {path}` in \
+                 their own terminal. An agent must not run it."
             )
+        );
+        assert!(
+            !desktop.contains("--yes") && !desktop.contains("yourself"),
+            "{desktop}"
         );
         // This build is the one it says it is: stated per build as literals, not
         // by recomputing the production expression (which could never differ).
         let live = require(repo.path()).expect_err("untrusted").into_message();
         #[cfg(feature = "gui")]
-        assert!(live.contains("in Waylode and trust it"), "{live}");
+        {
+            assert!(live.contains("in Waylode and trust it"), "{live}");
+            assert!(live.contains("waylode-mcp trust"), "{live}");
+            assert!(!live.contains("--yes"), "{live}");
+        }
         #[cfg(not(feature = "gui"))]
         assert!(live.contains("waylode-mcp trust"), "{live}");
     }

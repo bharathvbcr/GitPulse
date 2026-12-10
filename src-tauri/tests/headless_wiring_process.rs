@@ -119,7 +119,8 @@ fn the_mcp_refusal_names_this_builds_trust_route() {
     #[cfg(feature = "gui")]
     {
         assert!(shown.contains("in Waylode and trust it"), "{shown}");
-        assert!(!shown.contains("waylode-mcp trust"), "{shown}");
+        assert!(shown.contains("waylode-mcp trust"), "{shown}");
+        assert!(!shown.contains("--yes"), "{shown}");
     }
 }
 
@@ -264,6 +265,7 @@ fn the_write_hook_unscoped_note_names_this_builds_trust_route() {
             message.contains("Trust the repository in Waylode"),
             "{shown}"
         );
-        assert!(!message.contains("waylode-mcp trust"), "{shown}");
+        assert!(message.contains("waylode-mcp trust"), "{shown}");
+        assert!(!message.contains("--yes"), "{shown}");
     }
 }
