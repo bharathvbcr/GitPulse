@@ -80,4 +80,18 @@ sudo install -m 0755 "$DOWNLOAD_DIR/bun/bun" /usr/local/bin/bun
 # cloud/SSH bootstrap. --strict so a container without it refuses to come up.
 bash "$(dirname "$0")/../scripts/cloud/setup.sh" --strict
 
-echo "GitPulse dev container ready. Run 'bun install --frozen-lockfile' then 'bun run ci:local'."
+# Install Lefthook Git hooks when dependencies are already present (postCreateCommand
+# also runs `bun install --frozen-lockfile`, which invokes `prepare` automatically).
+# Guard against CI, non-Git directories, and custom core.hooksPath configurations.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "${CI:-}" ] || [ "${CI:-}" = "0" ] || [ "${CI:-}" = "false" ]; then
+  if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    if [ -z "$(git -C "$REPO_ROOT" config --get core.hooksPath 2>/dev/null || true)" ]; then
+      if [ -x "$REPO_ROOT/node_modules/.bin/lefthook" ]; then
+        node "$REPO_ROOT/scripts/install-git-hooks.mjs"
+      fi
+    fi
+  fi
+fi
+
+echo "GitPulse dev container ready. Run 'bun install --frozen-lockfile' (installs dependencies and Lefthook Git hooks) then 'bun run ci:local'."

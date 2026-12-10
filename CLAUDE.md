@@ -74,6 +74,18 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+Git hooks are managed by Lefthook (`lefthook.yml`) and installed automatically
+by `bun install` via `package.json`'s `prepare` script (`node scripts/install-git-hooks.mjs`,
+skipped in CI, non-Git directories, and checkouts with a custom `core.hooksPath`).
+`pre-commit` runs `.githooks/pre-commit` (fixture-identity guard) alongside
+parallel, glob-filtered staged checks (`node scripts/check-workflows.mjs`,
+`cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`,
+`node scripts/check-ipc-contract.mjs`, `node scripts/design-lint.mjs --strict`,
+and `node scripts/check-coverage-types.mjs`); `pre-merge-commit` and `pre-push`
+invoke `.githooks/pre-merge-commit` and `.githooks/pre-push`. Use
+`git commit --no-verify`, `git push --no-verify`, or `LEFTHOOK=0` only for an
+explicit, deliberate exception.
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)
