@@ -179,6 +179,28 @@ function getListedMembershipCache(
   return entry;
 }
 
+const EMPTY_EXTRA_PATHS: readonly string[] = [];
+
+/**
+ * Extracts status-only paths from a `statusPathKey` membership string that are
+ * absent from the cached repository listing set. Returns a shared empty array
+ * when nothing is missing so downstream overlays keep reference identity.
+ */
+export function extraPathsFromMembership(
+  statusMembership: string,
+  listedSet: ReadonlySet<string>,
+): readonly string[] {
+  if (!statusMembership) return EMPTY_EXTRA_PATHS;
+  const extra: string[] = [];
+  let prev = "";
+  for (const path of statusMembership.split("\n")) {
+    if (!path || path === prev || listedSet.has(path)) continue;
+    prev = path;
+    extra.push(path);
+  }
+  return extra.length === 0 ? EMPTY_EXTRA_PATHS : extra;
+}
+
 export function mergeListedAndStatusPaths(
   listed: readonly string[],
   statusPaths: readonly string[],

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyFileChange,
   dirtyAncestorCounts,
+  extraPathsFromMembership,
   isUntrackedStatusCode,
   mergeListedAndStatusPaths,
   sortFileRowsByChurn,
@@ -379,5 +380,71 @@ describe("uniqueRowKeys", () => {
     const keys = uniqueRowKeys(["a", "a", "a1", "a 1", "A"]);
     expect(new Set(keys).size).toBe(5);
     expect(uniqueRowKeys([])).toEqual([]);
+  });
+});
+
+describe("extraPathsFromMembership", () => {
+  it("returns a stable empty array when membership is empty or fully covered by listedSet", () => {
+    const listed = new Set(["a.ts", "src/b.ts"]);
+    const empty1 = extraPathsFromMembership("", listed);
+    const empty2 = extraPathsFromMembership("a.ts\nsrc/b.ts", listed);
+    expect(empty1).toEqual([]);
+    expect(empty2).toBe(empty1);
+  });
+
+  it("extracts deduplicated missing paths from sorted statusMembership", () => {
+    const listed = new Set(["a.ts", "src/b.ts"]);
+    expect(extraPathsFromMembership("a.ts\ngone.ts\ngone.ts\nnew/c.ts", listed)).toEqual([
+      "gone.ts",
+      "new/c.ts",
+    ]);
+  });
+});
+
+describe("sortFileRowsByStatus and sortFileRowsByChurn", () => {
+  const makeRows = (paths: string[]): FileRow[] =>
+    paths.map((path) => ({
+      kind: "file",
+      key: `f:${path}`,
+      path,
+      name: path.slice(path.lastIndexOf("/") + 1),
+      depth: 0,
+    }));
+
+  it("matches full localeCompare sort identically for status order", () => {
+    const rows = makeRows(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"]);
+    const map = new Map<string, StatusLike>([
+      ["b.ts", status({ path: "b.ts", status_code: "??" })],
+      ["d.ts", status({ path: "d.ts", status_code: " M" })],
+      ["e.ts", status({ path: "e.ts", status_code: "zz" })],
+      ["f.ts", status({ path: "f.ts", status_code: "zzz" })],
+      ["g.ts", status({ path: "g.ts", status_code: "M " })],
+    ]);
+
+    const expected = [...rows].sort((a, b) => {
+      const sA = map.get(a.path)?.status_code || "zz";
+      const sB = map.get(b.path)?.status_code || "zz";
+      return sA.localeCompare(sB);
+    });
+    expect(sortFileRowsByStatus(rows, map)).toEqual(expected);
+    expect(sortFileRowsByStatus(rows, new Map())).toEqual(rows);
+  });
+
+  it("matches full descending churn sort identically while preserving clean row order", () => {
+    const rows = makeRows(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]);
+    const map = new Map<string, StatusLike>([
+      ["b.ts", status({ path: "b.ts", additions: 1, deletions: 2 })],
+      ["c.ts", status({ path: "c.ts", additions: 0, deletions: 0 })],
+      ["d.ts", status({ path: "d.ts", additions: 10, deletions: 5 })],
+      ["e.ts", status({ path: "e.ts", additions: 3, deletions: 0 })],
+    ]);
+
+    const expected = [...rows].sort((a, b) => {
+      const chA = (map.get(a.path)?.additions || 0) + (map.get(a.path)?.deletions || 0);
+      const chB = (map.get(b.path)?.additions || 0) + (map.get(b.path)?.deletions || 0);
+      return chB - chA;
+    });
+    expect(sortFileRowsByChurn(rows, map)).toEqual(expected);
+    expect(sortFileRowsByChurn(rows, new Map())).toEqual(rows);
   });
 });

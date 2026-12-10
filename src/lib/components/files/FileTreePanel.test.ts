@@ -254,7 +254,10 @@ describe("FileTreePanel source contracts", () => {
   });
 
   it("stabilizes listedPaths via statusMembership and splits flattenedRows/baseFileRows from statusMap sorts", () => {
-    expect(source).toContain('statusMembership ? statusMembership.split("\\n") : []');
+    // Status-only paths come from the statusMembership key and are overlaid on
+    // the listing's base tree (PR #256) rather than merged into a new listing.
+    expect(source).toContain("extraPathsFromMembership(statusMembership, listedFileSet)");
+    expect(source).toContain("overlayPathsOnTree(baseTree, extraFilterResult.paths)");
     expect(source).not.toMatch(/mergeListedAndStatusPaths\(\s*files,\s*effectiveStatuses\.map/);
     expect(source).toContain("let flattenedRows = $derived.by");
     expect(source).toContain("let baseFileRows = $derived.by");
