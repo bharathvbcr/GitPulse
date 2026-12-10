@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { coverageBarColor, coverageHitClass, formatCoveragePercent } from "./format";
+import {
+  coverageBarColor,
+  coverageHitClass,
+  formatArtifactAge,
+  formatCoveragePercent,
+  summarizeReportAge,
+} from "./format";
+import type { CoverageArtifact } from "./types";
 
 describe("coverage format helpers", () => {
   it("maps percentages onto traffic-light colors", () => {
@@ -49,5 +56,54 @@ describe("coverage format helpers", () => {
 
   it("renders finite above-hundred percentages as-is", () => {
     expect(formatCoveragePercent(105.42)).toBe("105.4%");
+  });
+
+  it("renders muted dashed-border classes for stale gutter rows", () => {
+    expect(coverageHitClass(2, true)).toBe("bg-ok/8 border-l-2 border-dashed border-warn/60");
+    expect(coverageHitClass(0, true)).toBe("bg-danger/10 border-l-2 border-dashed border-warn/60");
+    expect(coverageHitClass(undefined, true)).toBe("");
+  });
+
+  it("formats artifact modification timestamps and summarizes report ages", () => {
+    const now = 1_700_003_600_000;
+    expect(formatArtifactAge(now - 5 * 60_000, now)).toBe("5m ago");
+    expect(formatArtifactAge(now - 10_000, now)).toBe("just now");
+    expect(formatArtifactAge(null, now)).toBeNull();
+    expect(formatArtifactAge(0, now)).toBeNull();
+    expect(formatArtifactAge(Number.NaN, now)).toBeNull();
+
+    const makeArtifact = (
+      skipped: boolean,
+      modified_at_ms?: number | null,
+    ): CoverageArtifact => ({
+      path: "coverage/lcov.info",
+      format: "lcov",
+      family: "javascript",
+      skipped,
+      totals: { lines_found: 10, lines_hit: 8, percentage: 80 },
+      modified_at_ms,
+    });
+
+    // Empty or all-skipped returns null.
+    expect(summarizeReportAge([], now)).toBeNull();
+    expect(summarizeReportAge([makeArtifact(true, now - 60_000)], now)).toBeNull();
+
+    // Parsed artifact without timestamp falls back gracefully.
+    expect(summarizeReportAge([makeArtifact(false, null)], now)?.label).toBe(
+      "Report age unavailable",
+    );
+
+    // Single parsed artifact shows relative age.
+    expect(summarizeReportAge([makeArtifact(false, now - 5 * 60_000)], now)?.label).toBe(
+      "Report 5m ago",
+    );
+
+    // Multiple parsed artifacts with distinct ages show newest – oldest range.
+    expect(
+      summarizeReportAge(
+        [makeArtifact(false, now - 5 * 60_000), makeArtifact(false, now - 2 * 3_600_000)],
+        now,
+      )?.label,
+    ).toBe("Reports 5m ago – 2h ago");
   });
 });

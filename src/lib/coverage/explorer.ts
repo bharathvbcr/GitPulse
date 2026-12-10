@@ -49,6 +49,16 @@ export function moveMissedBlock(blocks: readonly MissedBlock[], current: number 
  * dropped nothing (`kept === total`) used to count as partial while the chip it
  * fed printed no detail, so the word had no recoverable cause at all.
  */
+function sumPositiveArtifactCount(
+  artifacts: readonly CoverageReport["artifacts"][number][],
+  pick: (artifact: CoverageReport["artifacts"][number]) => number | undefined,
+): number {
+  return artifacts.reduce((sum, artifact) => {
+    const n = pick(artifact);
+    return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
+  }, 0);
+}
+
 export function coverageScanReasons(report: CoverageReport | null, excluded: boolean): string[] {
   if (!report) return [];
   const reasons: string[] = [];
@@ -61,11 +71,12 @@ export function coverageScanReasons(report: CoverageReport | null, excluded: boo
   if (skipped > 0) reasons.push(`${skipped} coverage ${skipped === 1 ? "artifact was" : "artifacts were"} skipped`);
   // Only a real positive count adds: a missing, null, NaN or negative value
   // from a malformed report must neither cancel nor hide another artifact's.
-  const unresolved = report.artifacts.reduce((sum, a) => {
-    const n = a.unresolved_files;
-    return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
-  }, 0);
+  const stale = sumPositiveArtifactCount(report.artifacts, a => a.stale_files);
+  if (stale > 0) reasons.push(`${stale} stale ${stale === 1 ? "file was" : "files were"} excluded from totals`);
+  const unresolved = sumPositiveArtifactCount(report.artifacts, a => a.unresolved_files);
   if (unresolved > 0) reasons.push(`${unresolved} reported ${unresolved === 1 ? "file" : "files"} matched no file in this repository`);
+  const pastEof = sumPositiveArtifactCount(report.artifacts, a => a.lines_past_eof);
+  if (pastEof > 0) reasons.push(`${pastEof} ${pastEof === 1 ? "line" : "lines"} past end of file ${pastEof === 1 ? "was" : "were"} dropped`);
   const missing = report.families.filter(f => !f.found);
   if (missing.length > 0) reasons.push(`no report found for ${missing.map(f => f.family).join(", ")}`);
   if (excluded) reasons.push("a command only passed with files excluded from measurement");
