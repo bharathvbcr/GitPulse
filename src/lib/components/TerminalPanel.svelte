@@ -5543,6 +5543,7 @@
              it, so the wrapper itself must not take focus or a role. -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
+          role="none"
           data-terminal-tab={tab.id}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
@@ -5654,31 +5655,6 @@
           {#if isActiveTab}
             <span aria-hidden="true" class="w-0.5 h-3.5 rounded-full bg-accent shrink-0"></span>
           {/if}
-          {#if isRenamingThisTab}
-            <input
-              bind:this={inlineRenameInput}
-              bind:value={inlineRenameDraft}
-              data-inline-rename
-              data-testid="terminal-inline-rename-input"
-              aria-label="Rename terminal tab"
-              maxlength="64"
-              class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
-              onpointerdown={(event) => event.stopPropagation()}
-              onclick={(event) => event.stopPropagation()}
-              onkeydown={(event) => {
-                if (isImeComposition(event)) return;
-                event.stopPropagation();
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitInlineRename(tab.id, true);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  cancelInlineRename(true);
-                }
-              }}
-              onblur={() => commitInlineRename(tab.id)}
-            />
-          {/if}
           <button
             type="button"
             role="tab"
@@ -5700,7 +5676,6 @@
               tabStripDropHint = null;
             }}
             class="terminal-tab-label truncate"
-            class:hidden={isRenamingThisTab}
             onclick={(event) => {
               if (event.altKey && (splitRoot ? !inActiveSplitGroup : !isActiveTab)) {
                 openTabInSplit(tab.id);
@@ -5713,32 +5688,6 @@
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
             <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
-          </button>
-          {#if canOpenInSplit}
-            <button
-              type="button"
-              class="terminal-tab-open-split gp-icon-btn opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-accent"
-              data-size="sm"
-              data-testid="terminal-tab-open-in-split"
-              onclick={(event) => {
-                event.stopPropagation();
-                openTabInSplit(tab.id);
-              }}
-              aria-label={`Open ${tabLabel(tab)} in split`}
-              title={`Open ${tabLabel(tab)} side-by-side in split (Alt+Click)`}
-            >
-              <Columns2 size={11} />
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="gp-icon-btn opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
-            data-size="sm"
-            onclick={() => void requestClose(tab.id)}
-            aria-label={`Close ${tabLabel(tab)}`}
-            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
-          >
-            <X size={11} />
           </button>
         </div>
       {/snippet}
@@ -5796,6 +5745,7 @@
           {@const groupAtt = groupAttentions[segment.group.id]}
           {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
           <div
+            role="none"
             data-testid="terminal-tab-group"
             data-group-id={segment.group.id}
             data-group-active={isGroupActive ? "true" : "false"}
@@ -5817,43 +5767,21 @@
             {#if (splitReach[segment.group.id] ?? 0) >= 2}
               {@const linked = splitReach[segment.group.id]}
               <span
+                aria-hidden="true"
                 data-testid="terminal-group-agent-link"
                 class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
                 title={`${linked} panes in this split run agents that can message each other`}
-                aria-label={`${linked} panes in this split run agents that can message each other`}
               >⇄{linked}</span>
             {/if}
-            {#if inlineRenameGroupId === segment.group.id}
-              <input
-                bind:this={inlineRenameGroupInput}
-                bind:value={inlineRenameGroupDraft}
-                data-inline-rename
-                data-testid="terminal-group-rename-input"
-                aria-label="Rename terminal pair"
-                maxlength="48"
-                class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
-                onpointerdown={(event) => event.stopPropagation()}
-                onclick={(event) => event.stopPropagation()}
-                onkeydown={(event) => {
-                  if (isImeComposition(event)) return;
-                  event.stopPropagation();
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    commitGroupInlineRename(segment.group.id, true);
-                  } else if (event.key === "Escape") {
-                    event.preventDefault();
-                    cancelGroupInlineRename(true);
-                  }
-                }}
-                onblur={() => commitGroupInlineRename(segment.group.id)}
-              />
-            {:else}
-              <button
-                type="button"
-                id={`terminal-pair-badge-${segment.group.id}`}
-                data-testid="terminal-tab-group-badge"
-                data-group-attention={groupAtt?.tone ?? "none"}
-                draggable={inlineRenameGroupId !== segment.group.id}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={false}
+              tabindex="-1"
+              id={`terminal-pair-badge-${segment.group.id}`}
+              data-testid="terminal-tab-group-badge"
+              data-group-attention={groupAtt?.tone ?? "none"}
+              draggable={inlineRenameGroupId !== segment.group.id}
                 ondragstart={(event) => {
                   draggedTabId = null;
                   draggedGroupId = segment.group.id;
@@ -5954,24 +5882,9 @@
                   >●</span>
                 {/if}
               </button>
-            {/if}
             {#each segment.tabs as tab (tab.id)}
               {@render tabItem(tab)}
             {/each}
-            <button
-              type="button"
-              class="gp-icon-btn opacity-60 hover:opacity-100 hover:text-textPrimary"
-              data-size="sm"
-              data-testid="terminal-tab-group-unsplit"
-              onclick={(event) => {
-                event.stopPropagation();
-                ungroupPair(segment.group.id);
-              }}
-              aria-label={`Ungroup ${segLabel}`}
-              title={`Ungroup ${segLabel} (keeps sessions open)`}
-            >
-              1×
-            </button>
           </div>
         {:else}
           {@render tabItem(segment.tab)}
@@ -6069,7 +5982,105 @@
       <ScrollCue target={tabScroller} axis="x" />
       </div>
 
-      <div class="flex items-center gap-1 shrink-0 pl-1.5">
+      <div role="toolbar" aria-label="Terminal session actions" class="flex items-center gap-1 shrink-0 pl-1.5">
+        {#if inlineRenameTabId && inlineRenameSurface === "tab"}
+          {@const renamingTabId = inlineRenameTabId}
+          <input
+            bind:this={inlineRenameInput}
+            bind:value={inlineRenameDraft}
+            data-inline-rename
+            data-testid="terminal-inline-rename-input"
+            aria-label="Rename terminal tab"
+            maxlength="64"
+            class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
+            onpointerdown={(event) => event.stopPropagation()}
+            onclick={(event) => event.stopPropagation()}
+            onkeydown={(event) => {
+              if (isImeComposition(event)) return;
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitInlineRename(renamingTabId, true);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelInlineRename(true);
+              }
+            }}
+            onblur={() => commitInlineRename(renamingTabId)}
+          />
+        {:else if inlineRenameGroupId}
+          {@const renamingGroupId = inlineRenameGroupId}
+          <input
+            bind:this={inlineRenameGroupInput}
+            bind:value={inlineRenameGroupDraft}
+            data-inline-rename
+            data-testid="terminal-group-rename-input"
+            aria-label="Rename terminal pair"
+            maxlength="48"
+            class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
+            onpointerdown={(event) => event.stopPropagation()}
+            onclick={(event) => event.stopPropagation()}
+            onkeydown={(event) => {
+              if (isImeComposition(event)) return;
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitGroupInlineRename(renamingGroupId, true);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelGroupInlineRename(true);
+              }
+            }}
+            onblur={() => commitGroupInlineRename(renamingGroupId)}
+          />
+        {/if}
+        {#if activeGroup}
+          <button
+            type="button"
+            class="gp-icon-btn opacity-70 hover:opacity-100 hover:text-textPrimary"
+            data-size="sm"
+            data-testid="terminal-tab-group-unsplit"
+            onclick={(event) => {
+              event.stopPropagation();
+              ungroupPair(activeGroup.id);
+            }}
+            aria-label={`Ungroup ${activeGroupLabel}`}
+            title={`Ungroup ${activeGroupLabel} (keeps sessions open)`}
+          >
+            1×
+          </button>
+        {/if}
+        {#if tabState.tabs.length >= 2 && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
+          {@const splitCandidate = tabState.tabs.find((t) => (splitRoot ? !hasPane(splitRoot, t.id) : t.id !== tabState.activeId))}
+          {#if splitCandidate}
+            <button
+              type="button"
+              class="terminal-tab-open-split gp-icon-btn opacity-70 hover:opacity-100 focus-visible:opacity-100 hover:text-accent"
+              data-size="sm"
+              data-testid="terminal-tab-open-in-split"
+              onclick={(event) => {
+                event.stopPropagation();
+                openTabInSplit(splitCandidate.id);
+              }}
+              aria-label={`Open ${tabLabel(splitCandidate)} in split`}
+              title={`Open ${tabLabel(splitCandidate)} side-by-side in split (Alt+Click)`}
+            >
+              <Columns2 size={11} />
+            </button>
+          {/if}
+        {/if}
+        {#if activeTab}
+          <button
+            type="button"
+            class="gp-icon-btn opacity-60 hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
+            data-size="sm"
+            onclick={() => void requestClose(activeTab.id)}
+            aria-label={`Close ${tabLabel(activeTab)}`}
+            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
+          >
+            <X size={11} />
+          </button>
+        {/if}
         {#if activeChildTabs.length > 0}
           <div class="relative inline-flex items-center gap-1">
             <button

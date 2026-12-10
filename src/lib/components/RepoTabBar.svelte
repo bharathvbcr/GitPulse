@@ -946,7 +946,7 @@
       e.preventDefault();
       const trigger = (e.currentTarget as HTMLElement | null)
         ?.closest<HTMLElement>("[data-stack-shell]")
-        ?.querySelector<HTMLElement>("[data-stack-switch]");
+        ?.querySelector<HTMLElement>("[data-stack-switch]") ?? (e.currentTarget as HTMLElement | null);
       const box = trigger?.getBoundingClientRect();
       closeMenu();
       stackMenuOpener = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
@@ -1277,6 +1277,29 @@
   }
 
   const activeRepoTabId = $derived($repoStore.activeTabId);
+  const activeRepoTab = $derived(
+    $openTabsStore.find((tab) => tab.id === activeRepoTabId) ?? null,
+  );
+  const activeRepoTabVisible = $derived(
+    activeRepoTab
+      ? tabLayout.visibleItems.some(
+          (item) =>
+            (item.kind === "tab" && item.tab.id === activeRepoTab.id) ||
+            (item.kind === "stack-header" && item.tabIds.includes(activeRepoTab.id)),
+        )
+      : false,
+  );
+  const activeStack = $derived(
+    activeRepoTab
+      ? (tabLayout.stacks.find((s) => s.tabIds.includes(activeRepoTab.id)) ?? null)
+      : null,
+  );
+  const openSurfaceAction = $derived.by(() => {
+    if (fleetOpen) return { surface: "fleet" as const, label: "Fleet", onclose: () => interfaceStore.setFleetOpen(false) };
+    if (agentsOpen) return { surface: "agents" as const, label: "Agents", onclose: () => interfaceStore.setAgentsOpen(false) };
+    if (tasksOpen) return { surface: "tasks" as const, label: "Tasks", onclose: () => interfaceStore.setTasksOpen(false) };
+    return null;
+  });
   $effect(() => {
     // Re-run on activation changes, not just on element binding — otherwise
     // the newly active tab never scrolls into view (mirrors ViewTabBar). Keyed
@@ -1307,7 +1330,7 @@
   {@const surfaceCount = spec.count ?? 0}
   <!-- The tab and its close control are siblings, as a repository tab's are:
        a second target inside a tab is how a close gets mis-hit. -->
-  <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
+  <div role="none" class={surfaceChipClass(spec.open)} data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
     <button
       type="button"
       role="tab"
@@ -1345,31 +1368,13 @@
         </span>
       {/if}
     </button>
-    {#if spec.open}
-      <button
-        type="button"
-        class="gp-icon-btn"
-        data-size="sm"
-        data-tone="danger"
-        tabindex="-1"
-        data-testid="{spec.id}-tab-close"
-        aria-label="Close {spec.label}"
-        title="Close {spec.label}"
-        onclick={(event) => {
-          event.stopPropagation();
-          spec.onclose();
-        }}
-      >
-        <X size={11} aria-hidden="true" />
-      </button>
-    {/if}
   </div>
 {/snippet}
 
 {#snippet groupHead(info?: GroupHeaderItem)}
   {#if info}
     <div
-      role="presentation"
+      role="none"
       class="group relative flex items-center shrink-0"
       data-group-header={info.group}
       ondragover={(e) => onGroupDragOver(e, info.group, info.isCollapsed)}
@@ -1378,6 +1383,8 @@
     >
       <button
         type="button"
+        role="tab"
+        aria-selected={info.isCollapsed && info.hidesActiveTab && viewingRepo}
         class="h-7 px-2 flex items-center gap-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors {groupChrome(info)} {dragHoverGroup === info.group ? 'ring-2 ring-accent border-accent' : ''}"
         aria-expanded={!info.isCollapsed}
         aria-label={groupAriaLabel(info)}
@@ -1445,7 +1452,7 @@
   {@const colorInfo = tabColorInfo(tab)}
   {@const dropHere = dropTarget?.unit === `tab:${tab.id}`}
   <div
-    role="presentation"
+    role="none"
     data-tab-id={tab.id}
     data-tab-shell-index={index}
     data-drop-unit
@@ -1467,7 +1474,7 @@
       closeCard();
     }}
     ondragend={endDrag}
-    class="group relative h-7 min-w-32 pr-1.5 flex items-center gap-1 rounded-full border shrink-0 cursor-grab active:cursor-grabbing transition-[color,background-color,border-color,opacity] {dragFrom?.kind === 'tab' && dragFrom.id === tab.id
+    class="group relative h-7 min-w-32 pr-2 flex items-center gap-1 rounded-full border shrink-0 cursor-grab active:cursor-grabbing transition-[color,background-color,border-color,opacity] {dragFrom?.kind === 'tab' && dragFrom.id === tab.id
       ? 'opacity-60'
       : ''} {dropHere ? 'border-accent/35' : ''} {repoTabChrome(tab)}"
   >
@@ -1573,27 +1580,14 @@
           <span class="sr-only">{terminalCounts.get(tab.path)} terminal sessions running</span>
         </span>
       {/if}
-    </button>
-    {#if tab.isDirty}
-      <button type="button" class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
-        title="Preview uncommitted changes in {tab.label}" aria-label="Preview uncommitted changes in {tab.label}"
-        onclick={() => void repoStore.previewUncommitted(tab.path)}>
-        <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
-      </button>
-    {/if}
-    <button
-      type="button"
-      tabindex="-1"
-      data-tab-close
-      title="Close"
-      aria-label={`Close ${tab.label}`}
-      onclick={(e) => {
-        e.stopPropagation();
-        void repoStore.closeTab(tab.id);
-      }}
-      class="ml-auto p-0.5 rounded-full opacity-0 group-hover:opacity-100 hover:bg-background hover:text-danger {tab.isActive ? 'opacity-100' : ''}"
-    >
-      <X size={11} />
+      {#if tab.isDirty}
+        <span
+          aria-hidden="true"
+          class="shrink-0 w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"
+          title="Uncommitted changes in {tab.label}"
+        ></span>
+        <span class="sr-only">, uncommitted changes</span>
+      {/if}
     </button>
   </div>
 {/snippet}
@@ -1608,7 +1602,7 @@
        the checkout it shows plus a switcher for the rest; unfolded, it is a
        label in front of the checkouts' own tabs. -->
   <div
-    role="presentation"
+    role="none"
     data-stack-shell={info.key}
     data-drop-unit
     data-drop-stack={info.key}
@@ -1636,6 +1630,8 @@
     {#if info.isExpanded}
       <button
         type="button"
+        role="tab"
+        aria-selected={false}
         class="h-7 pl-2 pr-2.5 flex items-center gap-1.5 rounded-full text-meta font-medium focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent/70"
         aria-expanded="true"
         aria-label={`${info.label}, ${info.tabCount} checkouts shown as tabs. Fold them into one tab`}
@@ -1719,33 +1715,22 @@
             {/if}
           </span>
         {/if}
-      </button>
-      {#if current.isDirty}
-        <button type="button" class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
-          tabindex="-1"
-          title="Preview uncommitted changes in {member.name}" aria-label="Preview uncommitted changes in {member.name}"
-          onclick={() => void repoStore.previewUncommitted(current.path)}>
-          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
-        </button>
-      {/if}
-      <button
-        type="button"
-        tabindex="-1"
-        data-stack-switch={info.key}
-        aria-haspopup="menu"
-        aria-expanded={switcherOpen}
-        aria-controls={switcherOpen ? "repo-stack-menu" : undefined}
-        aria-label={`Switch checkout of ${info.label} (${info.tabCount} open)`}
-        title={`${info.tabCount} checkouts of ${info.label} — switch, show as tabs, or close`}
-        onclick={(e) => openStackMenu(e, info)}
-        class="mr-1 h-5 pl-1.5 pr-1 flex items-center gap-0.5 rounded-full border border-edge bg-background/60 text-micro font-mono tabular-nums hover:border-accent/35 hover:text-accent {switcherOpen ? 'border-accent/65 text-accent' : ''}"
-      >
-        <span>{info.tabCount}</span>
-        {#if info.isDirty && !current.isDirty}
-          <!-- Another checkout has changes: say so without naming which until asked. -->
-          <span class="w-1 h-1 rounded-full bg-warn" aria-hidden="true"></span>
+        {#if current.isDirty}
+          <span
+            aria-hidden="true"
+            class="shrink-0 w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"
+          ></span>
         {/if}
-        <ChevronDown size={10} class="shrink-0" />
+        <span
+          aria-hidden="true"
+          class="ml-0.5 mr-1 h-5 pl-1.5 pr-1 inline-flex items-center gap-0.5 rounded-full border border-edge bg-background/60 text-micro font-mono tabular-nums {switcherOpen ? 'border-accent/65 text-accent' : ''}"
+        >
+          <span>{info.tabCount}</span>
+          {#if info.isDirty && !current.isDirty}
+            <span class="w-1 h-1 rounded-full bg-warn"></span>
+          {/if}
+          <ChevronDown size={10} class="shrink-0" />
+        </span>
       </button>
     {/if}
   </div>
@@ -1756,6 +1741,7 @@
        selected tab and one roving stop; Open, the drag zone and the workspace
        actions follow it. -->
   <div class="relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-xs" data-repo-strip>
+    <div class="relative flex min-w-0 shrink items-center self-stretch" data-scroll-cue-host>
     <div
       bind:this={tablist}
       role="tablist"
@@ -1811,12 +1797,12 @@
       {/if}
     {#if !hideTabStrip}
       <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
-      <div class="relative min-w-0 max-w-full shrink self-stretch">
+      <div role="none" class="relative min-w-0 max-w-full shrink self-stretch">
       <div
         bind:this={scroller}
         class="gp-header-scroll h-full flex items-center gap-1 min-w-0 py-1"
         data-repo-strip-scroller
-        role="presentation"
+        role="none"
         ondragover={onScrollerDragOver}
         ondrop={onScrollerDrop}
         oncontextmenu={onStripContext}
@@ -1826,7 +1812,7 @@
                belongs to the each block and plays when a tab opens or closes,
                not when an ancestor block changes. It is a plain flex box (not
                display: contents, which cannot be animated). -->
-          <div class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>
+          <div role="none" class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>
             {#if item.kind === "group-header"}
               {@render groupHead(item)}
             {:else if item.kind === "stack-header"}
@@ -1837,10 +1823,78 @@
           </div>
         {/each}
       </div>
-      <ScrollCue target={scroller} axis="x" diffuse />
       </div>
     {/if}
     </div>
+    {#if !hideTabStrip}
+      <ScrollCue target={scroller} axis="x" diffuse />
+    {/if}
+    </div>
+
+    {#if openSurfaceAction || (!hideTabStrip && viewingRepo && activeRepoTab && activeRepoTabVisible)}
+      <div role="toolbar" aria-label="Workspace tab actions" class="flex items-center gap-1 shrink-0">
+        {#if openSurfaceAction}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            data-tone="danger"
+            data-testid="{openSurfaceAction.surface}-tab-close"
+            aria-label="Close {openSurfaceAction.label}"
+            title="Close {openSurfaceAction.label}"
+            onclick={(event) => {
+              event.stopPropagation();
+              openSurfaceAction.onclose();
+            }}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        {:else if !hideTabStrip && viewingRepo && activeRepoTab && activeRepoTabVisible}
+          {#if activeRepoTab.isDirty}
+            <button
+              type="button"
+              class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
+              title="Preview uncommitted changes in {activeRepoTab.label}"
+              aria-label="Preview uncommitted changes in {activeRepoTab.label}"
+              onclick={() => void repoStore.previewUncommitted(activeRepoTab.path)}
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]" aria-hidden="true"></span>
+            </button>
+          {/if}
+          {#if activeStack && !activeStack.isExpanded}
+            {@const switcherOpen = stackMenu?.key === activeStack.key}
+            <button
+              type="button"
+              data-stack-switch={activeStack.key}
+              aria-haspopup="menu"
+              aria-expanded={switcherOpen}
+              aria-controls={switcherOpen ? "repo-stack-menu" : undefined}
+              aria-label={`Switch checkout of ${activeStack.label} (${activeStack.tabCount} open)`}
+              title={`${activeStack.tabCount} checkouts of ${activeStack.label} — switch, show as tabs, or close`}
+              onclick={(e) => openStackMenu(e, activeStack)}
+              class="h-5 pl-1.5 pr-1 flex items-center gap-0.5 rounded-full border border-edge bg-background/60 text-micro font-mono tabular-nums hover:border-accent/35 hover:text-accent {switcherOpen ? 'border-accent/65 text-accent' : ''}"
+            >
+              <span>{activeStack.tabCount}</span>
+              <ChevronDown size={10} class="shrink-0" aria-hidden="true" />
+            </button>
+          {/if}
+          <button
+            type="button"
+            data-tab-close
+            title="Close {activeRepoTab.label}"
+            aria-label={`Close ${activeRepoTab.label}`}
+            onclick={(e) => {
+              e.stopPropagation();
+              void repoStore.closeTab(activeRepoTab.id);
+            }}
+            class="gp-icon-btn hover:text-danger"
+            data-size="sm"
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     {#if !hideTabStrip && overflowUnits.length > 0}
       <!-- Only when the strip hides something: a menu of the units that are

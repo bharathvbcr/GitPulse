@@ -1840,19 +1840,7 @@
   {/if}
 
   <!-- Main Tree Viewport -->
-  <div
-    class="flex-1 min-h-0 relative"
-    role="tree"
-    aria-label="Workspace files"
-    aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
-      ? treeItemId(rows[selectedIndex])
-      : undefined}
-    tabindex="0"
-    onfocus={() => {
-      if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
-    }}
-    onkeydown={handleKeydown}
-  >
+  <div class="flex-1 min-h-0 relative">
     {#if isLoading && !hasLoaded}
       <div class="p-3 space-y-1 overflow-hidden h-full">
         <Skeleton variant="tree-row" count={14} />
@@ -1878,16 +1866,26 @@
         />
       {/if}
     {:else}
-      <div bind:this={containerEl} class="h-full">
-        <VirtualList
-          items={rows}
-          rowHeight={ROW_HEIGHT}
-          overscan={OVERSCAN}
-          contentWidth
-          bind:scrollTop
-          scrollCue
-          class="h-full"
-        >
+      <VirtualList
+        items={rows}
+        rowHeight={ROW_HEIGHT}
+        overscan={OVERSCAN}
+        contentWidth
+        bind:scrollTop
+        bind:scrollerEl={containerEl}
+        scrollCue
+        scrollerRole="tree"
+        scrollerAriaLabel="Workspace files"
+        scrollerAriaActivedescendant={selectedIndex >= 0 && selectedIndex < rows.length
+          ? treeItemId(rows[selectedIndex])
+          : undefined}
+        scrollerTabindex={0}
+        onscrollerfocus={() => {
+          if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
+        }}
+        onscrollerkeydown={handleKeydown}
+        class="h-full"
+      >
           {#snippet row(r, index)}
             {#if r}
               {@const isOpen = effectiveSelected === r.path}
@@ -2033,7 +2031,6 @@
             {/if}
           {/snippet}
         </VirtualList>
-      </div>
     {/if}
   </div>
   </div>

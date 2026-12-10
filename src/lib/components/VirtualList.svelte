@@ -61,6 +61,15 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /** Optional ARIA role applied to the inner scroller so ScrollCue remains outside composite widgets (e.g. role="tree"). */
+    scrollerRole?: string;
+    scrollerAriaLabel?: string;
+    scrollerAriaActivedescendant?: string;
+    scrollerTabindex?: number;
+    onscrollerfocus?: (event: FocusEvent) => void;
+    onscrollerkeydown?: (event: KeyboardEvent) => void;
+    /** Bindable reference to the inner scrollable element. */
+    scrollerEl?: HTMLDivElement;
   }
 
   let {
@@ -75,10 +84,21 @@
     row,
     class: className = "",
     scrollCue = false,
+    scrollerRole,
+    scrollerAriaLabel,
+    scrollerAriaActivedescendant,
+    scrollerTabindex,
+    onscrollerfocus,
+    onscrollerkeydown,
+    scrollerEl = $bindable(),
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
+
+  $effect(() => {
+    scrollerEl = scroller;
+  });
 
   let total = $derived(itemCount ?? items?.length ?? 0);
   // Render from the clamped anchor: when the list shrinks under a deep
@@ -133,8 +153,9 @@
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div role={scrollerRole ? "none" : undefined} style="height: {total * rowHeight}px; position: relative;">
       <div
+        role={scrollerRole ? "none" : undefined}
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
         style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
       >
@@ -153,7 +174,7 @@
     <!-- Normal flow: each row takes the height its content needs, and the
          browser does the layout. Scroll binding still works, so split panes
          stay in lockstep. -->
-    <div class={contentWidth ? "w-max min-w-full" : "contents"}>
+    <div role={scrollerRole ? "none" : undefined} class={contentWidth ? "w-max min-w-full" : "contents"}>
       {#each { length: total } as _, i}
         {@render row(items?.[i], i)}
       {/each}
@@ -163,13 +184,39 @@
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
-    <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
+    <!-- Justified: when scrollerRole is supplied (e.g. role="tree"), the scroller
+         hosts composite keyboard navigation while ScrollCue remains a sibling outside it. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+    <div
+      bind:this={scroller}
+      role={scrollerRole}
+      aria-label={scrollerAriaLabel}
+      aria-activedescendant={scrollerAriaActivedescendant}
+      tabindex={scrollerTabindex}
+      onfocus={onscrollerfocus}
+      onkeydown={onscrollerkeydown}
+      onscroll={handleScroll}
+      class="overflow-auto gp-scroll h-full focus:outline-hidden"
+    >
       {@render body()}
     </div>
     <ScrollCue target={scroller} axis="y" />
   </div>
 {:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+  <!-- Justified: when scrollerRole is supplied (e.g. role="tree"), the scroller
+       hosts composite keyboard navigation via tabindex and keydown handlers. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+  <div
+    bind:this={scroller}
+    role={scrollerRole}
+    aria-label={scrollerAriaLabel}
+    aria-activedescendant={scrollerAriaActivedescendant}
+    tabindex={scrollerTabindex}
+    onfocus={onscrollerfocus}
+    onkeydown={onscrollerkeydown}
+    onscroll={handleScroll}
+    class="overflow-auto gp-scroll relative focus:outline-hidden {className}"
+  >
     {@render body()}
   </div>
 {/if}

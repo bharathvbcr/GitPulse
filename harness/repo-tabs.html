@@ -178,7 +178,8 @@
       const pills = () => $$("[data-tab-shell-index]", strip());
       const stackShell = (label) => shells().find((el) => el.textContent.includes(label));
       const head = (label) => $("[data-stack-head]", stackShell(label));
-      const switcher = (label) => $("[data-stack-switch]", stackShell(label));
+      const toolbar = () => $('[role="toolbar"][aria-label="Workspace tab actions"]');
+      const switcher = () => $("[data-stack-switch]", toolbar());
       const menu = () => $("[data-stack-menu]");
       const activePath = () => get(repoStore).openTabs.find((t) => t.isActive)?.path;
       const order = () => get(repoStore).openTabs.map((t) => t.path);
@@ -221,13 +222,13 @@
           check("a new worktree opened beside its repository, not at the far end", () =>
             JSON.stringify(order()) === JSON.stringify([MAIN, WT_A, WT_B, SITE, API, API_FEATURE]));
           check("the GitPulse stack names the repository and counts its checkouts", () =>
-            head("GitPulse").textContent.includes("GitPulse") && switcher("GitPulse").textContent.trim().startsWith("3"));
+            head("GitPulse").textContent.includes("GitPulse") && switcher().textContent.trim().startsWith("3"));
           check("the folded stack is the selected tab while its primary checkout is active", () =>
             head("GitPulse").getAttribute("role") === "tab" && head("GitPulse").getAttribute("aria-selected") === "true");
           check("the strip keeps exactly one roving tab stop", () =>
             $$('[role="tab"]', strip()).filter((el) => el.tabIndex === 0).length === 1);
           check("a hidden checkout's uncommitted work still shows on the folded stack", () =>
-            !!$("span.bg-warn", switcher("GitPulse")));
+            !!$("span.bg-warn", stackShell("GitPulse")));
           check("the folded stack is one line high", () =>
             stackShell("GitPulse").getBoundingClientRect().height <= 32);
           check("the strip fits its container without a horizontal scroll", () =>
@@ -276,12 +277,12 @@
           });
 
           // ---- the switcher ---------------------------------------------
-          switcher("GitPulse").click();
+          switcher().click();
           await settle();
           check("the switcher opens a menu of the repository's checkouts", () =>
             !!menu() && $$("[data-stack-member-row]", menu()).length === 3);
           check("the switcher trigger reports its open state", () =>
-            switcher("GitPulse").getAttribute("aria-expanded") === "true");
+            switcher().getAttribute("aria-expanded") === "true");
           check("checkouts are named by session, the primary marked, the agent named apart", () => {
             const rows = $$("[data-stack-member-row]", menu()).map((row) => row.textContent);
             return rows[0].includes("GitPulse (primary)") && rows[1].includes("handoff-fix") &&
@@ -392,7 +393,7 @@
           await settle();
 
           // ---- unfold / fold ---------------------------------------------
-          switcher("GitPulse").click();
+          switcher().click();
           await settle();
           $$("button[role=menuitem]", menu()).find((el) => el.textContent.includes("Show each checkout as a tab")).click();
           await settle();
@@ -446,7 +447,9 @@
           check("turning stacking back on restores both stacks", () => shells().length === 2);
 
           // ---- a stack of one dissolves ------------------------------------
-          switcher("Api").click();
+          head("Api").click();
+          await settle();
+          switcher().click();
           await settle();
           const apiRows = $$("[data-stack-member-row]", menu());
           check("the Api switcher lists the hand-made worktree by its directory", () =>
@@ -462,6 +465,8 @@
           await settle();
           check("reopening the worktree re-forms the stack without resurrecting its switcher", () =>
             shells().length === 2 && !menu());
+          await repoStore.activateTab(get(repoStore).openTabs.find((t) => t.path === MAIN).id);
+          await settle();
 
           // ---- right-click ---------------------------------------------------
           const box = head("GitPulse").getBoundingClientRect();
@@ -494,7 +499,7 @@
           // ---- overflow cue: the fade is a mask, never a painted patch ---
           // A painted fade was one colour on every host, so on the glass strip
           // it read as a blank block at the edge with nothing hovered.
-          const cueOverlays = () => $$(".gp-scroll-cue, .gp-scroll-cue-y", scroller().parentElement);
+          const cueOverlays = () => $$(".gp-scroll-cue, .gp-scroll-cue-y", scroller().closest("[data-scroll-cue-host]") ?? scroller().parentElement);
           const maskOf = (el) => { const cs = getComputedStyle(el); return cs.maskImage || cs.webkitMaskImage || "none"; };
           check("a strip that fits carries no fade and no cue", () =>
             scroller().scrollWidth <= scroller().clientWidth + 0.5 && scroller().dataset.gpFade === undefined &&
@@ -579,9 +584,9 @@
           // ---- tabs: roving stop, close outside the tab, keyboard ----------
           check("every tab is a button and the tablist itself is not a tab stop", () =>
             $$('[role="tab"]', strip()).every((el) => el.tagName === "BUTTON") && strip().tabIndex === -1);
-          check("close controls sit beside their tab, never inside it, and are not tab stops", () => {
-            const closes = $$("[data-tab-close]", strip());
-            return closes.length === pills().length && closes.every((el) => !el.closest('[role="tab"]') && el.tabIndex === -1);
+          check("close controls sit beside their tab, never inside it, and are outside the tablist", () => {
+            const toolbarClose = $("[data-tab-close]", toolbar());
+            return $$("[data-tab-close]", strip()).length === 0 && !!toolbarClose && !toolbarClose.closest('[role="tab"]');
           });
           check("exactly one tab is the roving stop, and it is the active one", () => {
             const stops = $$('[role="tab"]', strip()).filter((el) => el.tabIndex === 0);
@@ -1316,7 +1321,7 @@
             if (arm === "off") document.documentElement.setAttribute("data-float-blur", "off");
             else document.documentElement.removeAttribute("data-float-blur");
             await settle();
-            const strips = $$(".gp-scroll-diffuse", scroller().parentElement).filter((el) => getComputedStyle(el).display !== "none").length;
+            const strips = $$(".gp-scroll-diffuse", scroller().closest("[data-scroll-cue-host]") ?? scroller().parentElement).filter((el) => getComputedStyle(el).display !== "none").length;
             const stats = summarize(await scrollFor(PHASE_MS));
             arms[arm].push({ ...stats, strips });
           }

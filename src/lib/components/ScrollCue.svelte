@@ -121,9 +121,45 @@
 
   // The overlay ignores the pointer, so hover is read off the `relative`
   // parent that holds both the scroller and the chevrons: leaving the
-  // scroller for a chevron must not hide it.
+  // scroller for a chevron must not hide it. When ScrollCue is rendered as a
+  // sibling outside a composite ARIA container (e.g. role="tablist"), the
+  // common relative wrapper marks itself with `data-scroll-cue-host`.
+  function resolveHost(el: HTMLElement): HTMLElement | null {
+    return el.closest<HTMLElement>("[data-scroll-cue-host]") ?? el.parentElement;
+  }
+
+  let startInset = $state(0);
+  let endInset = $state(0);
+
   $effect(() => {
-    const host = diffuse ? target?.parentElement : null;
+    const el = target;
+    if (!el || axis !== "x") {
+      startInset = 0;
+      endInset = 0;
+      return;
+    }
+    const host = resolveHost(el);
+    if (!host || host === el.parentElement) {
+      startInset = 0;
+      endInset = 0;
+      return;
+    }
+    const updateInsets = () => {
+      const hostRect = host.getBoundingClientRect();
+      const targetRect = el.getBoundingClientRect();
+      startInset = Math.max(0, Math.round(targetRect.left - hostRect.left));
+      endInset = Math.max(0, Math.round(hostRect.right - targetRect.right));
+    };
+    updateInsets();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateInsets);
+    ro.observe(host);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    const host = diffuse && target ? resolveHost(target) : null;
     if (!host) return;
     const enter = () => host.setAttribute("data-gp-hover", "");
     const leave = () => host.removeAttribute("data-gp-hover");
@@ -161,7 +197,13 @@
 
 {#snippet diffuseEdge(toward: "start" | "end")}
   {@const edge = axis === "x" ? (toward === "start" ? "left" : "right") : (toward === "start" ? "top" : "bottom")}
-  <div class="gp-scroll-diffuse" data-edge={edge} aria-hidden="true">
+  <div
+    class="gp-scroll-diffuse"
+    data-edge={edge}
+    aria-hidden="true"
+    style:left={axis === "x" && toward === "start" && startInset > 0 ? `${startInset}px` : undefined}
+    style:right={axis === "x" && toward === "end" && endInset > 0 ? `${endInset}px` : undefined}
+  >
     <div
       class="gp-scroll-diffuse-strip"
       data-strength="light"
@@ -190,6 +232,8 @@
     class={horizontal
       ? `gp-scroll-cue ${toward === "start" ? "gp-scroll-cue-start" : "gp-scroll-cue-end"}`
       : `gp-scroll-cue-y ${toward === "start" ? "gp-scroll-cue-top" : "gp-scroll-cue-bottom"}`}
+    style:left={horizontal && toward === "start" && startInset > 0 ? `${startInset}px` : undefined}
+    style:right={horizontal && toward === "end" && endInset > 0 ? `${endInset}px` : undefined}
   >
     <button
       type="button"
