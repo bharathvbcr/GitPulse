@@ -1,5 +1,6 @@
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
-use super::scope::{self, EntryKind, Plan, WatchScope};
+pub use super::scope::WatchPurpose;
+use super::scope::{self, CommonLayout, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
 use crate::supervisor::lock_or_recover;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
@@ -43,10 +44,22 @@ pub(crate) struct Forwarder {
     tx: SyncSender<Result<Event, notify::Error>>,
     overflow: Arc<AtomicBool>,
     filter: Arc<EventFilter>,
+    /// In cross-platform tests simulating macOS FSEvents on Linux inotify,
+    /// ignore read-only `EventKind::Access` callbacks that FSEvents never emits.
+    #[cfg(test)]
+    ignore_access: bool,
 }
 
 impl Forwarder {
     fn deliver(&self, res: Result<Event, notify::Error>) {
+        #[cfg(test)]
+        if self.ignore_access {
+            if let Ok(event) = &res {
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+            }
+        }
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
@@ -102,12 +115,20 @@ struct Target {
     root_mode: RecursiveMode,
     /// A narrowed registration is possible at all: macOS, a recursive root.
     narrowable: bool,
+    /// Whether targeted common-directory subpaths should be used on macOS
+    /// instead of registering `common` recursively.
+    targeted_common: bool,
+    /// Why this watch exists (full tab watch vs status-only scan watch).
+    purpose: WatchPurpose,
 }
 
 struct State {
     watcher: Option<RecommendedWatcher>,
     plan: Plan,
     registered: Vec<(PathBuf, RecursiveMode)>,
+    /// Active targeted common-directory snapshot, when `common_dir` is watched
+    /// via targeted subpaths or narrowed main `.git` entries.
+    common_watch: Option<CommonLayout>,
     /// What the caller last asked for. An evidence-driven widening does not
     /// change it, so a re-watch that repeats the same request is a no-op.
     requested: WatchScope,
@@ -171,19 +192,63 @@ struct BuiltWatcher {
     degradation: Option<WatchDegradation>,
 }
 
-impl Registration {
-    fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
-        let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
-        if let Some(common) = &target.common {
-            if *common != target.git_dir && common.exists() {
+/// Computes the paths registered by `Plan::Whole`. When `use_targeted_common`
+/// is true (macOS, not widened for evidence) and `common != git_dir`, replaces
+/// recursive `common` registration with explicit status-relevant subpaths
+/// (`config`, `info`, `packed-refs`), falling back cleanly to recursive
+/// `common` if targeted resolution fails or exceeds [`scope::MAX_REGISTERED_PATHS`].
+fn compute_whole_paths(
+    target: &Target,
+    use_targeted_common: bool,
+) -> (Vec<(PathBuf, RecursiveMode)>, Option<CommonLayout>) {
+    let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
+    let mut common_layout = None;
+    if let Some(common) = &target.common {
+        if *common != target.git_dir && common.exists() {
+            if use_targeted_common {
+                match scope::targeted_common_paths(common) {
+                    Ok((targeted, layout))
+                        if paths.len() + targeted.len() + usize::from(target.root.is_some())
+                            <= scope::MAX_REGISTERED_PATHS =>
+                    {
+                        paths.extend(targeted);
+                        common_layout = Some(layout);
+                    }
+                    Ok(_) => {
+                        log::info!(
+                            target: "watcher",
+                            "targeted common paths for {} exceed limit {}; falling back to recursive common watch",
+                            common.display(),
+                            scope::MAX_REGISTERED_PATHS
+                        );
+                        paths.push((common.clone(), RecursiveMode::Recursive));
+                    }
+                    Err(reason) => {
+                        log::info!(
+                            target: "watcher",
+                            "targeted common path resolution failed for {}: {reason}; falling back to recursive common watch",
+                            common.display()
+                        );
+                        paths.push((common.clone(), RecursiveMode::Recursive));
+                    }
+                }
+            } else {
                 paths.push((common.clone(), RecursiveMode::Recursive));
             }
         }
-        if let Some(root) = &target.root {
-            paths.push((root.clone(), target.root_mode));
-        }
-        paths
+    }
+    if let Some(root) = &target.root {
+        paths.push((root.clone(), target.root_mode));
+    }
+    (paths, common_layout)
+}
+
+impl Registration {
+    fn whole_paths(
+        &self,
+        use_targeted_common: bool,
+    ) -> (Vec<(PathBuf, RecursiveMode)>, Option<CommonLayout>) {
+        compute_whole_paths(&self.target, use_targeted_common)
     }
 
     /// Builds a new native watcher over `paths` and starts it. If recursive
@@ -311,7 +376,13 @@ impl Registration {
             if let Some(root) = &target.root {
                 let loaded = Arc::new(IgnoreRules::load(root));
                 filter.publish_rules(Arc::clone(&loaded));
-                plan = scope::plan(root, &target.git_dir, target.common.as_deref(), &loaded);
+                plan = scope::plan_with_purpose(
+                    root,
+                    &target.git_dir,
+                    target.common.as_deref(),
+                    &loaded,
+                    target.purpose,
+                );
                 initial_rules = Some(Arc::clone(&loaded));
                 rules = loaded;
             }
@@ -327,6 +398,7 @@ impl Registration {
                 watcher: None,
                 plan: Plan::Whole(None),
                 registered: Vec::new(),
+                common_watch: None,
                 requested: scope,
                 permanent: false,
                 last: None,
@@ -378,17 +450,34 @@ impl Registration {
         if state.shut {
             return Err("the watch has been shut down".into());
         }
-        let paths = match &plan {
-            Plan::Whole(_) => self.whole_paths(),
-            Plan::Narrow(layout) => layout.paths.clone(),
+        let (paths, mut next_common) = match &plan {
+            Plan::Whole(_) => {
+                let use_targeted = self.target.targeted_common && !state.permanent;
+                self.whole_paths(use_targeted)
+            }
+            Plan::Narrow(layout) => (layout.paths.clone(), layout.common.clone()),
+        };
+        let built = match self.build_with_fallback(&paths) {
+            Ok(built) => built,
+            Err(reason) if matches!(plan, Plan::Whole(_)) && next_common.is_some() => {
+                log::info!(
+                    target: "watcher",
+                    "{}: targeted common watch registration failed ({reason}); falling back to recursive common watch",
+                    self.describe()
+                );
+                let (fallback_paths, fallback_common) = self.whole_paths(false);
+                next_common = fallback_common;
+                self.build_with_fallback(&fallback_paths)?
+            }
+            Err(reason) => return Err(reason),
         };
         #[cfg(target_os = "macos")]
-        self.sync_ancestors(state, &plan)?;
+        self.sync_ancestors(state, &plan, next_common.as_ref())?;
         let BuiltWatcher {
             watcher,
             paths: effective_paths,
             degradation,
-        } = self.build_with_fallback(&paths)?;
+        } = built;
         // The new stream is running; only now does the old one stop.
         let old = state.watcher.replace(watcher);
         drop(old);
@@ -396,6 +485,7 @@ impl Registration {
         // event announced, so no read kept before the swap may vouch past it.
         self.forwarder.filter.skip().event();
         let previous = std::mem::replace(&mut state.plan, plan);
+        let previous_common = std::mem::replace(&mut state.common_watch, next_common);
         state.registered = effective_paths;
         if degradation.is_some() {
             state.degradation = degradation;
@@ -408,32 +498,45 @@ impl Registration {
         if announce {
             state.last = Some(Instant::now());
             self.reregistrations.fetch_add(1, Ordering::AcqRel);
-            self.announce(&previous, &state.plan);
+            self.announce(
+                &previous,
+                &state.plan,
+                previous_common.as_ref(),
+                state.common_watch.as_ref(),
+            );
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn sync_ancestors(&self, state: &mut State, plan: &Plan) -> Result<(), String> {
-        match (plan, &self.target.root) {
-            (Plan::Narrow(layout), Some(root)) => {
-                let dirs = scope::ancestor_dirs(root, layout);
-                match &state.ancestors {
-                    Some(ancestors) => ancestors.set_dirs(dirs),
-                    None => {
-                        state.ancestors = Some(super::ancestors::AncestorWatch::start(
-                            self.me.clone(),
-                            dirs,
-                        )?);
-                    }
+    fn sync_ancestors(
+        &self,
+        state: &mut State,
+        plan: &Plan,
+        common_watch: Option<&CommonLayout>,
+    ) -> Result<(), String> {
+        let mut dirs = match (plan, &self.target.root) {
+            (Plan::Narrow(layout), Some(root)) => scope::ancestor_dirs(root, layout),
+            _ => Vec::new(),
+        };
+        if let Some(common) = common_watch {
+            if !dirs.contains(&common.dir) {
+                dirs.push(common.dir.clone());
+            }
+        }
+        if !dirs.is_empty() {
+            match &state.ancestors {
+                Some(ancestors) => ancestors.set_dirs(dirs),
+                None => {
+                    state.ancestors = Some(super::ancestors::AncestorWatch::start(
+                        self.me.clone(),
+                        dirs,
+                    )?);
                 }
             }
-            _ => {
-                if let Some(ancestors) = state.ancestors.take() {
-                    // May be this very thread: stop it, never wait for it.
-                    ancestors.stop();
-                }
-            }
+        } else if let Some(ancestors) = state.ancestors.take() {
+            // May be this very thread: stop it, never wait for it.
+            ancestors.stop();
         }
         Ok(())
     }
@@ -456,33 +559,41 @@ impl Registration {
     /// entries that appeared, vanished or came under the stream, or else the
     /// worktree root. Whatever landed before the new stream started is lost to
     /// it; these are what make the next read see it.
-    fn announce(&self, old: &Plan, new: &Plan) {
-        let Some(root) = &self.target.root else {
-            return;
-        };
+    fn announce(
+        &self,
+        old: &Plan,
+        new: &Plan,
+        old_common: Option<&CommonLayout>,
+        new_common: Option<&CommonLayout>,
+    ) {
         let mut events = Vec::new();
-        if let (Plan::Narrow(old), Plan::Narrow(new)) = (old, new) {
-            let changes = scope::differences(root, old, new);
-            if changes.len() > MAX_ANNOUNCED_ENTRIES {
-                // Too many to name: a path-less event, which the classifier
-                // reads as "unknown" and answers with a full refresh. A root-only
-                // event would not (the root names no file), and entries that
-                // landed before the new stream started would wait for the poll.
-                events.push(Event::new(EventKind::Other));
-            } else {
-                for (path, kind) in changes {
-                    let kind = match kind {
-                        Some(EntryKind::Dir) => EventKind::Create(CreateKind::Folder),
-                        Some(EntryKind::File) => EventKind::Create(CreateKind::File),
-                        Some(_) => EventKind::Create(CreateKind::Any),
-                        None => EventKind::Remove(RemoveKind::Any),
-                    };
-                    events.push(Event::new(kind).add_path(path));
-                }
+        let changes = match (old, new, &self.target.root) {
+            (Plan::Narrow(old), Plan::Narrow(new), Some(root)) => {
+                scope::differences(root, old, new)
+            }
+            _ => scope::common_differences(old_common, new_common),
+        };
+        if changes.len() > MAX_ANNOUNCED_ENTRIES {
+            // Too many to name: a path-less event, which the classifier
+            // reads as "unknown" and answers with a full refresh. A root-only
+            // event would not (the root names no file), and entries that
+            // landed before the new stream started would wait for the poll.
+            events.push(Event::new(EventKind::Other));
+        } else {
+            for (path, kind) in changes {
+                let kind = match kind {
+                    Some(EntryKind::Dir) => EventKind::Create(CreateKind::Folder),
+                    Some(EntryKind::File) => EventKind::Create(CreateKind::File),
+                    Some(_) => EventKind::Create(CreateKind::Any),
+                    None => EventKind::Remove(RemoveKind::Any),
+                };
+                events.push(Event::new(kind).add_path(path));
             }
         }
         if events.is_empty() {
-            events.push(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.clone()));
+            if let Some(root) = &self.target.root {
+                events.push(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.clone()));
+            }
         }
         for event in events {
             self.forwarder.deliver(Ok(event));
@@ -512,8 +623,20 @@ impl Registration {
         };
         let common = self.target.common.as_deref();
         let desired = match mode {
-            Mode::Recompute => scope::plan(root, &self.target.git_dir, common, &rules),
-            Mode::Revalidate => scope::replan(root, &self.target.git_dir, common, &current),
+            Mode::Recompute => scope::plan_with_purpose(
+                root,
+                &self.target.git_dir,
+                common,
+                &rules,
+                self.target.purpose,
+            ),
+            Mode::Revalidate => scope::replan_with_purpose(
+                root,
+                &self.target.git_dir,
+                common,
+                &current,
+                self.target.purpose,
+            ),
         };
         let mut state = lock_or_recover(&self.state);
         if state.shut || state.requested == WatchScope::Whole || state.permanent {
@@ -622,9 +745,32 @@ impl Registration {
         )
     }
 
+    /// Re-registers a `Plan::Whole` watch when its targeted `common_dir`
+    /// entries changed (e.g. `packed-refs` or `info/` appeared after startup).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn refresh_whole_common(&self, immediate: bool) {
+        let _serial = lock_or_recover(&self.refresh_lock);
+        let mut state = lock_or_recover(&self.state);
+        if state.shut || state.permanent || !matches!(state.plan, Plan::Whole(_)) {
+            return;
+        }
+        let Some(common) = state.common_watch.as_ref() else {
+            return;
+        };
+        if !scope::common_entries_changed(common) {
+            return;
+        }
+        if !immediate && !Self::window_open(state.last) {
+            state.pending = true;
+            return;
+        }
+        let plan = state.plan.clone();
+        self.install(&mut state, plan);
+    }
+
     /// Performs a held-back re-registration whose window has ended.
     pub(crate) fn run_pending(&self) {
-        {
+        let whole_common_only = {
             let mut state = lock_or_recover(&self.state);
             if !state.pending || state.shut || !Self::window_open(state.last) {
                 return;
@@ -632,37 +778,71 @@ impl Registration {
             // Claimed here, so the loop and the kqueue thread never both plan
             // for one request.
             state.pending = false;
+            matches!(state.plan, Plan::Whole(_))
+                && state.common_watch.is_some()
+                && (!self.target.narrowable || state.requested == WatchScope::Whole)
+        };
+        if whole_common_only {
+            self.refresh_whole_common(false);
+        } else {
+            self.refresh(Mode::Recompute, false);
         }
-        self.refresh(Mode::Recompute, false);
     }
 
-    /// The kqueue says a split ancestor changed: if its entry names are not
-    /// what was registered, plan again. An atomic save (a temporary name that
-    /// came and went) leaves the names as they were and costs nothing.
-    #[cfg(target_os = "macos")]
+    /// The kqueue says a split ancestor (or targeted `common_dir`) changed: if
+    /// its relevant entry names are not what was registered, plan again. An
+    /// atomic save (a temporary name that came and went) leaves the names as
+    /// they were and costs nothing.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn ancestors_changed(&self) {
-        let Some(root) = &self.target.root else {
-            return;
-        };
-        let layout = {
+        enum Snapshot {
+            Narrow(scope::Layout),
+            WholeCommon(CommonLayout),
+        }
+        let snapshot = {
             let state = lock_or_recover(&self.state);
+            if state.shut {
+                return;
+            }
             match &state.plan {
-                Plan::Narrow(layout) if !state.shut => layout.clone(),
-                _ => return,
+                Plan::Narrow(layout) => Snapshot::Narrow(layout.clone()),
+                Plan::Whole(_) => match &state.common_watch {
+                    Some(common) if !state.permanent => Snapshot::WholeCommon(common.clone()),
+                    _ => return,
+                },
             }
         };
-        if scope::entries_changed(root, &layout) {
-            {
-                // The rate bound covers the planning too (two git spawns), not
-                // only the re-registration: a burst of top-level churn must not
-                // be a burst of git processes.
-                let mut state = lock_or_recover(&self.state);
-                if !Self::window_open(state.last) {
-                    state.pending = true;
+        match snapshot {
+            Snapshot::Narrow(layout) => {
+                let Some(root) = &self.target.root else {
                     return;
+                };
+                if scope::entries_changed(root, &layout) {
+                    {
+                        // The rate bound covers the planning too (two git spawns), not
+                        // only the re-registration: a burst of top-level churn must not
+                        // be a burst of git processes.
+                        let mut state = lock_or_recover(&self.state);
+                        if !Self::window_open(state.last) {
+                            state.pending = true;
+                            return;
+                        }
+                    }
+                    self.refresh(Mode::Recompute, false);
                 }
             }
-            self.refresh(Mode::Recompute, false);
+            Snapshot::WholeCommon(common) => {
+                if scope::common_entries_changed(&common) {
+                    {
+                        let mut state = lock_or_recover(&self.state);
+                        if !Self::window_open(state.last) {
+                            state.pending = true;
+                            return;
+                        }
+                    }
+                    self.refresh_whole_common(false);
+                }
+            }
         }
     }
 
@@ -759,6 +939,12 @@ impl Registration {
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn narrowed(&self) -> bool {
         matches!(lock_or_recover(&self.state).plan, Plan::Narrow(_))
+    }
+
+    /// Why this watch was registered (full tab watch vs status-only scan watch).
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
+    pub(crate) fn purpose(&self) -> WatchPurpose {
+        self.target.purpose
     }
 
     /// The directories left out, worktree-relative.
@@ -933,7 +1119,32 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_with_purpose(
+            git_dir,
+            worktree_root,
+            common_dir,
+            scope,
+            WatchPurpose::default(),
+        )
+    }
+
+    /// [`Self::watch_repo_scoped`] with the watch purpose named.
+    pub fn watch_repo_with_purpose(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        purpose: WatchPurpose,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            purpose,
+            cfg!(target_os = "macos"),
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -951,6 +1162,28 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            WatchPurpose::default(),
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_repo_targeted_common_for_test(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        root_mode: RecursiveMode,
+        scope: WatchScope,
+        purpose: WatchPurpose,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            root_mode,
+            scope,
+            purpose,
+            true,
         )
     }
 
@@ -960,6 +1193,8 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        purpose: WatchPurpose,
+        targeted_common: bool,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -997,6 +1232,8 @@ impl RepoFileWatcher {
             tx,
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
+            #[cfg(test)]
+            ignore_access: targeted_common && !cfg!(target_os = "macos"),
         });
         let target = Target {
             git_dir: git_dir.to_path_buf(),
@@ -1006,6 +1243,8 @@ impl RepoFileWatcher {
             narrowable: cfg!(target_os = "macos")
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
+            targeted_common,
+            purpose,
         };
         let registration = Registration::start(target, forwarder, lifetime, scope)?;
 
@@ -1084,5 +1323,150 @@ mod tests {
                 (PathBuf::from("/repo"), RecursiveMode::NonRecursive),
             ]
         );
+    }
+
+    #[test]
+    fn whole_paths_uses_targeted_common_subpaths_for_linked_worktree_and_falls_back_cleanly() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let git_dir = common.join("worktrees/wt1");
+        let wt_root = base.join("wt1");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(common.join("config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::write(common.join("info/exclude"), "*.tmp\n").unwrap();
+        std::fs::write(common.join("packed-refs"), "# pack-refs\n").unwrap();
+        for noisy in [
+            "objects",
+            "logs",
+            "gitpulse",
+            "gitpulse-teardown",
+            "fsmonitor--daemon",
+            "refs",
+        ] {
+            std::fs::create_dir_all(common.join(noisy)).unwrap();
+        }
+
+        let target = Target {
+            git_dir: git_dir.clone(),
+            common: Some(common.clone()),
+            root: Some(wt_root.clone()),
+            root_mode: RecursiveMode::Recursive,
+            narrowable: true,
+            targeted_common: true,
+            purpose: WatchPurpose::Full,
+        };
+
+        // Targeted mode (macOS): explicit status-relevant subpaths, no recursive common.
+        let (targeted_paths, common_layout) = compute_whole_paths(&target, true);
+        assert!(common_layout.is_some());
+        let path_list: Vec<&Path> = targeted_paths.iter().map(|(p, _)| p.as_path()).collect();
+        assert!(path_list.contains(&git_dir.as_path()));
+        assert!(path_list.contains(&common.join("config").as_path()));
+        assert!(path_list.contains(&common.join("info").as_path()));
+        assert!(path_list.contains(&common.join("packed-refs").as_path()));
+        assert!(path_list.contains(&wt_root.as_path()));
+        assert!(!path_list.contains(&common.as_path()));
+        for noisy in [
+            "worktrees",
+            "objects",
+            "logs",
+            "gitpulse",
+            "gitpulse-teardown",
+            "fsmonitor--daemon",
+            "refs",
+        ] {
+            assert!(!path_list.contains(&common.join(noisy).as_path()));
+        }
+
+        // Fallback / non-macOS / evidence-widened mode: recursive common.
+        let (fallback_paths, fallback_layout) = compute_whole_paths(&target, false);
+        assert!(fallback_layout.is_none());
+        assert!(fallback_paths.contains(&(common.clone(), RecursiveMode::Recursive)));
+    }
+
+    #[test]
+    fn creating_packed_refs_or_info_exclude_after_startup_triggers_reregistration_and_invalidates_poll_skip(
+    ) {
+        let setup_linked = || {
+            let temp = tempfile::TempDir::new().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let common = base.join("main/.git");
+            let git_dir = common.join("worktrees/wt1");
+            let wt_root = base.join("wt1");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::create_dir_all(&wt_root).unwrap();
+            std::fs::write(common.join("config"), "[core]\n").unwrap();
+            (temp, common, git_dir, wt_root)
+        };
+
+        // Case 1: lazily created `<common>/packed-refs`.
+        {
+            let (_temp, common, git_dir, wt_root) = setup_linked();
+            let watcher = RepoFileWatcher::watch_repo_targeted_common_for_test(
+                &git_dir,
+                Some(&wt_root),
+                Some(&common),
+                RecursiveMode::Recursive,
+                WatchScope::Whole,
+                WatchPurpose::StatusOnly,
+            )
+            .expect("watcher");
+            assert!(!watcher
+                .registration()
+                .registered_paths()
+                .contains(&common.join("packed-refs")));
+            let epoch_before = watcher.filter().skip().epoch_now();
+            let reregs_before = watcher.registration().reregistrations();
+
+            std::fs::write(common.join("packed-refs"), "# pack-refs\n").unwrap();
+            watcher.registration().ancestors_changed();
+
+            assert_eq!(watcher.registration().reregistrations(), reregs_before + 1);
+            assert!(watcher
+                .registration()
+                .registered_paths()
+                .contains(&common.join("packed-refs")));
+            assert!(
+                watcher.filter().skip().epoch_now() > epoch_before,
+                "ancestor re-registration must invalidate PollSkip"
+            );
+        }
+
+        // Case 2: lazily created `<common>/info/exclude`.
+        {
+            let (_temp, common, git_dir, wt_root) = setup_linked();
+            let watcher = RepoFileWatcher::watch_repo_targeted_common_for_test(
+                &git_dir,
+                Some(&wt_root),
+                Some(&common),
+                RecursiveMode::Recursive,
+                WatchScope::Whole,
+                WatchPurpose::StatusOnly,
+            )
+            .expect("watcher");
+            assert!(!watcher
+                .registration()
+                .registered_paths()
+                .contains(&common.join("info")));
+            let epoch_before = watcher.filter().skip().epoch_now();
+            let reregs_before = watcher.registration().reregistrations();
+
+            std::fs::create_dir_all(common.join("info")).unwrap();
+            std::fs::write(common.join("info/exclude"), "*.log\n").unwrap();
+            watcher.registration().ancestors_changed();
+
+            assert_eq!(watcher.registration().reregistrations(), reregs_before + 1);
+            assert!(watcher
+                .registration()
+                .registered_paths()
+                .contains(&common.join("info")));
+            assert!(
+                watcher.filter().skip().epoch_now() > epoch_before,
+                "ancestor re-registration must invalidate PollSkip"
+            );
+        }
     }
 }

@@ -23,12 +23,13 @@
 //! - A scan watch no scan asked for in [`SCAN_WATCH_IDLE`] is retired. A
 //!   removed worktree's watch loop reaps itself, as a tab's does.
 //!
-//! What a scan watch costs is a tab watch's cost: a stream (whose registered
-//! roots include the repository's common git directory, so every commit in the
-//! family moves its epoch), its loop thread, and the git reads its ignore
-//! rules and narrowing take on start and after index writes.
+//! What a scan watch costs is a status-only stream (narrowed to this
+//! worktree's own git state plus targeted status-relevant common files,
+//! without subscribing to UI-only shared ref churn), its loop thread, and the
+//! git reads its ignore rules and narrowing take on start and after index
+//! writes.
 
-use super::{start_watch_observed, unwatch, WatcherState};
+use super::{start_watch_with_purpose, unwatch, WatchPurpose, WatcherState};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
@@ -139,7 +140,14 @@ impl ScanWatches {
             }
         }
         if let Some(key) = decision.start {
-            if let Err(error) = start_watch_observed(&self.state, key.clone(), |_| {}, |_| {}) {
+            if let Err(error) = start_watch_with_purpose(
+                &self.state,
+                key.clone(),
+                None,
+                WatchPurpose::StatusOnly,
+                |_| {},
+                |_| {},
+            ) {
                 log::debug!(
                     target: "watcher",
                     "scan watch on {key} not started: {}",
@@ -282,8 +290,15 @@ mod tests {
 
         let state = WatcherState::default();
         let before = spawns_in(&root).len();
-        start_watch_observed(&state, root.to_string_lossy().into_owned(), |_| {}, |_| {})
-            .expect("watch");
+        start_watch_with_purpose(
+            &state,
+            root.to_string_lossy().into_owned(),
+            None,
+            WatchPurpose::StatusOnly,
+            |_| {},
+            |_| {},
+        )
+        .expect("watch");
         std::thread::sleep(Duration::from_secs(3));
         let at_start = spawns_in(&root).len() - before;
 
@@ -310,5 +325,98 @@ mod tests {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_only_watch_keeps_poll_skip_stable_and_reuses_porcelain_read_on_sibling_writes() {
+        use crate::engine::git_cli::{resolve_git_common_dir, resolve_git_dir};
+        use crate::engine::process::read_cancel::with_reuse_unchanged;
+        use crate::engine::worktree::read_status_since;
+        use crate::test_support::{git_in, trust_repo};
+        use crate::watcher::{RepoFileWatcher, WatchScope};
+        use notify::RecursiveMode;
+
+        let main_temp = tempfile::TempDir::new().unwrap();
+        let main_root = main_temp.path().canonicalize().unwrap();
+        git_in(&main_root, &["init", "-q", "-b", "main"]);
+        trust_repo(&main_root);
+        std::fs::write(main_root.join("seed.txt"), "seed\n").unwrap();
+        git_in(&main_root, &["add", "-A"]);
+        git_in(&main_root, &["commit", "-q", "-m", "seed"]);
+
+        let wt_parent = tempfile::TempDir::new().unwrap();
+        let idle_wt = wt_parent.path().join("idle");
+        let sibling_wt = wt_parent.path().join("sibling");
+        git_in(
+            &main_root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "idle-br",
+                idle_wt.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            &main_root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sibling-br",
+                sibling_wt.to_str().unwrap(),
+            ],
+        );
+        trust_repo(&idle_wt);
+        trust_repo(&sibling_wt);
+        let idle_wt = idle_wt.canonicalize().unwrap();
+        let sibling_wt = sibling_wt.canonicalize().unwrap();
+
+        let idle_git_dir = resolve_git_dir(&idle_wt).unwrap();
+        let common_dir = resolve_git_common_dir(&idle_wt).unwrap();
+
+        let watcher = RepoFileWatcher::watch_repo_targeted_common_for_test(
+            &idle_git_dir,
+            Some(&idle_wt),
+            Some(&common_dir),
+            RecursiveMode::Recursive,
+            WatchScope::Narrow,
+            WatchPurpose::StatusOnly,
+        )
+        .expect("status-only watcher");
+        assert_eq!(watcher.registration().purpose(), WatchPurpose::StatusOnly);
+        let registered = watcher.registration().registered_paths();
+        assert!(!registered.contains(&common_dir));
+
+        let _armed = super::super::vouch::test_seam::arm_filter(&idle_wt, watcher.filter());
+        let first = read_status_since(&idle_wt, None, Instant::now()).unwrap();
+        assert!(first.led, "first read populates status cell");
+        let epoch_before = watcher.filter().skip().epoch_now();
+
+        // Sibling commits on another branch and writes `<common>/gitpulse/` metadata.
+        std::fs::write(sibling_wt.join("work.txt"), "agent work\n").unwrap();
+        git_in(&sibling_wt, &["add", "-A"]);
+        git_in(&sibling_wt, &["commit", "-q", "-m", "sibling commit"]);
+        std::fs::create_dir_all(common_dir.join("gitpulse")).unwrap();
+        std::fs::write(common_dir.join("gitpulse/session.json"), "{}\n").unwrap();
+
+        // Give the native backend a moment to deliver any callbacks if it were misconfigured.
+        std::thread::sleep(Duration::from_millis(250));
+
+        assert_eq!(
+            watcher.filter().skip().epoch_now(),
+            epoch_before,
+            "sibling commits and <common>/gitpulse writes must not advance idle PollSkip epoch"
+        );
+        let reused =
+            with_reuse_unchanged(|| read_status_since(&idle_wt, None, Instant::now())).unwrap();
+        assert!(
+            !reused.led,
+            "idle worktree must reuse cached PorcelainRead when PollSkip epoch is unchanged"
+        );
+        assert_eq!(reused.bytes, first.bytes);
     }
 }

@@ -1,9 +1,13 @@
-//! A kqueue on the split ancestors of a narrowed registration (macOS).
+//! A kqueue on the split ancestors (and targeted `common_dir`) of a narrowed
+//! registration (macOS).
 //!
 //! A narrowed registration registers the entries of the worktree root (and of
-//! every other split ancestor, see [`super::scope`]) one by one, so a NEW entry
-//! there lies under no registered path and the stream says nothing. This
-//! thread watches the ancestor directories themselves with
+//! every other split ancestor, see [`super::scope`]) one by one, and targeted
+//! common-directory registration watches only status-relevant subpaths of
+//! `common_dir` (`config`, `info`, `packed-refs`) or narrowed `.git` entries,
+//! so a NEW entry there (such as lazily created `packed-refs` or `info/`) lies
+//! under no registered path and the stream says nothing. This thread watches
+//! those ancestor directories themselves with
 //! `EVFILT_VNODE` (`NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE`) and,
 //! when one fires, asks the registration to compare the entry names with the
 //! ones it registered. Same names: nothing (an editor's temporary file came

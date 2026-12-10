@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_watch;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -17,7 +18,7 @@ mod turn_ref_tests;
 pub(crate) mod vouch;
 
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
-pub use scope::WatchScope;
+pub use scope::{WatchPurpose, WatchScope};
 
 use crate::engine::git_cli::{
     git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo_git_safe,
@@ -124,6 +125,10 @@ pub struct WatcherState {
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Shared per-repository-family common watchers for open tab watches
+    /// (`WatchPurpose::Full`), routing `<common>/refs` and `<common>/worktrees`
+    /// UI notifications without advancing sibling `PollSkip` epochs.
+    common_families: common_watch::CommonFamilyRegistry,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -1654,6 +1659,32 @@ where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
+    start_watch_with_purpose(
+        state,
+        repo_path,
+        scope,
+        WatchPurpose::Full,
+        on_change,
+        on_gone,
+    )
+}
+
+/// [`start_watch_scoped`] with the watch purpose named. Full tab watches
+/// subscribe to the shared per-repository-family common watcher for UI-only
+/// ref and worktree-list notifications; status-only watches (background scan
+/// watches) do not.
+pub(crate) fn start_watch_with_purpose<F, G>(
+    state: &WatcherState,
+    repo_path: String,
+    scope: Option<WatchScope>,
+    purpose: WatchPurpose,
+    on_change: F,
+    on_gone: G,
+) -> Result<String, CommandError>
+where
+    F: Fn(RepoChangedPayload) + Send + 'static,
+    G: FnOnce(RepoGonePayload) + Send + 'static,
+{
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
     // A watch only reads: it registers OS watches on the work tree and the Git
@@ -1713,11 +1744,12 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
+    let mut watcher = RepoFileWatcher::watch_repo_with_purpose(
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
         scope.unwrap_or_default(),
+        purpose,
     )?;
 
     #[cfg(test)]
@@ -1755,6 +1787,38 @@ where
             internal_roots.push(common.clone());
         }
     }
+    let on_change_cb: common_watch::ChangeCallback = Arc::new(Mutex::new(Box::new(on_change)));
+    // On macOS, per-worktree streams narrow `common_dir` to status-relevant
+    // subpaths (`config`, `info`, `packed-refs`) and main `.git` excludes
+    // `worktrees/`. Full tab watches receive shared ref and worktree-list UI
+    // notifications through one shared per-family common watcher without
+    // advancing any unaffected sibling's `PollSkip` epoch.
+    let common_subscription = if cfg!(target_os = "macos") && purpose == WatchPurpose::Full {
+        common_dir.as_ref().and_then(|common| {
+            let filter = common_watch::CommonSubscriptionFilter {
+                refs: common != &git_dir,
+                worktrees: true,
+            };
+            match state.common_families.subscribe(
+                common,
+                key.clone(),
+                filter,
+                Arc::clone(&on_change_cb),
+            ) {
+                Ok(sub) => Some(sub),
+                Err(error) => {
+                    log::debug!(
+                        target: "watcher",
+                        "shared common family watch unavailable for {key}: {error}"
+                    );
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+
     let emit_path = key.clone();
     let thread_stop = stop.clone();
     let session_stop = stop.clone();
@@ -1763,6 +1827,7 @@ where
         "gitpulse-fs-watch",
         "file watcher",
         move || {
+            let _common_subscription = common_subscription;
             // The loop runs under catch_unwind so a panic inside it can
             // neither kill its thread silently nor leak the session slot:
             // the supervisor logs the outcome and, on panic, performs the
@@ -1779,7 +1844,10 @@ where
                     thread_stop,
                     Some(loop_sessions.clone()),
                     session_stop.clone(),
-                    on_change,
+                    move |payload| {
+                        let cb = crate::supervisor::lock_or_recover(&on_change_cb);
+                        cb(payload);
+                    },
                 )
             }));
             match result {

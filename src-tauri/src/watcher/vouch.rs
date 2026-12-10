@@ -186,6 +186,12 @@ pub(crate) mod test_seam {
     pub(crate) fn arm(root: &Path) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
         let filter = EventFilter::new(Some(&root), Vec::new(), notify::RecursiveMode::Recursive);
+        arm_filter(&root, filter)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn arm_filter(root: &Path, filter: Arc<EventFilter>) -> Armed {
+        let root = root.canonicalize().expect("an armed root exists");
         armed_map()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
