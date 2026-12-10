@@ -926,6 +926,9 @@ fn resolve_commit(repo: &Path, operand: &str, deadline: Instant) -> Result<Strin
 /// Whether the repository is a partial clone (`extensions.partialclone` or a
 /// promisor remote). Read from configuration only, so it fetches nothing.
 pub(crate) fn is_partial_clone(repo: &Path) -> Result<bool, CommandError> {
+    if crate::engine::git_cli::is_sandboxed_read() {
+        return is_partial_clone_from_files(repo);
+    }
     // Git decides what a boolean is (`true`, `yes`, `on`, `1`, any case, and a
     // bare key), so it is asked with `--type=bool` rather than parsed here.
     // A value it cannot read as a boolean is a failed read, which refuses: a
@@ -971,6 +974,78 @@ pub(crate) fn is_partial_clone(repo: &Path) -> Result<bool, CommandError> {
         )
         .into()),
     }
+}
+
+/// Filesystem-only partial-clone check used inside sandboxed read-only mode
+/// (where `git config` is outside the fixed subcommand allowlist).
+fn is_partial_clone_from_files(repo: &Path) -> Result<bool, CommandError> {
+    const MAX_CONFIG_SCAN_BYTES: u64 = 512 * 1024;
+    let (git_dir, common_dir) = crate::repository_trust::git_directories(repo)?;
+    let mut paths = vec![common_dir.join("config")];
+    let wt_config = git_dir.join("config.worktree");
+    if wt_config.is_file() {
+        paths.push(wt_config);
+    }
+    for path in paths {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        let mut limited = file.take(MAX_CONFIG_SCAN_BYTES + 1);
+        std::io::Read::read_to_end(&mut limited, &mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if buf.len() as u64 > MAX_CONFIG_SCAN_BYTES {
+            return Err(format!(
+                "{} exceeds size limit for partial-clone scan",
+                path.display()
+            )
+            .into());
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if config_text_has_partial_clone(&text) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn config_text_has_partial_clone(text: &str) -> bool {
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                section = rest[..end].trim().to_ascii_lowercase();
+            }
+            continue;
+        }
+        let is_extensions = section == "extensions";
+        let is_remote = section.starts_with("remote ");
+        if !is_extensions && !is_remote {
+            continue;
+        }
+        // Strip inline comments outside quotes (conservative: split at first # or ;).
+        let effective = line.split(['#', ';']).next().unwrap_or(line).trim();
+        let (key, val) = match effective.split_once('=') {
+            Some((k, v)) => (k.trim().to_ascii_lowercase(), Some(v.trim())),
+            None => (effective.to_ascii_lowercase(), None),
+        };
+        if is_extensions && key == "partialclone" {
+            if val.is_some_and(|v| !v.trim_matches('"').is_empty()) {
+                return true;
+            }
+        } else if is_remote && key == "promisor" {
+            match val.map(|v| v.trim_matches('"').to_ascii_lowercase()) {
+                None => return true,
+                Some(v) if matches!(v.as_str(), "true" | "yes" | "on" | "1") => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 impl Drop for ObjectQuarantine {

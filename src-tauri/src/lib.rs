@@ -105,10 +105,8 @@ pub(crate) mod test_support;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
-// The CLI grant path exists only where there is no desktop to grant: the
-// headless build ships it, and the desktop build compiles it for its tests
-// alone, so the shipped app carries no second way to grant trust.
-#[cfg(any(test, not(feature = "gui")))]
+// The CLI grant path is shipped across all builds (desktop and headless) so
+// terminal users can manage trust with agent-marker and TTY gates intact.
 pub mod trust_cli;
 pub mod updates;
 pub mod watcher;

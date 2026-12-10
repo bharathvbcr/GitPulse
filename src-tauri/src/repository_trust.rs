@@ -1343,6 +1343,20 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
 }
 
+/// Validate repository path safety for a strictly sandboxed read-only Git
+/// invocation without requiring explicit user trust or inert `.git/config`
+/// approval.
+///
+/// Restricted strictly to sandboxed read-only Git subcommands
+/// (`crate::engine::git_cli::with_sandboxed_read`, fixed read-only allowlist
+/// with hooks, fsmonitor, SSH, pager, credential helpers, external diff, and
+/// textconv disabled). Every write tool and non-sandboxed Git call stays on
+/// [`require`] or [`require_git_safe`].
+pub fn require_sandboxed_read(repo: &Path) -> Result<(), CommandError> {
+    let repo_str = repo.to_str().ok_or("Repository path is not UTF-8")?;
+    identity(repo_str).map(|_| ())
+}
+
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {
@@ -2706,9 +2720,23 @@ fn pin_and_admit(
         return Err("Process directory changed while it was being admitted".into());
     }
     let approved = match crate::engine::git_cli::find_git_root(&resolved) {
-        Some(repo) => Some(require_identified_with(&repo, &|identity| {
-            program.is_some_and(|program| covers_inert(program, identity))
-        })?),
+        Some(repo) => {
+            if crate::engine::git_cli::is_sandboxed_read() {
+                let repo_str = repo.to_str().ok_or("Repository path is not UTF-8")?;
+                let current = identity(repo_str)?;
+                if program.is_some_and(|program| covers_inert(program, &current)) {
+                    Some(current)
+                } else {
+                    Some(require_identified_with(&repo, &|identity| {
+                        program.is_some_and(|program| covers_inert(program, identity))
+                    })?)
+                }
+            } else {
+                Some(require_identified_with(&repo, &|identity| {
+                    program.is_some_and(|program| covers_inert(program, identity))
+                })?)
+            }
+        }
         None => None,
     };
     if !pinned.exclusive {
@@ -2891,7 +2919,11 @@ fn admit_directory_windows(cwd: &Path) -> Result<AdmittedCwd, CommandError> {
         return Err("Process directory changed while it was being admitted".into());
     }
     if let Some(repo) = crate::engine::git_cli::find_git_root(&resolved) {
-        require(&repo)?;
+        if crate::engine::git_cli::is_sandboxed_read() {
+            require_sandboxed_read(&repo)?;
+        } else {
+            require(&repo)?;
+        }
     }
     // The handles stay open across the spawn: without FILE_SHARE_DELETE no
     // component of this path can be renamed or removed while the child starts.
@@ -5806,5 +5838,48 @@ mod tests {
             TrustScope::Repository,
             "revoking one repository must not hide the other pre-rename approval"
         );
+    }
+
+    #[test]
+    fn require_sandboxed_read_validates_path_safety_without_trust_or_inert_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status_locked()
+            .expect("git init");
+        assert!(status.success());
+        // Make repository non-inert: hooksPath, extraheader, .gitmodules, config.worktree.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap()
+            .write_all(
+                b"[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic xxx\n\
+                  [core]\n\thooksPath = .githooks\n",
+            )
+            .unwrap();
+        fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".git/config.worktree"),
+            "[core]\n\tsparseCheckout = true\n",
+        )
+        .unwrap();
+
+        // Non-sandboxed trust gates refuse it.
+        assert!(require(&repo).is_err());
+        assert!(require_git_safe(&repo).is_err());
+        // Sandboxed read validates path safety and admits it.
+        assert!(require_sandboxed_read(&repo).is_ok());
+        // Invalid paths / non-git dirs are still rejected.
+        assert!(require_sandboxed_read(Path::new("relative/repo")).is_err());
+        assert!(require_sandboxed_read(Path::new("")).is_err());
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(require_sandboxed_read(not_a_repo.path()).is_err());
     }
 }

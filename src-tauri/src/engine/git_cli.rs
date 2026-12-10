@@ -77,7 +77,11 @@ pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
 /// stays on [`validate_repo`], which an inert repository does not satisfy.
 pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
     let canonical = validate_repo_path(repo_path)?;
-    crate::repository_trust::require_git_safe(&canonical)?;
+    if is_sandboxed_read() {
+        crate::repository_trust::require_sandboxed_read(&canonical)?;
+    } else {
+        crate::repository_trust::require_git_safe(&canonical)?;
+    }
     Ok(canonical)
 }
 
@@ -854,6 +858,108 @@ pub(crate) const PINNED_GIT_CONFIG: &[&str] = &[
     "core.fsmonitor=false",
 ];
 
+#[cfg(windows)]
+const NO_HOOKS: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+
+/// Additional config pinned on every subprocess in sandboxed read-only mode
+/// ([`with_sandboxed_read`]). Neutralizes Git config execution vectors so
+/// read-only collision checks can run on untrusted CI checkouts without
+/// executing hooks, fsmonitor daemons, SSH commands, pagers, credential
+/// helpers, alternate refs commands, editors, or implicit bare repositories.
+pub(crate) const SANDBOXED_GIT_CONFIG: &[&str] = &[
+    NO_HOOKS,
+    "core.fsmonitor=false",
+    "core.sshCommand=false",
+    "core.pager=cat",
+    "credential.helper=",
+    "core.alternateRefsCommand=",
+    "core.editor=false",
+    "safe.bareRepository=explicit",
+];
+
+/// Validates that `args` is on the fixed read-only allowlist for sandboxed
+/// execution (`status`, `rev-parse`, `worktree list`, `merge-tree --write-tree`,
+/// `diff-tree`, `ls-files`) and does not request external diff/textconv tools
+/// or unsafe pre-subcommand config overrides.
+pub(crate) fn validate_sandboxed_args(args: &[&str]) -> Result<(), CommandError> {
+    let Some(sub_at) = subcommand_index(args) else {
+        return Err("sandboxed git reader requires an allowlisted read-only subcommand".into());
+    };
+    // Inspect pre-subcommand global flags: only safe formatting `-c` pairs
+    // (such as `core.quotepath=off` in `STATUS_ARGV`) are permitted.
+    let mut i = 0;
+    while i < sub_at {
+        let arg = args[i];
+        if arg == "-c" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("sandboxed git reader rejected incomplete -c option".into());
+            };
+            if !val.starts_with("core.quotepath=") {
+                return Err(
+                    format!("sandboxed git reader rejected config override '-c {val}'").into(),
+                );
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--no-pager" || arg == "--literal-pathspecs" {
+            i += 1;
+            continue;
+        }
+        return Err(format!("sandboxed git reader rejected global option '{arg}'").into());
+    }
+
+    let sub = args[sub_at];
+    let rest = &args[sub_at + 1..];
+
+    // Reject explicit opt-ins to external diff/textconv execution on any command.
+    if rest
+        .iter()
+        .any(|a| *a == "--ext-diff" || *a == "--textconv")
+    {
+        return Err("sandboxed git reader rejected --ext-diff/--textconv".into());
+    }
+
+    match sub {
+        "status" | "rev-parse" | "diff-tree" | "ls-files" => Ok(()),
+        "worktree" => {
+            if rest.first().copied() == Some("list") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "sandboxed git reader only allows 'worktree list', not 'worktree {}'",
+                    rest.first().copied().unwrap_or("<missing>")
+                )
+                .into())
+            }
+        }
+        "merge-tree" => {
+            if rest.contains(&"--write-tree") {
+                Ok(())
+            } else {
+                Err("sandboxed git reader only allows 'merge-tree --write-tree'".into())
+            }
+        }
+        other => {
+            Err(format!("sandboxed git reader rejected disallowed subcommand '{other}'").into())
+        }
+    }
+}
+
+/// Checks repository admission for a Git read subprocess: in sandboxed mode,
+/// enforces [`validate_sandboxed_args`] and path-safety-only admission; outside
+/// sandboxed mode, requires [`crate::repository_trust::require_git_safe`].
+fn admit_git_read(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+    if is_sandboxed_read() {
+        validate_sandboxed_args(args)?;
+        crate::repository_trust::require_sandboxed_read(repo)
+    } else {
+        crate::repository_trust::require_git_safe(repo)
+    }
+}
+
 /// The one porcelain status read: NUL-separated records, raw UTF-8 paths, and
 /// every untracked file listed individually (`-u`) rather than collapsed into
 /// its directory. The engine status reader and worktree scans both read
@@ -969,6 +1075,12 @@ fn git_command_with_env(
         }
         cmd.args(["-c", pin]);
     }
+    let sandboxed = SANDBOXED_READ.get();
+    if sandboxed {
+        for pin in SANDBOXED_GIT_CONFIG {
+            cmd.args(["-c", pin]);
+        }
+    }
     match subcommand_index(args) {
         Some(at) if TEXTCONV_SUBCOMMANDS.contains(&args[at]) => {
             cmd.args(&args[..=at]);
@@ -981,9 +1093,19 @@ fn git_command_with_env(
             }
             cmd.args(&args[at + 1..])
         }
+        Some(at) if args[at] == "diff-tree" => {
+            cmd.args(&args[..=at]);
+            cmd.args(["--no-ext-diff", "--no-textconv", "--no-show-signature"]);
+            cmd.args(&args[at + 1..])
+        }
         _ => cmd.args(args),
     };
     pin_git_environment(&mut cmd);
+    if sandboxed {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1");
+    }
     if NO_LAZY_FETCH.get() {
         // Set after the scrub, like the other pins: a missing object of a
         // partial clone is then an error instead of a fetch from the remote.
@@ -1103,7 +1225,7 @@ pub(crate) fn git_captured_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    admit_git_read(repo, args)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1346,7 +1468,7 @@ fn git_captured_inner(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    admit_git_read(repo, args)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1370,7 +1492,7 @@ pub(crate) fn git_observed(
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    admit_git_read(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(Some(repo), args);
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
@@ -1410,6 +1532,9 @@ pub(crate) fn git_captured_with_env(
     timeout: Duration,
     env: &[(&str, &str)],
 ) -> Result<BoundedRun, CommandError> {
+    if is_sandboxed_read() {
+        return Err("git_captured_with_env is not permitted in sandboxed read-only mode".into());
+    }
     crate::repository_trust::require(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(Some(repo), args);
@@ -1444,6 +1569,9 @@ pub(crate) fn git_with_index(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, CommandError> {
+    if is_sandboxed_read() {
+        return Err("git_with_index is not permitted in sandboxed read-only mode".into());
+    }
     crate::repository_trust::require_git_safe(repo)?;
     let mut command = git_command(Some(repo), args);
     // Canonical paths carry the Windows verbatim prefix, which Git rejects
@@ -1489,7 +1617,7 @@ pub(crate) fn git_captured_quarantined(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    admit_git_read(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1506,7 +1634,7 @@ pub(crate) fn git_spawn_quarantined_streaming(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<super::process::StreamingChild, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
+    admit_git_read(repo, args)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1598,6 +1726,27 @@ thread_local! {
     /// Set only by [`without_lazy_fetch`]: every git this thread builds gets
     /// `GIT_NO_LAZY_FETCH=1`.
     static NO_LAZY_FETCH: Cell<bool> = const { Cell::new(false) };
+    /// Set only by [`with_sandboxed_read`]: every git this thread builds is
+    /// restricted to the read-only subcommand allowlist, pinned against Git
+    /// config execution vectors, and admitted via `require_sandboxed_read`.
+    static SANDBOXED_READ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the current thread is executing inside [`with_sandboxed_read`].
+pub(crate) fn is_sandboxed_read() -> bool {
+    SANDBOXED_READ.get()
+}
+
+/// Runs `body` in sandboxed read-only Git execution mode: every Git subprocess
+/// is restricted to the fixed read-only allowlist (`status`, `rev-parse`,
+/// `worktree list`, `merge-tree --write-tree`, `diff-tree`, `ls-files`), pinned
+/// with [`SANDBOXED_GIT_CONFIG`] and `GIT_CONFIG_NOSYSTEM=1`, and admitted via
+/// [`crate::repository_trust::require_sandboxed_read`].
+pub(crate) fn with_sandboxed_read<T>(body: impl FnOnce() -> T) -> T {
+    let _restore = std::mem::DropGuard::new(SANDBOXED_READ.replace(true), |prev| {
+        SANDBOXED_READ.set(prev);
+    });
+    body()
 }
 
 /// Runs `body` with every git command built on this thread told not to fetch
@@ -1883,7 +2032,9 @@ fn git_run_inner(
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
     if let Some(repo) = repo {
-        crate::repository_trust::require_git_safe(repo)?;
+        admit_git_read(repo, args)?;
+    } else if is_sandboxed_read() {
+        validate_sandboxed_args(args)?;
     }
     let sub = subcommand(args);
     let label = format!("git {}", sub);
@@ -4924,5 +5075,113 @@ mod tests {
         assert!(!take_post_action_credit(&missing, Instant::now()));
         assert!(note_tab_activated("relative/path").is_err());
         assert!(note_tab_activated("").is_err());
+    }
+
+    #[test]
+    fn sandboxed_allowlist_accepts_only_fixed_readonly_subcommands() {
+        for allowed in [
+            &["status", "--porcelain=v1", "-u", "-z"][..],
+            STATUS_ARGV,
+            &["rev-parse", "HEAD"][..],
+            &["worktree", "list", "--porcelain", "-z"][..],
+            &[
+                "merge-tree",
+                "--stdin",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+            ][..],
+            &["merge-tree", "--write-tree", "abc", "def"][..],
+            &["diff-tree", "--stdin", "-r", "--name-only", "-z"][..],
+            &["ls-files", "--others", "--exclude-standard", "-z"][..],
+        ] {
+            assert!(
+                validate_sandboxed_args(allowed).is_ok(),
+                "expected allowed: {allowed:?}"
+            );
+        }
+
+        for rejected in [
+            &[][..],
+            &["fetch", "origin"][..],
+            &["pull"][..],
+            &["push"][..],
+            &["clone", "https://example.com/repo.git"][..],
+            &["checkout", "main"][..],
+            &["switch", "main"][..],
+            &["restore", "."][..],
+            &["reset", "--hard"][..],
+            &["commit", "-m", "x"][..],
+            &["config", "--list"][..],
+            &["submodule", "update"][..],
+            &["worktree", "add", "/tmp/x"][..],
+            &["worktree", "remove", "/tmp/x"][..],
+            &["worktree"][..],
+            &["merge-tree", "base", "a", "b"][..],
+            &["diff", "HEAD"][..],
+            &["diff-tree", "--ext-diff", "HEAD"][..],
+            &["diff-tree", "--textconv", "HEAD"][..],
+            &["-c", "core.hooksPath=/tmp/evil", "status"][..],
+            &["-c", "core.fsmonitor=true", "status"][..],
+            &["--git-dir", "/tmp/other", "status"][..],
+        ] {
+            assert!(
+                validate_sandboxed_args(rejected).is_err(),
+                "expected rejected: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandboxed_git_command_pins_security_configs_env_and_diff_tree_flags() {
+        let cmd = with_sandboxed_read(|| {
+            git_command_with_env(
+                None,
+                &["diff-tree", "-r", "--name-only", "HEAD"],
+                None,
+                None,
+            )
+        });
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for expected in SANDBOXED_GIT_CONFIG {
+            assert!(
+                args.windows(2).any(|w| w[0] == "-c" && w[1] == *expected),
+                "missing -c {expected} in {args:?}"
+            );
+        }
+        assert!(args.contains(&"--no-ext-diff".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-textconv".to_string()), "{args:?}");
+        assert!(
+            args.contains(&"--no-show-signature".to_string()),
+            "{args:?}"
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v.as_deref() == Some("1")),
+            "missing GIT_CONFIG_NOSYSTEM=1 in {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v.as_deref() == Some("0")),
+            "missing GIT_TERMINAL_PROMPT=0 in {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v.as_deref() == Some("1")),
+            "missing GIT_NO_LAZY_FETCH=1 in {envs:?}"
+        );
     }
 }

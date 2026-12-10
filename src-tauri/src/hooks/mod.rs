@@ -1984,8 +1984,18 @@ fn claim_write_incomplete(target: &str, error: &str) -> HookOutput {
     ))
 }
 
+fn claim_write_skipped_untrusted(target: &str) -> HookOutput {
+    HookOutput::notice(format!(
+        "GitPulse skipped recording observed file claim for {}: \
+         repository is not trusted (no files were written under .git/gitpulse/). \
+         Grant trust with `waylode-mcp trust <path>` to enable claim tracking.",
+        or_unknown(target),
+    ))
+}
+
 /// Records the observed claim only after bypass has been applied, and only
-/// when the write is going to happen. A failed append is said out loud.
+/// when the write is going to happen. A failed append or an untrusted-repo
+/// skip is said out loud.
 fn record_let_through(
     input: &HookInput,
     pending: Option<PendingClaim>,
@@ -2005,7 +2015,10 @@ fn record_let_through(
         crate::insights::claims::now_ms(),
         pending.repair,
     ) {
-        Ok(()) => output,
+        Ok(crate::insights::claims::ObservedClaimOutcome::Recorded) => output,
+        Ok(crate::insights::claims::ObservedClaimOutcome::SkippedUntrusted) => {
+            merge_outputs(output, claim_write_skipped_untrusted(&pending.path))
+        }
         Err(error) => merge_outputs(output, claim_write_incomplete(&pending.path, &error)),
     }
 }
@@ -8648,6 +8661,45 @@ mod tests {
         ] {
             assert!(!text.contains(word), "{word:?} in {text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_let_through_emits_notice_when_skipping_observed_claim_on_untrusted_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plain `git init` without trusting the repo in the trust store.
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("src.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let input = HookInput {
+            hook_event_name: "PreToolUse".to_string(),
+            tool_name: "Edit".to_string(),
+            session_id: "session-untrusted".to_string(),
+            cwd: root.to_string_lossy().into_owned(),
+            file_path: file.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let pending = Some(PendingClaim {
+            root: root.clone(),
+            path: "src.rs".to_string(),
+            repair: false,
+        });
+        let output = record_let_through(&input, pending, HookOutput::silent());
+        assert!(
+            !root.join(".git").join("gitpulse").exists(),
+            "record_let_through must not create .git/gitpulse on an untrusted repo"
+        );
+        let text = said(&output);
+        assert!(
+            text.contains("skipped recording observed file claim") && text.contains("not trusted"),
+            "expected explicit skip warning notice, got: {text:?}"
+        );
     }
 
     /* ── path handling ────────────────────────────────────────────────────── */

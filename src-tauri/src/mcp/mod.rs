@@ -5755,23 +5755,29 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_collision_risk" => {
             let a: CollisionRiskArgs = parse(name, arguments)?;
-            Ok(with_production_retry(|retry| {
-                read_insights(
-                    || match a.path.as_deref() {
-                        Some(path) => json!(insights::collision_row_for_path(&a.repo_path, path)),
-                        None => json!(insights::collision_risk(&a.repo_path)),
-                    },
-                    retry,
-                )
+            Ok(crate::engine::git_cli::with_sandboxed_read(|| {
+                with_production_retry(|retry| {
+                    read_insights(
+                        || match a.path.as_deref() {
+                            Some(path) => {
+                                json!(insights::collision_row_for_path(&a.repo_path, path))
+                            }
+                            None => json!(insights::collision_risk(&a.repo_path)),
+                        },
+                        retry,
+                    )
+                })
             }))
         }
         "waylode_merge_conflicts" => {
             let a: RepoArgs = parse(name, arguments)?;
-            Ok(with_production_retry(|retry| {
-                read_insights(
-                    || json!(insights::merge_conflicts::merge_conflicts(&a.repo_path)),
-                    retry,
-                )
+            Ok(crate::engine::git_cli::with_sandboxed_read(|| {
+                with_production_retry(|retry| {
+                    read_insights(
+                        || json!(insights::merge_conflicts::merge_conflicts(&a.repo_path)),
+                        retry,
+                    )
+                })
             }))
         }
         "waylode_change_context" => {
@@ -7193,8 +7199,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_claim_transfer" => a2a::handle_claim_transfer(parse(name, arguments)?),
         "waylode_worktree_radar" => {
             let a: RepoArgs = parse(name, arguments)?;
-            let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
-                .map_err(CommandError::into_message)?;
+            let report = crate::engine::git_cli::with_sandboxed_read(|| {
+                crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
+            })
+            .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
