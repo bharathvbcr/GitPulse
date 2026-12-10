@@ -301,16 +301,14 @@
             <span class="tabular-nums opacity-70">{rail.entries.length}</span>
           </span>
         </button>
+        <!-- prettier-ignore -->
         <button
           type="button"
           role="tab"
           class="gp-seg-btn flex items-center gap-1 px-1.5! text-micro"
           aria-selected={showingHistory}
           data-active={showingHistory ? "true" : "false"}
-          title="Commit history — pick or compare commits ({shortcutTextLabel(
-            '⌥H',
-            $hostPlatform.os,
-          )})"
+          title="Commit history — pick or compare commits ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
           onclick={() => (tab = "history")}
           data-history-tab
         >

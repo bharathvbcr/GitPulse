@@ -66,55 +66,27 @@
   <defs>
     <!-- waylode-mark-defs:start -->
     {#if activePaletteId === "cobalt"}
-      <linearGradient
-        id="{uid}-stroke"
-        x1="3"
-        y1="27"
-        x2="29"
-        y2="6"
-        gradientUnits="userSpaceOnUse"
-      >
+      <linearGradient id="{uid}-stroke" x1="3" y1="27" x2="29" y2="6" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#7dd3fc" />
         <stop offset="52%" stop-color="#38bdf8" />
         <stop offset="100%" stop-color="#3b82f6" />
       </linearGradient>
     {:else}
-      <linearGradient
-        id="{uid}-stroke"
-        x1="3"
-        y1="27"
-        x2="29"
-        y2="6"
-        gradientUnits="userSpaceOnUse"
-      >
+      <linearGradient id="{uid}-stroke" x1="3" y1="27" x2="29" y2="6" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color={palette.lit[0]} />
         <stop offset="52%" stop-color={palette.lit[1]} />
         <stop offset="100%" stop-color={palette.lit[2]} />
       </linearGradient>
     {/if}
     {#if activeStyle !== "way-arc"}
-      <linearGradient
-        id="{uid}-shade"
-        x1="60"
-        y1="60"
-        x2="260"
-        y2="260"
-        gradientUnits="userSpaceOnUse"
-      >
+      <linearGradient id="{uid}-shade" x1="60" y1="60" x2="260" y2="260" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color={palette.shade[0]} />
         <stop offset="100%" stop-color={palette.shade[1]} />
       </linearGradient>
     {/if}
     {#if variant === "badge"}
       {#if activePaletteId === "cobalt"}
-        <linearGradient
-          id="{uid}-badge"
-          x1="0"
-          y1="0"
-          x2="32"
-          y2="32"
-          gradientUnits="userSpaceOnUse"
-        >
+        <linearGradient id="{uid}-badge" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#0f172a" />
           <stop offset="100%" stop-color="#060a14" />
         </linearGradient>
@@ -123,14 +95,7 @@
           <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
         </radialGradient>
       {:else}
-        <linearGradient
-          id="{uid}-badge"
-          x1="0"
-          y1="0"
-          x2="32"
-          y2="32"
-          gradientUnits="userSpaceOnUse"
-        >
+        <linearGradient id="{uid}-badge" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color={palette.plate[0]} />
           <stop offset="100%" stop-color={palette.plate[1]} />
         </linearGradient>

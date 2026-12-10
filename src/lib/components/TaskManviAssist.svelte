@@ -370,13 +370,10 @@
    * Not `!appleAsk.ok`: that is also false for the input (no field chosen,
    * notes too long), which is the same choice the Manvi side refuses.
    */
+  // prettier-ignore
   const noModel = $derived(
-    !disabled &&
-      !acting &&
-      !liveAttempt &&
-      (engine === "apple"
-        ? apple !== null && apple.state !== "available"
-        : !configPending && !manviReady),
+    !disabled && !acting && !liveAttempt
+      && (engine === "apple" ? apple !== null && apple.state !== "available" : !configPending && !manviReady),
   );
   const revisionDirty = $derived(
     proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false,
@@ -453,9 +450,8 @@
   $effect(() => {
     onEngine(engineName);
   });
-  $effect(() => {
-    onFlash([...flash]);
-  });
+  // prettier-ignore
+  $effect(() => { onFlash([...flash]); });
   // Whether something is waiting to be reviewed. The sheet draws a dot on the
   // Task tab from this, so a reader sitting on Agent knows to come back.
   $effect(() => {
@@ -508,9 +504,9 @@
   $effect(() => {
     if (!active || !proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
-    return createAdaptiveTimer(() => {
-      void poll(id);
-    }, 1000);
+    // prettier-ignore
+
+    return createAdaptiveTimer(() => { void poll(id); }, 1000);
   });
   // A live attempt the review is not on — the reader picked an older one —
   // is still followed, through the history read, so the picker's states and
@@ -525,9 +521,8 @@
     )
       return;
     const id = latestActive.id;
-    return createAdaptiveTimer(() => {
-      if (!acting && !editing) void follow(id);
-    }, 2000);
+    // prettier-ignore
+    return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
   });
   /**
    * Read the model configuration, sharing one request between callers.
@@ -749,12 +744,8 @@
 
   async function generate() {
     if (askDisabled && !quick) {
-      error =
-        gate ??
-        (engine === "apple" ? appleAsk.reason : fieldReason) ??
-        (liveAttempt
-          ? "A suggestion is already in progress."
-          : `${engineName} cannot draft this task yet.`);
+      // prettier-ignore
+      error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason) ?? (liveAttempt ? "A suggestion is already in progress." : `${engineName} cannot draft this task yet.`);
       return;
     }
     if (quick && (liveAttempt || disabled || controlsLocked || !available.length || !task)) return;
@@ -889,9 +880,8 @@
               : labels[proposal.state];
         flash = [...changed];
         if (flashTimer) clearTimeout(flashTimer);
-        flashTimer = setTimeout(() => {
-          flash = [];
-        }, 1600);
+        // prettier-ignore
+        flashTimer = setTimeout(() => { flash = []; }, 1600);
       } else {
         note =
           method === "enhancements.revise"
@@ -1314,11 +1304,8 @@
                 {proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}
               </small>
               <pre class="suggestion">{proposal.proposed[field]}</pre>
-              {#if editing}<label
-                  oninput={(event) => event.stopPropagation()}
-                  onchange={(event) => event.stopPropagation()}
-                >
-                  Revised {field}<textarea
+              {#if editing}<!-- prettier-ignore -->
+                <label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea
                     class="gp-field-multi"
                     bind:value={revisionDraft[field]}
                     rows={field === "title" ? 2 : 5}

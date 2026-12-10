@@ -5,8 +5,8 @@
   import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import {
-    rebasePlanProblem,
+  // prettier-ignore
+  import { rebasePlanProblem,
     moveRebaseItem,
     seedRebasePlan,
     shouldReseed,
@@ -89,8 +89,8 @@
     // redirect the completion effects ($repoStore.currentPath re-read after
     // the awaits would target whatever tab is now active).
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null)
-      return;
+    // prettier-ignore
+    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
     isExecuting = true;
     errorMsg = null;
 
@@ -206,11 +206,8 @@
       {/if}
 
       <div bind:this={listEl}>
-        <div
-          class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8"
-          data-dialog-body
-          use:scrollEdgeFade
-        >
+        <!-- prettier-ignore -->
+        <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
           {#each items as commit, _idx (_idx)}
             {@const idx = items.indexOf(commit)}
             <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically

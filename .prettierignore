@@ -11,6 +11,8 @@ apps/mobile/.expo/
 .svelte-kit/
 tests/fixtures/
 scripts/fixtures/
+src/lib/motion/springs.generated.ts
+src/lib/components/Logo.svelte
 *.lock
 bun.lock
 package-lock.json

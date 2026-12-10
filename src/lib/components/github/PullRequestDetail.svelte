@@ -296,9 +296,8 @@
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>
-        Try again
-      </button>
+      <!-- prettier-ignore -->
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
     </div>
   {:else if !detail}
     <Skeleton variant="text" count={2} />

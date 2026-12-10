@@ -388,12 +388,8 @@
   way to icons only in the narrowest panes; the aria-label keeps each name.
 -->
 {#snippet modeSwitch()}
-  <div
-    class="gp-segmented"
-    role="group"
-    aria-label="Markdown view"
-    data-markdev-modes={layout.toolbar}
-  >
+  <!-- prettier-ignore -->
+  <div class="gp-segmented" role="group" aria-label="Markdown view" data-markdev-modes={layout.toolbar}>
     <button
       type="button"
       onclick={() => (viewMode = "rendered")}
@@ -727,9 +723,9 @@
         data-markdev-split={layout.splitDirection}
       >
         <!-- Raw Editor Pane -->
+        <!-- prettier-ignore -->
         <div
-          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 basis-0 overflow-hidden {layout.splitDirection ===
-          'vertical'
+          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 basis-0 overflow-hidden {layout.splitDirection === 'vertical'
             ? 'w-full min-w-0 min-h-0'
             : 'h-full min-h-0 min-w-[260px]'}"
           data-markdev-split-raw

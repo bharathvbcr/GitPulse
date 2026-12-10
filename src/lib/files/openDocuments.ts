@@ -431,11 +431,9 @@ export async function saveDocument(
     await editorFileSaveQueue.run(fileSaveKey(repo, target), async () => {
       options.beforeWrite?.();
       const doc = documents.get(documentKey(repo, target));
-      const judged = saveBase(
-        doc?.draft ?? undefined,
-        doc?.blob?.disk_base ?? null,
-        options.overrideBase,
-      );
+      // prettier-ignore
+
+      const judged = saveBase(doc?.draft ?? undefined, doc?.blob?.disk_base ?? null, options.overrideBase);
       if (judged === "unbased") throw new UnbasedDraft(target);
       const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
         repoPath: repo,

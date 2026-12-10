@@ -705,16 +705,14 @@
     >
       <ExternalLink size={13} />
     </button>
+    <!-- prettier-ignore -->
     <button
       type="button"
       class="gp-btn px-1.5! text-micro! text-textMuted hover:text-textPrimary shrink-0"
       data-size="sm"
       data-testid="browser-focus-escape"
       aria-label="Return focus to Waylode"
-      title="Return focus to Waylode navigation ({shortcutTextLabel(
-        '⌃`',
-        $hostPlatform.os,
-      )} toggles dock · Esc in address bar)"
+      title="Return focus to Waylode navigation ({shortcutTextLabel('⌃`', $hostPlatform.os)} toggles dock · Esc in address bar)"
       onclick={escapeToWaylode}
     >
       <CornerUpLeft size={11} />

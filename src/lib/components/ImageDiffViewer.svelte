@@ -173,9 +173,8 @@
           </p>
         </div>
         {#if onRetry}
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>
-            Try again
-          </button>
+          <!-- prettier-ignore -->
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
         {/if}
       </div>
     {:else if !oldSrc && !newSrc}
@@ -193,12 +192,12 @@
             data-image-canvas={stageSurfaceAttr}
           >
             {#if oldSrc}
+              <!-- prettier-ignore -->
+
               <img
                 src={oldSrc}
                 alt={`Before version of ${filePath}`}
-                class={isSvgDiff
-                  ? "w-full h-full object-contain p-3"
-                  : "max-w-full max-h-full object-contain"}
+                class={isSvgDiff ? "w-full h-full object-contain p-3" : "max-w-full max-h-full object-contain"}
               />
             {:else}
               <span class="text-textMuted text-xs">{OLD_ABSENT}</span>

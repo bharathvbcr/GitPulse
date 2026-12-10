@@ -1237,8 +1237,9 @@
     <p class="tab-hint">{editorTabHint(tab, saved)}</p>
   {/if}
   <div class="sheet-body" use:scrollEdgeFade>
-    <form
-      id="task-editor-form-{id}"
+    <!-- prettier-ignore -->
+
+    <form id="task-editor-form-{id}"
       novalidate
       onsubmit={(e) => {
         e.preventDefault();
@@ -1858,6 +1859,8 @@
                      subtasks. They used to hang off the bottom of "Status and
                      scheduling", where nothing said they were there. -->
                   <fieldset disabled={enhancementBusy}>
+                    <!-- prettier-ignore -->
+
                     <TaskRelations
                       bind:checklist={draft.checklist}
                       bind:links={draft.links}
@@ -1865,8 +1868,7 @@
                       task={current}
                       bind:this={relations}
                       acceptanceCriteria={current?.acceptance_criteria ?? []}
-                      criteriaUnsaved={criteriaList.join("\n") !==
-                        (current?.acceptance_criteria ?? []).join("\n")}
+                      criteriaUnsaved={criteriaList.join("\n") !== (current?.acceptance_criteria ?? []).join("\n")}
                       repositories={known}
                       {openTabs}
                       repositoryPath={$repoStore.currentPath ?? ""}
@@ -1976,6 +1978,7 @@
   </footer>
 </aside>
 
+<!-- prettier-ignore -->
 <style>
   /* `[hidden]` is Tailwind preflight's zero-specificity rule, so any
      `display` this file sets on `.pane` would silently beat it and leave
@@ -2161,7 +2164,7 @@
     gap: 10px;
     align-items: center;
   }
-  header {
+  header{
     padding: 16px 18px;
     justify-content: space-between;
     flex-shrink: 0;
@@ -2223,7 +2226,7 @@
   button:disabled {
     opacity: 0.5;
   }
-  footer {
+  footer{
     flex-shrink: 0;
     flex-wrap: wrap;
     padding: 10px 18px 16px;

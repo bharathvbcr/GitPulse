@@ -107,10 +107,10 @@
     <!-- Not checked is not "none": the notice is the unknown tone, drawn
          dashed, so it cannot be mistaken for a clean result. -->
     <div role="status" class="gp-notice" data-tone="unknown">
+      <!-- prettier-ignore -->
       <div class="min-w-0 flex-1">
         Not checked. Use <span class="font-medium">Check GitHub alerts</span>
-        above to fetch them — no result has been loaded for this repository, which is not the same as
-        there being none.
+        above to fetch them — no result has been loaded for this repository, which is not the same as there being none.
       </div>
     </div>
   {:else if report.error}

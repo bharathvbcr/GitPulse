@@ -151,9 +151,10 @@
   >
     <div class="receipt">
       <div class="receipt-head">
-        <span class="receipt-logo" aria-hidden="true">
-          <Logo size={20} variant="badge" />
-        </span><strong>{notice?.title || "Waylode activity"}</strong>
+        <!-- prettier-ignore -->
+        <span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>
+          {notice?.title || "Waylode activity"}
+        </strong>
       </div>
       <p>
         {notice?.target_status === "current"
@@ -194,14 +195,11 @@
     >
       {error}
     </span>
+    <!-- prettier-ignore -->
+
     <button
       type="button"
-      class="gp-btn"
-      onclick={() => {
-        error = "";
-      }}
-    >
-      Dismiss
+      class="gp-btn" onclick={() => { error = ""; }}>Dismiss
     </button>
   </div>{/if}
 

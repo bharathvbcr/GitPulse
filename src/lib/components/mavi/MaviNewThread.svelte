@@ -1278,9 +1278,9 @@
   {#if agent === "agy"}
     <div class="w-full flex flex-col items-center gap-2">
       {#if agyHasInMemoryImage}
+        <!-- prettier-ignore -->
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
-          Clipboard images without a file path can't be sent directly to Antigravity; save the image
-          to a file first.
+          Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.
         </p>
       {/if}
       <p class="text-meta text-textMuted flex items-center gap-1.5">

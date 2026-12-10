@@ -237,11 +237,9 @@
     });
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
-    claimDocuments(
-      repo,
-      HOLDER,
-      tabState.tabs.map((tab) => tab.path),
-    );
+    // prettier-ignore
+
+    claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
     if (isExplorerBrowseFolder(repo)) return;
     savePersistedEditorTabs(
       repo,
@@ -928,15 +926,13 @@
   <!-- The Code page's own bar sits on the page's ground, like the window's
        header rows: no band fill and no edge line under it. -->
   <div class="flex items-center px-1.5 shrink-0 h-9 gap-1.5" data-file-view-bar>
+    <!-- prettier-ignore -->
     <button
       type="button"
       onclick={() => toggleSidePane("explorer")}
       aria-label="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer"
       aria-pressed={paneLayout.explorerVisible}
-      title="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer ({shortcutTextLabel(
-        '⌘B',
-        $hostPlatform.os,
-      )})"
+      title="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer ({shortcutTextLabel('⌘B', $hostPlatform.os)})"
       class="gp-icon-btn shrink-0 {paneLayout.explorerVisible
         ? 'text-accent bg-accent/15'
         : 'text-textMuted hover:text-textPrimary'}"
@@ -967,9 +963,10 @@
           {#each openTabs as tab (tab.path)}
             {@const isActive = tab.path === activeTabPath}
             {@const tabDirty = isTabDirty(tab.path)}
-            {@const tabKind = isBrowseFolder
-              ? "clean"
-              : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
+            {@const tabKind = // prettier-ignore
+              isBrowseFolder
+                ? "clean"
+                : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
             <div
               role="tab"
               data-editor-tab={tab.path}

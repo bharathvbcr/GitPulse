@@ -400,12 +400,8 @@
               class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary"
             >
               {#if row.item.attachments?.length}
-                <MaviAttachmentBar
-                  attachments={row.item.attachments}
-                  readonly
-                  {root}
-                  onOpenFile={onOpenAttachment ?? onOpenFile}
-                />
+                <!-- prettier-ignore -->
+                <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
               {/if}
               {@render sharedFrom()}
               {#if parts.body}

@@ -72,11 +72,14 @@
     choices.includes(current) ? choices : [...choices, current].sort((a, b) => a - b);
   function setScope<K extends keyof ReclaimScopes>(key: K, value: ReclaimScopes[K]) {
     if (!draft) return;
+    // prettier-ignore
     draft.scopes = { ...scopesOf(draft), [key]: value };
     edited();
   }
   function setBudget<K extends keyof CloneBudget>(key: K, value: CloneBudget[K]) {
     if (!draft) return;
+    // prettier-ignore
+
     draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value };
     edited();
   }

@@ -232,9 +232,8 @@
   /** Copies the diagnostics, stamped with the moment of copying. */
   async function copyDiagnostics(): Promise<void> {
     diagnosticsCopyFailed = false;
-    const copied = await diagnosticsFlash.copy(
-      formatFirebaseDiagnostics(diagnosticsInput(Date.now())),
-    );
+    // prettier-ignore
+    const copied = await diagnosticsFlash.copy(formatFirebaseDiagnostics(diagnosticsInput(Date.now())));
     // A copy that did not happen must not look like one that did: the reader
     // would paste whatever was on the clipboard before into a bug report.
     diagnosticsCopyFailed = !copied;
@@ -700,12 +699,8 @@
            classification separates both from a CLI that crashed at startup,
            which the 2.0 beta rendered as an unexplained "permissions" error. -->
       {#if status.cli.failure}
-        {@render failureNotice(
-          "Firebase CLI unavailable",
-          status.cli.failure,
-          null,
-          status.cli.reason,
-        )}
+        <!-- prettier-ignore -->
+        {@render failureNotice("Firebase CLI unavailable", status.cli.failure, null, status.cli.reason)}
       {:else}
         <div class="gp-notice" data-tone="warn">
           {status.cli.reason ?? "The Firebase CLI is not available."}
@@ -836,9 +831,9 @@
           Backend listing unavailable: {backendsError}
         </div>
       {:else if backends && !backends.checked && backends.failure}
-        {@render failureNotice(
-          "Backend listing did not run",
-          backends.failure,
+        <!-- prettier-ignore -->
+
+        {@render failureNotice("Backend listing did not run", backends.failure,
           backends.account,
           backends.error,
         )}
@@ -883,9 +878,9 @@
           </button>
         </div>
       {:else if rollouts && !rollouts.checked && rollouts.failure}
-        {@render failureNotice(
-          "Rollout listing did not run",
-          rollouts.failure,
+        <!-- prettier-ignore -->
+
+        {@render failureNotice("Rollout listing did not run", rollouts.failure,
           rollouts.account,
           rollouts.error,
         )}

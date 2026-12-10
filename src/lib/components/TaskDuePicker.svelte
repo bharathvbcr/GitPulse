@@ -342,156 +342,41 @@
   </div>
 {/if}
 
+<!-- prettier-ignore -->
 <style>
-  .due {
-    position: relative;
-    min-width: 0;
-  }
-  .due-trigger {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    width: 100%;
-    text-align: left;
-    padding: 8px 12px;
-    border: 1px solid var(--gp-edge);
-    border-radius: var(--gp-r-full);
-    background: rgb(var(--c-bg) / 0.6);
-    color: rgb(var(--c-text-muted));
-    font: inherit;
-    font-size: var(--text-xs);
-    cursor: pointer;
-    min-width: 0;
-  }
-  .due-trigger:hover:not(:disabled) {
-    border-color: rgb(var(--c-accent));
-  }
-  .due-trigger:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
+  .due{position:relative;min-width:0}
+  .due-trigger{display:flex;align-items:center;gap:7px;width:100%;text-align:left;padding:8px 12px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-full);background:rgb(var(--c-bg) / 0.6);color:rgb(var(--c-text-muted));font:inherit;font-size:var(--text-xs);cursor:pointer;min-width:0}
+  .due-trigger:hover:not(:disabled){border-color:rgb(var(--c-accent))}
+  .due-trigger:disabled{opacity:.5;cursor:not-allowed}
   /* Muted until there is a deadline, so "No due date" reads as the absence it
      is rather than as a value someone chose. */
-  .due-trigger.set {
-    color: rgb(var(--c-text));
-  }
-  .due-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .due-relative {
-    flex-shrink: 0;
-  }
+  .due-trigger.set{color:rgb(var(--c-text))}
+  .due-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .due-relative{flex-shrink:0}
 
-  .due-popup {
-    position: fixed;
-    width: min(286px, 92vw);
-    padding: 10px;
-    font-size: var(--text-xs);
-    color: rgb(var(--c-text));
-  }
-  .phrase-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    border: 1px solid var(--gp-edge);
-    border-radius: var(--gp-r-sm);
-    background: rgb(var(--c-bg) / 0.6);
-    padding: 5px 8px;
-    margin-bottom: 9px;
-  }
-  .phrase {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    font-size: var(--text-xs);
-    outline: none;
-  }
-  .phrase::placeholder {
-    color: rgb(var(--c-text-muted) / 0.7);
-  }
+  .due-popup{position:fixed;width:min(286px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
+  .phrase-row{display:flex;align-items:center;gap:6px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
+  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
+  .phrase::placeholder{color:rgb(var(--c-text-muted) / 0.7)}
   /* The reading is a button, not a label: seeing what was understood and
      accepting it are the same gesture. */
-  .reading {
-    flex-shrink: 0;
-    font-size: var(--text-micro);
-    color: rgb(var(--c-accent));
-    white-space: nowrap;
-  }
+  .reading{flex-shrink:0;font-size:var(--text-micro);color:rgb(var(--c-accent));white-space:nowrap}
 
-  .cal-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 8px;
-  }
-  .cal-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
-  }
-  .cal-grid {
-    display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
-    gap: 2px;
-  }
-  .dow {
-    text-align: center;
-    font-size: var(--text-micro);
-    color: rgb(var(--c-text-muted));
-    padding-bottom: 3px;
-  }
-  .day {
-    border: 1px solid transparent;
-    background: none;
-    border-radius: var(--gp-r-sm);
-    padding: 6px 0;
-    font: inherit;
-    font-size: var(--text-meta);
-    color: rgb(var(--c-text));
-    cursor: pointer;
-  }
+  .cal-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}
+  .cal-title{font-size:var(--text-xs);font-weight:600}
+  .cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+  .dow{text-align:center;font-size:var(--text-micro);color:rgb(var(--c-text-muted));padding-bottom:3px}
+  .day{border:1px solid transparent;background:none;border-radius:var(--gp-r-sm);padding:6px 0;font:inherit;font-size:var(--text-meta);color:rgb(var(--c-text));cursor:pointer}
   /* Slash-alpha, not a flat token: an alpha-less fill is a slab that paints
      over the window material rather than reading as a recess in it. */
-  .day:hover {
-    background: rgb(var(--c-surface-hover) / 0.7);
-  }
-  .day[data-outside="true"] {
-    color: rgb(var(--c-text-muted) / 0.55);
-  }
+  .day:hover{background:rgb(var(--c-surface-hover) / 0.7)}
+  .day[data-outside="true"]{color:rgb(var(--c-text-muted) / 0.55)}
   /* Outline is "you are here", fill is "this is chosen". Drawing today filled
      as well made the old grid ambiguous on the day a task was due. */
-  .day[data-today="true"] {
-    border-color: rgb(var(--c-border));
-    font-weight: 600;
-  }
-  .day[data-selected="true"] {
-    background: rgb(var(--c-accent));
-    color: rgb(var(--c-on-accent));
-    font-weight: 600;
-    border-color: rgb(var(--c-accent));
-  }
+  .day[data-today="true"]{border-color:rgb(var(--c-border));font-weight:600}
+  .day[data-selected="true"]{background:rgb(var(--c-accent));color:rgb(var(--c-on-accent));font-weight:600;border-color:rgb(var(--c-accent))}
 
-  .cal-time {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 10px;
-  }
-  .time {
-    flex: 1;
-    min-width: 0;
-  }
-  .cal-quick {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    margin-top: 8px;
-  }
+  .cal-time{display:flex;align-items:center;gap:6px;margin-top:10px}
+  .time{flex:1;min-width:0}
+  .cal-quick{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
 </style>

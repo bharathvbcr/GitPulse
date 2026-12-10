@@ -476,21 +476,16 @@
         {/each}
       </nav>
 
-      <div
-        class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8"
-        data-dialog-body
-        use:scrollEdgeFade
-      >
+      <!-- prettier-ignore -->
+
+      <div class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         <div class="flex items-center gap-2.5">
           {#if step === "welcome"}
             <Logo size={28} variant="badge" />
           {/if}
-          <h1
-            id="product-tour-title"
-            bind:this={heading}
-            tabindex="-1"
-            class="text-lg font-semibold text-textPrimary outline-none"
-          >
+          <!-- prettier-ignore -->
+
+          <h1 id="product-tour-title" bind:this={heading} tabindex="-1" class="text-lg font-semibold text-textPrimary outline-none">
             {chapter.title}
           </h1>
         </div>
@@ -646,6 +641,8 @@
             </div>
           </div>
           <div class="flex flex-wrap gap-2">
+            <!-- prettier-ignore -->
+
             <button type="button" class="gp-btn" onclick={onTasks}>Open Tasks</button>
             <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
           </div>
@@ -862,6 +859,8 @@
             access. Opening Waylode at login is optional in Settings.
           </p>
           <div class="flex flex-wrap gap-2">
+            <!-- prettier-ignore -->
+
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
             <button type="button" class="gp-btn" onclick={openPermissionsPanel}>
               Open Privacy &amp; Permissions

@@ -98,10 +98,8 @@
       event.preventDefault();
       onClose();
     }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      event.preventDefault();
-      launch();
-    }
+    // prettier-ignore
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
   }
 </script>
 
@@ -131,13 +129,13 @@
         <p class="title" title={card.title}>{card.title}</p>
         <p class="meta">Saved revision {card.revision} · {describeHandoff(settings)}</p>
       </div>
+      <!-- prettier-ignore -->
+
       <button
         bind:this={closeButton}
         type="button"
         class="gp-icon-btn"
-        data-size="md"
-        aria-label="Close agent handoff"
-        disabled={!closable}
+        data-size="md" aria-label="Close agent handoff" disabled={!closable}
         onclick={onClose}
       >
         <X size={14} />

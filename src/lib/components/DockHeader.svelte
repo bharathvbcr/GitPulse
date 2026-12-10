@@ -303,12 +303,8 @@
         aria-hidden="true"
         data-testid="dock-agents-attention"
       ></span>
-      <span class="sr-only">
-        , {agentAttention}
-        {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0
-          ? `, ${agentsRunning} running`
-          : ""}
-      </span>
+      <!-- prettier-ignore -->
+      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
     {:else if entry.id === "agents" && agentsRunning > 0}
       <Loader2
         size={10}
@@ -323,10 +319,8 @@
       >
         {agentsRunning}
       </span>
-      <span class="sr-only">
-        , {agentsRunning}
-        {agentsRunning === 1 ? "agent" : "agents"} running
-      </span>
+      <!-- prettier-ignore -->
+      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
     {/if}
   </button>
 {/snippet}

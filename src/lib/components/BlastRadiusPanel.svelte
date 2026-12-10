@@ -190,15 +190,9 @@
         {/if}
 
         {#if cancelledSeeds.length > 0}
-          <p
-            class="text-micro text-warn"
-            title={boundedJoin(
-              cancelledSeeds.map((s) => s.seed),
-              12,
-            )}
-          >
-            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a partial
-            answer, not an unindexed map.
+          <!-- prettier-ignore -->
+          <p class="text-micro text-warn" title={boundedJoin(cancelledSeeds.map((s) => s.seed), 12)}>
+            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a partial answer, not an unindexed map.
           </p>
         {/if}
 

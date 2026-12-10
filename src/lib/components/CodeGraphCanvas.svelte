@@ -163,7 +163,8 @@
   const globeAvailable = $derived(/^(?:file|symbol)s?$/.test(model.level ?? ""));
   const globeActive = $derived(globeOn && globeAvailable);
   // Laid out on the sphere only while the globe is showing.
-  const unitPoints = $derived.by(() => (globeActive ? layoutOnSphere(model) : []));
+  // prettier-ignore
+  const unitPoints = $derived.by(() => globeActive ? layoutOnSphere(model) : []);
   const nodeOrder = $derived(new Map(model.nodes.map((node, i) => [node.id, i])));
 
   const matches = $derived(

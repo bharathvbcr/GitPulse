@@ -175,6 +175,7 @@
         return;
       }
       notice = `Copied ${rule} — review it in the repository's .gitignore. Tracked files remain tracked.`;
+      // prettier-ignore
     } catch (e) {
       error = formatError(e);
     }

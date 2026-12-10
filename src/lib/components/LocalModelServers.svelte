@@ -133,14 +133,11 @@
                     nobody asked, and rendering that as "no tools" would make a
                     capable model look incapable.
                   -->
+                  <!-- prettier-ignore -->
                   <span
                     class="gp-chip shrink-0"
                     data-kind="label"
-                    data-tone={!model.capabilities_known
-                      ? "unknown"
-                      : model.supports_tools
-                        ? "accent"
-                        : "neutral"}
+                    data-tone={!model.capabilities_known ? "unknown" : model.supports_tools ? "accent" : "neutral"}
                   >
                     {toolSupportLabel(model)}
                   </span>

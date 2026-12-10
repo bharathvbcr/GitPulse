@@ -80,9 +80,8 @@
   let taskAddingNumber = $state<number | null>(null);
   let batchAdding = $state(false);
 
-  const unimportedIssues = $derived(
-    issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)),
-  );
+  // prettier-ignore
+  const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
   // Unknown, not zero: with no catalog every issue would look new.
   const unimportedCount = $derived(repoTasks === null ? 0 : unimportedIssues.length);
   const importPaused = $derived(repoTasks === null && issues.length > 0);
@@ -150,9 +149,8 @@
       repoTasksError = failure("read", "the task list", cause);
     },
   });
-  function scheduleRefreshRepoTasks() {
-    repoTaskLoader.schedule();
-  }
+  // prettier-ignore
+  function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }
 
   async function loadRepoTasks(repoPath: string = $repoStore.currentPath ?? "") {
     if (!repoPath) {

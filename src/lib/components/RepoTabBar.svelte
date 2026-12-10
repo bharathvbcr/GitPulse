@@ -1416,14 +1416,14 @@
     data-testid="{spec.id}-tab-chip"
     data-surface={spec.id}
   >
+    <!-- prettier-ignore -->
+
     <button
       type="button"
       role="tab"
       class="flex items-center gap-1.5 flex-1 bg-transparent border-0 p-0 text-inherit font-medium"
       aria-selected={spec.open}
-      aria-label={surfaceCount > 0
-        ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim()
-        : spec.label}
+      aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}
       tabindex={spec.open || fallbackStop === spec.id ? 0 : -1}
       data-surface-tab={spec.id}
       data-tour={spec.tour}
@@ -2078,11 +2078,9 @@
     data-tauri-drag-region
     data-drag-zone
   >
-    <div
-      class="gp-separator pointer-events-none m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!"
-      aria-hidden="true"
-      data-drag-zone-rule
-    ></div>
+    <!-- prettier-ignore -->
+
+    <div class="gp-separator pointer-events-none m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true" data-drag-zone-rule></div>
   </div>
 
   <!-- Open is pinned to the right of the title row, the first control of the
@@ -2484,11 +2482,11 @@
         <!-- The group row opens the group picker in place of this page: every
            open group, the tab's parent folder, or a new group. -->
         {#if tab.group}
+          <!-- prettier-ignore -->
+
           <button
             role="menuitem"
-            class="gp-menu-item"
-            data-group-submenu
-            aria-haspopup="menu"
+            class="gp-menu-item" data-group-submenu aria-haspopup="menu"
             aria-expanded="false"
             onclick={openGroupPage}
           >
@@ -2508,11 +2506,11 @@
             <span>Remove from group</span>
           </button>
         {:else}
+          <!-- prettier-ignore -->
+
           <button
             role="menuitem"
-            class="gp-menu-item"
-            data-group-submenu
-            aria-haspopup="menu"
+            class="gp-menu-item" data-group-submenu aria-haspopup="menu"
             aria-expanded="false"
             onclick={openGroupPage}
           >

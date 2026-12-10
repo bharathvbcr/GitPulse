@@ -639,10 +639,9 @@
       // The lines are a draft, not the file, only while it differs from what was read. The draft
       // is the shared one when the host supplies it: another view of this file may be the one
       // typing, and this viewer's own buffer only follows it.
-      unsaved:
-        draftContent !== null
-          ? draftContent !== editBaseline
-          : isEditing && editDraft !== editBaseline,
+      // prettier-ignore
+
+      unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline,
     });
     if (!composed.text) {
       toastStore.error("That selection is past the end of the file.");
@@ -1122,15 +1121,13 @@
                 <ChevronDown size={12} />
               </button>
             {/if}
+            <!-- prettier-ignore -->
             <button
               type="button"
               onclick={addSelectionToTray}
               data-testid="code-add-to-tray"
               class="gp-btn py-0.5! px-2! flex items-center gap-1 text-meta"
-              title="Set this range aside in the context tray, to insert with others ({shortcutTextLabel(
-                '⌥⌘L',
-                $hostPlatform.os,
-              )})"
+              title="Set this range aside in the context tray, to insert with others ({shortcutTextLabel('⌥⌘L', $hostPlatform.os)})"
             >
               <ListPlus size={11} />
               <span>Tray</span>

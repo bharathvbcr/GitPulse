@@ -285,6 +285,8 @@
     if (
       (e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) &&
       !isInput &&
+      // prettier-ignore
+
       !isOpen &&
       !isModalOccupied()
     ) {

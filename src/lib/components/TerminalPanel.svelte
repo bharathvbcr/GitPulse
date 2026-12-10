@@ -251,12 +251,8 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
-  import {
-    gatePostureBadge,
-    isolationReducedBadge,
-    oscAttentionLabel,
-    oscStatusBadge,
-  } from "../terminal/dockAgents";
+  // prettier-ignore
+  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
@@ -619,24 +615,23 @@
    * and a dock that saved it before the toggle existed opens in Shell with the
    * Explorer showing.
    */
-  let section = $state<DockSection>(
-    untrack(() => {
-      const saved = get(dockSection);
-      if (saved !== "files") return saved;
-      terminalExplorerSidebar.setOpen(true);
-      dockSection.set("shell");
-      return "shell";
-    }),
-  );
+  // prettier-ignore
+  let section = $state<DockSection>(untrack(() => {
+    const saved = get(dockSection);
+    if (saved !== "files") return saved;
+    terminalExplorerSidebar.setOpen(true);
+    dockSection.set("shell");
+    return "shell";
+  }));
   /**
    * "shell" while the pane canvas is on screen (the Shell section),
    * "console" while it is not (Console, and the Agents lens, which treats the
    * panes as off-screen exactly as the Console does). Every on-screen check
    * below reads this, so xterm fit and GPU slots follow the section.
    */
-  const mode = $derived<PtyMode>(
-    section === "agents" || section === "console" ? "console" : "shell",
-  );
+  // prettier-ignore
+
+  const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");
   function setSection(next: DockSection) {
     if (next === "files") {
       showExplorer();
@@ -818,10 +813,8 @@
   // actually on screen, so the page's own rail yields to it.
   const railPanel = Symbol("dock-rail");
   $effect(() => {
-    setDockExplorerShown(
-      railPanel,
-      visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null,
-    );
+    // prettier-ignore
+    setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);
   });
   onDestroy(() => setDockExplorerShown(railPanel, null));
   // The pin lasts until the rail is closed or another tab is picked.
@@ -843,9 +836,8 @@
     });
   });
   /** On screen: the reader's saved choice, unless the sidebar already shows this checkout's tree. */
-  const explorerSidebarOpen = $derived(
-    Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree,
-  );
+  // prettier-ignore
+  const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);
   /** This checkout's tree is on screen, beside Shell's panes (not behind a lens) or in the sidebar: the Explorer toggles read pressed. */
   const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);
   /**
@@ -885,12 +877,8 @@
     "tab",
     "split",
   ] as const satisfies readonly SidebarFileOpenTarget[];
-  const DOCK_OPEN_TARGETS_WITH_CODE = [
-    "auto",
-    "tab",
-    "split",
-    "code",
-  ] as const satisfies readonly SidebarFileOpenTarget[];
+  // prettier-ignore
+  const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"] as const satisfies readonly SidebarFileOpenTarget[];
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
   let explorerResizing = $state(false);
   let explorerAsideEl = $state<HTMLElement | null>(null);
@@ -3197,10 +3185,8 @@
     );
   }
 
-  async function requestClose(
-    id: string,
-    origin: KillOrigin = "tab_close",
-  ): Promise<"closed" | "declined" | "spared" | "failed"> {
+  // prettier-ignore
+  async function requestClose(id: string, origin: KillOrigin = "tab_close"): Promise<"closed" | "declined" | "spared" | "failed"> {
     if (closing.has(id)) return "declined";
     closing.add(id);
     try {
@@ -3276,9 +3262,9 @@
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
-        claimed.complete(
-          reference
-            ? sendReferenceToAgent(reference.text, reference.checkout || undefined)
+        // prettier-ignore
+
+        claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined)
             : "There is nothing to send.",
         );
         return;
@@ -3977,14 +3963,8 @@
     if (targets.length === 0) return;
     // Stopping ends whatever each child is doing and cannot be undone, so it
     // is asked first, naming what will stop (as closing a running agent's tab does).
-    if (
-      !(await askConfirm({
-        ...stopChildrenQuestion(targets.map((child) => tabLabel(child))),
-        confirmLabel: "Stop",
-        destructive: true,
-      }))
-    )
-      return;
+    // prettier-ignore
+    if (!(await askConfirm({ ...stopChildrenQuestion(targets.map((child) => tabLabel(child))), confirmLabel: "Stop", destructive: true }))) return;
     for (const child of targets) {
       try {
         await sessions[child.id]?.close("stop_children");
@@ -4411,12 +4391,13 @@
     // A Files tab, through the one owner every tab open uses: a file pane
     // already on screen is repointed rather than another opened, and a kept
     // pane keeps its file. The active pane stays where it was.
-    const err = openFileTabFor(filePath, line, column, {
-      focus: true,
-      checkout,
-      keep,
-      activateRepointed: false,
-    });
+    const err = // prettier-ignore
+      openFileTabFor(filePath, line, column, {
+        focus: true,
+        checkout,
+        keep,
+        activateRepointed: false,
+      });
     if (err) sessionError = err;
   }
 
@@ -5607,6 +5588,8 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- Justified: keyboard events bubble from the region's interactive controls; the region itself is not a focus stop. -->
+<!-- prettier-ignore -->
+
 <div
   class="relative flex-1 flex flex-col bg-background h-full min-w-0 text-xs font-sans overflow-hidden"
   role="region"
@@ -5847,6 +5830,8 @@
                   {where}
                 </span>
                 <span class="flex items-center gap-1 shrink-0">
+                  <!-- prettier-ignore -->
+
                   <button
                     type="button"
                     class="gp-btn"
@@ -6229,9 +6214,8 @@
               kind={tab.launcher}
               size={12}
               class="mr-1 align-[-2px]"
-            />{#if splitSlot}<span
-                aria-hidden="true"
-                data-testid="terminal-tab-split-slot"
+            />{#if splitSlot}<!-- prettier-ignore -->
+<span aria-hidden="true" data-testid="terminal-tab-split-slot"
                 class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab
                   ? 'bg-accent/15 text-accent border border-accent/65 font-semibold'
                   : 'bg-surfaceHover text-textMuted border border-border/65'}"
@@ -6307,16 +6291,14 @@
               <Columns2 size={11} />
             </button>
           {/if}
+          <!-- prettier-ignore -->
           <button
             type="button"
             class="gp-icon-btn opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
             data-size="sm"
             onclick={() => void requestClose(tab.id)}
             aria-label={`Close ${tabLabel(tab)}`}
-            title="Close this session ({shortcutTextLabel(
-              '⌃⇧W',
-              $hostPlatform.os,
-            )}) — the process is terminated"
+            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
           >
             <X size={11} />
           </button>
@@ -6778,6 +6760,8 @@
           {/if}
         </div>
       {/if}
+      <!-- prettier-ignore -->
+
       <button
         type="button"
         class="terminal-follow-agent gp-icon-btn {followAgent ? 'text-accent bg-accent/15' : ''}"
@@ -6787,11 +6771,7 @@
         data-testid="terminal-follow-agent-toggle"
         title={followAgent
           ? "Following agent edits in one split — closing that split stops following"
-          : "Follow agent — show modified files & plans in one split pane"}
-        onclick={() => {
-          if (followAgent) stopFollowing();
-          else startFollowing();
-        }}
+          : "Follow agent — show modified files & plans in one split pane"} onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
       >
         <Eye size={13} />
       </button>
@@ -8267,8 +8247,7 @@
         >
           <span class="flex-1">
             {#if stripFull}
-              {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds
-              {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
+              {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
             {:else}
               {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal
               sessions are in use. Close one in Sessions, or raise the limit in Settings → Agents, and
@@ -8831,8 +8810,9 @@
                   if (!hint) return;
                   if (
                     hint.mode !== "swap" &&
-                    !hasPane(splitRoot, draggedTabId) &&
-                    leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES
+                    // prettier-ignore
+
+                    !hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES
                   )
                     return;
                   event.preventDefault();
@@ -9239,6 +9219,8 @@
                     onSendToAgent={sendReferenceToAgent}
                   />
                 {:else if tab.launcher === "file"}
+                  <!-- prettier-ignore -->
+
                   <TerminalFilePane
                     bind:this={filePanes[tab.id]}
                     repoPath={tab.checkout ?? repoPath}
@@ -9266,8 +9248,8 @@
                         preserveReveal: true,
                         folderMode: tab.folderMode,
                       }))}
-                    onOpenInCodeView={tab.folderMode ||
-                    (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
+                    onOpenInCodeView={// prettier-ignore
+tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
                       ? onOpenExternalInCodeView
                         ? (fp, line) =>
                             void onOpenExternalInCodeView(
@@ -9278,7 +9260,7 @@
                             )
                         : undefined
                       : onOpenInCodeView}
-                    {onOpenExplorerPage}
+                    onOpenExplorerPage={onOpenExplorerPage}
                     onDockToSidebar={outerTreeShows(tab.checkout)
                       ? undefined
                       : () => dockFileTabToSidebar(tab.id)}
@@ -9286,6 +9268,8 @@
                     agentRepoPath={repoPath}
                   />
                 {:else if !deferredTabs.has(tab.id)}
+                  <!-- prettier-ignore -->
+
                   <TerminalSession
                     taskRunId={tab.taskRunId}
                     resume={tab.resume}
@@ -9354,9 +9338,7 @@
                       tabStatuses = { ...tabStatuses, [tab.id]: status };
                       terminalLaunchRequests.update(tab.id, status);
                     }}
-                    onIsolation={(isolation) => {
-                      tabIsolation = { ...tabIsolation, [tab.id]: isolation };
-                    }}
+                    onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}
                     onActivity={() => {
                       if (
                         paneOnScreen({
@@ -9602,9 +9584,7 @@
         an interactive session — a REPL, a pager, an agent — use
         <button
           type="button"
-          class="text-accent hover:underline focus-visible:underline"
-          data-testid="console-open-shell"
-          onclick={() => setSection("shell")}
+          class="text-accent hover:underline focus-visible:underline" data-testid="console-open-shell" onclick={() => setSection("shell")}
         >
           Shell
         </button>, which runs outside the gate.

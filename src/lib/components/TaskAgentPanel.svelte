@@ -212,8 +212,8 @@
    * row would keep offering Merge and Discard on a directory that is gone.
    */
   let removedWorktrees = $state<ReadonlySet<string>>(new Set());
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
   const worktreeRemoved = (runId: string) => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
     removedWorktrees = new Set(removedWorktrees).add(runId);
   };
   let decisionRefresh = $state(0);
@@ -313,11 +313,8 @@
   const pendingRow = $derived(
     preparing && !allRuns.some((run) => run.id === preparing?.id) ? preparing : null,
   );
-  const ended = $derived(
-    allRuns
-      .filter((run) => !runHoldsCheckout(run, clock))
-      .sort((a, b) => b.created_at - a.created_at),
-  );
+  // prettier-ignore
+  const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock)).sort((a, b) => b.created_at - a.created_at));
   // `asksForReader` reads a module flag Svelte cannot track. Reading the bell
   // setting first is what recomputes the count when it flips; the store pushes
   // the flag in before it notifies, so the recount sees the new answer.
@@ -1208,17 +1205,9 @@
     </button>
   </header>
 
-  {#if historyError}<div class="gp-notice" data-tone="danger" role="alert">
-      <span class="min-w-0 flex-1">{historyError}</span><button
-        class="gp-btn shrink-0"
-        data-size="sm"
-        type="button"
-        onclick={() => refresh()}
-        disabled={loading}
-      >
-        Try again
-      </button>
-    </div>{/if}
+  <!-- prettier-ignore -->
+
+  {#if historyError}<div class="gp-notice" data-tone="danger" role="alert"><span class="min-w-0 flex-1">{historyError}</span><button class="gp-btn shrink-0" data-size="sm" type="button" onclick={() => refresh()} disabled={loading}>Try again</button></div>{/if}
 
   {#if live.length || pendingRow}
     <h4 class="gp-label">Working now</h4>
@@ -1352,225 +1341,54 @@
     </button>{/if}
 </section>
 
+<!-- prettier-ignore -->
 <style>
-  .task-runs {
-    font-size: var(--text-xs);
-    padding-top: 2px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .agents-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .agents-head h3 {
-    margin: 0;
-  }
-  .agents-head .meta {
-    margin: 2px 0 0;
-  }
-  h4 {
-    margin: 0;
-  }
-  p {
-    color: rgb(var(--c-text-muted));
-    line-height: 1.5;
-    margin: 0;
-  }
-  .meta {
-    color: rgb(var(--c-text-muted));
-    font-size: var(--text-meta);
-  }
-  #task-agent-launch[hidden] {
-    display: none;
-  }
-  .launch-row {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    flex-wrap: wrap;
-    margin: 12px 0 8px;
-  }
-  .gate {
-    flex: 1;
-    min-width: 8rem;
-  }
-  .history-heading {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-top: 12px;
-  }
-  .run-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .run {
-    padding: 10px 11px;
-    border: 1px solid var(--gp-edge);
-    border-radius: var(--gp-r-md);
-    background: rgb(var(--c-bg) / 0.3);
-    min-width: 0;
-  }
-  .run.is-live {
-    border-color: rgb(var(--c-accent) / 0.65);
-    box-shadow: inset 3px 0 0 rgb(var(--c-accent));
-  }
-  .run p {
-    margin: 7px 0 0;
-  }
-  .run > :global(.gp-notice) {
-    margin: 7px 0 0;
-  }
-  .run-head {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .kind {
-    font-size: var(--text-meta);
-    color: rgb(var(--c-text-muted));
-  }
-  .state {
-    margin-left: auto;
-  }
-  .row-message {
-    overflow-wrap: anywhere;
-  }
-  .cause {
-    color: rgb(var(--c-text));
-    overflow-wrap: anywhere;
-  }
-  li[data-tone="error"] .cause {
-    color: rgb(var(--c-danger));
-  }
-  .facts {
-    display: block;
-    color: rgb(var(--c-text-muted));
-    margin: 5px 0 0;
-    overflow-wrap: anywhere;
-  }
-  .sessions {
-    list-style: none;
-    margin: 8px 0 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .sessions li {
-    display: flex;
-    align-items: baseline;
-    gap: 7px;
-    color: rgb(var(--c-text));
-    line-height: 1.45;
-    min-width: 0;
-  }
-  .glance {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    flex: 1;
-  }
-  .headline {
-    font-weight: 500;
-  }
-  .said {
-    color: rgb(var(--c-text));
-    overflow-wrap: anywhere;
-  }
-  .said::before {
-    content: "“";
-  }
-  .said::after {
-    content: "”";
-  }
-  .doing {
-    color: rgb(var(--c-text-muted));
-    font-size: var(--text-meta);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .changes {
-    display: block;
-    margin-top: 3px;
-    color: rgb(var(--c-text-muted));
-  }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: var(--gp-r-full);
-    flex-shrink: 0;
-    transform: translateY(-1px);
-    background: rgb(var(--c-text-muted) / 0.6);
-  }
-  li[data-tone="active"] .dot {
-    background: rgb(var(--c-ok));
-  }
-  li[data-tone="needs-you"] .dot {
-    background: rgb(var(--c-warn));
-    box-shadow: 0 0 0 3px rgb(var(--c-warn) / 0.22);
-  }
-  li[data-tone="starting"] .dot,
-  li[data-tone="signalled"] .dot {
-    background: rgb(var(--c-warn));
-  }
-  li[data-tone="finished"] .dot {
-    background: rgb(var(--c-accent));
-  }
-  li[data-tone="error"] .dot,
-  li[data-tone="problem"] .dot {
-    background: rgb(var(--c-danger));
-  }
-  li[data-tone="adopted"] .dot {
-    background: rgb(var(--c-accent) / 0.6);
-  }
-  li[data-tone="needs-you"] .headline {
-    color: rgb(var(--c-warn));
-  }
-  li[data-tone="error"] .headline {
-    color: rgb(var(--c-danger));
-  }
-  .run[data-tone="needs-you"] {
-    border-color: rgb(var(--c-warn) / 0.65);
-    box-shadow: inset 3px 0 0 rgb(var(--c-warn));
-  }
-  .run[data-tone="error"] {
-    border-color: rgb(var(--c-danger) / 0.65);
-    box-shadow: inset 3px 0 0 rgb(var(--c-danger));
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    li[data-tone="active"] .dot {
-      animation: gp-agent-pulse calc(var(--gp-dur-emphasis) * 3) var(--gp-ease-effect) infinite;
-    }
-  }
-  @keyframes gp-agent-pulse {
-    50% {
-      opacity: 0.45;
-    }
-  }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 9px;
-  }
-  .actions :global(svg) {
-    display: inline;
-    vertical-align: -2px;
-    margin-right: 3px;
-  }
-  textarea {
-    min-width: 0;
-    width: 100%;
-    margin-top: 6px;
-  }
+  .task-runs{font-size:var(--text-xs);padding-top:2px;display:flex;flex-direction:column;gap:10px}
+  .agents-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+  .agents-head h3{margin:0}
+  .agents-head .meta{margin:2px 0 0}
+  h4{margin:0}
+  p{color:rgb(var(--c-text-muted));line-height:1.5;margin:0}
+  .meta{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
+  #task-agent-launch[hidden]{display:none}
+  .launch-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0 8px}
+  .gate{flex:1;min-width:8rem}
+  .history-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
+  .run-list{display:flex;flex-direction:column;gap:8px}
+  .run{padding:10px 11px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg)/.3);min-width:0}
+  .run.is-live{border-color:rgb(var(--c-accent)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-accent))}
+  .run p{margin:7px 0 0}
+  .run > :global(.gp-notice){margin:7px 0 0}
+  .run-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+  .kind{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
+  .state{margin-left:auto}
+  .row-message{overflow-wrap:anywhere}
+  .cause{color:rgb(var(--c-text));overflow-wrap:anywhere}
+  li[data-tone="error"] .cause{color:rgb(var(--c-danger))}
+  .facts{display:block;color:rgb(var(--c-text-muted));margin:5px 0 0;overflow-wrap:anywhere}
+  .sessions{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:5px}
+  .sessions li{display:flex;align-items:baseline;gap:7px;color:rgb(var(--c-text));line-height:1.45;min-width:0}
+  .glance{display:flex;flex-direction:column;min-width:0;flex:1}
+  .headline{font-weight:500}
+  .said{color:rgb(var(--c-text));overflow-wrap:anywhere}
+  .said::before{content:"“"}
+  .said::after{content:"”"}
+  .doing{color:rgb(var(--c-text-muted));font-size:var(--text-meta);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .changes{display:block;margin-top:3px;color:rgb(var(--c-text-muted))}
+  .dot{width:7px;height:7px;border-radius:var(--gp-r-full);flex-shrink:0;transform:translateY(-1px);background:rgb(var(--c-text-muted)/.6)}
+  li[data-tone="active"] .dot{background:rgb(var(--c-ok))}
+  li[data-tone="needs-you"] .dot{background:rgb(var(--c-warn));box-shadow:0 0 0 3px rgb(var(--c-warn)/.22)}
+  li[data-tone="starting"] .dot,li[data-tone="signalled"] .dot{background:rgb(var(--c-warn))}
+  li[data-tone="finished"] .dot{background:rgb(var(--c-accent))}
+  li[data-tone="error"] .dot,li[data-tone="problem"] .dot{background:rgb(var(--c-danger))}
+  li[data-tone="adopted"] .dot{background:rgb(var(--c-accent)/.6)}
+  li[data-tone="needs-you"] .headline{color:rgb(var(--c-warn))}
+  li[data-tone="error"] .headline{color:rgb(var(--c-danger))}
+  .run[data-tone="needs-you"]{border-color:rgb(var(--c-warn)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-warn))}
+  .run[data-tone="error"]{border-color:rgb(var(--c-danger)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-danger))}
+  @media (prefers-reduced-motion:no-preference){li[data-tone="active"] .dot{animation:gp-agent-pulse calc(var(--gp-dur-emphasis) * 3) var(--gp-ease-effect) infinite}}
+  @keyframes gp-agent-pulse{50%{opacity:.45}}
+  .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+  .actions :global(svg){display:inline;vertical-align:-2px;margin-right:3px}
+  textarea{min-width:0;width:100%;margin-top:6px}
 </style>

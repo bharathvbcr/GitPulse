@@ -207,13 +207,8 @@
       } else {
         const fresh = await refreshPages(mode === "first" || !result ? 1 : pages, read);
         if (!isCurrent()) return;
-        result = {
-          items: fresh.items,
-          total: fresh.total,
-          shown: fresh.items.length,
-          has_more: fresh.next_cursor !== null,
-          next_cursor: fresh.next_cursor,
-        };
+        // prettier-ignore
+        result = { items: fresh.items, total: fresh.total, shown: fresh.items.length, has_more: fresh.next_cursor !== null, next_cursor: fresh.next_cursor };
         pages = fresh.pages;
       }
       const items = result.items;
@@ -405,11 +400,8 @@
   </p>
 
   <!-- How a task gets here, said whether or not the panel is empty. -->
-  <p class="rule" data-testid="task-archive-rule">
-    {view === "archived"
-      ? ARCHIVE_RULE
-      : "Deleted tasks keep their history; Restore brings one back with its id, fields and archive state."}
-  </p>
+  <!-- prettier-ignore -->
+  <p class="rule" data-testid="task-archive-rule">{view === "archived" ? ARCHIVE_RULE : "Deleted tasks keep their history; Restore brings one back with its id, fields and archive state."}</p>
 
   {#if parsed.problems.length}
     <ul class="problems" role="status" aria-live="polite" data-testid="task-archive-query-problems">
@@ -527,139 +519,45 @@
   {/if}
 </section>
 
+<!-- prettier-ignore -->
 <style>
   /* A column, so the rows are the only part that scrolls and the action bar
      is a fixed row after them. `overflow:auto` here is the fallback for a
      window so short that the panel's own chrome exceeds the cap: it degrades
      to a scrolling panel rather than clipping the actions off. In normal use
      `.entries` absorbs the shrink and this never engages. */
-  .archive {
-    display: flex;
-    flex-direction: column;
-    max-height: 46vh;
-    overflow: auto;
-    flex-shrink: 0;
-    margin: 8px 14px;
-    padding: 12px;
-    border: 1px solid rgb(var(--c-border));
-    border-radius: var(--gp-r-lg);
-    font-size: var(--text-xs);
-    color: rgb(var(--c-text));
-  }
+  .archive{display:flex;flex-direction:column;max-height:46vh;overflow:auto;flex-shrink:0;margin:8px 14px;padding:12px;border:1px solid rgb(var(--c-border));border-radius:var(--gp-r-lg);font-size:var(--text-xs);color:rgb(var(--c-text))}
   /* Every row but the list keeps its natural height and never shrinks, so
      the whole of an over-tall panel is taken out of the row list and the
      action bar cannot be the part that goes off screen. */
-  .archive > * {
-    flex: 0 0 auto;
-  }
-  .problems {
-    margin: 4px 0 0;
-    padding: 0;
-    list-style: none;
-    font-size: var(--text-meta);
-    color: rgb(var(--c-warn));
-  }
-  header,
-  .controls {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  header {
-    justify-content: space-between;
-  }
-  header strong {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-  }
-  p {
-    margin: 6px 0;
-    color: rgb(var(--c-text-muted));
-  }
-  .summary {
-    font-weight: 500;
-    color: rgb(var(--c-text));
-  }
-  .more-note {
-    font-weight: 400;
-    color: rgb(var(--c-text-muted));
-  }
-  .rule {
-    margin: 4px 0;
-    color: rgb(var(--c-text-muted));
-  }
+  .archive > *{flex:0 0 auto}
+  .problems{margin:4px 0 0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  header,.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}
+  header strong{display:flex;align-items:center;gap:6px;font-weight:600}
+  p{margin:6px 0;color:rgb(var(--c-text-muted))}
+  .summary{font-weight:500;color:rgb(var(--c-text))}
+  .more-note{font-weight:400;color:rgb(var(--c-text-muted))}
+  .rule{margin:4px 0;color:rgb(var(--c-text-muted))}
   /* No ground and no pin: it is a row of the panel's column, above the
      scroller rather than floating over it. See the note at the markup. */
-  .list-head {
-    padding: 8px 4px 6px;
-  }
+  .list-head{padding:8px 4px 6px}
   /* The one scroller, and the only row allowed to shrink. It does not grow:
      three archived tasks draw a short panel, not a 46vh one with a gap. */
-  .entries {
-    flex: 0 1 auto;
-    min-height: 0;
-    overflow: auto;
-  }
-  article {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 4px;
-  }
-  article.picked {
-    box-shadow: inset 2px 0 0 rgb(var(--c-accent));
-  }
-  .pick {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: rgb(var(--c-text-muted));
-    cursor: pointer;
-  }
-  .summary-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    flex: 1;
-  }
-  .summary-cell strong {
-    font-weight: 500;
-    overflow-wrap: anywhere;
-  }
-  .summary-cell span {
-    color: rgb(var(--c-text-muted));
-  }
-  .more {
-    margin-top: 8px;
-  }
+  .entries{flex:0 1 auto;min-height:0;overflow:auto}
+  article{display:flex;align-items:center;gap:10px;padding:8px 4px}
+  article.picked{box-shadow:inset 2px 0 0 rgb(var(--c-accent))}
+  .pick{display:flex;align-items:center;gap:6px;color:rgb(var(--c-text-muted));cursor:pointer}
+  .summary-cell{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+  .summary-cell strong{font-weight:500;overflow-wrap:anywhere}
+  .summary-cell span{color:rgb(var(--c-text-muted))}
+  .more{margin-top:8px}
   /* Sticky as well as last. Being the final flex row already keeps it on
      screen whenever the list is the part that shrank; sticky is what keeps
      the promise in the case the list cannot shrink any further and the panel
      itself starts to scroll. A selection whose only verbs have scrolled out
      of sight is the defect this panel was reported for. */
-  .actions {
-    position: sticky;
-    bottom: 0;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-    padding: 10px 0 0;
-  }
-  .over {
-    flex-basis: 100%;
-    margin: 0;
-    color: rgb(var(--c-danger));
-  }
-  [role="alert"] {
-    color: rgb(var(--c-danger));
-  }
-  .empty {
-    padding: 8px 0;
-  }
+  .actions{position:sticky;bottom:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding:10px 0 0}
+  .over{flex-basis:100%;margin:0;color:rgb(var(--c-danger))}
+  [role=alert]{color:rgb(var(--c-danger))}
+  .empty{padding:8px 0}
 </style>

@@ -83,10 +83,8 @@
     } catch (error) {
       if (run !== saveRun) return;
       const copy = describeFailure({ verb: "save", object: "the card" }, error);
-      saveNote = {
-        tone: "danger",
-        text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline,
-      };
+      // prettier-ignore
+      saveNote = { tone: "danger", text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline };
     }
   }
 </script>

@@ -206,11 +206,8 @@
   function failureLine(copy: FailureCopy): string {
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
-  let detailsFailure = $derived(
-    detailsStatus === "error"
-      ? describeFailure({ verb: "load", object: "commit details" }, detailsError)
-      : null,
-  );
+  // prettier-ignore
+  let detailsFailure = $derived(detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null);
   let diffFailure = $derived(
     diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,
   );
@@ -409,10 +406,8 @@
 </script>
 
 {#if selectedCommit}
-  {@const sig = signatureLabel(
-    details?.signature_check,
-    details != null && details.signature_check === undefined,
-  )}
+  <!-- prettier-ignore -->
+  {@const sig = signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)}
   <div
     bind:this={host}
     class="shrink-0 bg-background flex flex-col font-sans select-none overflow-hidden"
@@ -611,9 +606,9 @@
               <span class="min-w-0 flex-1 break-words text-meta">
                 {failureLine(detailsFailure)}
               </span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDetails}>
-                Try again
-              </button>
+              <!-- prettier-ignore -->
+
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDetails}>Try again</button>
             </div>
           </div>
         {/if}

@@ -400,6 +400,8 @@
   let query = $state("");
   let rowLimit = $state(100);
   $effect(() => {
+    // prettier-ignore
+
     void facet;
     void query;
     void $currentRepoPath;
@@ -1572,11 +1574,9 @@
       </div>
 
       <div class="mt-4 w-full">
-        {@render detailToggle(
-          showStackDetail,
-          () => (showStackDetail = !showStackDetail),
-          "Branch chains and stacked diffs",
-        )}
+        <!-- prettier-ignore -->
+
+        {@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), "Branch chains and stacked diffs")}
         {#if showStackDetail}
           <div class="mt-2">
             <LazyView load={loadStack} name="branch chains" />

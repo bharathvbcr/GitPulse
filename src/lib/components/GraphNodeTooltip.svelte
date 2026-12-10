@@ -126,9 +126,8 @@
       <!-- Chips wrap under the id instead of sharing its line: as shrink-0
            siblings of a break-all span they could squeeze the 40-char id to
            a few pixels and wrap it one character per line. -->
-      <div
-        class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-micro text-textMuted"
-      >
+      <!-- prettier-ignore -->
+      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-micro text-textMuted">
         <span class="select-all break-all">{row.id}</span>
         <span class="gp-chip shrink-0" data-tone="neutral">
           {row.is_merge ? "Merge commit" : row.is_root ? "Root commit" : "Commit"}
@@ -187,11 +186,8 @@
       data-testid="dangling-strip"
     >
       <GitCommit size={11} class="shrink-0 text-textMuted" />
-      <span class="min-w-0 text-textPrimary [overflow-wrap:anywhere]">
-        Parent <span class="font-mono text-textMuted">{missingParents[0].slice(0, 7)}</span>
-        {missingParents.length > 1 ? `and ${missingParents.length - 1} more are` : "is"} outside the loaded
-        history{hasMore ? " · load older history to follow it" : ""}
-      </span>
+      <!-- prettier-ignore -->
+      <span class="min-w-0 text-textPrimary [overflow-wrap:anywhere]">Parent <span class="font-mono text-textMuted">{missingParents[0].slice(0, 7)}</span> {missingParents.length > 1 ? `and ${missingParents.length - 1} more are` : "is"} outside the loaded history{hasMore ? " · load older history to follow it" : ""}</span>
     </div>
   {/if}
 
@@ -280,10 +276,8 @@
     </dd>
 
     <dt class="flex items-center gap-1 text-textMuted"><GitCommit size={11} /> Parents</dt>
-    <dd class="text-right">
-      {row.parent_ids.length}
-      {row.parent_ids.length === 1 ? "parent" : "parents"}
-    </dd>
+    <!-- prettier-ignore -->
+    <dd class="text-right">{row.parent_ids.length} {row.parent_ids.length === 1 ? "parent" : "parents"}</dd>
   </dl>
   {@render children?.()}
 </div>

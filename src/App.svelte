@@ -338,9 +338,8 @@
   // the compact chip, so a failing gate is never out of sight. The bar stays
   // mounted, but 0 high, under the other surfaces, hence the surface term.
   let statusBarShown = $state(false);
-  const manviInStatusBar = $derived(
-    $interfaceStore.globalSurface === "repository" && statusBarShown,
-  );
+  // prettier-ignore
+  const manviInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
 
   // --- fleet keep-alive -----------------------------------------------------
   // Fleet is workspace-scoped, so it sits BESIDE the repository pane rather
@@ -581,9 +580,9 @@
       quitCode = await loadQuitCode();
     } catch (error) {
       diagnostics.error("desktop:quit-guard", error);
-      toastStore.error(
-        `Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`,
-      );
+      // prettier-ignore
+
+      toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
       cancelNativeExitRequest();
       return;
     }
@@ -601,10 +600,8 @@
       onError: (what, error) =>
         diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
-    if (managedRuns.cancelled) {
-      cancelNativeExitRequest();
-      return;
-    }
+    // prettier-ignore
+    if (managedRuns.cancelled) { cancelNativeExitRequest(); return; }
     // With the terminal host, sessions can outlive this app: a quit with any
     // running asks whether to leave them or stop them. In-process, quitting
     // ends every PTY, and an agent's work in progress with it; every other way
@@ -2058,11 +2055,9 @@
                  per tab. The {#if} chain alone swaps panes; state lives in
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
-              <div
-                class="gp-view flex-1 flex flex-col min-w-0 min-h-0"
-                style:visibility={viewCoveredByTerminal ? "hidden" : null}
-                inert={viewCoveredByTerminal}
-              >
+              <!-- prettier-ignore -->
+
+              <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
                 {#if $repoStore.activeTab === "work"}
                   <WorkspaceView
                     loadConflict={loadConflictEditor}
@@ -2102,10 +2097,9 @@
                 failed={paneFailed}
                 onerror={(error) => paneCrashes.report("terminal", error)}
               >
+                <!-- prettier-ignore -->
                 <TerminalDock
-                  bind:expanded={
-                    () => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)
-                  }
+                  bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}
                   open={terminalDockOpen}
                   onClose={() => repoStore.setTerminalOpen(false)}
                   load={loadTerminalPanel}
@@ -2117,10 +2111,8 @@
 
         <!-- Bottom Ambient Status Bar -->
         {#if !$interfaceStore.zenMode}
-          <svelte:boundary
-            failed={paneFailed}
-            onerror={(error) => paneCrashes.report("status", error)}
-          >
+          <!-- prettier-ignore -->
+          <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("status", error)}>
             <StatusBar
               onOpenShortcuts={() => (isShortcutsOpen = true)}
               bind:shown={statusBarShown}
@@ -2181,8 +2173,8 @@
 
     <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->
-    <ProductTour
-      onOpenRepository={() => repoStore.pickAndOpenRepo()}
+    <!-- prettier-ignore -->
+    <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
       onSettings={() => (isSettingsModalOpen = true)}
       onTools={() => openSetupWizard("devmap", "explain")}
       onTasks={() => interfaceStore.setTasksOpen(true)}
@@ -2249,11 +2241,8 @@
           {#if fleetShed}
             <Skeleton variant="pane-shell" />
           {:else}
-            <LazyView
-              load={loadFleetView}
-              name="the Fleet dashboard"
-              props={{ active: fleetOpen }}
-            />
+            <!-- prettier-ignore -->
+            <LazyView load={loadFleetView} name="the Fleet dashboard" props={{ active: fleetOpen }} />
           {/if}
         </div>
       </svelte:boundary>

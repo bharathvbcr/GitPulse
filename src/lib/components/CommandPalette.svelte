@@ -292,6 +292,8 @@
   );
 
   $effect(() => {
+    // prettier-ignore
+
     void query;
     void repoPath;
     untrack(() => {
@@ -549,8 +551,9 @@
          or a failed read keeps the note and Try again alone. -->
     <!-- The notice prints the failure text itself (once): the install prompt
          for a missing CLI or index, otherwise the note with Try again. -->
-    <MissingToolNotice
-      {repoPath}
+    <!-- prettier-ignore -->
+
+    <MissingToolNotice repoPath={repoPath}
       reason={searchResult.note}
       otherText={searchNote}
       feature="symbol search"
@@ -646,8 +649,9 @@
                     {part.text}
                   </b>{:else}{part.text}{/if}{/each}
             </span><span class="palette-description" id={`${idp}-description-${i}`}>
-              {cmd.badge
-                ? (cmd.description ?? cmd.disabledReason ?? cmd.category)
+              <!-- prettier-ignore -->
+
+              {cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category)
                 : (cmd.disabledReason ?? cmd.description ?? cmd.category)}
             </span>
           </span>

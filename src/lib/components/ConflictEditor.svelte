@@ -1487,11 +1487,8 @@
                         </button>
                       </div>
                     </div>
-                    <ConflictComparison
-                      {chunk}
-                      disabled={isSaving}
-                      choose={(choice) => setChunkResolution(chunk.chunk_index, choice)}
-                    />
+                    <!-- prettier-ignore -->
+                    <ConflictComparison {chunk} disabled={isSaving} choose={(choice) => setChunkResolution(chunk.chunk_index, choice)} />
                     {#if chunk.base_content !== undefined && chunk.base_content !== null}<details
                         class="base-context"
                       >
@@ -1501,8 +1498,8 @@
                     <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
                       <summary>Custom resolution <span>Write the exact replacement</span></summary>
                       <div class="custom-body">
-                        <textarea
-                          class="gp-field-multi"
+                        <!-- prettier-ignore -->
+                        <textarea class="gp-field-multi"
                           rows={4}
                           maxlength={1024 * 1024}
                           aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`}

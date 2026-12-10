@@ -106,11 +106,11 @@ function touchedFields(action: TaskAction): (keyof RestoreFields)[] {
 }
 
 function validLabel(label: unknown): label is string {
-  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   return (
     typeof label === "string" &&
     label.trim().length > 0 &&
     label.length <= 64 &&
+    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     !/[\u0000-\u001f\u007f]/.test(label)
   );
 }
@@ -126,12 +126,12 @@ function validChanges(changes: TaskChanges): boolean {
   // the same standard as a typed field rather than trusted for being
   // "internal": a control character or an out-of-range epoch is refused
   // here, where one message covers every caller.
-  // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
   if (
     owner !== undefined &&
     owner !== null &&
     (typeof owner !== "string" ||
       owner.length > MAX_OWNER_LENGTH ||
+      // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
       /[\u0000-\u001f\u007f]/.test(owner))
   )
     throw new Error("Invalid task owner.");

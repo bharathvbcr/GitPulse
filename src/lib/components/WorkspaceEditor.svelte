@@ -279,6 +279,7 @@
   </form>
 </aside>
 
+<!-- prettier-ignore -->
 <style>
   .workspace-editor {
     width: min(380px, 45vw);
@@ -304,7 +305,7 @@
     overflow: auto;
     padding: 0 18px 18px;
   }
-  header {
+  header{
     padding: 16px 18px;
     display: flex;
     justify-content: space-between;
@@ -331,7 +332,7 @@
     align-items: center;
     gap: 8px;
   }
-  footer {
+  footer{
     display: flex;
     gap: 8px;
     flex-wrap: wrap;

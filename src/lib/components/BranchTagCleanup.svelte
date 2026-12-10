@@ -432,9 +432,9 @@
               </div>
             {/if}
             {#if tagPlan.truncated}
+              <!-- prettier-ignore -->
               <div class="gp-notice mb-2" data-tone="warn" role="status">
-                The tag listing was capped, so these counts describe a sample of this repository's
-                tags, not all of them.
+                The tag listing was capped, so these counts describe a sample of this repository's tags, not all of them.
               </div>
             {/if}
             {#if tagPlan.total_tags === 0}

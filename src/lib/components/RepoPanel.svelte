@@ -420,6 +420,10 @@
         <div class="flex items-center gap-2 min-w-0">
           <Cloud size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Remotes</h2>
+          <!-- prettier-ignore -->
+
+          <!-- prettier-ignore -->
+
           <span class="truncate text-meta {remotesError ? 'text-danger' : 'text-textMuted'}">
             {remotesError
               ? "Couldn't read remotes"
@@ -1053,9 +1057,9 @@
                           "The diff exceeds the display limit."}
                       </p>{/if}
                     <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft">
-                      <LazyView
-                        load={loadCodeViewer}
-                        name="Stash preview"
+                      <!-- prettier-ignore -->
+
+                      <LazyView load={loadCodeViewer} name="Stash preview"
                         props={{
                           filePath: `stash-${entry.index}.diff`,
                           content: preview.text,

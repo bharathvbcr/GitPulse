@@ -342,11 +342,8 @@
       if (!guard.isLive()) return;
       taskView = view;
       taskStateError = null;
-      const reads = await loadWorktreeTasks(
-        invoke,
-        repo,
-        list.map((wt) => wt.path),
-      );
+      // prettier-ignore
+      const reads = await loadWorktreeTasks(invoke, repo, list.map((wt) => wt.path));
       if (!guard.isLive()) return;
       // Each read stands on its own: one failing marks its row and no other.
       const resolved: Record<string, string | null> = {};
@@ -762,11 +759,8 @@
    * tab rather than opening another, so the control has to say which of the
    * two it will do. Compared the way the tab strip compares paths.
    */
-  const hasOpenTab = $derived((wt: WorktreeInfo) =>
-    $repoStore.openTabs.some((tab) =>
-      sameRepo(tab.path, wt.path, { caseInsensitive: isCaseInsensitiveFs() }),
-    ),
-  );
+  // prettier-ignore
+  const hasOpenTab = $derived((wt: WorktreeInfo) => $repoStore.openTabs.some((tab) => sameRepo(tab.path, wt.path, { caseInsensitive: isCaseInsensitiveFs() })));
 
   /** Nothing to list but the main checkout: the panel explains instead. */
   const onlyMain = $derived(
@@ -857,9 +851,8 @@
       // The teardown removed the directory: a tab on it is stranded whether
       // or not it is the active one (T-F09, same as remove()). A worktree
       // that is still there keeps its tab.
-      const stranded = merged.worktree_removed
-        ? $repoStore.openTabs.find((tab) => tab.path === wt.path)
-        : undefined;
+      // prettier-ignore
+      const stranded = merged.worktree_removed ? $repoStore.openTabs.find((tab) => tab.path === wt.path) : undefined;
       if (stranded) await repoStore.closeTab(stranded.id);
       if (!repoStore.targetIsActive(target)) return;
       await load();
@@ -955,9 +948,8 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, {
-        verifyInScratch: batchVerifyInScratch,
-      });
+      // prettier-ignore
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -1522,18 +1514,13 @@
                     {lane.task_title || "Task"} · {runStateLabel(lane.state)}
                   </button>
                 {:else}
+                  <!-- prettier-ignore -->
                   <span
                     class="gp-chip shrink-0"
                     data-tone="accent"
                     data-kind="count"
-                    title="{isGitPulseLane(kind)
-                      ? 'Waylode task worktree'
-                      : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind)
-                      ? ' — no agent is running in it'
-                      : ''}{slug ? `: ${slug}` : ''}"
-                  >
-                    {agentKindLabel(kind)}
-                  </span>
+                    title="{isGitPulseLane(kind) ? 'Waylode task worktree' : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind) ? ' — no agent is running in it' : ''}{slug ? `: ${slug}` : ''}"
+                  >{agentKindLabel(kind)}</span>
                 {/if}
               {/if}
               {#if wt.is_bare}
@@ -1626,9 +1613,9 @@
           {/if}
 
           {#if mergeConfirmPath === wt.path}
+            <!-- prettier-ignore -->
             <div class="text-micro font-semibold text-warn pt-0.5" role="status">
-              Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge
-              again to confirm.
+              Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge again to confirm.
             </div>
             <Checkbox
               label="Squash into one commit"

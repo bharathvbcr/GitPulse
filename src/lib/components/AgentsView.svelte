@@ -1557,10 +1557,8 @@
                           data-testid="agents-repo-group-attention"
                         >
                           <ShieldAlert size={11} aria-hidden="true" />
-                          <span>
-                            {group.attention}
-                            {group.attention === 1 ? "needs" : "need"} attention
-                          </span>
+                          <!-- prettier-ignore -->
+                          <span>{group.attention} {group.attention === 1 ? "needs" : "need"} attention</span>
                         </span>
                       {/if}
                       {#if group.done > 0}

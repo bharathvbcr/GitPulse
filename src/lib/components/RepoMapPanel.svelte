@@ -165,12 +165,13 @@
 
   type MapView = "navigator" | "files" | "symbols" | "subsystems" | "docs" | "docgraph" | "links";
 
+  // prettier-ignore
+
   const MAP_VIEWS: ReadonlyArray<{ id: MapView; label: string; title?: string }> = [
     { id: "navigator", label: "Navigator" },
     // These titles are written for someone new to the map: the tab tooltip and
     // the canvas's "About this view" hint both show them (one copy).
-    {
-      id: "files",
+    { id: "files",
       label: "Files",
       title: [
         "How your files depend on each other.",
@@ -179,8 +180,7 @@
         "Click a file to see its connections; double-click to open it.",
       ].join("\n"),
     },
-    {
-      id: "symbols",
+    { id: "symbols",
       label: "Symbols",
       title: [
         "How functions, types and other symbols use each other.",
@@ -189,8 +189,7 @@
         "Click a symbol to see its connections; double-click to open its file.",
       ].join("\n"),
     },
-    {
-      id: "subsystems",
+    { id: "subsystems",
       label: "Subsystems",
       title: [
         "The big picture: the main areas of the code and how they connect.",
@@ -199,8 +198,7 @@
         "Click a subsystem to see what it connects to.",
       ].join("\n"),
     },
-    {
-      id: "docgraph",
+    { id: "docgraph",
       label: "Doc graph",
       title: [
         "How your Markdown documents link to each other.",
@@ -208,8 +206,7 @@
       ].join("\n"),
     },
     { id: "docs", label: "Docs", title: "Repository markdown search and broken links" },
-    {
-      id: "links",
+    { id: "links",
       label: "Links",
       title: "Cross-repository import link candidates from the workspace registry",
     },
@@ -1682,11 +1679,8 @@
           {#if unavailableAnalyses.length > 0}
             <div class="gp-notice" data-tone="unknown" role="status" data-testid="map-unavailable">
               <div class="min-w-0 flex-1">
-                <span class="font-medium">
-                  Couldn't check {unavailableAnalyses
-                    .map(([name]) => unavailableAnalysisLabel(name))
-                    .join(", ")}.
-                </span>
+                <!-- prettier-ignore -->
+                <span class="font-medium">Couldn't check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(", ")}.</span>
                 Anything missing from those lists was not checked.
                 <ul class="mt-1 space-y-0.5 text-meta text-textMuted">
                   {#each unavailableAnalyses as [name, reason] (name)}
@@ -1807,6 +1801,8 @@
                     {#each previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS) as neighbor, i (`${neighbor}#${i}`)}
                       {@const neighborKey = neighborRowKey(areaRows, neighbor)}
                       <li class="min-w-0 max-w-full">
+                        <!-- prettier-ignore -->
+
                         {#if neighborKey}
                           <button
                             type="button"
@@ -1817,8 +1813,7 @@
                             <span class="truncate">{neighbor}</span>
                           </button>
                         {:else}
-                          <span
-                            class="gp-chip font-mono text-textMuted"
+                          <span class="gp-chip font-mono text-textMuted"
                             title="{neighbor} is not in this map's subsystem list"
                           >
                             {neighbor}

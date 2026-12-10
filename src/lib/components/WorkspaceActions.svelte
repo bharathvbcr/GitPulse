@@ -349,9 +349,11 @@
                     onclick={() => reveal(result.path)}
                     title="Open {result.label} — {describeDestination(to.tab, to.section)}"
                   >
+                    <!-- prettier-ignore -->
+
                     <span
                       class="gp-chip mt-0.5 shrink-0"
-                      data-tone={result.status === "failed" ? "danger" : "warn"}
+                      data-tone={result.status === 'failed' ? 'danger' : 'warn'}
                     >
                       {result.status}
                     </span>

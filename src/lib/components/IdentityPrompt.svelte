@@ -63,9 +63,8 @@
         // moved on themselves, into this form or anywhere else.
         await tick();
         if (!focusUnmoved(shownWith, document.activeElement)) return;
-        (firstEmptyField(name, email) === "name" ? nameEl : emailEl)?.focus({
-          preventScroll: true,
-        });
+        // prettier-ignore
+        (firstEmptyField(name, email) === "name" ? nameEl : emailEl)?.focus({ preventScroll: true });
       });
   });
 

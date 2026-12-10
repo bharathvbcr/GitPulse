@@ -89,12 +89,8 @@ export async function readCheckout(
     };
   } catch (cause) {
     const message = explainError(cause);
-    if (NOT_A_REPOSITORY.test(message))
-      return {
-        state: "missing",
-        path,
-        detail: `${repo.name} was not found at ${path}. It was moved or deleted; relink it to where it is now.`,
-      };
+    // prettier-ignore
+    if (NOT_A_REPOSITORY.test(message)) return { state: "missing", path, detail: `${repo.name} was not found at ${path}. It was moved or deleted; relink it to where it is now.` };
     return {
       state: "unknown",
       path,

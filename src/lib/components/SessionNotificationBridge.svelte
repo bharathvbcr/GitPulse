@@ -87,8 +87,9 @@
     // Once per page. After a reload the host still runs what the previous
     // page started; without this they would be invisible and uncounted.
     // A failed listing is not an empty one: it is tried again (bounded) before the dock gives up on restoring.
-    void retryListing(() =>
-      adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) }),
+    void (
+      // prettier-ignore
+      retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) }),
     ).then(
       (count) => {
         if (count)
@@ -102,6 +103,7 @@
           `Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`,
           15000,
         ),
+    )
     );
     const listeners = createListenerTracker();
     void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
@@ -133,8 +135,9 @@
 
 {#if missed}
   <div class="session-activation gp-card shadow-float" style:z-index={LAYERS.MODAL} role="status">
-    <span class="session-activation-logo" aria-hidden="true">
-      <Logo size={16} variant="badge" />
+    <!-- prettier-ignore -->
+
+    <span class="session-activation-logo" aria-hidden="true"><Logo size={16} variant="badge" />
     </span>
     <span class="session-activation-text">{missed}</span>
   </div>

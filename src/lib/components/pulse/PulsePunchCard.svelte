@@ -130,10 +130,8 @@
 
     <div class="flex items-center gap-1.5 text-micro text-textMuted">
       <ShieldCheck size={12} class="text-accent shrink-0" />
-      <span>
-        {scoped ? "Selected author, local time" : "All authors, local time"}; never leaves your
-        machine
-      </span>
+      <!-- prettier-ignore -->
+      <span>{scoped ? "Selected author, local time" : "All authors, local time"}; never leaves your machine</span>
     </div>
   </div>
 </div>

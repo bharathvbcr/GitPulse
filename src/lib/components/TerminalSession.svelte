@@ -294,10 +294,8 @@
         action.line === null
           ? ""
           : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
-      const verb =
-        (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null
-          ? "Preview"
-          : "Open";
+      // prettier-ignore
+      const verb = (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open";
       if (action.repoPath) {
         const repoName = displayName(action.repoPath);
         return options.canSplit
@@ -1100,9 +1098,8 @@
   function linkResolveOptions(): ResolveLinkOptions {
     return {
       allowExternalPaths: true,
-      openRepoPaths: get(repoStore)
-        .openTabs.map((t) => t.path)
-        .filter(Boolean),
+      // prettier-ignore
+      openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),
       cwdPath: activeOsc7Path,
       caseInsensitive: pathIdentityOpts.caseInsensitive,
     };
@@ -1970,11 +1967,8 @@
    * shows current output rather than up to one slow interval behind.
    */
   $effect(() => {
-    if (onscreen)
-      untrack(() => {
-        revealPin.arm(followedTailAtHide);
-        rafWrites.flushSync();
-      });
+    // prettier-ignore
+    if (onscreen) untrack(() => { revealPin.arm(followedTailAtHide); rafWrites.flushSync(); });
     else
       untrack(() => {
         followedTailAtHide = !scrolledBack;
@@ -2300,9 +2294,8 @@
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
           const reopenRowId = attachTo || hadResumeOverride ? null : takeReopenRowId();
-          const fork = Boolean(
-            !hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId,
-          );
+          // prettier-ignore
+          const fork = Boolean(!hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId);
           let spawnResume: TerminalResume | null = null;
           hostedId = null;
           // A conversation GitPulse can name is one it can resume. A fresh
@@ -2313,6 +2306,8 @@
           if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
             const provider = launcher === "agy" ? "agy" : "claude";
             const decided = conversationForStart(hostedClaude, {
+              // prettier-ignore
+
               attach: attachTo,
               resumeId,
               args: cfg.args,
@@ -2559,9 +2554,9 @@
           term?.writeln(`\r\n\u001b[2m[session closed — ${why}]\u001b[0m`);
         },
         // The close was acknowledged; its exit event may not come at all.
-        closed() {
-          settleHosted("closed", null);
-        },
+        // prettier-ignore
+
+        closed() { settleHosted("closed", null); },
         reset() {
           return new Promise<void>((resolve) => {
             if (!term || disposed) {
@@ -2721,9 +2716,8 @@
     resumeOffer ? "This session was ended by a signal." : "This session ended.",
   );
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
-  const statusAnnouncement = $derived(
-    spawning ? startingLabel : !error && exited ? endedLabel : "",
-  );
+  // prettier-ignore
+  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
 
   /** Opens the task this tab's attempt belongs to, where a new attempt starts. */
   async function openOwnTask() {
@@ -2952,11 +2946,8 @@
 
   export async function exportOutput() {
     try {
-      await saveExport({
-        kind: "terminal_output",
-        fileName: "terminal-output.txt",
-        data: retainedOutput(),
-      });
+      // prettier-ignore
+      await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: retainedOutput() });
     } catch (err) {
       if (!disposed) warning = describeError(err, "terminal");
     }
@@ -3028,8 +3019,8 @@
       },
       submit: () => {
         if (disposed || exited) return "That session has ended.";
-        if (term !== target.term || lifecycle !== target.lifecycle)
-          return "The session restarted before the prompt was submitted.";
+        // prettier-ignore
+        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
         if (term) {
           term.input("\r", true);
           return null;
@@ -3197,8 +3188,9 @@
       matchRow !== undefined &&
       viewportBefore !== undefined &&
       (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
-    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore)
-      revealPin.gesture();
+    // prettier-ignore
+
+    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
     else resumePin();
   }
 
@@ -3636,11 +3628,9 @@
             // same task (E4: proposeDimensions answers at once), so the grid is
             // fitted to the renderer it will keep, or held through a transient one.
             // `reveal` fits itself, after this decision, so it sends one resize.
-            if (
-              !revealingGpu &&
-              fitActionForRendererChange(state, previous, transient, onscreen) === "refit"
-            )
-              fitNow("swap");
+            // prettier-ignore
+
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
             else cellSizeWatch();
             terminalResizeLog.renderer({
               sessionId: nativeSessionId || tabId,
@@ -3985,10 +3975,9 @@
 
   /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
   $effect(() => {
-    if (
-      !devServerUrl ||
-      devServerUrl === dismissedDevServerUrl ||
-      !onscreen ||
+    // prettier-ignore
+
+    if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen ||
       !nativeSessionId ||
       !$hostPlatform.browser_sessions
     )
@@ -4022,10 +4011,9 @@
         if (tail) rememberEndedTail(id, tail);
         endedReleased = true;
         endedReplayed = false;
-        releaseEndedScrollback(
-          current,
-          terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore),
-        );
+        // prettier-ignore
+
+        releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
         return;
       }
       if (!endedReleased || endedReplayed) return;

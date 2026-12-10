@@ -88,8 +88,8 @@
    * still loading (the dock asked a moment before the lazy chunk arrived) is
    * still answered on mount; an old one is not.
    */
-  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest)
-    ? -1
+  let // prettier-ignore
+    answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1
     : $sidebarExplorerFocusRequest.n;
   $effect(() => {
     const request = $sidebarExplorerFocusRequest.n;

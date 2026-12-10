@@ -365,6 +365,12 @@ export type WorkbenchMethod =
   | "tasks.suggest"
   | "tasks.organize";
 
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- required by check:types Rust<->TS contract
+export interface WorkbenchError {
+  readonly code: string;
+  message: string;
+}
+
 export const ATTENTION_TITLES = {
   run_exited: "Coding agent exited",
   run_failed: "Coding agent couldn't start",
@@ -1064,6 +1070,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
     return invalid();
 }
 
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- required by check:types Rust<->TS contract
 export class WorkbenchError extends Error {
   constructor(
     readonly code: string,

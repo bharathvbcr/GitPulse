@@ -253,11 +253,8 @@
     loadError = null;
     const useFolderMode = effectiveFolderMode;
     try {
-      const result = await loadDocument(repoPath, target, {
-        force,
-        remount,
-        folderMode: useFolderMode,
-      });
+      const result = await // prettier-ignore
+      loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
         const fallback = await loadDocument(repoPath, fallbackPath, {
@@ -614,10 +611,9 @@
 
   export function handleViewChord(event: KeyboardEvent): boolean {
     if (event.defaultPrevented || isImeComposition(event) || !paneRoot) return false;
-    if (
-      isCommitSearchChord(event) &&
-      triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))
-    ) {
+    // prettier-ignore
+
+    if (isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))) {
       event.preventDefault();
       event.stopPropagation();
       return true;

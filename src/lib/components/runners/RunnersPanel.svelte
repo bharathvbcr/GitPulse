@@ -476,10 +476,8 @@
       <Server size={15} class="text-accent shrink-0" />
       <div>
         <h3 class="text-xs font-semibold text-textPrimary">Remote SSH Runners &amp; Cloud VMs</h3>
-        <p class="text-micro text-textMuted">
-          Your own hosts and your own AWS account. No Waylode account, no relay; host keys are
-          pinned.
-        </p>
+        <!-- prettier-ignore -->
+        <p class="text-micro text-textMuted">Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.</p>
       </div>
     </div>
     <button

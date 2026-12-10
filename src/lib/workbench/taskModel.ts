@@ -115,11 +115,8 @@ export function explainEnhancementFailure(text: string): EnhancementFailureAdvic
   const raw = (text ?? "").trim();
   const lower = raw.toLowerCase();
   if (!raw) return { guidance: "Enhancement failed.", action: "retry" };
-  if (
-    lower.includes("not served") ||
-    lower.includes("errnotserved") ||
-    lower.includes("capability is unavailable")
-  ) {
+  // prettier-ignore
+  if (lower.includes("not served") || lower.includes("errnotserved") || lower.includes("capability is unavailable")) {
     return {
       guidance: "That model is not served on the selected local server. Pick another model.",
       action: "change_model",

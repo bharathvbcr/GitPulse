@@ -225,6 +225,8 @@
 {#snippet unlistedWarning(launcher: LauncherKind, slot: ModelSlot)}
   {@const model = modelChoiceOf(view.defaults, launcher, slot).model}
   {#if view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false}
+    <!-- prettier-ignore -->
+
     <div
       class="flex items-start gap-1.5 text-warn text-micro"
       data-testid={slot === "models"
@@ -234,8 +236,7 @@
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span>
         {#if slot === "models"}"{model}" is not in the list your account returned. Antigravity would
-          start with its default model instead.{:else}The commit model "{model}" is not in the list
-          your account returned. Antigravity would start commits with its default model instead.{/if}
+          start with its default model instead.{:else}The commit model "{model}" is not in the list your account returned. Antigravity would start commits with its default model instead.{/if}
       </span>
     </div>
   {/if}
@@ -332,13 +333,13 @@
                 </span>
               {/if}
               {#if listed}
+                <!-- prettier-ignore -->
                 <button
                   type="button"
                   class="ml-auto shrink-0 rounded border border-border px-1.5 py-px text-micro text-textPrimary hover:bg-bgSecondary disabled:opacity-50"
                   data-testid={`agent-models-${row.kind}-list`}
                   disabled={catalogs[row.kind]?.status === "loading"}
-                  onclick={() =>
-                    void loadAgentModels(row.kind, shownCatalog(catalogs[row.kind]) !== null)}
+                  onclick={() => void loadAgentModels(row.kind, shownCatalog(catalogs[row.kind]) !== null)}
                 >
                   {shownCatalog(catalogs[row.kind]) ? "Refresh models" : "List models"}
                 </button>
@@ -357,6 +358,10 @@
       {/each}
     </div>
   {/if}
+  <!-- prettier-ignore -->
+
+  <!-- prettier-ignore -->
+
   <p class="text-textMuted text-micro leading-snug mt-1.5" data-testid="agent-models-note">
     The model each agent starts with when Waylode starts it in a terminal, for task runs and new
     agent tabs alike. Empty means the CLI's own choice. A task run first checks that the installed

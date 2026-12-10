@@ -1166,11 +1166,8 @@
        on screen the banner says so, so its findings are not read as current. -->
   {#snippet scanFailureBanner()}
     <div role="alert" class="gp-notice flex-wrap items-center justify-between" data-tone="danger">
-      <span class="min-w-0 wrap-break-word">
-        <span class="font-medium">{SCAN_FAILED}</span>
-        {withoutTrailingPeriod(errorMsg ?? "")}{report
-          ? ". Showing results from the previous scan."
-          : "."}{#if held}
+      <!-- prettier-ignore -->
+      <span class="min-w-0 wrap-break-word"><span class="font-medium">{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}{report ? ". Showing results from the previous scan." : "."}{#if held}
           <span class="block opacity-80" data-testid="health-backoff">
             {describeBackoff(held)}
           </span>{/if}

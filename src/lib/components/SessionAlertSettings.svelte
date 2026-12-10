@@ -295,9 +295,8 @@
       {/if}
       {#if view.bridge_supported}
         {#if misses.line}<p data-testid="session-alerts-hook-misses">{misses.line}</p>{/if}
-        {#if misses.error}<p role="alert" data-testid="session-alerts-hook-record-error">
-            {misses.error}
-          </p>{/if}
+        {#if misses.error}<!-- prettier-ignore -->
+          <p role="alert" data-testid="session-alerts-hook-record-error">{misses.error}</p>{/if}
       {/if}
       {#if view.status.last_error}<p role="alert">{view.status.last_error}</p>{/if}
     </div>

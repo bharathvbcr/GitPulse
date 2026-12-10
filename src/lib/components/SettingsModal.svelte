@@ -2400,11 +2400,8 @@
                         <button type="button" class="gp-btn" data-size="sm" onclick={runToolsSetup}>
                           Run setup
                         </button>
-                        <ExternalToolsPanel
-                          onInstalled={(tool) => {
-                            if (tool === "manvi") void harnessStore.reconnect();
-                          }}
-                        />
+                        <!-- prettier-ignore -->
+                        <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
                         <div class="pt-3">
                           <DevcouncilSuitePanel
                             repoPath={$repoStore.currentPath}

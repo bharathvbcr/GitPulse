@@ -237,10 +237,8 @@
         class="shrink-0 flex items-center gap-2 px-4 py-1.5 text-meta text-textMuted"
         data-testid="work-retained-drafts"
       >
-        <span>
-          {retainedDrafts} conflict draft{retainedDrafts === 1 ? "" : "s"} kept from an earlier merge
-          or rebase.
-        </span>
+        <!-- prettier-ignore -->
+        <span>{retainedDrafts} conflict draft{retainedDrafts === 1 ? "" : "s"} kept from an earlier merge or rebase.</span>
         <button
           type="button"
           class="gp-btn ml-auto"

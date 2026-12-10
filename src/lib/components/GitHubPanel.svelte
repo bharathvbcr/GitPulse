@@ -1225,15 +1225,13 @@
               </div>
             </div>
             {#if creatingPr && $repoStore.currentPath}
+              <!-- prettier-ignore -->
               <PullRequestCreate
                 repoPath={$repoStore.currentPath}
                 slug="{ctx.owner}/{ctx.repo}"
                 headBranch={currentBranch}
                 defaultBase={$repoStore.defaultBranch ?? "main"}
-                onCreated={(message) => {
-                  creatingPr = false;
-                  void reloadThenNotice(message);
-                }}
+                onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
                 onCancel={() => (creatingPr = false)}
               />
             {/if}
@@ -1910,9 +1908,10 @@
                 </div>
               {/if}
             {/if}
+            <!-- prettier-ignore -->
             <ReleasePublish
               releases={ctx.releases ?? []}
-              {runs}
+              runs={runs}
               onPublished={(message) => void reloadThenNotice(message)}
             />
           </section>

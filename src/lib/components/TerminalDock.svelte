@@ -139,11 +139,8 @@
   const awaited = $derived.by(() => {
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive local collection
-    const next = new Set(
-      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, {
-        caseInsensitive: isCaseInsensitiveFs(),
-      }),
-    );
+    // prettier-ignore
+    const next = new Set(awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }));
     for (const spawn of $pendingChildSpawns) {
       for (const tab of openTabs) {
         if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
@@ -290,6 +287,8 @@
         returnFocusTo =
           active instanceof HTMLElement &&
           active !== document.body &&
+          // prettier-ignore
+
           !host?.contains(active) &&
           !active.closest(DOCK_TRIGGER)
             ? active
@@ -557,6 +556,8 @@
        the workspace column around it already does (App.svelte), so the
        floating sheet keeps its shadow while the slide still ends at the
        column's bottom edge rather than over the status bar. -->
+  <!-- prettier-ignore -->
+
   <div
     bind:this={host}
     use:popover={dockDismissOptions}
@@ -577,9 +578,7 @@
   >
     <div
       bind:this={sheet}
-      class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay
-        ? 'shadow-float'
-        : ''}"
+      class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
       style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
       data-dock-sheet
       data-phase={phase}
@@ -612,15 +611,13 @@
           <PanelBottom size={12} class="text-accent shrink-0" />
           <span class="text-meta font-medium text-textPrimary">Dock</span>
           <div class="flex-1"></div>
+          <!-- prettier-ignore -->
           <button
             type="button"
             onclick={onClose}
             class="gp-icon-btn"
             data-size="sm"
-            title="Hide the dock ({shortcutTextLabel(
-              '⌃`',
-              $hostPlatform.os,
-            )}) — sessions keep running"
+            title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
             aria-label="Hide the dock"
           >
             <ChevronDown size={13} />

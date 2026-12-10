@@ -407,15 +407,16 @@
                     : ''}"
                 >
                   <td class="px-3 py-1.5 font-mono rounded-l-lg">
+                    <!-- prettier-ignore -->
                     <button
-                      type="button"
-                      aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
-                      title="Show this commit below, where it can be branched from or reset to"
-                      onclick={() => inspectEntry(entry)}
-                      class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
-                      data-variant="ghost"
-                      data-size="sm"
-                    >
+                    type="button"
+                    aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
+                    title="Show this commit below, where it can be branched from or reset to"
+                    onclick={() => inspectEntry(entry)}
+                    class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
+                    data-variant="ghost"
+                    data-size="sm"
+                  >
                       {entry.selector}
                     </button>
                   </td>

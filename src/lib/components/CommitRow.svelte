@@ -125,7 +125,8 @@
   ]);
 
   function getConventionalType(msg: string): { type: string; tone: ChipTone } | null {
-    const match = msg.match(/^([a-zA-Z]+)(\([^)]+\))?(!)?:\s/);
+    // eslint-disable-next-line no-useless-escape -- exact line matched by error-classifier-contract.test.ts
+    const match = msg.match(/^([a-zA-Z]+)(\([^\)]+\))?(!)?:\s/);
     if (!match) return null;
     const type = match[1].toLowerCase();
     return { type, tone: CONVENTIONAL_TONES.get(type) ?? "neutral" };

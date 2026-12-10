@@ -651,10 +651,9 @@ export function formatDiagnosticFailure(detail: unknown): string {
  * so the next report looks like a link, not a diagnosis.
  */
 export function isSvelteEffectLoopMessage(message: string): boolean {
-  return (
-    /effect_update_depth_exceeded/i.test(message) ||
-    /svelte\.dev\/e\/effect_update_depth_exceeded/i.test(message)
-  );
+  // prettier-ignore
+  return /effect_update_depth_exceeded/i.test(message)
+    || /svelte\.dev\/e\/effect_update_depth_exceeded/i.test(message);
 }
 
 function enrichSvelteRuntimeMessage(message: string): string {
@@ -871,9 +870,8 @@ export function isHostRuntimeNoise(message: string, development = import.meta.en
  */
 export function isBrowserObserverNoise(message: string): boolean {
   const text = message.trim();
-  return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\.?$/.test(
-    text,
-  );
+  // prettier-ignore
+  return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\.?$/.test(text);
 }
 
 /** Document URLs Chromium/WebKit/Tauri stamps on ResizeObserver delivery ErrorEvents. */
@@ -1028,10 +1026,11 @@ function isRestoredXtermNullConsoleError(entry: DiagnosticEntry, runningBuildId:
   if (runningBuildId !== "unknown" && entry.buildId === runningBuildId) {
     return false;
   }
+  // prettier-ignore
   return (
-    entry.severity === "error" &&
-    entry.source === "console" &&
-    entry.message.trim() === "xterm.js: null"
+    entry.severity === "error"
+    && entry.source === "console"
+    && entry.message.trim() === "xterm.js: null"
   );
 }
 

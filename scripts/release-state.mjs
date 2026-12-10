@@ -1353,9 +1353,8 @@ export function main(argv = process.argv.slice(2)) {
     }
     let binaries;
     if (argv[0] === "finalize") {
-      binaries = declaredBinaryNames(
-        readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"),
-      );
+      // prettier-ignore
+      binaries = declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"));
     }
     let sboms;
     if (argv[0] === "attest") {

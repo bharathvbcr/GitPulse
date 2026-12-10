@@ -2286,13 +2286,10 @@
           <span>Open in viewer</span>
         </button>
       {/if}
+      <!-- prettier-ignore -->
+
       {#if !isBrowseFolder}
-        <button
-          type="button"
-          role="menuitem"
-          class="gp-menu-item"
-          onclick={() => openInExternalEditor(row.path)}
-        >
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
           <SquareArrowOutUpRight size={13} class="text-textMuted" />
           <span>Open in editor</span>
         </button>

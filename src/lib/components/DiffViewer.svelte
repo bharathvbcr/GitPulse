@@ -404,12 +404,8 @@
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
   // Row height follows both Density and UI font scale so zoomed code never clips.
-  let ROW_HEIGHT = $derived(
-    scaledRowHeight(
-      rowHeight("diff", $densityStore),
-      Math.round(($interfaceStore.uiFontScale || 1) * 100),
-    ),
-  );
+  // prettier-ignore
+  let ROW_HEIGHT = $derived(scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)));
   /**
    * How many diff lines may be wrapped at once.
    *
@@ -2611,6 +2607,7 @@
          tab is only reachable while the rail is open, and ⌥H is invisible
          until someone tells you about it; this is on screen either way. -->
     {#if historyRows.length > 0}
+      <!-- prettier-ignore -->
       <button
         type="button"
         class="gp-btn {historyShowing ? PRESSED : 'text-textMuted'}"
@@ -2618,12 +2615,7 @@
         aria-pressed={historyShowing}
         onclick={toggleHistory}
         aria-label="Commit history"
-        title="{historyShowing
-          ? 'Back to the file list'
-          : 'Commit history — pick or compare commits'} ({shortcutTextLabel(
-          '⌥H',
-          $hostPlatform.os,
-        )})"
+        title="{historyShowing ? 'Back to the file list' : 'Commit history — pick or compare commits'} ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
         data-diff-history-toggle
       >
         <GitBranch size={13} />
@@ -2976,9 +2968,8 @@
         {filesFailure?.headline}
         {filesFailure?.detail ?? ""}
       </span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryCommitFiles}>
-        Try again
-      </button>
+      <!-- prettier-ignore -->
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryCommitFiles}>Try again</button>
     </div>
   {/if}
   <div class="relative flex min-h-0 flex-1 overflow-hidden">
@@ -3096,9 +3087,8 @@
                 {diffFailure?.headline}
                 {diffFailure?.detail ?? ""}
               </span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>
-                Try again
-              </button>
+              <!-- prettier-ignore -->
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>Try again</button>
             </div>
           </div>
         {:else if showingImage}

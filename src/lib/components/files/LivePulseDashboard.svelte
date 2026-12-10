@@ -576,7 +576,8 @@
               type="button"
               onclick={() => {
                 repoStore.selectFilePath(selectedFile);
-                repoStore.setActiveTab("history", "diff");
+                // prettier-ignore
+                repoStore.setActiveTab('history', 'diff');
               }}
               class="gp-btn flex-1 justify-center"
               data-size="sm"
@@ -588,7 +589,8 @@
               type="button"
               onclick={() => {
                 repoStore.selectFilePath(selectedFile);
-                repoStore.setActiveTab("code", "blame");
+                // prettier-ignore
+                repoStore.setActiveTab('code', 'blame');
               }}
               class="gp-btn flex-1 justify-center"
               data-size="sm"

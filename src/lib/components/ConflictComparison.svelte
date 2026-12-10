@@ -81,17 +81,16 @@
           blocks.
         </small>{/if}
       <div class="side-actions">
-        <button
-          {disabled}
-          aria-pressed={chunk.resolution === accept}
+        <!-- prettier-ignore -->
+
+        <button {disabled} aria-pressed={chunk.resolution === accept}
           class="gp-btn"
           data-size="sm"
           onclick={() => choose(accept)}
         >
           Accept {ours ? "ours" : "theirs"}
-        </button><button
-          {disabled}
-          aria-pressed={chunk.resolution === both}
+        </button><!-- prettier-ignore -->
+        <button {disabled} aria-pressed={chunk.resolution === both}
           class="gp-btn"
           data-size="sm"
           onclick={() => choose(both)}

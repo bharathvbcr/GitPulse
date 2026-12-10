@@ -29,8 +29,6 @@
      screen. Without this line they read as current. -->
 <div class="gp-notice" data-tone="warn" role="status">
   <AlertCircle size={14} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
-  <span class="min-w-0 wrap-break-word">
-    {headline}
-    {withoutTrailingPeriod(error)}. Showing the previous scan{age ? ` from ${age}` : ""}.
-  </span>
+  <!-- prettier-ignore -->
+  <span class="min-w-0 wrap-break-word">{headline} {withoutTrailingPeriod(error)}. Showing the previous scan{age ? ` from ${age}` : ""}.</span>
 </div>

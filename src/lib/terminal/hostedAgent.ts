@@ -15,16 +15,8 @@ import { isSessionId } from "./tabs";
 export type AgentProvider = "claude" | "agy";
 
 /** Flags that already say which conversation a launch is. */
-const SESSION_FLAGS = new Set([
-  "--resume",
-  "-r",
-  "--session-id",
-  "--continue",
-  "-c",
-  "--conversation",
-  "--fork",
-  "--fork-session",
-]);
+// prettier-ignore
+const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
 
 /** Where the prompt starts: after `--` every argument is text, whatever it looks like. */
 function flagEnd(args: readonly string[]): number {

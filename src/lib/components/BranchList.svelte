@@ -508,13 +508,8 @@
     // follows `scroll` events, which a busy frame delivers late, so a second
     // arrow key pressed before the first scroll's event landed was measured
     // against a stale offset and left its row clipped at the edge.
-    const top = scrollOffsetToReveal(
-      rowOffsets,
-      index,
-      containerEl.scrollTop,
-      containerEl.clientHeight,
-      CUE_CLEAR_PX,
-    );
+    // prettier-ignore
+    const top = scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX);
     if (top !== null) containerEl.scrollTo({ top });
   }
 
@@ -1093,152 +1088,14 @@
     branch.commits_ahead_of_base === 0 &&
     !branch.is_current &&
     !branch.is_default}
+  <!-- prettier-ignore -->
+
   <div
     class="gp-cv-row relative w-full flex items-center gap-1.5 group {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
       ? 'rounded-2xl'
       : 'rounded-full pr-1'} {branch.is_current
       ? 'text-accent font-semibold'
-      : 'text-textPrimary'} {rowSurface(branch.is_current, selected, isRowSelected)}"
-    style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 +
-      depth * 12}px;"
-  >
-    <button
-      type="button"
-      onclick={(e) => togglePin(branch.name, e)}
-      title={isPinned ? "Unpin branch" : "Pin branch to top"}
-      aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
-      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned
-        ? 'text-warn opacity-100'
-        : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
-    >
-      <Star size={11} class={isPinned ? "fill-warn" : ""} />
-    </button>
-    <button
-      type="button"
-      onclick={() => selectRef(branch.name)}
-      ondblclick={() => checkoutName(checkoutNameFor(branch))}
-      onkeydown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-          event.preventDefault();
-          event.stopPropagation();
-          checkoutName(checkoutNameFor(branch));
-        }
-      }}
-      oncontextmenu={(e) => openBranchMenu(e, branch)}
-      title={branchTooltip(branch, undefined, $interfaceStore.timestampStyle)}
-      class={rowLines === 3
-        ? "flex-1 min-w-0 flex items-start gap-1.5 text-left pr-1"
-        : rowLines === 2
-          ? "flex-1 min-w-0 flex items-center gap-1.5 text-left pr-1"
-          : "flex-1 min-w-0 flex items-center gap-1.5 text-left truncate"}
-    >
-      {#if multiLine}
-        <!-- The glyph sits level with the name. Beside two lines it centres
-             on the pair; beside three, centred would float it level with
-             line two, so the three-line button top-aligns it instead. -->
-        {@render branchGlyph(branch)}
-        <span
-          class="flex-1 min-w-0 flex flex-col justify-center {rowLines === 3 ? 'gap-1' : 'gap-0.5'}"
-        >
-          <!-- Line one is the name's alone. Nothing after it can outgrow a
-               chip, so the name truncates at the width of the sidebar rather
-               than at whatever a row of buttons and counters left over.
-               Only this line reserves the action rail (`pr-11`): the rail sits
-               level with the name, so the reservation is constant and the name
-               never re-truncates when the actions appear on hover. -->
-          <span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">
-            {@render branchIdentity(branch, leaf, false, false)}
-          </span>
-          <!-- Line two, flush left under the name, in descending order of
-               what a reader would miss: churn, divergence, files, then the
-               freshness badge. On the two-line row the attribution follows
-               on this same line; on the three-line row it has line three.
-               An `ml-auto` here would right-align the tail,
-               which on the common branch — no churn, no divergence — leaves
-               it floating alone across an empty row. It runs the full width
-               of the row: the action rail is on line one, so nothing here
-               needs to make room for it.
-               `overflow-hidden` is load-bearing, not tidiness: the numbers
-               are all shrink-0, so on a sidebar dragged near its 264px
-               minimum they would otherwise paint straight through the row's
-               edge. The mask fades only the 10px of right padding, so it
-               touches nothing but content that has already overflowed: a
-               clipped number looks clipped instead of looking smaller, while
-               the author's ellipsis — the normal way this line gives up
-               width — ends before the fade and stays crisp. -->
-          <span
-            class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2.5"
-            style="mask-image: linear-gradient(to right, black calc(100% - 10px), transparent); -webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent);"
-          >
-            {@render branchNumbers(branch, statsMissing)}
-            <FreshnessBadge
-              freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null}
-              compact
-            />
-            {#if rowLines === 2}
-              {@render branchAge(branch)}
-            {/if}
-          </span>
-          {#if rowLines === 3}
-            <!-- Line three: the last commit's age, then its author. It has the
-                 whole row, so the only thing that can give is the author's
-                 ellipsis. `min-h-lh` on a `text-micro` line keeps one line
-                 of height when a branch has nothing to show there (no
-                 churn on line two, no commit time on line three), so the
-                 stack is the same height on every row. -->
-            <span
-              class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2.5"
-            >
-              {@render branchAge(branch)}
-            </span>
-          {/if}
-        </span>
-      {:else}
-        {@render branchIdentity(branch, leaf, true, true)}
-      {/if}
-    </button>
-    {#if multiLine}
-      <!-- Level with line one and clear of line two: 16px buttons (the copy
-           button drops to the menu button's p-0.5 here) centred on the name,
-           y 5–21, above line two's top at ~21.5 (~24.5 on three lines). At rest the status dots sit
-           at the row's right edge; on hover or focus they fade and the actions
-           take their place, so neither ever pushes the name. `top` is
-           measured inside the row's 1px transparent border (the gap that
-           keeps neighbouring outlines apart), so 4px here is y 5. -->
-      <div class="absolute right-1 top-[4px] h-4 flex items-center">
-        <span
-          class="absolute right-1.5 flex items-center gap-1 {REVEAL_MOTION} group-hover:opacity-0 group-focus-within:opacity-0"
-        >
-          <BranchHealthDot {branch} />
-          {#if branch.is_current}
-            <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs"></span>
-          {/if}
-        </span>
-        <span class="relative flex items-center gap-0.5">
-          {@render branchActions(branch, true)}
-        </span>
-      </div>
-    {:else}
-      <div class="flex items-center gap-1 shrink-0 opacity-90">
-        {@render branchNumbers(branch, statsMissing)}
-        <BranchHealthDot {branch} />
-        <FreshnessBadge
-          freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null}
-          compact
-        />
-        {#if branch.is_current}
-          <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shadow-xs shrink-0"></span>
-        {/if}
-        {@render branchActions(branch, false)}
-      </div>
-    {/if}
-  </div>
-{/snippet}
-
-{#snippet tagRow(row: TagRow, isRowSelected: boolean)}
-  <button
-    type="button"
-    onclick={() => selectRef(row.tag.name)}
+      : 'text-textPrimary'} {rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}
     oncontextmenu={(e) => openTagMenu(e, row.tag)}
     title={tagTooltip(row.tag)}
     class="gp-cv-row w-full px-2 rounded-full flex items-center gap-1.5 text-left {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {$filterStore.selectedBranch ===

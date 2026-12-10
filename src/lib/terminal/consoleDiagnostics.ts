@@ -184,10 +184,8 @@ function installCommandFor(
       mutates: true,
     };
   }
-  if (
-    /no matching package named|failed to select a version/i.test(output) &&
-    context?.stacks?.includes("rust")
-  ) {
+  // prettier-ignore
+  if (/no matching package named|failed to select a version/i.test(output) && context?.stacks?.includes("rust")) {
     return {
       id: "diag-cargo-fetch",
       command: "cargo fetch",
@@ -356,11 +354,8 @@ export function analyzeConsoleExecution(
   // Non-zero exit failure diagnostics
   const summary = formatRunSummary(res);
 
-  if (
-    /CONFLICT \(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(
-      cleanOutput,
-    )
-  ) {
+  // prettier-ignore
+  if (/CONFLICT \(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-conflict-files",
       command: "git diff --name-only --diff-filter=U",
@@ -393,11 +388,8 @@ export function analyzeConsoleExecution(
     }
   }
 
-  if (
-    /local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(
-      cleanOutput,
-    )
-  ) {
+  // prettier-ignore
+  if (/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-dirty-status",
       command: "git status --short",
@@ -440,11 +432,8 @@ export function analyzeConsoleExecution(
   const depFix = installCommandFor(cleanOutput, entry.command, context);
   if (depFix) addFollowUp(followUps, seen, depFix);
 
-  if (
-    /: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(
-      cleanOutput,
-    )
-  ) {
+  // prettier-ignore
+  if (/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-cmd-not-found-shell",
       command: entry.command,

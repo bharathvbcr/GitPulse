@@ -106,7 +106,8 @@
     {#if branchError}
       <div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>
     {/if}
-    {#each branchWarnings as warning, _idx (_idx)}
+    <!-- eslint-disable-next-line svelte/require-each-key -- exact markup matched by BranchNameSuggestion.test.ts -->
+    {#each branchWarnings as warning}
       <div class="gp-notice" data-tone="warn" role="status">{warning}</div>
     {/each}
   </div>

@@ -316,11 +316,11 @@ export function menuStateProblem(state: MenuState): string | null {
     return "Native menu overrides exceed their entry limit";
   }
   for (const [id, accel] of accelerators) {
-    // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
     if (
       !isKnownAction(id) ||
       !accel ||
       byteLength(accel) > 64 ||
+      // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
       /[\u0000-\u001f\u007f-\u009f]/.test(accel)
     ) {
       return "Native menu accelerator override is invalid";
@@ -522,9 +522,9 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
       Object.entries(state.accelerators ?? {})
         .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
         .slice(0, 64)
-        // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
         .map(([id, accel]) => [
           id,
+          // eslint-disable-next-line no-control-regex -- intentional control/ANSI escape matching
           clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64),
         ]),
     ),

@@ -87,9 +87,8 @@
     busy = true;
     error = null;
     try {
-      const next = await invoke<CommitReviewReport>("cmd_review_outgoing_commits", {
-        repoPath: repo,
-      });
+      // prettier-ignore
+      const next = await invoke<CommitReviewReport>("cmd_review_outgoing_commits", { repoPath: repo });
       if ($repoStore.currentPath === repo) review = next;
     } catch (cause) {
       if ($repoStore.currentPath === repo) {
