@@ -1,4 +1,4 @@
-import type { BranchFolder, BranchInfo, BranchSection, TagInfo, BranchFilterTab } from "./types";
+import type { BranchCounts, BranchFolder, BranchInfo, BranchSection, TagInfo, BranchFilterTab } from "./types";
 
 const STALE_SECONDS = 90 * 24 * 60 * 60;
 
@@ -169,12 +169,14 @@ function sortSection(section: BranchSection) {
     section.kind === "tags"
       ? section.tags.length
       : section.branches.length + section.folders.reduce((n, folder) => n + countFolder(folder), 0);
+  section.totalCount = section.branchCount;
 }
 
 export function groupBranches(
   branches: BranchInfo[],
   tags: TagInfo[] = [],
-  pinnedBranchNames: Set<string> = new Set()
+  pinnedBranchNames: Set<string> = new Set(),
+  branchCounts?: BranchCounts
 ): BranchSection[] {
   const local: BranchSection = {
     id: "local",
@@ -231,8 +233,19 @@ export function groupBranches(
   }
 
   sortSection(local);
+  if (branchCounts) {
+    local.totalCount = Math.max(local.branchCount, branchCounts.localTotal);
+  }
   const remoteSections = [...remotes.values()].sort((a, b) => nameCollator.compare(a.label, b.label));
-  remoteSections.forEach(sortSection);
+  remoteSections.forEach((section) => {
+    sortSection(section);
+    if (branchCounts && section.remoteName) {
+      const authoritative = branchCounts.remoteTotalsByRemote[section.remoteName];
+      if (typeof authoritative === "number") {
+        section.totalCount = Math.max(section.branchCount, authoritative);
+      }
+    }
+  });
 
   const sections: BranchSection[] = [];
 
@@ -340,7 +353,7 @@ export function filterBranchSections(
           (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false)
         );
         if (tags.length === 0 && (q && !fuzzyMatch(q, section.label))) return null;
-        return { ...section, tags, branchCount: tags.length };
+        return { ...section, tags, branchCount: tags.length, totalCount: tags.length };
       }
 
       if (q && fuzzyMatch(q, section.label) && q.length === section.label.length) {
@@ -353,7 +366,9 @@ export function filterBranchSections(
       const branches = section.branches.filter((branch) => branchMatches(branch, q, tab, nowSec));
       if (folders.length === 0 && branches.length === 0) return null;
       const branchCount = branches.length + folders.reduce((n, folder) => n + countFolder(folder), 0);
-      return { ...section, folders, branches, branchCount };
+      const narrowsSection = q.length > 0 || tab === "active" || tab === "stale";
+      const totalCount = narrowsSection ? branchCount : (section.totalCount ?? branchCount);
+      return { ...section, folders, branches, branchCount, totalCount };
     })
     .filter((section): section is BranchSection => section !== null);
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
-import type { BranchInfo } from "../../branches/types";
+import { branchListEnvelope, type BranchInfo } from "../../branches/types";
 import { memoryStorage } from "../../repos/persist";
 
 type BranchFixtureConfig = {
@@ -63,7 +63,7 @@ function makeBranchHarness(config: BranchFixtureConfig) {
         return [] as never;
 
       case "cmd_list_branches":
-        return currentBranches.map((b) => ({ ...b })) as never;
+        return branchListEnvelope(currentBranches.map((b) => ({ ...b }))) as never;
 
       case "cmd_branch_stats":
         return {

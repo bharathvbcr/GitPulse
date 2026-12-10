@@ -63,7 +63,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{totalBranchCount\}\)\s*<\/div>/
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -590,11 +590,11 @@ describe("BranchList density-aware rows", () => {
   });
 
   it("drives every row's height and content-visibility hint from the metrics module", () => {
-    // Branch, tag, folder-header and section-header rows all carry both.
+    // Branch, tag, folder-header, section-header and section-expand rows all carry both.
     // A row kind added without them is a hole in the windowing, so the count
     // is a deliberate tripwire rather than a derived number.
     const declared = [...source.matchAll(/height: \{([A-Z_]+)\}px/g)].map((m) => m[1]);
-    expect(declared).toHaveLength(4);
+    expect(declared).toHaveLength(5);
     // Only the two metrics-derived heights exist, and each row's
     // contain-intrinsic-size hint names the SAME variable as its height —
     // a mismatched pair is exactly the drift this module was created to stop.
@@ -608,9 +608,9 @@ describe("BranchList density-aware rows", () => {
       ).length;
       expect(hints).toBe(heights);
     }
-    // Branch rows are the only kind that grows; the other three stay headers.
+    // Branch rows are the only kind that grows; the other four stay headers.
     expect((source.match(/height: \{BRANCH_HEIGHT\}px/g) ?? []).length).toBe(1);
-    expect((source.match(/height: \{HEADER_HEIGHT\}px/g) ?? []).length).toBe(3);
+    expect((source.match(/height: \{HEADER_HEIGHT\}px/g) ?? []).length).toBe(4);
     expect(source).toContain('sidebarRowHeight("branch", $densityStore, rowLayout)');
     expect(source).toContain("branchRowHeight($densityStore)");
   });

@@ -282,10 +282,13 @@ fn ref_name_validation_rejects_hostile_branch_names_without_side_effects() {
 
     let repo = init_repo();
     let path = repo.path().to_str().unwrap();
-    let before = GitReader::list_branches(path).unwrap().len();
+    let before = GitReader::list_branches(path).unwrap().branches.len();
     assert!(GitWriter::create_branch(path, "weird..name--dashes", None).is_err());
     assert!(GitWriter::create_branch(path, "-dash", None).is_err());
-    assert_eq!(GitReader::list_branches(path).unwrap().len(), before);
+    assert_eq!(
+        GitReader::list_branches(path).unwrap().branches.len(),
+        before
+    );
 }
 
 #[test]

@@ -233,4 +233,34 @@ describe("groupBranches at scale", () => {
     expect(activeTab.some((s) => s.branchCount > 0)).toBe(true);
     expect(staleTab.some((s) => s.folders.some((f) => f.branches.some((b) => b.name === "legacy/old")))).toBe(true);
   });
+
+  it("carries true totalCount from branchCounts separately from loaded branchCount when unfiltered", () => {
+    const branches = [
+      branch({ name: "main", is_current: true }),
+      branch({ name: "origin/feat-1", is_remote: true, remote_name: "origin" }),
+      branch({ name: "origin/feat-2", is_remote: true, remote_name: "origin" }),
+    ];
+    const sections = groupBranches(branches, [], new Set(), {
+      localTotal: 1,
+      remoteTotal: 533,
+      remoteTotalsByRemote: { origin: 533 },
+      branchesTruncated: false,
+    });
+    const local = sections.find((s) => s.id === "local")!;
+    const origin = sections.find((s) => s.id === "remote:origin")!;
+    expect(local.branchCount).toBe(1);
+    expect(local.totalCount).toBe(1);
+    expect(origin.branchCount).toBe(2);
+    expect(origin.totalCount).toBe(533);
+
+    // Without text query, totalCount is preserved on tab filtering.
+    const remoteTab = filterBranchSections(sections, "", "remote");
+    expect(remoteTab[0].totalCount).toBe(533);
+
+    // With text query active, totalCount reflects matched rows.
+    const searched = filterBranchSections(sections, "feat-2", "all");
+    expect(searched).toHaveLength(1);
+    expect(searched[0].branchCount).toBe(1);
+    expect(searched[0].totalCount).toBe(1);
+  });
 });

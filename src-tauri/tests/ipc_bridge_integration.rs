@@ -302,8 +302,19 @@ fn a_list_returning_command_serializes_as_an_array_of_the_expected_shape() {
         json!({ "repoPath": repo.path().to_string_lossy() }),
     )
     .expect("branches list");
-    let branches = value.as_array().expect("an array, not an object");
+    let obj = value.as_object().expect("a BranchList envelope object");
+    let branches = obj
+        .get("branches")
+        .and_then(|v| v.as_array())
+        .expect("branches array inside BranchList");
     assert!(!branches.is_empty());
+    assert_eq!(obj.get("local_total").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(obj.get("remote_total").and_then(|v| v.as_u64()), Some(0));
+    assert!(obj
+        .get("remote_totals_by_remote")
+        .and_then(|v| v.as_object())
+        .is_some());
+    assert_eq!(obj.get("truncated").and_then(|v| v.as_bool()), Some(false));
     // Field names the TypeScript BranchInfo interface reads.
     for field in [
         "name",

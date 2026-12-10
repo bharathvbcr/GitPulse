@@ -9,6 +9,7 @@ import {
   type StashEntry,
 } from "../../../src/lib/stores/repoStore";
 import { memoryStorage } from "../../../src/lib/repos/persist";
+import { branchListEnvelope } from "../../../src/lib/branches/types";
 
 console.log("==================================================================");
 console.log("STARTING EMPIRICAL CHALLENGER STRESS HARNESS (Feature 6)");
@@ -117,7 +118,7 @@ function createHydrationHarness(options: HydrationHarnessOptions = {}) {
         return statuses as never;
       case "cmd_list_branches":
         if (options.failBranches) throw new Error("cmd_list_branches catastrophic failure");
-        return branches as never;
+        return branchListEnvelope(branches) as never;
       case "cmd_list_tags":
         if (options.failTags) throw new Error("MetadataFacet failed: cmd_list_tags error");
         return { tags, truncated: false } as never;

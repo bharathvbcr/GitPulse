@@ -10,6 +10,8 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  branchCountsEqual,
+  type BranchCounts,
   type BranchInfo,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
@@ -405,6 +407,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         if (
           operationStatesEqual(session.operation, incoming as unknown as OperationState)
         ) {
+          continue;
+        }
+        return false;
+      }
+      if (key === "branchCounts") {
+        if (branchCountsEqual(session.branchCounts, incoming as unknown as BranchCounts)) {
           continue;
         }
         return false;

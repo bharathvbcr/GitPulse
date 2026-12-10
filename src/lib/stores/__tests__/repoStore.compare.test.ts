@@ -12,7 +12,7 @@ function makeStore(onDiff: (cmd: string, args: Record<string, unknown>) => unkno
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo": return { path, name: "r", is_bare: false } as never;
-      case "cmd_list_branches": return [] as never;
+      case "cmd_list_branches": return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false } as never;
       case "cmd_get_status": return [] as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
       case "cmd_repo_operation": return null as never;

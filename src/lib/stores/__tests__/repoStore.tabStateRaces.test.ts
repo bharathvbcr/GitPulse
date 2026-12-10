@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
+import { branchListEnvelope } from "../../branches/types";
 
 function branch(name: string, current: boolean): BranchInfo {
   return {
@@ -68,7 +69,7 @@ function harness() {
         return answer as never;
       }
       case "cmd_list_branches":
-        return NAMES.map((name, i) => branch(name, i === 0)) as never;
+        return branchListEnvelope(NAMES.map((name, i) => branch(name, i === 0))) as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
       case "cmd_stash_list": return { entries: [], truncated: false } as never;
       case "cmd_repo_operation": return null as never;

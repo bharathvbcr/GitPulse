@@ -8,6 +8,7 @@ import { get, writable } from "svelte/store";
 import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
 import { diagnostics } from "../../diagnostics/diagnostics";
+import { branchListEnvelope } from "../../branches/types";
 
 function branch(name: string): BranchInfo {
   return {
@@ -61,7 +62,7 @@ function harness() {
           throw new Error("git status exploded");
         }
         return statuses as never;
-      case "cmd_list_branches": return [branch("main")] as never;
+      case "cmd_list_branches": return branchListEnvelope([branch("main")]) as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
       case "cmd_stash_list": return { entries: [], truncated: false } as never;
       case "cmd_repo_operation": return null as never;

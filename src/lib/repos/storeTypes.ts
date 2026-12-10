@@ -1,5 +1,5 @@
 import { type PolicyVerdict } from "../stores/harnessStore";
-import { type BranchInfo, type TagInfo } from "../branches/types";
+import { type BranchCounts, type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { type WorkspaceTabs } from "./tabModel";
@@ -206,6 +206,8 @@ export interface RepoSession {
   commonDir: string | null;
   pinned: boolean;
   branches: BranchInfo[];
+  /** Authoritative branch totals from the `BranchList` envelope. */
+  branchCounts: BranchCounts;
   tags: TagInfo[];
   currentBranch: string | null;
   defaultBranch: string | null;
@@ -365,6 +367,8 @@ export interface RepoState {
   groupColors: GroupColor[];
   currentPath: string | null;
   branches: BranchInfo[];
+  /** Authoritative branch totals from the `BranchList` envelope. */
+  branchCounts: BranchCounts;
   tags: TagInfo[];
   currentBranch: string | null;
   defaultBranch: string | null;

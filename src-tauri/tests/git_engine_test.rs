@@ -63,18 +63,24 @@ fn test_git_workflow_lifecycle() {
     assert!(!commit_res.is_empty());
 
     // 4. List branches
-    let branches = GitReader::list_branches(path).expect("list_branches failed");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches failed")
+        .branches;
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].name, "main");
     assert!(branches[0].is_current);
 
     // 5. Create new branch & checkout
     GitWriter::create_branch(path, "feature/awesome", None).expect("create_branch failed");
-    let branches_after_create = GitReader::list_branches(path).expect("list_branches failed");
+    let branches_after_create = GitReader::list_branches(path)
+        .expect("list_branches failed")
+        .branches;
     assert_eq!(branches_after_create.len(), 2);
 
     GitWriter::checkout_branch(path, "feature/awesome").expect("checkout failed");
-    let branches_after_checkout = GitReader::list_branches(path).expect("list_branches failed");
+    let branches_after_checkout = GitReader::list_branches(path)
+        .expect("list_branches failed")
+        .branches;
     let current_b = branches_after_checkout
         .iter()
         .find(|b| b.is_current)

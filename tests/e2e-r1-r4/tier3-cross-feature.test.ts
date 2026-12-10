@@ -113,23 +113,29 @@ async function withMockedConflictedAndCleanRepos(
           common_dir: `${reqRepo}/.git`,
         };
       case "cmd_list_branches":
-        return [
-          {
-            name: reqRepo === repoB ? "feat/agent" : "main",
-            is_current: true,
-            is_remote: false,
-            remote_name: null,
-            tip_commit_id: "a".repeat(40),
-            is_default: true,
-            is_gone: false,
-            last_commit_timestamp: Math.floor(Date.now() / 1000) - 600,
-            last_author: "Alex",
-            last_summary: "Work",
-            upstream: "origin/main",
-            ahead_count: 0,
-            behind_count: 0,
-          },
-        ];
+        return {
+          branches: [
+            {
+              name: reqRepo === repoB ? "feat/agent" : "main",
+              is_current: true,
+              is_remote: false,
+              remote_name: null,
+              tip_commit_id: "a".repeat(40),
+              is_default: true,
+              is_gone: false,
+              last_commit_timestamp: Math.floor(Date.now() / 1000) - 600,
+              last_author: "Alex",
+              last_summary: "Work",
+              upstream: "origin/main",
+              ahead_count: 0,
+              behind_count: 0,
+            },
+          ],
+          local_total: 1,
+          remote_total: 0,
+          remote_totals_by_remote: {},
+          truncated: false,
+        };
       case "cmd_get_status":
         if (reqRepo === repoA) {
           return [

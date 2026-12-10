@@ -67,7 +67,9 @@ fn stress_list_and_stats_over_120_divergent_branches() {
         run_git(repo.path(), &["checkout", "-q", "main"]);
     }
 
-    let branches = GitReader::list_branches(path).expect("list_branches");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches")
+        .branches;
     assert_eq!(branches.len(), 121);
     let main = find(&branches, "main");
     assert!(main.is_default);
@@ -202,7 +204,7 @@ fn stress_500_branches_duplicate_tips_exact_cache_ratio() {
         (0..492).map(|i| (format!("dup-{i:03}"), oids[i % 8].clone())),
     );
 
-    let listed = GitReader::list_branches(path).expect("list");
+    let listed = GitReader::list_branches(path).expect("list").branches;
     assert_eq!(listed.len(), 1 + 8 + 492);
 
     let first = GitReader::branch_stats(path).expect("stats 1");
@@ -310,7 +312,9 @@ fn unicode_and_slashed_branch_names_round_trip() {
         run_git(repo.path(), &["checkout", "-q", "main"]);
     }
 
-    let branches = GitReader::list_branches(path).expect("list_branches");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches")
+        .branches;
     assert_eq!(branches.len(), 3);
     for name in ["feature/ünïcode/naïve", "release/v1.0"] {
         let b = find(&branches, name);
@@ -340,7 +344,9 @@ fn empty_repo_yields_empty_results_without_panicking() {
     let repo = init_repo();
     let path = repo.path().to_str().unwrap();
 
-    let branches = GitReader::list_branches(path).expect("list_branches");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches")
+        .branches;
     assert!(branches.is_empty());
 
     let report = GitReader::branch_stats(path).expect("branch_stats");
@@ -359,7 +365,9 @@ fn detached_head_repo_still_lists_and_computes() {
     commit_file(repo.path(), "a.txt", "x\n", "first");
     run_git(repo.path(), &["checkout", "-q", "--detach"]);
 
-    let branches = GitReader::list_branches(path).expect("list_branches");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches")
+        .branches;
     assert_eq!(branches.len(), 1);
     assert!(branches.iter().all(|b| !b.is_current));
     assert_eq!(branches[0].compared_to.as_deref(), Some("main"));
@@ -446,7 +454,9 @@ fn remote_only_repo_lists_and_computes_against_remote_tip() {
     run_git(clone.path(), &["branch", "-qD", "main"]);
 
     let path = clone.path().to_str().unwrap();
-    let branches = GitReader::list_branches(path).expect("list_branches");
+    let branches = GitReader::list_branches(path)
+        .expect("list_branches")
+        .branches;
     assert_eq!(branches.len(), 1);
     let origin_main = &branches[0];
     assert!(origin_main.is_remote);

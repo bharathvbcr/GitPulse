@@ -74,7 +74,7 @@
       case "cmd_resolve_repo": return { path: args.repoPath, name: "html-preview", is_bare: false };
       case "cmd_list_repo_files": return ["docs/demo.html", "docs/styles.css", "docs/logo.svg", "sub/second.html", "src/app.ts"];
       case "cmd_get_status": return [];
-      case "cmd_list_branches": return [{ name: "main", is_current: true, tip_commit_id: "a".repeat(40), is_remote: false, upstream: null, ahead: 0, behind: 0 }];
+      case "cmd_list_branches": return { branches: [{ name: "main", is_current: true, tip_commit_id: "a".repeat(40), is_remote: false, upstream: null, ahead: 0, behind: 0 }], local_total: 1, remote_total: 0, remote_totals_by_remote: {}, truncated: false };
       case "cmd_list_remotes": case "cmd_list_submodules": return [];
       case "cmd_stash_list": return { entries: [], truncated: false };
       case "cmd_list_tags": return { tags: [], truncated: false };

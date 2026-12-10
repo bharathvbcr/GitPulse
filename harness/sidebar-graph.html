@@ -55,7 +55,7 @@ const fixtures={
  cmd_get_head_id:()=>hex(0),
  cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture"}),
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
- cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
+ cmd_get_status:()=>files,cmd_list_branches: () => ({ branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false }),cmd_list_tags:()=>({tags:[],truncated:false}),
  cmd_repo_operation:()=>null,cmd_stash_list:()=>({entries:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
  cmd_list_remotes:()=>({remotes:[],truncated:false}),cmd_list_submodules:()=>({submodules:[],truncated:false}),
  cmd_pull_rebase_config:()=>null,cmd_set_recent_menu:()=>null,

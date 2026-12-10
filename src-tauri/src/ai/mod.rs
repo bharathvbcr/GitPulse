@@ -1409,8 +1409,9 @@ fn generate_commit_message_with(
         Err(error) => (None, Some(error)),
     };
     let (branch, branch_error) = match GitReader::list_branches(repo_path) {
-        Ok(branches) => (
-            branches
+        Ok(listed) => (
+            listed
+                .branches
                 .into_iter()
                 .find(|item| item.is_current)
                 .map(|item| item.name)

@@ -106,7 +106,7 @@
             if (coverageRefused) throw new Error("Coverage fixture refused");
             return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [{ line_no: 1, hits: 3 }, { line_no: 2, hits: 0 }], totals: { lines_found: 2, lines_hit: 1, percentage: 50 }, truncated: false, lines_truncated: false };
           case "cmd_list_repo_files": return ["src/mixed.ts", "src/fresh.ts", "src/other.ts"];
-          case "cmd_list_branches": return [{ name: "main", is_current: true, tip_commit_id: oid("7"), is_remote: false, upstream: null, ahead: 0, behind: 0 }];
+          case "cmd_list_branches": return { branches: [{ name: "main", is_current: true, tip_commit_id: oid("7"), is_remote: false, upstream: null, ahead: 0, behind: 0 }], local_total: 1, remote_total: 0, remote_totals_by_remote: {}, truncated: false };
           case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": return [];
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };

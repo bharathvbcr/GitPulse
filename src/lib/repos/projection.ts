@@ -7,7 +7,15 @@ import { familyFromCommonDir } from "./repoFamily";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import { WATCH_UNKNOWN } from "./watchState";
 import { IDLE_OPERATION } from "./operation";
+import type { BranchCounts } from "../branches/types";
 import type { FileStatus, OpenRepoTab, RepoSession, RepoState, InternalState } from "./storeTypes";
+
+const EMPTY_BRANCH_COUNTS: BranchCounts = Object.freeze({
+  localTotal: 0,
+  remoteTotal: 0,
+  remoteTotalsByRemote: Object.freeze({}),
+  branchesTruncated: false,
+});
 
 /**
  * Session generations never restart — not on close+reopen, not on workspace
@@ -31,6 +39,7 @@ export function emptyProjected(): RepoState {
     groupColors: [],
     currentPath: null,
     branches: [],
+    branchCounts: EMPTY_BRANCH_COUNTS,
     tags: [],
     currentBranch: null,
     defaultBranch: null,
@@ -84,6 +93,7 @@ export function createSession(
     commonDir: extras.commonDir ?? null,
     pinned: tab.pinned,
     branches: extras.branches ?? [],
+    branchCounts: extras.branchCounts ?? EMPTY_BRANCH_COUNTS,
     tags: extras.tags ?? [],
     currentBranch: extras.currentBranch ?? null,
     defaultBranch: extras.defaultBranch ?? null,
@@ -304,6 +314,7 @@ function projectRest(
     groupColors: internal.workspace.groupColors ?? NONE,
     currentPath: active?.path ?? null,
     branches: active?.branches ?? NONE,
+    branchCounts: active?.branchCounts ?? EMPTY_BRANCH_COUNTS,
     tags: active?.tags ?? NONE,
     currentBranch: active?.currentBranch ?? null,
     defaultBranch: active?.defaultBranch ?? null,

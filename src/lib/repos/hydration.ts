@@ -1,4 +1,4 @@
-import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
+import { parseBranchList, parseTagList, type BranchCounts, type BranchInfo, type TagInfo } from "../branches/types";
 import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
@@ -40,6 +40,7 @@ export interface FileStatusFacetPayload {
 
 export interface BranchGraphFacetPayload {
   branches: BranchInfo[];
+  branchCounts: BranchCounts;
   currentBranch: string | null;
   defaultBranch: string | null;
 }
@@ -167,12 +168,23 @@ export function createHydrationController(deps: HydrationDeps) {
   }
 
   async function loadBranchGraphFacet(path: string): Promise<BranchGraphFacetPayload> {
-    const branches = await invokeFn<BranchInfo[]>("cmd_list_branches", { repoPath: path });
+    const raw = await invokeFn<unknown>("cmd_list_branches", { repoPath: path });
+    const parsed = parseBranchList(raw);
+    if (parsed.failed) {
+      throw new Error("Malformed branch list payload from cmd_list_branches");
+    }
+    const { branches } = parsed;
     const currentBranch = branches.find((b) => b.is_current)?.name || null;
     const defaultBranch =
       branches.find((b) => b.is_default)?.name || currentBranch || "main";
     return {
       branches,
+      branchCounts: {
+        localTotal: parsed.localTotal,
+        remoteTotal: parsed.remoteTotal,
+        remoteTotalsByRemote: parsed.remoteTotalsByRemote,
+        branchesTruncated: parsed.truncated,
+      },
       currentBranch,
       defaultBranch,
     };

@@ -121,7 +121,7 @@
           is_bare: false,
           common_dir: `${args.repoPath}/.git`,
         }),
-        cmd_list_branches: () => [branch("main")],
+        cmd_list_branches: () => ({ branches: [branch("main")], local_total: 1, remote_total: 0, remote_totals_by_remote: {}, truncated: false }),
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,

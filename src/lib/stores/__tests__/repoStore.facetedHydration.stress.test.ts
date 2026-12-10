@@ -18,6 +18,7 @@ import {
 } from "../repoStore";
 import type { RepoChange } from "../../repos/events";
 import { memoryStorage } from "../../repos/persist";
+import { branchListEnvelope } from "../../branches/types";
 
 type CommandCounters = {
   calls: Record<string, number>;
@@ -69,7 +70,7 @@ function makeHarness(config: {
         if (config.failBranches) {
           throw new Error("simulated git branch failure: fatal: ambiguous argument 'HEAD'");
         }
-        return [
+        return branchListEnvelope([
           {
             name: "main",
             is_current: true,
@@ -96,7 +97,7 @@ function makeHarness(config: {
             last_author: "Bob",
             last_summary: "wip: challenge",
           },
-        ] as never;
+        ]) as never;
       }
 
       case "cmd_list_tags": {

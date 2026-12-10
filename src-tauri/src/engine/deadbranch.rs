@@ -803,7 +803,7 @@ fn scan_branches(
         checked_out,
         locked,
     } = holds;
-    let all_branches = GitReader::list_branches(repo_path)?;
+    let all_branches = GitReader::list_branches(repo_path)?.branches;
     let total_scanned = all_branches.len();
 
     // A display scan takes the resolution `list_branches` just used, so it

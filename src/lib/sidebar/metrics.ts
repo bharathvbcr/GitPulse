@@ -134,10 +134,11 @@ export type SidebarRowKind = FlatRow["kind"];
  * Height in px of one row, by kind.
  *
  * Only branch rows grow under `two-line` and `three-line`. Section headers,
- * folder headers and tag rows stay exactly as tall as they have always been:
- * a header is one word and a count, and a tag row carries a name and at most
- * one chip, so neither has a second line's worth of anything to say. Giving
- * them one would cost a third of the visible list to whitespace.
+ * folder headers, tag rows, and `section-expand` footer rows stay exactly as
+ * tall as they have always been: a header is one word and a count, a tag row
+ * carries a name and at most one chip, and an expansion row is a single action
+ * label, so none has a second line's worth of anything to say. Giving them one
+ * would cost a third of the visible list to whitespace.
  *
  * Unknown density or layout falls back to the roomiest value for the kind,
  * matching `branchRowHeight`: a row drawn too tall is ugly, a row drawn too

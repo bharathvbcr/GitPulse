@@ -161,7 +161,7 @@ pub fn tag_cleanup_plan(repo_path: &str) -> Result<TagCleanupPlan, CommandError>
 
 pub fn branch_cleanup_plan(repo_path: &str) -> Result<BranchCleanupPlan, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let branches = GitReader::list_branches(repo_path)?;
+    let branches = GitReader::list_branches(repo_path)?.branches;
     let local: Vec<&BranchInfo> = branches.iter().filter(|branch| !branch.is_remote).collect();
     let current = local
         .iter()
@@ -393,7 +393,7 @@ fn analyze_commit_messages(
 
 pub fn review_outgoing_commits(repo_path: &str) -> Result<CommitReviewReport, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let branches = GitReader::list_branches(repo_path)?;
+    let branches = GitReader::list_branches(repo_path)?.branches;
     let current = branches
         .iter()
         .find(|branch| !branch.is_remote && branch.is_current)
@@ -568,7 +568,7 @@ pub fn prepare_release(
     if !GitReader::get_status(repo_path)?.is_empty() {
         return Err("Release publishing requires a clean working tree".into());
     }
-    let branches = GitReader::list_branches(repo_path)?;
+    let branches = GitReader::list_branches(repo_path)?.branches;
     let current = branches
         .iter()
         .find(|branch| !branch.is_remote && branch.is_current)

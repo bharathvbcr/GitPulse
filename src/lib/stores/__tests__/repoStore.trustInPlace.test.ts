@@ -24,6 +24,7 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
         trusted.add(path);
         return undefined as never;
       case "cmd_list_branches":
+        return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false } as never;
       case "cmd_get_status":
         return [] as never;
       case "cmd_list_tags":

@@ -56,7 +56,7 @@ fn pack(dir: &Path, rows: &[(&str, Vec<u8>)]) {
 }
 
 fn names(path: &str) -> Result<Vec<String>, waylode_lib::ipc_error::CommandError> {
-    GitReader::list_branches(path).map(|b| b.into_iter().map(|b| b.name).collect())
+    GitReader::list_branches(path).map(|b| b.branches.into_iter().map(|b| b.name).collect())
 }
 
 fn assert_survives(path: &str, expect_extra: &[&str]) {
@@ -132,6 +132,7 @@ fn l4_refs_pointing_at_a_tree_or_a_blob_do_not_break_the_listing() {
     eprintln!(
         "TREE/BLOB list_branches -> {:?}",
         r.as_ref().map(|b| b
+            .branches
             .iter()
             .map(|b| (
                 b.name.clone(),
@@ -140,12 +141,14 @@ fn l4_refs_pointing_at_a_tree_or_a_blob_do_not_break_the_listing() {
             ))
             .collect::<Vec<_>>())
     );
-    let listed = r.unwrap_or_else(|e| {
-        panic!(
-            "a non-commit ref broke the whole listing: {e}",
-            e = e.message()
-        )
-    });
+    let listed = r
+        .unwrap_or_else(|e| {
+            panic!(
+                "a non-commit ref broke the whole listing: {e}",
+                e = e.message()
+            )
+        })
+        .branches;
     for n in ["main", "good"] {
         assert!(listed.iter().any(|b| b.name == n), "{n} missing");
     }
@@ -202,6 +205,7 @@ fn l4_a_tab_and_unicode_in_subject_and_author_keep_rows_aligned() {
     assert_survives(&path, &["tabby"]);
     let tabby = GitReader::list_branches(&path)
         .unwrap()
+        .branches
         .into_iter()
         .find(|b| b.name == "tabby")
         .unwrap();

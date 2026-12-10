@@ -59,7 +59,9 @@ fn a_remote_with_a_slash_in_its_name_owns_its_branches() {
         &["update-ref", "refs/remotes/team/fork/main", "HEAD"],
     );
 
-    let branches = GitReader::list_branches(path(dir.path())).expect("branches");
+    let branches = GitReader::list_branches(path(dir.path()))
+        .expect("branches")
+        .branches;
     let fork = branches
         .iter()
         .find(|b| b.is_remote && b.name == "team/fork/main")
@@ -113,7 +115,9 @@ fn a_branch_named_release_head_is_listed_and_the_remote_pointer_is_not() {
     );
     run_git(dir.path(), &["branch", "release/HEAD"]);
 
-    let branches = GitReader::list_branches(path(dir.path())).expect("branches");
+    let branches = GitReader::list_branches(path(dir.path()))
+        .expect("branches")
+        .branches;
     let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
     assert!(
         names.contains(&"release/HEAD"),

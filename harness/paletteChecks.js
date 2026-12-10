@@ -24,7 +24,7 @@ let failWorkspace = false, missingRegistry = false, partialWorkspace = false, fa
 let files = ["src/App.svelte", "src/lib/components/CommandPalette.svelte", "README.md"];
 const fixture = {
  cmd_resolve_repo: a => { if(failedRepo) throw Error("Repository missing"); return { path: a.path, name: "GitPulse", is_bare: false }; },
- cmd_list_branches: () => [branch("main", true), branch("feature/palette"), { ...branch("origin/remote-only"), is_remote: true, remote_name: "origin" }],
+ cmd_list_branches: () => ({ branches: [branch("main", true), branch("feature/palette"), { ...branch("origin/remote-only"), is_remote: true, remote_name: "origin" }], local_total: 2, remote_total: 1, remote_totals_by_remote: { origin: 1 }, truncated: false }),
  cmd_checkout_branch: () => ({ detached: false }),
  cmd_get_status: () => [], cmd_list_tags: () => ({ tags: [], truncated: false }), cmd_stash_list: () => ({ entries: [], truncated: false }),
  cmd_watch_repo: () => null, cmd_unwatch_repo: () => null, cmd_set_recent_menu: () => null,

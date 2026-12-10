@@ -20,6 +20,7 @@ import { harnessStore } from "../harnessStore";
 import { gitActionCount } from "../../desktop/exitGuard";
 import { toastStore } from "../toastStore";
 import { readFileSync } from "node:fs";
+import { branchListEnvelope } from "../../branches/types";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -168,7 +169,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
       return { path, name: path.split("/").pop(), is_bare: false } as never;
     }
     if (cmd === "cmd_list_branches") {
-      return snapshotFor(String(args?.repoPath)).branches as never;
+      return branchListEnvelope(snapshotFor(String(args?.repoPath)).branches) as never;
     }
     if (cmd === "cmd_get_status") {
       return snapshotFor(String(args?.repoPath)).statuses as never;
@@ -1847,7 +1848,7 @@ describe("repoStore branch stats", () => {
     ];
     let calls = 0;
     const invoke = makeInvoke({
-      cmd_list_branches: async () => branches as never,
+      cmd_list_branches: async () => branchListEnvelope(branches) as never,
       cmd_branch_stats: async () => batches[calls++] as never,
     });
     const { store } = makeStore(invoke);
@@ -1872,7 +1873,7 @@ describe("repoStore branch stats", () => {
     ];
     let calls = 0;
     const invoke = makeInvoke({
-      cmd_list_branches: async () => branches as never,
+      cmd_list_branches: async () => branchListEnvelope(branches) as never,
       cmd_branch_stats: async () => {
         const i = calls++;
         return {
@@ -1962,7 +1963,7 @@ describe("repoStore branch stats", () => {
       branchFor("origin/foo", "tip-remote", { is_remote: true, remote_name: "origin" }),
     ];
     const invoke = makeInvoke({
-      cmd_list_branches: async () => branches as never,
+      cmd_list_branches: async () => branchListEnvelope(branches) as never,
       cmd_branch_stats: async () =>
         ({
           compared_to: `${path}-main`,
@@ -2016,7 +2017,7 @@ describe("repoStore branch stats", () => {
     const branches = [branchFor(`${path}-main`, "abc", { is_current: true }), branchFor("feat", "tip-f")];
     let calls = 0;
     const invoke = makeInvoke({
-      cmd_list_branches: async () => branches as never,
+      cmd_list_branches: async () => branchListEnvelope(branches) as never,
       cmd_branch_stats: async () => {
         calls += 1;
         if (calls < 3) {
@@ -2245,7 +2246,7 @@ describe("repoStore watcher coalescing", () => {
       cmd_list_branches: async (_cmd, args) => {
         const path = String(args?.repoPath);
         loaded[path] = (loaded[path] ?? 0) + 1;
-        return [] as never;
+        return branchListEnvelope([]) as never;
       },
     });
   }
@@ -3358,7 +3359,7 @@ describe("repoStore watcher echo suppression", () => {
       cmd_list_branches: async (_cmd, args) => {
         const path = String(args?.repoPath);
         loaded[path] = (loaded[path] ?? 0) + 1;
-        return [] as never;
+        return branchListEnvelope([]) as never;
       },
       cmd_commit: async () => undefined as never,
     });
@@ -3483,7 +3484,7 @@ describe("repoStore background-refresh flicker hardening", () => {
     const invoke = makeInvoke({
       cmd_list_branches: async () => {
         branchListings += 1;
-        return snapshotFor("/r/bulk").branches as never;
+        return branchListEnvelope(snapshotFor("/r/bulk").branches) as never;
       },
       cmd_get_status: async () => {
         statusReads += 1;
@@ -4202,7 +4203,7 @@ describe("repoStore live-update health", () => {
           },
           cmd_list_branches: async (_cmd, args) => {
             calls.push("branches");
-            return snapshotFor(String(args?.repoPath)).branches as never;
+            return branchListEnvelope(snapshotFor(String(args?.repoPath)).branches) as never;
           },
         }),
       );
@@ -4235,7 +4236,7 @@ describe("repoStore live-update health", () => {
           },
           cmd_list_branches: async (_cmd, args) => {
             calls.push("branches");
-            return snapshotFor(String(args?.repoPath)).branches as never;
+            return branchListEnvelope(snapshotFor(String(args?.repoPath)).branches) as never;
           },
           cmd_repo_operation: async () => {
             calls.push("operation");
@@ -4980,7 +4981,7 @@ describe("repoStore mutation targets", () => {
       cmd_commit: async () => hold.promise as never,
       cmd_list_branches: async () => {
         loads.n += 1;
-        return [] as never;
+        return branchListEnvelope([]) as never;
       },
     });
     await store.openRepo("/r/a");
@@ -5062,7 +5063,7 @@ describe("repoStore bulk operations go through runMutating", () => {
         cmd_pull: async () => hold.promise as never,
         cmd_list_branches: async () => {
           loads.n += 1;
-          return [] as never;
+          return branchListEnvelope([]) as never;
         },
       }),
     );
@@ -5183,7 +5184,7 @@ describe("repoStore echo replay and queue release", () => {
         cmd_pull: pull,
         cmd_list_branches: async () => {
           loads.n += 1;
-          return [] as never;
+          return branchListEnvelope([]) as never;
         },
       }),
     );

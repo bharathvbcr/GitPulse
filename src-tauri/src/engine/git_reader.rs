@@ -15,7 +15,7 @@ use crate::graph::lane_solver::RawCommitNode;
 use crate::graph::RefScope;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -165,6 +165,18 @@ pub struct TagInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagList {
     pub tags: Vec<TagInfo>,
+    pub truncated: bool,
+}
+
+/// `cmd_list_branches` payload. Carries exact local and remote ref totals
+/// alongside the branch rows so UI headers and filter chips never derive
+/// totals from a bounded preview or partial slice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchList {
+    pub branches: Vec<BranchInfo>,
+    pub local_total: usize,
+    pub remote_total: usize,
+    pub remote_totals_by_remote: BTreeMap<String, usize>,
     pub truncated: bool,
 }
 
@@ -699,7 +711,7 @@ impl GitReader {
     /// of lifting it, so no single request can ask git for an unbounded log.
     pub const MAX_HISTORY_COMMITS: usize = 100_000;
 
-    pub fn list_branches(repo_path: &str) -> Result<Vec<BranchInfo>, CommandError> {
+    pub fn list_branches(repo_path: &str) -> Result<BranchList, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // The default branch follows the primary remote's HEAD, and the
         // primary remote is not always named "origin" (upstream, gitlab,
@@ -803,7 +815,29 @@ impl GitReader {
             }
         }
 
-        Ok(branches)
+        let mut local_total = 0usize;
+        let mut remote_total = 0usize;
+        let mut remote_totals_by_remote: BTreeMap<String, usize> = BTreeMap::new();
+        for branch in &branches {
+            if branch.is_remote {
+                remote_total += 1;
+                let remote_key = branch
+                    .remote_name
+                    .clone()
+                    .unwrap_or_else(|| "origin".to_string());
+                *remote_totals_by_remote.entry(remote_key).or_insert(0) += 1;
+            } else {
+                local_total += 1;
+            }
+        }
+
+        Ok(BranchList {
+            branches,
+            local_total,
+            remote_total,
+            remote_totals_by_remote,
+            truncated: false,
+        })
     }
 
     /// Computes churn for eligible branches against the resolved default
@@ -10535,7 +10569,9 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     #[test]
     fn list_branches_pins_the_base_counts_of_every_row() {
         let (dir, oids) = ahead_behind_fixture();
-        let listed = GitReader::list_branches(dir.path().to_str().unwrap()).unwrap();
+        let listed = GitReader::list_branches(dir.path().to_str().unwrap())
+            .unwrap()
+            .branches;
         let rows: Vec<BranchRow> = listed
             .iter()
             .map(|b| {
@@ -10746,7 +10782,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let before = listing_spawns("for-each-ref");
         let branches =
             process::with_forced_spawn_failure_of(&branch_arg, || GitReader::list_branches(path))
-                .unwrap();
+                .unwrap()
+                .branches;
         assert_eq!(branches.len(), 5);
         assert!(branches
             .iter()
@@ -10772,7 +10809,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let dir = tempfile::TempDir::new().unwrap();
         git_in(dir.path(), &["init", "-b", "main"]);
         let path = dir.path().to_str().unwrap();
-        assert!(GitReader::list_branches(path).unwrap().is_empty());
+        assert!(GitReader::list_branches(path).unwrap().branches.is_empty());
         let tags = GitReader::list_tags(path).unwrap();
         assert!(tags.tags.is_empty() && !tags.truncated);
     }
@@ -19264,7 +19301,9 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
         fn check(root: &Path, label: &str) -> String {
             let base = default_base(root).base.expect("a base").1;
             let want = truth(root, &base);
-            let listed = GitReader::list_branches(root.to_str().unwrap()).unwrap();
+            let listed = GitReader::list_branches(root.to_str().unwrap())
+                .unwrap()
+                .branches;
             let got: HashMap<String, (usize, usize)> = listed
                 .iter()
                 .map(|b| {
@@ -19445,7 +19484,9 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 let base = check(&root, "twins");
                 let tips = tip_counts_against(&root, &base).unwrap();
                 assert_eq!(tips[&f], (2, 1));
-                let listed = GitReader::list_branches(root.to_str().unwrap()).unwrap();
+                let listed = GitReader::list_branches(root.to_str().unwrap())
+                    .unwrap()
+                    .branches;
                 for n in ["feat", "twin", "origin/twin"] {
                     let b = listed.iter().find(|b| b.name == n).unwrap();
                     assert_eq!(
@@ -19645,8 +19686,9 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                             // this reader: the ref only moves forward.
                             let mut seen = 0usize;
                             while !stop.load(std::sync::atomic::Ordering::Relaxed) || n < 3 {
-                                let listed =
-                                    GitReader::list_branches(root.to_str().unwrap()).unwrap();
+                                let listed = GitReader::list_branches(root.to_str().unwrap())
+                                    .unwrap()
+                                    .branches;
                                 let tips = tip_counts_against(&root, &base).unwrap();
                                 let published_by_now = states() - 1;
                                 // git pairs a moving ref's printed oid with the

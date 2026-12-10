@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { flattenRows } from "./flattenRows";
+import { flattenRows, REMOTE_PREVIEW_LIMIT } from "./flattenRows";
 import { groupBranches } from "./groupBranches";
 import type { BranchInfo, BranchSection } from "./types";
 
@@ -162,5 +162,75 @@ describe("flattenRows", () => {
     ];
     expect(flattenRows(sections, () => false).map((r) => r.kind)).toEqual(["section-header"]);
     expect(flattenRows([], () => false)).toEqual([]);
+  });
+
+  it("caps remote sections at 50 rows with a section-expand row and expands to all 533 branches", () => {
+    const branches: BranchInfo[] = [
+      branch({ name: "main" }),
+      ...Array.from({ length: 533 }, (_, i) =>
+        branch({
+          name: `origin/feature-${String(i + 1).padStart(3, "0")}`,
+          is_remote: true,
+          remote_name: "origin",
+        }),
+      ),
+    ];
+    const sections = groupBranches(branches, [], new Set(), {
+      localTotal: 1,
+      remoteTotal: 533,
+      remoteTotalsByRemote: { origin: 533 },
+      branchesTruncated: false,
+    });
+
+    const previewRows = flattenRows(sections, () => false, {
+      remotePreviewLimit: REMOTE_PREVIEW_LIMIT,
+      expandedRemoteSections: new Set(),
+    });
+    const remoteBranchRows = previewRows.filter(
+      (r) => r.kind === "branch" && r.key.startsWith("b:remote:origin:"),
+    );
+    const expandRows = previewRows.filter((r) => r.kind === "section-expand");
+    expect(remoteBranchRows).toHaveLength(50);
+    expect(expandRows).toHaveLength(1);
+    expect(expandRows[0]).toMatchObject({
+      kind: "section-expand",
+      sectionId: "remote:origin",
+      shownCount: 50,
+      totalCount: 533,
+      hiddenCount: 483,
+    });
+
+    // Expanding the remote section reveals all 533 branch rows and removes section-expand.
+    const expandedRows = flattenRows(sections, () => false, {
+      remotePreviewLimit: REMOTE_PREVIEW_LIMIT,
+      expandedRemoteSections: new Set(["remote:origin"]),
+    });
+    expect(
+      expandedRows.filter((r) => r.kind === "branch" && r.key.startsWith("b:remote:origin:")),
+    ).toHaveLength(533);
+    expect(expandedRows.filter((r) => r.kind === "section-expand")).toHaveLength(0);
+
+    // Search bypass (remotePreviewLimit: null) reveals all 533 rows even without manual expansion.
+    const bypassedRows = flattenRows(sections, () => false, {
+      remotePreviewLimit: null,
+      expandedRemoteSections: new Set(),
+    });
+    expect(
+      bypassedRows.filter((r) => r.kind === "branch" && r.key.startsWith("b:remote:origin:")),
+    ).toHaveLength(533);
+    expect(bypassedRows.filter((r) => r.kind === "section-expand")).toHaveLength(0);
+  });
+
+  it("never caps local sections even when more than 50 local branches exist", () => {
+    const branches: BranchInfo[] = Array.from({ length: 65 }, (_, i) =>
+      branch({ name: `local-${String(i + 1).padStart(2, "0")}` }),
+    );
+    const sections = groupBranches(branches);
+    const rows = flattenRows(sections, () => false, {
+      remotePreviewLimit: REMOTE_PREVIEW_LIMIT,
+      expandedRemoteSections: new Set(),
+    });
+    expect(rows.filter((r) => r.kind === "branch")).toHaveLength(65);
+    expect(rows.filter((r) => r.kind === "section-expand")).toHaveLength(0);
   });
 });

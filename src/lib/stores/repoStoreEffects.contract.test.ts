@@ -86,7 +86,7 @@ describe("file tree array identity", () => {
     const invoke: InvokeFn = async (cmd, args) => {
       switch (cmd) {
         case "cmd_resolve_repo": return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
-        case "cmd_list_branches": return [] as never;
+        case "cmd_list_branches": return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false } as never;
         case "cmd_get_status": return statuses as never;
         case "cmd_list_tags": return { tags: [], truncated: false } as never;
         case "cmd_stash_list": return { entries: [], truncated: false } as never;
