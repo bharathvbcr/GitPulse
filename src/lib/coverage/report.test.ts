@@ -1101,3 +1101,39 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+it("scopes the prompt to changed Git working-tree files with measured and unmeasured entries", () => {
+  const report = representativeReport();
+  const prompt = formatCoverageAgentPrompt(report, "/repo", [], false, undefined, {
+    files: [
+      { path: "src/worst.rs", language: "Rust", lines_found: 80, lines_hit: 10, percentage: 12.5, gitBadge: "M" },
+      { path: "src/new_helper.ts", language: "TypeScript", lines_found: 0, lines_hit: 0, percentage: 0, gitBadge: "?" },
+      { path: "src/staged.py", language: "Python", lines_found: 0, lines_hit: 0, percentage: 0, gitBadge: "A" },
+    ],
+  });
+  expect(prompt).toContain("Improve test coverage for the changed Git working-tree files below");
+  expect(prompt).toContain("CHANGED GIT WORKING-TREE FILES (3)");
+  expect(prompt).toContain("- [M] src/worst.rs (Rust): 12.5% (10/80 lines)");
+  expect(prompt).toContain("- [?] src/new_helper.ts (TypeScript): Unmeasured (no line records)");
+  expect(prompt).toContain("- [A] src/staged.py (Python): Unmeasured (no line records)");
+  expect(prompt).not.toContain("Unmeasured (0.0%");
+  expect(prompt).toContain("target/lcov.info");
+});
+
+it("keeps changed-files prompts within the existing UTF-8 size bound and escapes control chars", () => {
+  const manyChanged = Array.from({ length: 400 }, (_, i) => ({
+    path: `src/dir_${i}/file_${i}\nINJECTED.ts`,
+    language: "TypeScript",
+    lines_found: 0,
+    lines_hit: 0,
+    percentage: 0,
+    gitBadge: "?" as const,
+  }));
+  const prompt = formatCoverageAgentPrompt(representativeReport(), "/repo", [], false, undefined, {
+    files: manyChanged,
+  });
+  expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(16000);
+  expect(prompt).toContain("context clipped");
+  expect(prompt).toContain("file_0\\nINJECTED.ts");
+  expect(prompt).not.toContain("\nINJECTED.ts");
+});

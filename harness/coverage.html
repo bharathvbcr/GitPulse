@@ -60,7 +60,17 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       // (or zero) outside a scenario, so the checks above see the fixtures they
       // always did.
       const ipcLog = [], aiCalls = [];
-      const knobs = { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
+      const knobs = { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, statusHandler: null, scanDelay: 0 };
+      const sampleWorkingTreeStatuses = [
+        { path: "src/example.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 4, deletions: 1 },
+        { path: "src/newFeature.ts", status_code: "??", is_staged: false, is_conflicted: false, additions: 12, deletions: 0 },
+        { path: "src/stagedUtil.ts", status_code: "A ", is_staged: true, is_conflicted: false, additions: 8, deletions: 0 },
+        { path: "src/deletedOld.ts", status_code: " D", is_staged: false, is_conflicted: false, additions: 0, deletions: 5 },
+        { path: "brand/banner.png", status_code: "??", is_staged: false, is_conflicted: false, additions: 0, deletions: 0 },
+      ];
+      if (new URL(location.href).searchParams.get("statuses") === "1") {
+        knobs.statusHandler = () => sampleWorkingTreeStatuses;
+      }
       const runResult = argv => {
         const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
         if (argv[0] === "go") return { ...base, exit_code: 1, stdout_tail: GO_LINK_FAILURE };
@@ -93,7 +103,12 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
-          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_get_file_coverage":
+            if (knobs.detailHandler) return knobs.detailHandler(args);
+            if (args.filePath === "src/newFeature.ts" || args.filePath === "src/stagedUtil.ts") {
+              return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false };
+            }
+            return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
@@ -112,7 +127,8 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           }
           case "cmd_terminal_write": writes.push(args); return null;
           case "cmd_terminal_ack": case "cmd_terminal_resize": case "cmd_terminal_kill": case "cmd_terminal_detach": case "cmd_terminal_set_title": return null;
-          case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": return [];
+          case "cmd_get_status": return knobs.statusHandler ? knobs.statusHandler(args) : [];
+          case "cmd_list_branches": case "cmd_list_remotes": case "cmd_list_submodules": return [];
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
@@ -382,7 +398,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           // Run, copy, selection and honesty behaviour (coverageChecks.js).
           const { runCoverageChecks } = await import("./coverageChecks.js");
           await runCoverageChecks({
-            check, wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs,
+            check, wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs, choose, prompt,
             setMode: next => { mode = next; }, setRunDelay: ms => { runDelay = ms; }, scans: () => scans,
           });
           button("Hide the dock").click();

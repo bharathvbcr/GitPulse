@@ -21,7 +21,7 @@ import { promptState, completePrompt } from "../src/lib/stores/modalStore";
 const REPO = "/fixture/GitPulse";
 
 export async function runCoverageChecks(ctx) {
-  const { wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs, setMode, setRunDelay, scans, check } = ctx;
+  const { wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs, choose, prompt, setMode, setRunDelay, scans, check } = ctx;
 
   // `check` from the page takes a boolean evaluated at the call site, so a
   // throwing probe would be attributed to nothing. This evaluates here and
@@ -65,7 +65,7 @@ export async function runCoverageChecks(ctx) {
   const captureClipboard = () => setClipboard(async text => { copied.push(text); });
   const originalExec = document.execCommand;
   const resetKnobs = () => {
-    Object.assign(knobs, { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 });
+    Object.assign(knobs, { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, statusHandler: null, scanDelay: 0 });
     setRunDelay(0);
     runs.length = 0;
     aiCalls.length = 0;
@@ -689,6 +689,54 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Git changed-files filter, unmeasured working-tree rows & agent scope ----
+    resetKnobs();
+    setMode("measured");
+    knobs.statusHandler = () => [
+      { path: "src/example.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 4, deletions: 1 },
+      { path: "src/newFeature.ts", status_code: "??", is_staged: false, is_conflicted: false, additions: 12, deletions: 0 },
+      { path: "src/stagedUtil.ts", status_code: "A ", is_staged: true, is_conflicted: false, additions: 8, deletions: 0 },
+      { path: "src/deletedOld.ts", status_code: " D", is_staged: false, is_conflicted: false, additions: 0, deletions: 5 },
+      { path: "brand/banner.png", status_code: "??", is_staged: false, is_conflicted: false, additions: 0, deletions: 0 },
+    ];
+    await repoStore.refresh(REPO, "status");
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("62.5%") && idle() && region().textContent.includes("newFeature.ts"));
+    ok("overall percentage and language strip stay unchanged when synthetic unmeasured rows are merged",
+      () => header().includes("62.5%") && header().includes("10 / 16 lines"));
+    ok("deleted files and binary artifacts are excluded from synthetic unmeasured rows",
+      () => !region().textContent.includes("deletedOld.ts") && !region().textContent.includes("banner.png"));
+    ok("new untracked and staged source files appear with Unmeasured label and Git badges",
+      () => !!document.querySelector('[data-git-status-badge="M"]')
+        && !!document.querySelector('[data-git-status-badge="?"]')
+        && !!document.querySelector('[data-git-status-badge="A"]')
+        && region().textContent.includes("Unmeasured"));
+    await choose("Filter coverage gaps", "changed");
+    ok("Changed in Git filter isolates working-tree files and updates the count label",
+      () => region().textContent.includes("Showing 3 of 3 changed files")
+        && region().textContent.includes("example.ts")
+        && region().textContent.includes("newFeature.ts")
+        && region().textContent.includes("stagedUtil.ts")
+        && !region().textContent.includes("rust.rs"));
+    button("src/newFeature.ts, unmeasured, 0 missed lines").click();
+    await until(() => !!document.querySelector("[data-coverage-unmeasured-notice]"));
+    ok("selecting an unmeasured working-tree row shows its source alongside Not in any coverage report guidance",
+      () => flat(document.querySelector("[data-coverage-unmeasured-notice]")).includes("Not in any coverage report")
+        && !!document.querySelector('[data-coverage-line="1"]'));
+    await choose("Coverage agent scope", "changed");
+    ok("Changed files agent scope lists modified and unmeasured working-tree files in the prompt",
+      () => prompt().includes("CHANGED GIT WORKING-TREE FILES (3)")
+        && prompt().includes("- [M] src/example.ts (TypeScript): 70.0% (7/10 lines)")
+        && prompt().includes("- [?] src/newFeature.ts (TypeScript): Unmeasured (no line records)")
+        && prompt().includes("- [A] src/stagedUtil.ts (TypeScript): Unmeasured (no line records)"));
+    button("Clear filters").click(); await tick();
+    ok("clearing filters restores the full file list",
+      () => region().textContent.includes("rust.rs") && region().textContent.includes("6 files (4 scanned, 2 unmeasured)"));
+    knobs.statusHandler = null;
+    await repoStore.refresh(REPO, "status");
+    await wait();
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

@@ -1,7 +1,16 @@
+<script module lang="ts">
+  export type CoverageAgentScope = "repo" | "file" | "changed";
+</script>
+
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
-  import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
+  import {
+    formatCoverageAgentPrompt,
+    type CoverageAgentChangedFile,
+    type CoverageAgentFocus,
+    type CoverageExclusionNotice,
+  } from "../coverage/report";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
@@ -9,20 +18,36 @@
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
-  import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let { repoPath, report, exclusions = [], scanFailed = false, focus, changedFiles = [], agentScope = $bindable<CoverageAgentScope>("repo"), onRescan, scanning = false }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
     scanFailed?: boolean;
     focus?: CoverageAgentFocus;
-    selectedScope?: boolean;
+    changedFiles?: readonly CoverageAgentChangedFile[];
+    agentScope?: CoverageAgentScope;
     onRescan: () => void;
     scanning?: boolean;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const effectiveScope = $derived<CoverageAgentScope>(
+    agentScope === "file" && focus
+      ? "file"
+      : agentScope === "changed" && changedFiles.length > 0
+        ? "changed"
+        : "repo",
+  );
+  const prompt = $derived(
+    formatCoverageAgentPrompt(
+      report,
+      repoPath ?? "Open a repository first",
+      exclusions,
+      scanFailed,
+      effectiveScope === "file" ? focus : undefined,
+      effectiveScope === "changed" ? { files: changedFiles } : undefined,
+    ),
+  );
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
@@ -31,18 +56,29 @@
     ? $agentSessions.filter(session => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
     : undefined);
   let launcher = $state<PromptLauncher>("claude");
-  const actionLabel = $derived(selectedScope && focus ? "Improve this file" : report && report.overall.lines_found > 0 ? "Improve coverage" : "Generate coverage");
+  const actionLabel = $derived(
+    effectiveScope === "file"
+      ? "Improve this file"
+      : effectiveScope === "changed"
+        ? "Cover changed files"
+        : report && report.overall.lines_found > 0
+          ? "Improve coverage"
+          : "Generate coverage",
+  );
   let copied = $state(false);
   let copying = $state(false);
   let launching = $state(false);
   let previewOpen = $state(false);
   let failure = $state<FailureCopy | null>(null);
-  const uid = $props.id();
-  const focusId = `coverage-focus-${uid}`;
   let notice = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let launchController: AbortController | undefined;
   let destroyed = false;
+
+  $effect(() => {
+    if (agentScope === "file" && !focus) untrack(() => { agentScope = "repo"; });
+    else if (agentScope === "changed" && changedFiles.length === 0) untrack(() => { agentScope = "repo"; });
+  });
 
   $effect(() => {
     // Feedback always refers to the snapshot currently shown in the preview.
@@ -139,12 +175,20 @@
       {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
       {copied ? "Copied" : "Copy prompt"}
     </button>
-    {#if focus}
-      <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
-        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />
-        <label for={focusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {focus.file.path}</label>
-      </span>
-    {/if}
+    <select
+      aria-label="Coverage agent scope"
+      bind:value={agentScope}
+      class="gp-select max-w-56"
+      title="Choose whether the agent targets the whole repository, changed Git files, or the selected file"
+    >
+      <option value="repo">Whole repository</option>
+      <option value="changed" disabled={changedFiles.length === 0}>
+        Changed files{changedFiles.length > 0 ? ` (${changedFiles.length})` : ""}
+      </option>
+      {#if focus}
+        <option value="file">Selected file: {focus.file.path}</option>
+      {/if}
+    </select>
     <!-- Full width only while open, so the closed disclosure costs this row's
          tail rather than a row of its own. -->
     <details class="text-meta {previewOpen ? 'w-full' : 'ml-auto shrink-0'}" bind:open={previewOpen}>
