@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import {
+  allTurnTotals,
+  changedTurns,
+  collectChanges,
+  describeCode,
+  hasAnyChange,
+  hunksFromInput,
+  MAX_INPUT_HUNK_LINES,
+  parsePatch,
+} from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -80,5 +89,21 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
+  });
+});
+
+describe("hunksFromInput", () => {
+  it("preserves edits over 400 lines without destructive truncation while respecting the memory ceiling", () => {
+    const content = Array.from({ length: 650 }, (_, i) => `line ${i + 1}`).join("\n");
+    const hunks = hunksFromInput({ name: "Write", input: { content } });
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]!.lines).toHaveLength(650);
+    expect(hunks[0]!.lines[0]).toBe("+line 1");
+    expect(hunks[0]!.lines[649]).toBe("+line 650");
+
+    const huge = Array.from({ length: MAX_INPUT_HUNK_LINES + 25 }, (_, i) => `row ${i + 1}`).join("\n");
+    const bounded = hunksFromInput({ name: "Write", input: { content: huge } });
+    expect(bounded[0]!.lines).toHaveLength(MAX_INPUT_HUNK_LINES + 1);
+    expect(bounded[0]!.lines[MAX_INPUT_HUNK_LINES]).toContain("25 more lines omitted");
   });
 });

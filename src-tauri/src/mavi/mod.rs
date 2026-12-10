@@ -838,14 +838,18 @@ pub async fn cmd_mavi_events(
 pub struct MaviFileDiff {
     patch: String,
     truncated: bool,
+    baseline: String,
+    baseline_note: Option<String>,
 }
 
-/// One file's patch against `HEAD` in a thread's worktree, local or remote.
+/// One file's patch against its turn-start baseline (when `turn` is given and
+/// an ephemeral local snapshot was captured) or `HEAD` in a thread's worktree.
 #[tauri::command(async)]
 pub async fn cmd_mavi_file_diff(
     state: tauri::State<'_, MaviState>,
     id: String,
     path: String,
+    turn: Option<u32>,
 ) -> Result<MaviFileDiff, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
@@ -854,8 +858,14 @@ pub async fn cmd_mavi_file_diff(
             MaviTarget::Local { root } => {
                 let root = PathBuf::from(root);
                 let path = relative_to(&root, &path);
-                let (patch, truncated) = worktree::file_diff(&root, &path)?;
-                Ok(MaviFileDiff { patch, truncated })
+                let (patch, truncated, baseline, baseline_note) =
+                    session.local_file_diff(&root, &path, turn)?;
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    baseline: baseline.to_string(),
+                    baseline_note,
+                })
             }
             MaviTarget::Ssh { host, dir } => {
                 // Inside the thread's repository only: relative to its top
@@ -878,7 +888,16 @@ pub async fn cmd_mavi_file_diff(
                     ));
                 }
                 let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
-                Ok(MaviFileDiff { patch, truncated })
+                let baseline_note = turn.map(|_| {
+                    "Remote SSH session without turn-start snapshots; showing diff against HEAD."
+                        .to_string()
+                });
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    baseline: "head".to_string(),
+                    baseline_note,
+                })
             }
         }
     })

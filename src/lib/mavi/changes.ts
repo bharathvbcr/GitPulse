@@ -46,18 +46,17 @@ export interface FileChange {
   readonly latestState: ChangeState | "moved";
 }
 
-const MAX_INPUT_LINES = 400;
+/**
+ * Safe per-hunk memory ceiling for proposed edits built from tool input.
+ * Display windowing lives in `MaviHunks.svelte` so reviewers can expand
+ * truncated diffs in place without losing lines.
+ */
+export const MAX_INPUT_HUNK_LINES = 20_000;
 
 function splitLines(text: string): string[] {
   const lines = text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   return lines;
-}
-
-function capLines(lines: string[], prefix: string): string[] {
-  const out = lines.slice(0, MAX_INPUT_LINES).map((l) => prefix + l);
-  if (lines.length > MAX_INPUT_LINES) out.push(` … ${lines.length - MAX_INPUT_LINES} more lines`);
-  return out;
 }
 
 /** Hunks built from an edit request's input (no line numbers are known yet). */
@@ -78,17 +77,28 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
     ) tail += 1;
     const removed = oldLines.slice(head, oldLines.length - tail);
     const added = newLines.slice(head, newLines.length - tail);
+    const assembled: string[] = [];
+    const pushBounded = (items: string[], prefix: string): number => {
+      const remaining = MAX_INPUT_HUNK_LINES - assembled.length;
+      if (remaining <= 0) return items.length;
+      const take = Math.min(items.length, remaining);
+      for (let i = 0; i < take; i += 1) assembled.push(prefix + items[i]);
+      return items.length - take;
+    };
+    const dropped =
+      pushBounded(oldLines.slice(0, head), " ") +
+      pushBounded(removed, "-") +
+      pushBounded(added, "+") +
+      pushBounded(oldLines.slice(oldLines.length - tail), " ");
+    if (dropped > 0) {
+      assembled.push(` … ${dropped} more lines omitted (memory ceiling)`);
+    }
     return {
       oldStart: 0,
       oldLines: oldLines.length,
       newStart: 0,
       newLines: newLines.length,
-      lines: [
-        ...capLines(oldLines.slice(0, head), " "),
-        ...capLines(removed, "-"),
-        ...capLines(added, "+"),
-        ...capLines(oldLines.slice(oldLines.length - tail), " "),
-      ],
+      lines: assembled,
     };
   };
   if (tool.name === "Edit" && typeof input.new_string === "string") {

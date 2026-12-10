@@ -14,7 +14,7 @@
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
-  import { describeTool, isEditTool } from "../../mavi/rows";
+  import { describeTool, isEditTool, toolPath } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
@@ -48,6 +48,7 @@
   onDestroy(commandCopy.dispose);
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
+  let filePath = $derived(toolPath(tool));
   let subject = $derived(describeTool(tool, root));
   let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
   let why = $derived(
@@ -186,7 +187,7 @@
       </div>
     {:else if hunks.length}
       <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
-        <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
+        <MaviHunks {hunks} {filePath} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
     {:else if !isEditTool(tool.name)}
       <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>

@@ -165,6 +165,8 @@ struct Core {
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
     baseline: Option<Fingerprint>,
+    /// Ephemeral in-memory turn-start snapshots for paths that were already dirty.
+    turn_baselines: worktree::TurnBaselines,
     /// The thread's remote directory is outside Git, so its turns have no
     /// fingerprint by design: no "not tracked" note each turn.
     no_repo: bool,
@@ -342,6 +344,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_baselines: worktree::TurnBaselines::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -483,6 +486,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_baselines: worktree::TurnBaselines::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -900,6 +904,22 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let turn_snapshot = match (&self.target, &baseline) {
+            (MaviTarget::Local { root }, Some(fp)) => {
+                let max_file_bytes = self
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .turn_baselines
+                    .max_file_bytes();
+                Some(worktree::capture_turn_baseline(
+                    &PathBuf::from(root),
+                    fp,
+                    max_file_bytes,
+                ))
+            }
+            _ => None,
+        };
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -909,12 +929,16 @@ impl Session {
                 return Err("The thread changed state; try again.".into());
             }
             core.turns += 1;
+            let turn_num = core.turns;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
+            if let Some(snapshot) = turn_snapshot {
+                core.turn_baselines.insert_turn(turn_num, snapshot);
+            }
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
-            core.turns
+            turn_num
         };
         let mut note = json!({
             "text": text.trim_end(),
@@ -940,12 +964,61 @@ impl Session {
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Idle;
             }
+            core.turn_baselines.remove_turn(turn);
             drop(core);
             self.emit_status();
             return Err(e);
         }
         self.emit_status();
         Ok(u64::from(turn))
+    }
+
+    /// Diffs a local worktree file against the stored turn-start snapshot for
+    /// `turn` when available, falling back to `HEAD` (with an explicit notice
+    /// when a dirty file exceeded bounds). Returns `(patch, truncated, baseline,
+    /// baseline_note)`.
+    pub(crate) fn local_file_diff(
+        &self,
+        root: &std::path::Path,
+        path: &str,
+        turn: Option<u32>,
+    ) -> Result<(String, bool, &'static str, Option<String>), String> {
+        let Some(turn) = turn else {
+            let (patch, truncated) = worktree::file_diff(root, path)?;
+            return Ok((patch, truncated, "head", None));
+        };
+        enum LookupOwned {
+            NotRecorded,
+            CleanAtTurnStart,
+            Snapshot(Option<Vec<u8>>),
+            Fallback(worktree::BaselineFallbackReason),
+        }
+        let lookup = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.turn_baselines.lookup(turn, path) {
+                worktree::BaselineLookup::NotRecorded => LookupOwned::NotRecorded,
+                worktree::BaselineLookup::CleanAtTurnStart => LookupOwned::CleanAtTurnStart,
+                worktree::BaselineLookup::Snapshot(bytes) => {
+                    LookupOwned::Snapshot(bytes.map(|b| b.to_vec()))
+                }
+                worktree::BaselineLookup::Fallback(reason) => LookupOwned::Fallback(reason),
+            }
+        };
+        match lookup {
+            LookupOwned::Snapshot(bytes) => {
+                let (patch, truncated) =
+                    worktree::diff_against_snapshot(root, path, bytes.as_deref())?;
+                Ok((patch, truncated, "turn_start", None))
+            }
+            LookupOwned::CleanAtTurnStart | LookupOwned::NotRecorded => {
+                let (patch, truncated) = worktree::file_diff(root, path)?;
+                Ok((patch, truncated, "head", None))
+            }
+            LookupOwned::Fallback(reason) => {
+                let (patch, truncated) = worktree::file_diff(root, path)?;
+                Ok((patch, truncated, "head", Some(reason.notice().to_string())))
+            }
+        }
     }
 
     /// Answers one open permission request.
@@ -3320,6 +3393,109 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_captures_ephemeral_turn_start_baselines_for_dirty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            assert!(crate::test_support::pin_git(&mut cmd)
+                .args([
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(root)
+                .status_locked()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        std::fs::write(root.join("dirty.txt"), "head\n").unwrap();
+        std::fs::write(root.join("clean.txt"), "head\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        // Make dirty.txt dirty BEFORE the turn starts.
+        std::fs::write(root.join("dirty.txt"), "head\nprior\n").unwrap();
+
+        let script = r#"read first
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t-baseline".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        let turn = session.send("format files").unwrap() as u32;
+        assert_eq!(turn, 1);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "idle")
+            }
+        ));
+
+        // Simulate turn 1 edits: dirty.txt gets a new line, clean.txt gets edited.
+        std::fs::write(root.join("dirty.txt"), "head\nprior\nturn1\n").unwrap();
+        std::fs::write(root.join("clean.txt"), "head\nclean_edit\n").unwrap();
+
+        let (patch, truncated, baseline, note) =
+            session.local_file_diff(root, "dirty.txt", Some(1)).unwrap();
+        assert!(!truncated);
+        assert_eq!(baseline, "turn_start");
+        assert!(note.is_none());
+        assert!(patch.contains("+turn1"), "{patch}");
+        assert!(!patch.contains("+prior"), "{patch}");
+
+        // Clean file at turn start diffs against HEAD.
+        let (clean_patch, _, clean_baseline, clean_note) =
+            session.local_file_diff(root, "clean.txt", Some(1)).unwrap();
+        assert_eq!(clean_baseline, "head");
+        assert!(clean_note.is_none());
+        assert!(clean_patch.contains("+clean_edit"), "{clean_patch}");
+
+        // Reverting dirty.txt back to HEAD still shows the revert patch against turn_start.
+        std::fs::write(root.join("dirty.txt"), "head\n").unwrap();
+        let (rev_patch, _, rev_baseline, _) =
+            session.local_file_diff(root, "dirty.txt", Some(1)).unwrap();
+        assert_eq!(rev_baseline, "turn_start");
+        assert!(rev_patch.contains("-prior"), "{rev_patch}");
+
+        // Thread-wide (turn = None) diffs against HEAD.
+        let (head_patch, _, head_baseline, _) =
+            session.local_file_diff(root, "dirty.txt", None).unwrap();
+        assert_eq!(head_baseline, "head");
+        assert_eq!(head_patch, "");
 
         session.stop();
         assert!(crate::test_support::wait_until(

@@ -142,7 +142,7 @@
           {#if openCall === tool.id}
             <div class="mavi-call-body">
               {#if isEditTool(tool.name) && tool.patch}
-                <MaviHunks hunks={tool.patch} maxLines={200} />
+                <MaviHunks hunks={tool.patch} filePath={path} maxLines={200} />
                 {#if path}
                   <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
                 {/if}

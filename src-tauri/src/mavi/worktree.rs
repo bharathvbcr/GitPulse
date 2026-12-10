@@ -26,13 +26,261 @@
 //! second.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) const MAX_ENTRIES: usize = 5_000;
 const STATUS_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_DIFF_BYTES: usize = 256 * 1024;
+/// Maximum size of a single dirty file captured in an ephemeral turn-start baseline (1 MiB).
+pub(crate) const MAX_SNAPSHOT_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum total memory retained across all turn-start baselines in one session (16 MiB).
+pub(crate) const MAX_SESSION_BASELINE_BYTES: usize = 16 * 1024 * 1024;
+
+static TEMP_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Why a dirty path could not be snapshotted at turn start and must fall back to `HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BaselineFallbackReason {
+    FileTooLarge,
+    MemoryCap,
+    Unreadable,
+}
+
+impl BaselineFallbackReason {
+    pub(crate) fn notice(self) -> &'static str {
+        match self {
+            Self::FileTooLarge => {
+                "File exceeded the 1 MiB turn-baseline limit; showing diff against HEAD."
+            }
+            Self::MemoryCap => {
+                "Session turn-baseline memory limit (16 MiB) reached; showing diff against HEAD."
+            }
+            Self::Unreadable => "Couldn't read the file at turn start; showing diff against HEAD.",
+        }
+    }
+}
+
+/// What was captured for one dirty path when a turn began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaselineSnapshot {
+    /// Regular file bytes as they stood at turn start.
+    Bytes(Vec<u8>),
+    /// The path was absent/deleted in the worktree at turn start.
+    Absent,
+    /// The path was dirty at turn start, but could not be snapshotted within bounds.
+    Fallback(BaselineFallbackReason),
+}
+
+impl BaselineSnapshot {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            Self::Absent | Self::Fallback(_) => 0,
+        }
+    }
+}
+
+/// One turn's ephemeral in-memory baseline snapshots (only for paths dirty at turn start).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TurnBaseline {
+    pub snapshots: BTreeMap<String, BaselineSnapshot>,
+    total_bytes: usize,
+}
+
+/// Result of looking up a path's turn-start baseline for a given turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaselineLookup<'a> {
+    /// Turn was not recorded (e.g. resumed history turn, SSH session, or evicted).
+    NotRecorded,
+    /// Turn was recorded and this path was clean at turn start (matches `HEAD`).
+    CleanAtTurnStart,
+    /// Turn was recorded and this path had a turn-start snapshot (`None` means absent/deleted).
+    Snapshot(Option<&'a [u8]>),
+    /// Path was dirty at turn start, but exceeded bounds or could not be read.
+    Fallback(BaselineFallbackReason),
+}
+
+/// Ephemeral per-session store of turn-start snapshots, bounded in total memory.
+#[derive(Debug)]
+pub(crate) struct TurnBaselines {
+    turns: BTreeMap<u32, TurnBaseline>,
+    total_bytes: usize,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl Default for TurnBaselines {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TurnBaselines {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(MAX_SNAPSHOT_FILE_BYTES, MAX_SESSION_BASELINE_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_file_bytes: usize, max_total_bytes: usize) -> Self {
+        Self {
+            turns: BTreeMap::new(),
+            total_bytes: 0,
+            max_file_bytes,
+            max_total_bytes,
+        }
+    }
+
+    pub(crate) fn max_file_bytes(&self) -> usize {
+        self.max_file_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Inserts a captured turn baseline, evicting older turns first if needed and
+    /// demoting excess entries to [`BaselineFallbackReason::MemoryCap`] so total
+    /// retained bytes never exceed `max_total_bytes`.
+    pub(crate) fn insert_turn(&mut self, turn: u32, mut baseline: TurnBaseline) {
+        if let Some(prev) = self.turns.remove(&turn) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.total_bytes);
+        }
+
+        // First evict oldest prior turns while we're over budget.
+        while self.total_bytes.saturating_add(baseline.total_bytes) > self.max_total_bytes {
+            let Some(&oldest_turn) = self.turns.keys().next() else {
+                break;
+            };
+            if let Some(evicted) = self.turns.remove(&oldest_turn) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.total_bytes);
+            }
+        }
+
+        // If this turn alone still exceeds the remaining budget, keep as many
+        // snapshots as fit and mark the rest with MemoryCap fallback.
+        if self.total_bytes.saturating_add(baseline.total_bytes) > self.max_total_bytes {
+            let mut kept_bytes = 0usize;
+            for snap in baseline.snapshots.values_mut() {
+                let len = snap.byte_len();
+                if len == 0 {
+                    continue;
+                }
+                if self
+                    .total_bytes
+                    .saturating_add(kept_bytes)
+                    .saturating_add(len)
+                    <= self.max_total_bytes
+                {
+                    kept_bytes += len;
+                } else {
+                    *snap = BaselineSnapshot::Fallback(BaselineFallbackReason::MemoryCap);
+                }
+            }
+            baseline.total_bytes = kept_bytes;
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(baseline.total_bytes);
+        self.turns.insert(turn, baseline);
+    }
+
+    /// Removes a turn's baseline (for example if delivering the turn failed).
+    pub(crate) fn remove_turn(&mut self, turn: u32) {
+        if let Some(prev) = self.turns.remove(&turn) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.total_bytes);
+        }
+    }
+
+    /// Looks up the turn-start baseline for `path` at `turn`.
+    pub(crate) fn lookup(&self, turn: u32, path: &str) -> BaselineLookup<'_> {
+        let Some(turn_baseline) = self.turns.get(&turn) else {
+            return BaselineLookup::NotRecorded;
+        };
+        match turn_baseline.snapshots.get(path) {
+            None => BaselineLookup::CleanAtTurnStart,
+            Some(BaselineSnapshot::Bytes(bytes)) => {
+                BaselineLookup::Snapshot(Some(bytes.as_slice()))
+            }
+            Some(BaselineSnapshot::Absent) => BaselineLookup::Snapshot(None),
+            Some(BaselineSnapshot::Fallback(reason)) => BaselineLookup::Fallback(*reason),
+        }
+    }
+}
+
+/// Captures ephemeral turn-start snapshots for every path already dirty in
+/// `fingerprint` without touching `.git`. Intended to run outside the session
+/// mutex before the turn is delivered.
+pub(crate) fn capture_turn_baseline(
+    root: &Path,
+    fingerprint: &Fingerprint,
+    max_file_bytes: usize,
+) -> TurnBaseline {
+    let mut out = TurnBaseline::default();
+    for (path, state) in &fingerprint.paths {
+        if !safe_relative(path) {
+            continue;
+        }
+        let full = root.join(path);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                out.snapshots.insert(path.clone(), BaselineSnapshot::Absent);
+                continue;
+            }
+            Err(_) => {
+                out.snapshots.insert(
+                    path.clone(),
+                    BaselineSnapshot::Fallback(BaselineFallbackReason::Unreadable),
+                );
+                continue;
+            }
+        };
+        if !meta.file_type().is_file() {
+            if state.code.contains('D') {
+                out.snapshots.insert(path.clone(), BaselineSnapshot::Absent);
+            } else {
+                out.snapshots.insert(
+                    path.clone(),
+                    BaselineSnapshot::Fallback(BaselineFallbackReason::Unreadable),
+                );
+            }
+            continue;
+        }
+        if meta.len() > max_file_bytes as u64 {
+            out.snapshots.insert(
+                path.clone(),
+                BaselineSnapshot::Fallback(BaselineFallbackReason::FileTooLarge),
+            );
+            continue;
+        }
+        match std::fs::read(&full) {
+            Ok(bytes) if bytes.len() <= max_file_bytes => {
+                out.total_bytes = out.total_bytes.saturating_add(bytes.len());
+                out.snapshots
+                    .insert(path.clone(), BaselineSnapshot::Bytes(bytes));
+            }
+            Ok(_) => {
+                out.snapshots.insert(
+                    path.clone(),
+                    BaselineSnapshot::Fallback(BaselineFallbackReason::FileTooLarge),
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                out.snapshots.insert(path.clone(), BaselineSnapshot::Absent);
+            }
+            Err(_) => {
+                out.snapshots.insert(
+                    path.clone(),
+                    BaselineSnapshot::Fallback(BaselineFallbackReason::Unreadable),
+                );
+            }
+        }
+    }
+    out
+}
 
 /// One changed path's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +630,98 @@ pub(crate) fn file_diff(root: &Path, path: &str) -> Result<(String, bool), Strin
     Ok((dc_redact::redact_secrets(&text), cut))
 }
 
+/// RAII temp file holding a turn-start snapshot for `git diff --no-index`.
+/// Created with `0o600` on Unix and removed automatically on drop.
+struct TempSnapshotFile {
+    path: PathBuf,
+}
+
+impl TempSnapshotFile {
+    fn create(bytes: &[u8]) -> Result<Self, String> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = TEMP_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("waylode-mavi-baseline-{pid}-{seq}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(bytes) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("Could not write baseline snapshot: {err}"));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Could not create baseline snapshot: {err}")),
+            }
+        }
+        Err("Could not allocate a temporary baseline snapshot file.".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSnapshotFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Diffs `path` in `root` against an in-memory turn-start snapshot (`None`
+/// means the path did not exist at turn start), bounded and redacted via
+/// `dc_redact::redact_secrets`. Returns `(patch, truncated)`.
+pub(crate) fn diff_against_snapshot(
+    root: &Path,
+    path: &str,
+    snapshot: Option<&[u8]>,
+) -> Result<(String, bool), String> {
+    if !safe_relative(path) {
+        return Err("That path is not inside this worktree.".into());
+    }
+    let current = root.join(path);
+    let current_exists = current.is_file();
+    if snapshot.is_none() && !current_exists {
+        return Ok((String::new(), false));
+    }
+    let temp = match snapshot {
+        Some(bytes) => Some(TempSnapshotFile::create(bytes)?),
+        None => None,
+    };
+    let old_arg = match temp.as_ref() {
+        Some(t) => t.path().to_string_lossy().into_owned(),
+        None => "/dev/null".to_string(),
+    };
+    let new_arg = if current_exists {
+        current.to_string_lossy().into_owned()
+    } else {
+        "/dev/null".to_string()
+    };
+    let args = [
+        "--no-optional-locks",
+        "diff",
+        "--no-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--",
+        old_arg.as_str(),
+        new_arg.as_str(),
+    ];
+    let (_, bytes, cut) = run_capped("git", &args, Some(root), STATUS_DEADLINE, MAX_DIFF_BYTES)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok((dc_redact::redact_secrets(&text), cut))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,5 +917,126 @@ mod tests {
         assert_eq!(print.paths["a"].len, Some(2));
         assert_eq!(print.paths["ab"].len, None);
         assert!(print.partial);
+    }
+
+    #[test]
+    fn turn_baseline_diffs_only_turn_delta_and_shows_reverts_to_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        std::fs::write(root.join("dirty.txt"), "base\n").unwrap();
+        std::fs::write(root.join("reverted.txt"), "head\n").unwrap();
+        std::fs::write(root.join("clean.txt"), "clean\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+
+        // Prior uncommitted edits before the turn starts.
+        std::fs::write(root.join("dirty.txt"), "base\nprior_edit\n").unwrap();
+        std::fs::write(root.join("reverted.txt"), "head\nprior_dirty\n").unwrap();
+
+        let fp = fingerprint(root).unwrap();
+        let captured = capture_turn_baseline(root, &fp, MAX_SNAPSHOT_FILE_BYTES);
+        let mut store = TurnBaselines::new();
+        store.insert_turn(1, captured);
+
+        assert_eq!(
+            store.lookup(1, "clean.txt"),
+            BaselineLookup::CleanAtTurnStart
+        );
+        assert_eq!(store.lookup(2, "dirty.txt"), BaselineLookup::NotRecorded);
+
+        // Turn 1 modifies dirty.txt further and reverts reverted.txt back to HEAD.
+        std::fs::write(root.join("dirty.txt"), "base\nprior_edit\nturn_one_edit\n").unwrap();
+        std::fs::write(root.join("reverted.txt"), "head\n").unwrap();
+
+        let BaselineLookup::Snapshot(dirty_snap) = store.lookup(1, "dirty.txt") else {
+            panic!("expected snapshot for dirty.txt");
+        };
+        let (dirty_patch, cut) = diff_against_snapshot(root, "dirty.txt", dirty_snap).unwrap();
+        assert!(!cut);
+        assert!(dirty_patch.contains("+turn_one_edit"), "{dirty_patch}");
+        assert!(!dirty_patch.contains("+prior_edit"), "{dirty_patch}");
+
+        let BaselineLookup::Snapshot(rev_snap) = store.lookup(1, "reverted.txt") else {
+            panic!("expected snapshot for reverted.txt");
+        };
+        let (rev_patch, _) = diff_against_snapshot(root, "reverted.txt", rev_snap).unwrap();
+        assert!(rev_patch.contains("-prior_dirty"), "{rev_patch}");
+        // HEAD diff is empty, proving the turn-start baseline caught the revert.
+        assert_eq!(file_diff(root, "reverted.txt").unwrap().0, "");
+    }
+
+    #[test]
+    fn turn_baseline_respects_per_file_and_session_memory_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        std::fs::write(root.join("a.txt"), "0").unwrap();
+        std::fs::write(root.join("b.txt"), "0").unwrap();
+        std::fs::write(root.join("big.txt"), "0").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+
+        std::fs::write(root.join("a.txt"), "123456").unwrap(); // 6 bytes
+        std::fs::write(root.join("b.txt"), "abcdef").unwrap(); // 6 bytes
+        std::fs::write(root.join("big.txt"), "0123456789ab").unwrap(); // 12 bytes > 8-byte file cap
+
+        let fp = fingerprint(root).unwrap();
+        // Per-file cap 8 bytes, total session cap 10 bytes.
+        let mut store = TurnBaselines::with_limits(8, 10);
+        let captured = capture_turn_baseline(root, &fp, store.max_file_bytes());
+        store.insert_turn(1, captured);
+
+        assert_eq!(
+            store.lookup(1, "big.txt"),
+            BaselineLookup::Fallback(BaselineFallbackReason::FileTooLarge)
+        );
+        // Only one of a.txt / b.txt (6 bytes) fits in the 10-byte total cap; the other falls back.
+        assert_eq!(
+            store.lookup(1, "a.txt"),
+            BaselineLookup::Snapshot(Some(b"123456"))
+        );
+        assert_eq!(
+            store.lookup(1, "b.txt"),
+            BaselineLookup::Fallback(BaselineFallbackReason::MemoryCap)
+        );
+        assert!(store.total_bytes() <= 10);
+
+        // Turn 2 with a 6-byte file evicts turn 1 to stay within the 10-byte cap.
+        let mut fp2 = Fingerprint::default();
+        fp2.paths.insert(
+            "a.txt".into(),
+            State {
+                code: " M".into(),
+                len: Some(6),
+                mtime_ns: None,
+            },
+        );
+        let captured2 = capture_turn_baseline(root, &fp2, store.max_file_bytes());
+        store.insert_turn(2, captured2);
+        assert_eq!(store.lookup(1, "a.txt"), BaselineLookup::NotRecorded);
+        assert_eq!(
+            store.lookup(2, "a.txt"),
+            BaselineLookup::Snapshot(Some(b"123456"))
+        );
+        assert!(store.total_bytes() <= 10);
+    }
+
+    #[test]
+    fn diff_against_snapshot_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+        std::fs::write(root.join("env.txt"), format!("TOKEN={secret}\n")).unwrap();
+        let (patch, _) = diff_against_snapshot(root, "env.txt", Some(b"TOKEN=old\n")).unwrap();
+        assert!(
+            !patch.contains(secret),
+            "secret leaked in snapshot diff: {patch}"
+        );
+        assert!(patch.contains("ghp_…"), "{patch}");
     }
 }
