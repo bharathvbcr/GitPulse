@@ -1,4 +1,6 @@
 import { get } from "svelte/store";
+import { campaignsStore } from "../campaigns/campaignsStore.svelte";
+import { runnersStore } from "../runners/runnersStore.svelte";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -166,7 +168,12 @@ export function createTabActions(deps: TabActionsDeps) {
   const askConfirmFn = deps.askConfirm ?? defaultAskConfirm;
   const requestTrustFn = deps.requestRepositoryTrust ?? defaultRequestTrust;
   const forgetRepositoryFn =
-    deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
+    deps.forgetRepository ??
+    ((path: string) => {
+      harnessStore.forgetRepository(path);
+      campaignsStore.evict(path);
+      runnersStore.evict(path);
+    });
 
   let shortcutLocked = false;
 

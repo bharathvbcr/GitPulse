@@ -1,35 +1,20 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
+  import Skeleton from "../Skeleton.svelte";
   import {
     computeCampaignDagLayers,
-    createCampaign,
-    exportCampaignReplayBundle,
     formatDurationMs,
-    listBestOfNRaces,
-    listCampaigns,
-    promoteBestOfNWinner,
-    startBestOfNRace,
     type BestOfNCandidateSpec,
-    type BestOfNRaceView,
-    type CampaignDagView,
     type CampaignNodeSpec,
-    type ReplayBundleExport,
   } from "../../campaigns/client";
+  import { campaignsStore } from "../../campaigns/campaignsStore.svelte";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
-  import { formatError } from "../../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
 
   let tab = $state<"campaigns" | "races">("campaigns");
-  let campaigns = $state<CampaignDagView[]>([]);
-  let races = $state<BestOfNRaceView[]>([]);
-  let loading = $state(false);
-  let busy = $state(false);
-  let error = $state<string | null>(null);
-  let notice = $state<string | null>(null);
-  let replayExport = $state<ReplayBundleExport | null>(null);
 
   // Campaign creator state
   let campTitle = $state("");
@@ -47,31 +32,17 @@
     { label: "Codex", provider: "codex", model: null },
   ]);
 
-  async function refresh() {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    loading = true;
-    error = null;
-    try {
-      const [nextCampaigns, nextRaces] = await Promise.all([
-        listCampaigns(repo),
-        listBestOfNRaces(repo),
-      ]);
-      campaigns = nextCampaigns;
-      races = nextRaces;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      loading = false;
-    }
-  }
+  const slice = $derived(campaignsStore.getSlice($currentRepoPath));
+  const campaigns = $derived(slice.campaigns);
+  const races = $derived(slice.races);
+  const replayExport = $derived(slice.replayExport);
 
   $effect(() => {
-    if (active && $currentRepoPath) void refresh();
-  });
-
-  onMount(() => {
-    if (active && $currentRepoPath) void refresh();
+    const repo = $currentRepoPath;
+    if (!active || !repo) return;
+    untrack(() => {
+      void campaignsStore.refresh(repo);
+    });
   });
 
   function addDraftNode() {
@@ -92,36 +63,17 @@
 
   async function handleCreateCampaign(event: SubmitEvent) {
     event.preventDefault();
-    const repo = $currentRepoPath;
+    const repo = slice.repoPath || $currentRepoPath;
     if (!repo || !campTitle.trim()) return;
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
-      campaigns = [created, ...campaigns];
+    const created = await campaignsStore.createCampaign(repo, campTitle, campMaxParallel, draftNodes);
+    if (created) {
       campTitle = "";
-      notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
     }
   }
 
-  async function handleExportReplay(campaignId: string, nodeId: string) {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    busy = true;
-    error = null;
-    try {
-      replayExport = await exportCampaignReplayBundle(repo, campaignId, nodeId);
-      notice = `Exported redacted replay bundle ${replayExport.bundle_id} (${replayExport.redacted_secrets_count} secret(s) scrubbed).`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
-    }
+  async function handleExportReplay(repoPath: string, campaignId: string, nodeId: string) {
+    if (!repoPath) return;
+    await campaignsStore.exportReplay(repoPath, campaignId, nodeId);
   }
 
   function addCandidateSpec() {
@@ -131,38 +83,18 @@
 
   async function handleStartRace(event: SubmitEvent) {
     event.preventDefault();
-    const repo = $currentRepoPath;
+    const repo = slice.repoPath || $currentRepoPath;
     if (!repo || !raceTitle.trim() || !racePrompt.trim()) return;
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
-      races = [created, ...races];
+    const created = await campaignsStore.startRace(repo, raceTitle, racePrompt, raceCandidates);
+    if (created) {
       raceTitle = "";
       racePrompt = "";
-      notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
     }
   }
 
-  async function handlePromoteWinner(raceId: string, candidateId: string) {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    busy = true;
-    error = null;
-    try {
-      const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
-      races = races.map((r) => (r.id === updated.id ? updated : r));
-      notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
-    }
+  async function handlePromoteWinner(repoPath: string, raceId: string, candidateId: string) {
+    if (!repoPath) return;
+    await campaignsStore.promoteWinner(repoPath, raceId, candidateId);
   }
 
   function statusTone(status: string): string {
@@ -179,6 +111,9 @@
     <div class="flex items-center gap-2">
       <Workflow size={15} class="text-accent" />
       <h3 class="text-xs font-semibold text-textPrimary">Campaign DAGs &amp; Best-of-N Worktree Races</h3>
+      {#if slice.syncing && slice.loaded}
+        <span class="gp-chip" data-tone="neutral" data-testid="campaigns-syncing-badge">Syncing…</span>
+      {/if}
     </div>
     <div class="flex items-center gap-2">
       <div class="gp-segmented" role="group" aria-label="Orchestration mode">
@@ -201,18 +136,27 @@
           Best-of-N Matrix ({races.length})
         </button>
       </div>
-      <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void refresh()}>
-        <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={slice.loading || slice.syncing}
+        onclick={() => {
+          const repo = slice.repoPath || $currentRepoPath;
+          if (repo) void campaignsStore.refresh(repo, { force: true });
+        }}
+      >
+        <RefreshCw size={11} class={slice.loading || slice.syncing ? "animate-spin" : ""} />
         <span>Refresh</span>
       </button>
     </div>
   </header>
 
-  {#if error}
-    <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
+  {#if slice.error}
+    <div class="gp-notice text-meta" data-tone="danger" role="alert">{slice.error}</div>
   {/if}
-  {#if notice}
-    <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>
+  {#if slice.notice}
+    <div class="gp-notice text-meta" data-tone="ok" role="status">{slice.notice}</div>
   {/if}
 
   {#if tab === "campaigns"}
@@ -234,7 +178,7 @@
           <Plus size={11} />
           <span>Add node</span>
         </button>
-        <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !campTitle.trim()} data-testid="campaign-create-btn">
+        <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={slice.busy || !campTitle.trim()} data-testid="campaign-create-btn">
           <Play size={11} />
           <span>Launch DAG</span>
         </button>
@@ -253,12 +197,17 @@
       </div>
     </form>
 
-    {#if campaigns.length === 0}
+    {#if slice.loading && !slice.loaded}
+      <div data-testid="campaigns-loading-skeleton">
+        <Skeleton variant="card" count={2} />
+      </div>
+    {:else if campaigns.length === 0}
       <p class="text-meta text-textMuted">No Campaign DAGs recorded for this repository yet.</p>
     {:else}
       <div class="flex flex-col gap-3">
         {#each campaigns as campaign (campaign.id)}
           {@const layout = computeCampaignDagLayers(campaign.nodes)}
+          {@const campaignRepo = campaign.repo_path || slice.repoPath}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="campaign-dag-card">
             <div class="flex items-center justify-between gap-2">
               <div class="text-xs font-medium text-textPrimary">
@@ -293,8 +242,8 @@
                         type="button"
                         class="gp-btn mt-0.5"
                         data-size="sm"
-                        disabled={busy}
-                        onclick={() => void handleExportReplay(campaign.id, node.id)}
+                        disabled={slice.busy}
+                        onclick={() => void handleExportReplay(campaignRepo, campaign.id, node.id)}
                         data-testid="campaign-export-replay-btn"
                       >
                         <Download size={10} />
@@ -333,7 +282,7 @@
             <Plus size={11} />
             <span>Add candidate</span>
           </button>
-          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !raceTitle.trim() || !racePrompt.trim()} data-testid="race-start-btn">
+          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={slice.busy || !raceTitle.trim() || !racePrompt.trim()} data-testid="race-start-btn">
             <Play size={11} />
             <span>Start Best-of-{raceCandidates.length}</span>
           </button>
@@ -350,11 +299,16 @@
       </div>
     </form>
 
-    {#if races.length === 0}
+    {#if slice.loading && !slice.loaded}
+      <div data-testid="races-loading-skeleton">
+        <Skeleton variant="card" count={2} />
+      </div>
+    {:else if races.length === 0}
       <p class="text-meta text-textMuted">No Best-of-N worktree races started yet.</p>
     {:else}
       <div class="flex flex-col gap-3">
         {#each races as race (race.id)}
+          {@const raceRepo = race.repo_path || slice.repoPath}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="best-of-n-matrix">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
@@ -407,8 +361,8 @@
                             class="gp-btn"
                             data-variant="primary"
                             data-size="sm"
-                            disabled={busy}
-                            onclick={() => void handlePromoteWinner(race.id, c.id)}
+                            disabled={slice.busy}
+                            onclick={() => void handlePromoteWinner(raceRepo, race.id, c.id)}
                             data-testid="promote-winner-btn"
                           >
                             Promote Winner
