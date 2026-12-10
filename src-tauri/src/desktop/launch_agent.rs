@@ -7,8 +7,10 @@
 //! Windows uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Waylode`,
 //! and Linux uses `~/.config/autostart/Waylode.desktop`.
 
+#[cfg(any(target_os = "macos", test))]
+use crate::ipc_error::CommandError;
 use std::path::Path;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 use std::path::PathBuf;
 
 /// The most a plist or desktop entry is read for: the entries are a few hundred bytes.
@@ -157,6 +159,258 @@ pub fn inspect(plist: &Path, current: &Path) -> Result<Registration, String> {
         });
     }
     Ok(classify(Some(&text), current))
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Renders a per-user `Background` LaunchAgent plist that executes
+/// `[executable, arg]` at load and every `start_interval_secs` seconds.
+pub fn render_background_plist(
+    label: &str,
+    owner_comment: &str,
+    executable: &str,
+    arg: &str,
+    start_interval_secs: u32,
+) -> String {
+    let escaped_label = escape_xml(label);
+    let escaped_exe = escape_xml(executable);
+    let escaped_arg = escape_xml(arg);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         {owner_comment}\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>{escaped_label}</string>\n\
+         <key>ProgramArguments</key><array><string>{escaped_exe}</string><string>{escaped_arg}</string></array>\n\
+         <key>StartInterval</key><integer>{start_interval_secs}</integer>\n\
+         <key>RunAtLoad</key><true/>\n\
+         <key>ProcessType</key><string>Background</string>\n\
+         </dict></plist>\n"
+    )
+}
+
+/// Validates that `path` points to a regular executable inside an installed
+/// macOS `.app/Contents/MacOS/` bundle, with no symlink components.
+///
+/// When `reject_translocated` is `true`, paths under Gatekeeper's
+/// `AppTranslocation` mount are rejected with `bundle_error`.
+#[cfg(any(target_os = "macos", test))]
+pub fn validate_bundle_executable<'a>(
+    path: &'a Path,
+    reject_translocated: bool,
+    bundle_error: &str,
+) -> Result<&'a str, CommandError> {
+    let text = path.to_str().ok_or("Application path is not UTF-8")?;
+    if !path.is_absolute()
+        || text.len() > 4096
+        || text.chars().any(char::is_control)
+        || (reject_translocated && is_translocated(path))
+        || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
+        || !path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
+    {
+        return Err(bundle_error.into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(path)?;
+    if !std::fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("Application executable is not a regular file".into());
+    }
+    Ok(text)
+}
+
+/// Verifies whether `path` is an existing LaunchAgent plist owned by Waylode
+/// for `label`.
+///
+/// Returns `Ok(false)` when `path` does not exist, `Ok(true)` when it is a
+/// bounded regular file with no symlink components carrying at least one
+/// marker from `owner_markers` and `<string>{label}</string>`, and `Err`
+/// otherwise so foreign or oversized files are preserved untouched.
+#[cfg(any(target_os = "macos", test))]
+pub fn verify_owned_plist(
+    path: &Path,
+    label: &str,
+    owner_markers: &[&str],
+    bounded_file_error: &str,
+    foreign_owner_error: &str,
+) -> Result<bool, CommandError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string().into()),
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_PLIST {
+                return Err(bounded_file_error.into());
+            }
+            crate::storage::hygiene::tree::no_symlinks(path)?;
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .map_err(|e| e.to_string())?
+                .take(MAX_PLIST + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            let has_owner = owner_markers.iter().any(|marker| text.contains(marker));
+            if text.len() as u64 > MAX_PLIST
+                || !has_owner
+                || !text.contains(&format!("<string>{label}</string>"))
+            {
+                return Err(foreign_owner_error.into());
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_path_in_home(
+    home: Option<&std::ffi::OsStr>,
+    label: &str,
+) -> Result<PathBuf, CommandError> {
+    let home = home.ok_or("Home directory unavailable")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("Home directory must be absolute".into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(&home)?;
+    Ok(home
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist")))
+}
+
+/// Resolves `~/Library/LaunchAgents/{label}.plist`, verifying that `HOME` is
+/// set, absolute, and contains no symlink components.
+#[cfg(any(target_os = "macos", test))]
+pub fn plist_path_for_label(label: &str) -> Result<PathBuf, CommandError> {
+    plist_path_in_home(std::env::var_os("HOME").as_deref(), label)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn interpret_launchctl_output(
+    args: &[&str],
+    success: bool,
+    stderr: &str,
+) -> Result<bool, CommandError> {
+    if success {
+        return Ok(true);
+    }
+    // launchctl identifies an absent service explicitly. Other failures
+    // (permissions, invalid GUI domain, timeout) remain errors.
+    if args.first() == Some(&"print") && stderr.contains("Could not find service") {
+        return Ok(false);
+    }
+    Err(format!(
+        "launchctl failed: {}",
+        stderr.chars().take(1024).collect::<String>()
+    )
+    .into())
+}
+
+/// Runs `/bin/launchctl` with a 5-second timeout.
+///
+/// Returns `Ok(true)` on exit 0, `Ok(false)` when `print` reports an absent
+/// service, and `Err` for all other failures.
+#[cfg(target_os = "macos")]
+pub fn run_launchctl(args: &[&str]) -> Result<bool, CommandError> {
+    let output = crate::engine::process::capture_command(
+        "/bin/launchctl",
+        args,
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )?;
+    interpret_launchctl_output(args, output.success, &output.stderr_text())
+}
+
+/// Feature-specific error strings surfaced by [`configure_plist_at`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy)]
+pub struct PlistConfigureErrors<'a> {
+    pub bounded_file: &'a str,
+    pub foreign_owner: &'a str,
+    pub foreign_service: &'a str,
+    pub stop_failed: &'a str,
+    pub load_failed: &'a str,
+    pub changed_during_removal: &'a str,
+}
+
+/// Installs/reloads (`document = Some(_)`) or unloads/removes (`document = None`)
+/// an owned LaunchAgent plist at `path` inside `domain`.
+///
+/// Preserves foreign files and foreign loaded services untouched, verifies
+/// ancestors are free of symlinks before creating parent directories, writes
+/// atomically, and re-verifies ownership before removing on disable.
+#[cfg(any(target_os = "macos", test))]
+pub fn configure_plist_at(
+    label: &str,
+    owner_markers: &[&str],
+    path: &Path,
+    document: Option<&str>,
+    domain: &str,
+    errors: &PlistConfigureErrors<'_>,
+    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
+) -> Result<(), CommandError> {
+    let exists = verify_owned_plist(
+        path,
+        label,
+        owner_markers,
+        errors.bounded_file,
+        errors.foreign_owner,
+    )?;
+    if !exists && document.is_none() {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or("Missing LaunchAgent directory")?;
+    for ancestor in parent.ancestors() {
+        if ancestor.try_exists().map_err(|e| e.to_string())? {
+            crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+            break;
+        }
+    }
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    crate::storage::hygiene::tree::no_symlinks(parent)?;
+
+    let target = format!("{domain}/{label}");
+    if launch(&["print", &target])? {
+        if !exists {
+            return Err(errors.foreign_service.into());
+        }
+        if !launch(&["bootout", &target])? {
+            return Err(errors.stop_failed.into());
+        }
+    }
+    if let Some(document) = document {
+        devmap_query::write_atomic(path, document.as_bytes()).map_err(|e| e.to_string())?;
+        if !launch(&[
+            "bootstrap",
+            domain,
+            path.to_str().ok_or("Invalid LaunchAgent path")?,
+        ])? {
+            return Err(errors.load_failed.into());
+        }
+    } else {
+        if !verify_owned_plist(
+            path,
+            label,
+            owner_markers,
+            errors.bounded_file,
+            errors.foreign_owner,
+        )? {
+            return Err(errors.changed_during_removal.into());
+        }
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1392,5 +1646,252 @@ mod tests {
                 "{stdout:?}"
             );
         }
+    }
+
+    #[test]
+    fn render_background_plist_escapes_xml_and_round_trips_executable() {
+        let exe = "/Applications/Waylode & <Test> \"App\" '1'.app/Contents/MacOS/waylode";
+        let xml = render_background_plist(
+            "dev.vbcr.waylode.test",
+            "<!-- Waylode test v1 -->",
+            exe,
+            "--test-arg",
+            60,
+        );
+        assert!(xml.contains("<!-- Waylode test v1 -->"));
+        assert!(xml.contains("<key>Label</key><string>dev.vbcr.waylode.test</string>"));
+        assert!(xml.contains("Waylode &amp; &lt;Test&gt; &quot;App&quot; &apos;1&apos;.app"));
+        assert!(xml.contains("<string>--test-arg</string>"));
+        assert!(xml.contains("<key>StartInterval</key><integer>60</integer>"));
+        assert!(xml.contains("<key>RunAtLoad</key><true/>"));
+        assert!(xml.contains("<key>ProcessType</key><string>Background</string>"));
+        assert_eq!(registered_executable(&xml).as_deref(), Some(exe));
+    }
+
+    #[test]
+    fn validate_bundle_executable_enforces_bundle_shape_and_translocation_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+
+        let bundle_exe = root.join("Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(bundle_exe.parent().unwrap()).unwrap();
+        std::fs::write(&bundle_exe, b"bin").unwrap();
+        assert_eq!(
+            validate_bundle_executable(&bundle_exe, true, "needs bundle").unwrap(),
+            bundle_exe.to_str().unwrap()
+        );
+
+        let plain = root.join("waylode");
+        std::fs::write(&plain, b"bin").unwrap();
+        let err = validate_bundle_executable(&plain, false, "needs bundle").unwrap_err();
+        assert_eq!(err.message(), "needs bundle");
+
+        let translocated = root.join("AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(translocated.parent().unwrap()).unwrap();
+        std::fs::write(&translocated, b"bin").unwrap();
+        assert_eq!(
+            validate_bundle_executable(&translocated, true, "no translocation")
+                .unwrap_err()
+                .message(),
+            "no translocation"
+        );
+        assert_eq!(
+            validate_bundle_executable(&translocated, false, "no translocation").unwrap(),
+            translocated.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn verify_owned_plist_checks_bounds_markers_and_label() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let path = root.join("agent.plist");
+        let markers = ["<!-- owner v1 -->", "<!-- legacy v1 -->"];
+
+        assert!(!verify_owned_plist(
+            &path,
+            "dev.vbcr.test",
+            &markers,
+            "not bounded",
+            "foreign owner"
+        )
+        .unwrap());
+
+        let doc = render_background_plist(
+            "dev.vbcr.test",
+            "<!-- legacy v1 -->",
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+            "--flag",
+            60,
+        );
+        std::fs::write(&path, &doc).unwrap();
+        assert!(verify_owned_plist(
+            &path,
+            "dev.vbcr.test",
+            &markers,
+            "not bounded",
+            "foreign owner"
+        )
+        .unwrap());
+
+        assert_eq!(
+            verify_owned_plist(
+                &path,
+                "dev.vbcr.other",
+                &markers,
+                "not bounded",
+                "foreign owner"
+            )
+            .unwrap_err()
+            .message(),
+            "foreign owner"
+        );
+
+        std::fs::write(&path, "x".repeat(MAX_PLIST as usize + 1)).unwrap();
+        assert_eq!(
+            verify_owned_plist(
+                &path,
+                "dev.vbcr.test",
+                &markers,
+                "not bounded",
+                "foreign owner"
+            )
+            .unwrap_err()
+            .message(),
+            "not bounded"
+        );
+    }
+
+    #[test]
+    fn plist_path_in_home_validates_home_and_appends_label() {
+        assert_eq!(
+            plist_path_in_home(None, "dev.vbcr.test")
+                .unwrap_err()
+                .message(),
+            "Home directory unavailable"
+        );
+        assert_eq!(
+            plist_path_in_home(Some(std::ffi::OsStr::new("relative/home")), "dev.vbcr.test")
+                .unwrap_err()
+                .message(),
+            "Home directory must be absolute"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let resolved = plist_path_in_home(Some(root.as_os_str()), "dev.vbcr.test").unwrap();
+        assert_eq!(
+            resolved,
+            root.join("Library/LaunchAgents/dev.vbcr.test.plist")
+        );
+    }
+
+    #[test]
+    fn interpret_launchctl_output_handles_success_missing_service_and_errors() {
+        assert!(interpret_launchctl_output(&["print", "gui/1/x"], true, "").unwrap());
+        assert!(!interpret_launchctl_output(
+            &["print", "gui/1/x"],
+            false,
+            "Could not find service \"x\" in domain"
+        )
+        .unwrap());
+        let err =
+            interpret_launchctl_output(&["bootout", "gui/1/x"], false, "Could not find service")
+                .unwrap_err();
+        assert_eq!(err.message(), "launchctl failed: Could not find service");
+        let long_stderr = "e".repeat(2048);
+        let truncated =
+            interpret_launchctl_output(&["bootstrap", "gui/1", "/p"], false, &long_stderr)
+                .unwrap_err();
+        assert_eq!(truncated.message().len(), "launchctl failed: ".len() + 1024);
+    }
+
+    #[test]
+    fn configure_plist_at_preserves_side_effect_order_and_custom_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let path = root.join("LaunchAgents/dev.vbcr.test.plist");
+        let errors = PlistConfigureErrors {
+            bounded_file: "err-bounded",
+            foreign_owner: "err-owner",
+            foreign_service: "err-foreign-service",
+            stop_failed: "err-stop",
+            load_failed: "err-load",
+            changed_during_removal: "err-changed",
+        };
+        let doc = render_background_plist(
+            "dev.vbcr.test",
+            "<!-- owner -->",
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+            "--flag",
+            60,
+        );
+
+        // Foreign loaded service with no owned file is preserved.
+        let err = configure_plist_at(
+            "dev.vbcr.test",
+            &["<!-- owner -->"],
+            &path,
+            Some(&doc),
+            "gui/1",
+            &errors,
+            |_| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(err.message(), "err-foreign-service");
+        assert!(!path.exists());
+
+        // Fresh install: print (absent) -> write -> bootstrap.
+        let mut calls = Vec::new();
+        configure_plist_at(
+            "dev.vbcr.test",
+            &["<!-- owner -->"],
+            &path,
+            Some(&doc),
+            "gui/1",
+            &errors,
+            |args| {
+                calls.push(args[0].to_string());
+                Ok(args[0] != "print")
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, ["print", "bootstrap"]);
+        assert!(path.exists());
+
+        // Reload existing: print (present) -> bootout -> write -> bootstrap.
+        calls.clear();
+        configure_plist_at(
+            "dev.vbcr.test",
+            &["<!-- owner -->"],
+            &path,
+            Some(&doc),
+            "gui/1",
+            &errors,
+            |args| {
+                calls.push(args[0].to_string());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, ["print", "bootout", "bootstrap"]);
+
+        // Disable: print (present) -> bootout -> remove.
+        calls.clear();
+        configure_plist_at(
+            "dev.vbcr.test",
+            &["<!-- owner -->"],
+            &path,
+            None,
+            "gui/1",
+            &errors,
+            |args| {
+                calls.push(args[0].to_string());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, ["print", "bootout"]);
+        assert!(!path.exists());
     }
 }

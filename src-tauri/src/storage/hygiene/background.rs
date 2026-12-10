@@ -16,41 +16,35 @@ const LEGACY_LABELS: [&str; 2] = ["dev.vbcr.gitpulse.hygiene", "com.gitpulse.hyg
 const OWNER: &str = "<!-- Waylode repository hygiene v1 -->";
 #[cfg(any(target_os = "macos", test))]
 const LEGACY_OWNER: &str = "<!-- GitPulse repository hygiene v1 -->";
+#[cfg(any(target_os = "macos", test))]
+const OWNER_MARKERS: [&str; 2] = [OWNER, LEGACY_OWNER];
+#[cfg(any(target_os = "macos", test))]
+const CONFIGURE_ERRORS: crate::desktop::launch_agent::PlistConfigureErrors<'static> =
+    crate::desktop::launch_agent::PlistConfigureErrors {
+        bounded_file: "LaunchAgent is not a bounded regular file",
+        foreign_owner: "Existing LaunchAgent is not owned by Waylode; preserved it",
+        foreign_service: "A foreign service uses the cleaner label; preserved it",
+        stop_failed: "LaunchAgent could not be stopped",
+        load_failed: "LaunchAgent could not be loaded",
+        changed_during_removal: "LaunchAgent changed during removal",
+    };
 
 #[cfg(any(target_os = "macos", test))]
 fn app_executable(path: &Path) -> Result<&str, CommandError> {
-    let text = path.to_str().ok_or("Application path is not UTF-8")?;
-    if !path.is_absolute()
-        || text.len() > 4096
-        || text.chars().any(char::is_control)
-        || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
-        || !path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
-    {
-        return Err("Closed-app scheduling requires an installed macOS application bundle".into());
-    }
-    super::tree::no_symlinks(path)?;
-    if !std::fs::metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_file()
-    {
-        return Err("Application executable is not a regular file".into());
-    }
-    Ok(text)
+    crate::desktop::launch_agent::validate_bundle_executable(
+        path,
+        false,
+        "Closed-app scheduling requires an installed macOS application bundle",
+    )
 }
 #[cfg(any(target_os = "macos", test))]
 fn plist(executable: &str) -> String {
-    let escaped = executable
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;");
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{OWNER}\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{escaped}</string><string>--cleaner-due</string></array>\n<key>StartInterval</key><integer>60</integer>\n<key>RunAtLoad</key><true/>\n<key>ProcessType</key><string>Background</string>\n</dict></plist>\n"
+    crate::desktop::launch_agent::render_background_plist(
+        LABEL,
+        OWNER,
+        executable,
+        "--cleaner-due",
+        60,
     )
 }
 #[cfg(any(target_os = "macos", test))]
@@ -59,31 +53,13 @@ fn owned(path: &Path) -> Result<bool, CommandError> {
 }
 #[cfg(any(target_os = "macos", test))]
 fn owned_as(path: &Path, label: &str) -> Result<bool, CommandError> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string().into()),
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() > 16384 {
-                return Err("LaunchAgent is not a bounded regular file".into());
-            }
-            super::tree::no_symlinks(path)?;
-            use std::io::Read;
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .map_err(|e| e.to_string())?
-                .take(16385)
-                .read_to_string(&mut text)
-                .map_err(|e| e.to_string())?;
-            let has_owner = text.contains(OWNER) || text.contains(LEGACY_OWNER);
-            if text.len() > 16384
-                || !has_owner
-                || !text.contains(&format!("<string>{label}</string>"))
-            {
-                return Err("Existing LaunchAgent is not owned by Waylode; preserved it".into());
-            }
-            Ok(true)
-        }
-    }
+    crate::desktop::launch_agent::verify_owned_plist(
+        path,
+        label,
+        &OWNER_MARKERS,
+        CONFIGURE_ERRORS.bounded_file,
+        CONFIGURE_ERRORS.foreign_owner,
+    )
 }
 #[cfg(target_os = "macos")]
 fn location() -> Result<PathBuf, CommandError> {
@@ -91,15 +67,7 @@ fn location() -> Result<PathBuf, CommandError> {
 }
 #[cfg(target_os = "macos")]
 fn location_of(label: &str) -> Result<PathBuf, CommandError> {
-    let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return Err("Home directory must be absolute".into());
-    }
-    super::tree::no_symlinks(&home)?;
-    Ok(home
-        .join("Library/LaunchAgents")
-        .join(format!("{label}.plist")))
+    crate::desktop::launch_agent::plist_path_for_label(label)
 }
 /// Stops and removes the agent registered under `legacy_label`, if Waylode/GitPulse
 /// wrote it. Returns whether there was one. Same rules as [`configure_at`]:
@@ -125,29 +93,6 @@ fn retire_legacy_at(
     }
     std::fs::remove_file(path).map_err(|e| e.to_string())?;
     Ok(true)
-}
-#[cfg(target_os = "macos")]
-fn launchctl(args: &[&str]) -> Result<bool, CommandError> {
-    let output = crate::engine::process::capture_command(
-        "/bin/launchctl",
-        args,
-        None,
-        std::time::Duration::from_secs(5),
-        &[],
-    )?;
-    if output.success {
-        return Ok(true);
-    }
-    // launchctl identifies an absent service explicitly. Other failures
-    // (permissions, invalid GUI domain, timeout) remain errors.
-    if args.first() == Some(&"print") && output.stderr_text().contains("Could not find service") {
-        return Ok(false);
-    }
-    Err(format!(
-        "launchctl failed: {}",
-        output.stderr_text().chars().take(1024).collect::<String>()
-    )
-    .into())
 }
 /// Re-registers the cleaner when its LaunchAgent starts something other than
 /// the running app (moved, translocated, replaced), and says why when it does
@@ -211,12 +156,22 @@ pub fn configure(enable: bool) -> Result<(), CommandError> {
         };
         // SAFETY: geteuid has no pointers or side effects.
         let domain = format!("gui/{}", unsafe { libc::geteuid() });
-        configure_at(&path, document.as_deref(), &domain, launchctl)?;
+        configure_at(
+            &path,
+            document.as_deref(),
+            &domain,
+            crate::desktop::launch_agent::run_launchctl,
+        )?;
         // Enabling or disabling both end with no agent under old labels:
         // two agents would run the cleaner twice, and a disabled cleaner must
         // not survive as an old one.
         for legacy in LEGACY_LABELS {
-            retire_legacy_at(&location_of(legacy)?, legacy, &domain, launchctl)?;
+            retire_legacy_at(
+                &location_of(legacy)?,
+                legacy,
+                &domain,
+                crate::desktop::launch_agent::run_launchctl,
+            )?;
         }
         Ok(())
     }
@@ -235,47 +190,17 @@ fn configure_at(
     path: &Path,
     document: Option<&str>,
     domain: &str,
-    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
+    launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
 ) -> Result<(), CommandError> {
-    let exists = owned(path)?;
-    if !exists && document.is_none() {
-        return Ok(());
-    }
-    let parent = path.parent().ok_or("Missing LaunchAgent directory")?;
-    for ancestor in parent.ancestors() {
-        if ancestor.try_exists().map_err(|e| e.to_string())? {
-            super::tree::no_symlinks(ancestor)?;
-            break;
-        }
-    }
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    super::tree::no_symlinks(parent)?;
-    let target = format!("{domain}/{LABEL}");
-    if launch(&["print", &target])? {
-        if !exists {
-            return Err("A foreign service uses the cleaner label; preserved it".into());
-        }
-        if !launch(&["bootout", &target])? {
-            return Err("LaunchAgent could not be stopped".into());
-        }
-    }
-    if let Some(document) = document {
-        devmap_query::write_atomic(path, document.as_bytes()).map_err(|e| e.to_string())?;
-        if !launch(&[
-            "bootstrap",
-            domain,
-            path.to_str().ok_or("Invalid LaunchAgent path")?,
-        ])? {
-            return Err("LaunchAgent could not be loaded".into());
-        }
-    } else {
-        // Authority is already disabled in the saved policy before reaching here.
-        if !owned(path)? {
-            return Err("LaunchAgent changed during removal".into());
-        }
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::desktop::launch_agent::configure_plist_at(
+        LABEL,
+        &OWNER_MARKERS,
+        path,
+        document,
+        domain,
+        &CONFIGURE_ERRORS,
+        launch,
+    )
 }
 
 #[cfg(test)]
