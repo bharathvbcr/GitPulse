@@ -822,9 +822,10 @@ fn skip_cooldown_outcome(remaining: Duration, kind: WaitKind) -> LiveRefreshOutc
 
 /// True when a finished build should raise the echo cooldown.
 ///
-/// Failures (`ok: false`) and warm-path echoes (`unchanged: true`) both feed
-/// the loop the cooldown exists to stop. A missing `unchanged` field is not
-/// treated as an echo — only an explicit true is.
+/// Failures (`ok: false`) and warm-path echoes (`unchanged: true`,
+/// `retired_stale_lease: true`, or a 0-change `StackedSyncReport`) all feed
+/// the loop the cooldown exists to stop. A missing echo field is not treated
+/// as an echo — only an explicit true is.
 pub(crate) fn build_is_echo_or_failure(build: &BuildOutcome) -> bool {
     if !build.ok {
         return true;
@@ -832,7 +833,9 @@ pub(crate) fn build_is_echo_or_failure(build: &BuildOutcome) -> bool {
     let Some(report) = build.report.as_ref() else {
         return false;
     };
-    if report.get("unchanged").and_then(Value::as_bool) == Some(true) {
+    if report.get("unchanged").and_then(Value::as_bool) == Some(true)
+        || report.get("retired_stale_lease").and_then(Value::as_bool) == Some(true)
+    {
         return true;
     }
     report.get("synced_files").and_then(Value::as_u64) == Some(0)
@@ -2814,6 +2817,30 @@ exit 2
             ..noop_sync
         };
         assert!(!build_is_echo_or_failure(&rebased));
+    }
+
+    #[test]
+    fn build_is_echo_or_failure_treats_retired_stale_lease_as_echo() {
+        let retired = BuildOutcome {
+            ok: true,
+            binary: "/bin/devmap".into(),
+            lookup: cli::DevmapLookup::PathSearch,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            report: Some(json!({ "retired_stale_lease": true })),
+        };
+        assert!(
+            build_is_echo_or_failure(&retired),
+            "seed --sync-delta retiring a stale lease must be treated as an echo"
+        );
+
+        let not_retired = BuildOutcome {
+            report: Some(json!({ "retired_stale_lease": false })),
+            ..retired
+        };
+        assert!(!build_is_echo_or_failure(&not_retired));
     }
 
     #[test]
