@@ -77,6 +77,21 @@ describe("release asset completeness contract", () => {
     expect(cli.output).toContain("OK: release asset manifest holds");
   });
 
+  it("requires the Cosign signature bundle supplement alongside SHA256SUMS.txt", () => {
+    const supplements = supplementNames("1.2.3");
+    expect(supplements.checksumsBundle).toBe("Waylode_1.2.3_SHA256SUMS.txt.sigstore.json");
+    expect(expectedAssetNames("1.2.3")).toContain(supplements.checksumsBundle);
+
+    const withoutBundle = expectedAssetNames("1.2.3").filter((name) => name !== supplements.checksumsBundle);
+    const result = inspectReleaseAssets({
+      tag: "v1.2.3",
+      json: payload("1.2.3", withoutBundle),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.invalid).toBe(false);
+    expect(result.violations).toEqual([`missing: ${supplements.checksumsBundle}`]);
+  });
+
   it("rejects stale, wrong-version, missing, and unexpected assets", async () => {
     const names = expectedAssetNames("0.0.3").filter((name) => !name.endsWith(".dmg"));
     names.push("Waylode_0.0.2_universal.dmg", "old-release.deb");
@@ -129,9 +144,9 @@ describe("release asset completeness contract", () => {
       "utf8",
     ).replaceAll("GitPulse", "Waylode");
     //
-    // That release predates the ARM legs and the attest stage, so its seven
+    // That release predates the ARM legs and the attest/sign stages, so its seven
     // names must all still be expected, and what it lacks must be exactly the
-    // five ARM installers and three supplements added since — no renamed
+    // five ARM installers and four supplements added since — no renamed
     // x64 or universal asset may hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
@@ -256,7 +271,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(14);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });

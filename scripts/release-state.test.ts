@@ -4,18 +4,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, COSIGN_OIDC_ISSUER, expectedWorkflowCertificateIdentity, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateCosignBundle, validateSbomDocuments, verifyChecksumsManifest, verifyCosignBundle, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
 const checksumsAssetName = supplementNames("1.2.3").checksums;
-const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
+const checksumsBundleAssetName = supplementNames("1.2.3").checksumsBundle;
+const validCosignBundleJson = '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{},"messageSignature":{}}';
+const rawStubBytes = (name: string) => Buffer.from(name === checksumsBundleAssetName ? validCosignBundleJson : `bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
   formatChecksumsManifest(
     expectedAssetNames("1.2.3")
-      .filter((name) => name !== checksumsAssetName)
+      .filter((name) => name !== checksumsAssetName && name !== checksumsBundleAssetName)
       .map((name) => ({ name, digest: rawStubDigest(name) })),
   ),
   "utf8",
@@ -174,18 +176,24 @@ afterAll(() => { for (const dir of scratch) rmSync(dir, {recursive: true, force:
  * exactly one thing. `fetched` and `inspected` record what ran.
  */
 type Verdict = {ok: boolean; invalid: boolean; violations: string[]; opened: string[]; coverage: string};
-function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
+function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; badSignature?: boolean; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
   const downloadDir = path.join(mkdtempSync(path.join(tmpdir(), "waylode-release-state-")), "bundles");
   scratch.push(path.dirname(downloadDir));
   const fetched: string[] = [];
+  const verifiedSignatures: Array<{blobPath: string; bundlePath: string; certificateIdentity: string; certificateOidcIssuer: string}> = [];
   const inspected: {binaries: string[]; files: Record<string, string | undefined>}[] = [];
   return {
-    downloadDir, binaries, fetched, inspected,
+    downloadDir, binaries, fetched, verifiedSignatures, inspected,
     fetchAsset: ({asset, dest}: {asset: {name: string}; dest: string}) => {
       fetched.push(asset.name);
       if (fault.fail === asset.name) throw new Error("download refused");
       const bytes = fault.bytesOverride?.get(asset.name) ?? stubBytes(asset.name);
       writeFileSync(dest, fault.corrupt === asset.name ? Buffer.from(bytes.toString().toUpperCase()) : fault.short === asset.name ? bytes.subarray(1) : bytes);
+    },
+    verifySignature: (request: {blobPath: string; bundlePath: string; certificateIdentity: string; certificateOidcIssuer: string}) => {
+      verifiedSignatures.push(request);
+      fault.order?.push("verify-signature");
+      if (fault.badSignature) throw new Error(`Cosign signature verification failed for ${path.basename(request.blobPath)}: invalid signature`);
     },
     inspect: (request: {binaries: string[]; files: Record<string, string | undefined>}) => {
       inspected.push(request);
@@ -562,17 +570,45 @@ describe("remote release lifecycle", () => {
   it("round trips large notes without environment variables and leaves a draft", () => {
     expect(runReleaseStage(finalize, fixture().run).stage).toBe("finalize");
   });
-  it("downloads and opens every bundled installer plus SHA256SUMS.txt before the notes are written, and reports what was not opened", () => {
+  it("downloads and opens every bundled installer plus SHA256SUMS.txt and its Cosign bundle before the notes are written, and reports what was not opened", () => {
     const order: string[] = [];
     const {run} = fixture();
     const spy: Runner = (program, args, input) => { if (args[3] === "PATCH") order.push("patch"); return run(program, args, input); };
     const deps = bundleDeps({order});
     const result = runReleaseStage({...finalize, ...deps}, spy);
-    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
-    expect(order).toEqual(["inspect", "patch"]);
+    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName, checksumsBundleAssetName].sort());
+    expect(deps.verifiedSignatures).toHaveLength(1);
+    expect(deps.verifiedSignatures[0].certificateIdentity).toBe("https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3");
+    expect(deps.verifiedSignatures[0].certificateOidcIssuer).toBe(COSIGN_OIDC_ISSUER);
+    expect(order).toEqual(["verify-signature", "inspect", "patch"]);
     expect(deps.inspected[0].binaries).toEqual(binaries);
     expect(result.bundles).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
+  });
+  it("refuses an invalid Cosign signature or corrupted signature bundle before inspecting installers or writing notes", () => {
+    const badSigFix = fixture();
+    const badSigDeps = bundleDeps({badSignature: true});
+    expect(() => runReleaseStage({...finalize, ...badSigDeps}, badSigFix.run)).toThrow(/Cosign signature verification failed/);
+    expect(badSigDeps.inspected).toHaveLength(0);
+    expect(badSigFix.patches).toHaveLength(0);
+
+    const corruptBundleFix = fixture();
+    const corruptBundleDeps = bundleDeps({corrupt: checksumsBundleAssetName});
+    expect(() => runReleaseStage({...finalize, ...corruptBundleDeps}, corruptBundleFix.run)).toThrow(/Checksums signature bundle .* does not match GitHub's SHA-256/);
+    expect(corruptBundleDeps.verifiedSignatures).toHaveLength(0);
+    expect(corruptBundleDeps.inspected).toHaveLength(0);
+    expect(corruptBundleFix.patches).toHaveLength(0);
+  });
+  it("validates expectedWorkflowCertificateIdentity for tag pushes and workflow_dispatch and refuses foreign workflows", () => {
+    expect(expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3")).toBe(
+      "https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3",
+    );
+    expect(expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/release.yml@refs/heads/main")).toBe(
+      "https://github.com/owner/repo/.github/workflows/release.yml@refs/heads/main",
+    );
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "evil/repo/.github/workflows/release.yml@refs/tags/v1.2.3")).toThrow(/Invalid release workflow ref/);
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/ci.yml@refs/tags/v1.2.3")).toThrow(/Invalid release workflow ref/);
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/release.yml@refs/pull/1/merge")).toThrow(/Invalid release workflow git ref/);
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
     // 1. Metadata mismatch (stale SHA256SUMS.txt on draft) fails fast with 0 downloads and 0 patches.
@@ -950,9 +986,11 @@ describe("attest stage", () => {
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);
-    // Self-reference to SHA256SUMS.txt fails exact coverage check.
+    // Self-reference to SHA256SUMS.txt or its signature bundle fails exact coverage check.
     const withSelf = `${canonicalSumsBytes.toString("utf8")}${hexA}  ${checksumsAssetName}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: withSelf})).toThrow(/coverage is not exact/);
+    const withBundle = `${canonicalSumsBytes.toString("utf8")}${hexA}  ${checksumsBundleAssetName}\n`;
+    expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: withBundle})).toThrow(/coverage is not exact/);
   });
 
   it("refuses duplicate installer names, zero-byte installers, or non-uploaded installer states before uploading any supplement", () => {
@@ -1070,12 +1108,143 @@ describe("attest stage", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("leaves finalize an exact inventory of installers plus supplements", () => {
+  it("leaves finalize an exact inventory of installers plus supplements after attest and sign", () => {
     const {run, uploadedBytes} = fixture({release: installersOnly()});
     const finalizing = {...attest, stage: "finalize", notes: "notes", ...bundleDeps({bytesOverride: uploadedBytes})};
     expect(() => runReleaseStage(finalizing, run)).toThrow(/missing: Waylode_1\.2\.3_SHA256SUMS\.txt/);
-    runReleaseStage(attest, run);
+    const attested = runReleaseStage(attest, run);
+    expect(attested.checksums_name).toBe(names.checksums);
+    expect(attested.checksums_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(() => runReleaseStage(finalizing, run)).toThrow(/missing: Waylode_1\.2\.3_SHA256SUMS\.txt\.sigstore\.json/);
+    const signed = runReleaseStage({
+      stage: "sign", repo: "owner/repo", tag, commit, releaseId: "42",
+      checksumsBundle: validCosignBundleJson,
+      checksumsSha256: attested.checksums_sha256,
+    }, run);
+    expect(signed.release_id).toBe("42");
     expect(runReleaseStage(finalizing, run).release_id).toBe("42");
+  });
+});
+
+describe("sign stage", () => {
+  const names = supplementNames("1.2.3");
+  const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
+  function preSignDraft(extra: Array<Record<string, unknown>> = []) {
+    const release = draft();
+    return {
+      ...release,
+      assets: [
+        ...release.assets.filter(asset => asset.name !== names.checksumsBundle),
+        ...extra,
+      ],
+    };
+  }
+  const sumsSha = createHash("sha256").update(canonicalSumsBytes).digest("hex");
+  const signOpts = {
+    stage: "sign", repo: "owner/repo", tag, commit, releaseId: "42",
+    checksumsBundle: validCosignBundleJson,
+    checksumsSha256: sumsSha,
+  };
+
+  it("uploads the Cosign signature bundle and verifies the complete draft asset set", () => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(runReleaseStage(signOpts, run).release_id).toBe("42");
+    const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
+    expect(posted).toEqual([names.checksumsBundle]);
+    expect(uploads(calls)[0]).toContain("Content-Type: application/vnd.dev.sigstore.bundle+json");
+  });
+
+  it("replaces a leftover signature bundle on rerun without touching installers, SBOMs, or SHA256SUMS.txt", () => {
+    const {run, calls} = fixture({
+      release: preSignDraft([{id: 950, name: names.checksumsBundle, size: 0, state: "starter", digest: null}]),
+    });
+    expect(runReleaseStage(signOpts, run).release_id).toBe("42");
+    const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
+    expect(deleted).toEqual(["repos/owner/repo/releases/assets/950"]);
+    expect(uploads(calls)).toHaveLength(1);
+  });
+
+  it("refuses a checksumsSha256 mismatch before uploading the signature bundle", () => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(() => runReleaseStage({...signOpts, checksumsSha256: "f".repeat(64)}, run)).toThrow(/differs from signed manifest digest/);
+    expect(uploads(calls)).toHaveLength(0);
+  });
+
+  it.each([
+    ["empty string", "", /Missing, empty or oversized Cosign signature bundle/],
+    ["invalid JSON", "not-json", /Invalid Cosign signature bundle: expected a JSON object/],
+    ["missing mediaType", '{"verificationMaterial":{}}', /missing non-empty mediaType/],
+  ])("refuses an invalid Cosign bundle (%s) before reaching GitHub", (_label, badBundle, expected) => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(() => validateCosignBundle(badBundle)).toThrow(expected);
+    expect(() => runReleaseStage({...signOpts, checksumsBundle: badBundle}, run)).toThrow(expected);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails when GitHub's digest of the uploaded bundle differs from the local SHA-256", () => {
+    const {run} = fixture({release: preSignDraft(), corruptUpload: true});
+    expect(() => runReleaseStage(signOpts, run)).toThrow(/does not match its local SHA-256/);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("verifyCosignBundle with real subprocess execution", () => {
+  it("invokes cosign verify-blob with exact bundle, identity, and OIDC issuer flags and surfaces failures", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "waylode-fake-cosign-"));
+    scratch.push(work);
+    const bin = path.join(work, "bin");
+    mkdirSync(bin, {recursive: true});
+    const argsLog = path.join(work, "args.txt");
+    const cosignBin = path.join(bin, "cosign");
+    writeFileSync(cosignBin, [
+      "#!/bin/bash",
+      `printf '%s\\n' "$@" > "${argsLog}"`,
+      'if [ "$FAKE_COSIGN_FAIL" = "1" ]; then',
+      '  echo "Error: invalid signature" >&2',
+      "  exit 1",
+      "fi",
+      'echo "Verified OK"',
+      "",
+    ].join("\n"), {mode: 0o755});
+    const blobPath = path.join(work, checksumsAssetName);
+    const bundlePath = path.join(work, checksumsBundleAssetName);
+    writeFileSync(blobPath, canonicalSumsBytes);
+    writeFileSync(bundlePath, validCosignBundleJson);
+
+    const prevPath = process.env.PATH;
+    const prevFail = process.env.FAKE_COSIGN_FAIL;
+    process.env.PATH = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+    try {
+      delete process.env.FAKE_COSIGN_FAIL;
+      const identity = "https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3";
+      verifyCosignBundle({
+        blobPath,
+        bundlePath,
+        certificateIdentity: identity,
+        certificateOidcIssuer: COSIGN_OIDC_ISSUER,
+      });
+      expect(readFileSync(argsLog, "utf8").trim().split("\n")).toEqual([
+        "verify-blob",
+        "--bundle",
+        bundlePath,
+        "--certificate-identity",
+        identity,
+        "--certificate-oidc-issuer",
+        COSIGN_OIDC_ISSUER,
+        blobPath,
+      ]);
+
+      process.env.FAKE_COSIGN_FAIL = "1";
+      expect(() => verifyCosignBundle({
+        blobPath,
+        bundlePath,
+        certificateIdentity: identity,
+        certificateOidcIssuer: COSIGN_OIDC_ISSUER,
+      })).toThrow(/Cosign signature verification failed .* invalid signature/);
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevFail === undefined) delete process.env.FAKE_COSIGN_FAIL;
+      else process.env.FAKE_COSIGN_FAIL = prevFail;
+    }
   });
 });
 
