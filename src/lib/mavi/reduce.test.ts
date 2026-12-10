@@ -406,6 +406,45 @@ describe("ids and restarts", () => {
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "three", turn: 1 }), 1);
     expect(state.items.filter((i) => i.kind === "user").map((i) => i.turn)).toEqual([1, 2, 3]);
   });
+
+  it("accumulates cumulative spend across continueInNewSession restarts", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "one", turn: 1 }), 1);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.12 }), 2);
+    expect(state.costUsd).toBeCloseTo(0.12, 6);
+
+    continueInNewSession(state);
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "two", turn: 1 }), 1);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.05 }), 2);
+    expect(state.costUsd).toBeCloseTo(0.17, 6);
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends[1]?.kind === "turn_end" ? ends[1].costUsd : null).toBeCloseTo(0.05, 6);
+
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "three", turn: 2 }), 3);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.2 }), 4);
+    expect(state.costUsd).toBeCloseTo(0.32, 6);
+    const endsAfter = state.items.filter((i) => i.kind === "turn_end");
+    expect(endsAfter[2]?.kind === "turn_end" ? endsAfter[2].costUsd : null).toBeCloseTo(0.15, 6);
+  });
+
+  it("restores cost from mavi_history_end and avoids double-counting cumulative CLI results", () => {
+    // Case 1: resumed CLI resets total_cost_usd per process
+    const resetCli = emptyThread();
+    applyLine(resetCli, JSON.stringify({ type: "mavi_history_end", turns: 2, cost_usd: 0.2 }), 1);
+    expect(resetCli.costUsd).toBeCloseTo(0.2, 6);
+    applyLine(resetCli, JSON.stringify({ type: "mavi_user", text: "next", turn: 3 }), 2);
+    applyLine(resetCli, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.05 }), 3);
+    expect(resetCli.costUsd).toBeCloseTo(0.25, 6);
+
+    // Case 2: resumed CLI already includes prior transcript cost in total_cost_usd
+    const cumulativeCli = emptyThread();
+    applyLine(cumulativeCli, JSON.stringify({ type: "mavi_history_end", turns: 2, cost_usd: 0.2 }), 1);
+    applyLine(cumulativeCli, JSON.stringify({ type: "mavi_user", text: "next", turn: 3 }), 2);
+    applyLine(cumulativeCli, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.25 }), 3);
+    expect(cumulativeCli.costUsd).toBeCloseTo(0.25, 6);
+    const end = cumulativeCli.items.find((i) => i.kind === "turn_end");
+    expect(end?.kind === "turn_end" ? end.costUsd : null).toBeCloseTo(0.05, 6);
+  });
 });
 
 describe("subagents and groups", () => {

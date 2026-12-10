@@ -10,6 +10,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
+  import { formatUsd } from "../../insights/spendHud";
   import { toastStore } from "../../stores/toastStore";
   import RepoLogo from "../RepoLogo.svelte";
 
@@ -67,6 +68,7 @@
         {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
         {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
         {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
+        <th scope="col" class="px-3 py-2 font-medium">Spend</th>
       </tr>
     </thead>
     <tbody>
@@ -152,6 +154,13 @@
               {row.edited === null ? "Not read" : `${row.edited} edited`}
             </td>
           {/if}
+          <td
+            class="px-3 {cellPad} align-top font-mono tabular-nums {row.costUsd === null ? 'text-textMuted' : 'text-textSecondary'}"
+            data-testid="agents-mavi-spend"
+            title="Cumulative spend for this Mavi thread"
+          >
+            {row.costUsd === null ? "—" : formatUsd(row.costUsd)}
+          </td>
         </tr>
       {/each}
     </tbody>

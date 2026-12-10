@@ -238,6 +238,10 @@ struct Core {
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    /// Cumulative USD cost from prior transcript history on a resumed session.
+    cost_base: f64,
+    /// Whether the first positive `result` has been checked for CLI-side cumulative cost.
+    cost_base_checked: bool,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
@@ -448,6 +452,8 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                cost_base: 0.0,
+                cost_base_checked: false,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -486,6 +492,10 @@ impl Session {
         {
             let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
             core.turns = history.turns;
+            if history.cost_usd.is_finite() && history.cost_usd > 0.0 {
+                core.cost_usd = history.cost_usd;
+                core.cost_base = history.cost_usd;
+            }
             for line in history.lines {
                 Self::push(&mut core, line, true);
             }
@@ -618,6 +628,8 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                cost_base: 0.0,
+                cost_base_checked: false,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -653,6 +665,10 @@ impl Session {
         {
             let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
             core.turns = history.turns;
+            if history.cost_usd.is_finite() && history.cost_usd > 0.0 {
+                core.cost_usd = history.cost_usd;
+                core.cost_base = history.cost_usd;
+            }
             for line in history.lines {
                 Self::push(&mut core, line, true);
             }
@@ -2204,8 +2220,17 @@ impl Session {
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
                 {
-                    core.cost_usd = cost;
+                    if core.cost_base > 0.0 && !core.cost_base_checked && cost > 0.0 {
+                        core.cost_base_checked = true;
+                        // If a resumed CLI already includes prior transcript cost in
+                        // total_cost_usd, reset cost_base to avoid double-counting.
+                        if cost > core.cost_base {
+                            core.cost_base = 0.0;
+                        }
+                    }
+                    core.cost_usd = core.cost_base + cost;
                 }
                 dirty = true;
             }
@@ -2441,8 +2466,12 @@ impl Session {
                 }
             }
             Some("mavi_codex_usage") => {
-                if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
-                    core.cost_usd = cost;
+                if let Some(cost) = value
+                    .get("cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    core.cost_usd = core.cost_base + cost;
                     dirty = true;
                 }
             }
@@ -5123,6 +5152,125 @@ done
         );
         // Steering flag must be cleared after timeout so session is not wedged.
         assert!(!session.core.lock().unwrap().steering);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_session_seeds_history_cost_and_accumulates_new_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *"first"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.05}'
+      ;;
+    *"second"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.12}'
+      ;;
+  esac
+done
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let history = super::super::history::History {
+            lines: vec![],
+            turns: 2,
+            cost_usd: 0.20,
+            resumed: Some("conv-1".into()),
+        };
+        let session = Session::spawn(
+            "mavi-resume-cost".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            history,
+        )
+        .unwrap();
+
+        assert!((session.summary().cost_usd - 0.20).abs() < 1e-9);
+
+        session.send("first").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 3
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.25).abs() < 1e-9);
+
+        session.send("second").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 4
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.32).abs() < 1e-9);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_session_avoids_double_counting_when_cli_already_includes_history_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *"next"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.25}'
+      ;;
+  esac
+done
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let history = super::super::history::History {
+            lines: vec![],
+            turns: 2,
+            cost_usd: 0.20,
+            resumed: Some("conv-2".into()),
+        };
+        let session = Session::spawn(
+            "mavi-resume-cumulative".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            history,
+        )
+        .unwrap();
+
+        session.send("next").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 3
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.25).abs() < 1e-9);
 
         session.stop();
         assert!(crate::test_support::wait_until(

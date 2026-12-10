@@ -43,6 +43,8 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Last known cumulative USD spend so stopped threads retain their cost. */
+  costUsd?: number;
 }
 
 function isValidConversationId(value: unknown, backend: MaviBackend): value is string {
@@ -108,6 +110,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         backend === "acp" && typeof r.launcherLabel === "string" && r.launcherLabel.trim().length > 0
           ? r.launcherLabel.trim().slice(0, 120)
           : null;
+      const costUsd = typeof r.costUsd === "number" && Number.isFinite(r.costUsd) && r.costUsd > 0 ? r.costUsd : undefined;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -128,6 +131,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

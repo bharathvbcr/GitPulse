@@ -1152,6 +1152,7 @@ pub fn run() {
             tool_config::cmd_custom_launchers_save,
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
+            engine::best_of_n::cmd_best_of_n_record_run,
             engine::best_of_n::cmd_best_of_n_promote,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,

@@ -428,6 +428,7 @@
     "allow-cmd-custom-launchers-save",
     "allow-cmd-best-of-n-list",
     "allow-cmd-best-of-n-start",
+    "allow-cmd-best-of-n-record-run",
     "allow-cmd-best-of-n-promote",
     "allow-cmd-campaign-list",
     "allow-cmd-campaign-create",

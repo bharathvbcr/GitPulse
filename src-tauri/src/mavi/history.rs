@@ -43,6 +43,8 @@ pub(crate) struct History {
     pub lines: Vec<String>,
     /// Prompts seen, so the next turn continues the numbering.
     pub turns: u32,
+    /// Cumulative USD cost recorded in transcript `cost-state` entries.
+    pub cost_usd: f64,
     /// The conversation being resumed, when this is a resume.
     pub resumed: Option<String>,
 }
@@ -380,6 +382,7 @@ fn timestamp_ms(entry: &Value) -> Option<u64> {
 pub(crate) fn convert(text: &str, cut: bool) -> History {
     let mut out: Vec<String> = Vec::new();
     let mut turns: u32 = 0;
+    let mut cost_usd: f64 = 0.0;
     let mut open = false;
     let mut interrupted = false;
     let close = |out: &mut Vec<String>, interrupted: bool| {
@@ -451,6 +454,15 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
             {
                 out.push(json!({"type": "system", "subtype": "compact_boundary"}).to_string());
             }
+            Some("cost-state") => {
+                if let Some(cost) = entry
+                    .get("totalCostUSD")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    cost_usd = cost_usd.max(cost);
+                }
+            }
             _ => {}
         }
     }
@@ -468,10 +480,14 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
         json!({"available": true, "turns": turns, "truncated": truncated}),
     ));
     lines.extend(out.into_iter().map(|line| wire::prepare(line).text));
-    lines.push(wire::synthetic("mavi_history_end", json!({"turns": turns})));
+    lines.push(wire::synthetic(
+        "mavi_history_end",
+        json!({"turns": turns, "cost_usd": cost_usd}),
+    ));
     History {
         lines,
         turns,
+        cost_usd,
         resumed: None,
     }
 }
@@ -484,6 +500,7 @@ pub(crate) fn unavailable(reason: &str) -> History {
             json!({"available": false, "reason": reason}),
         )],
         turns: 0,
+        cost_usd: 0.0,
         resumed: None,
     }
 }
@@ -677,6 +694,9 @@ pub(crate) fn convert_archive(text: &str, cut: bool) -> Option<History> {
     Some(History {
         lines,
         turns,
+        // Archived `result` lines are replayed as-is, so their spend is
+        // recounted from them rather than seeded here.
+        cost_usd: 0.0,
         resumed: None,
     })
 }
@@ -772,6 +792,37 @@ mod tests {
             !history.lines.iter().any(|l| l.contains("/clear")),
             "command plumbing is dropped"
         );
+        assert!((history.cost_usd - 0.2).abs() < 1e-9);
+        assert_eq!(lines.last().unwrap()["type"], "mavi_history_end");
+        assert!((lines.last().unwrap()["cost_usd"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cost_state_tracks_highest_valid_total_and_ignores_invalid_values() {
+        let text = [
+            json!({"type":"user","message":{"role":"user","content":"hi"}}),
+            json!({"type":"cost-state","totalCostUSD":0.0042}),
+            json!({"type":"cost-state","totalCostUSD":-5.0}),
+            json!({"type":"cost-state","totalCostUSD":"bad"}),
+            json!({"type":"cost-state","totalCostUSD":0.15}),
+            json!({"type":"cost-state","totalCostUSD":0.05}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let history = convert(&text, false);
+        assert!((history.cost_usd - 0.15).abs() < 1e-9);
+        let lines = parsed(&history);
+        let end = lines.last().unwrap();
+        assert_eq!(end["type"], "mavi_history_end");
+        assert!((end["cost_usd"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+
+        let no_cost = convert(
+            &json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string(),
+            false,
+        );
+        assert_eq!(no_cost.cost_usd, 0.0);
     }
 
     #[test]

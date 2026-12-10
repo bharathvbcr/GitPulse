@@ -65,6 +65,7 @@
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
+  import { formatUsd } from "../../insights/spendHud";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -652,6 +653,7 @@
         </button>
       {/if}
       {#if record && !showNew}
+        {@const displayCost = summary && summary.cost_usd > 0 ? summary.cost_usd : (record.costUsd ?? 0)}
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
@@ -680,7 +682,7 @@
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
-            {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if displayCost > 0}<span>· {formatUsd(displayCost)}</span>{/if}
             {#if contextHeader}
               <span class:text-warn={isHighContext(telemetry)} data-testid="mavi-pane-context" title="Context window usage">
                 · {contextHeader}

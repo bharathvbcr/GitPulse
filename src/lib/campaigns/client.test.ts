@@ -13,6 +13,7 @@ import {
   listBestOfNRaces,
   listCampaigns,
   promoteBestOfNWinner,
+  recordBestOfNCandidateRun,
   startBestOfNRace,
 } from "./client";
 
@@ -84,6 +85,17 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "ready_for_selection" });
+    await recordBestOfNCandidateRun("/repo", "race-1", "cand-1", 4200, 0.0042, null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_record_run", {
+      repoPath: "/repo",
+      raceId: "race-1",
+      candidateId: "cand-1",
+      durationMs: 4200,
+      costUsd: 0.0042,
+      error: null,
     });
   });
 });

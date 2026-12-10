@@ -144,6 +144,28 @@ export function startBestOfNRace(
   });
 }
 
+/**
+ * Records a Best-of-N candidate's execution outcome (duration, USD spend,
+ * optional error) and refreshes its diff metrics and score.
+ */
+export function recordBestOfNCandidateRun(
+  repoPath: string,
+  raceId: string,
+  candidateId: string,
+  durationMs: number,
+  costUsd: number,
+  error: string | null = null,
+): Promise<BestOfNRaceView> {
+  return invoke<BestOfNRaceView>("cmd_best_of_n_record_run", {
+    repoPath,
+    raceId,
+    candidateId,
+    durationMs,
+    costUsd,
+    error,
+  });
+}
+
 export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,

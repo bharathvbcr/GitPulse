@@ -36,6 +36,7 @@
   import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
+  import { formatUsd } from "../../insights/spendHud";
   import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
@@ -550,7 +551,7 @@
             {/if}
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
-            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
+            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· {formatUsd(end.costUsd)}</span>{/if}
             {#if showTurnMeta && (end.inputTokens || end.outputTokens)}
               <span data-testid="mavi-turn-tokens">
                 · {end.inputTokens ? `${formatCompactTokens(end.inputTokens)} in` : ""}{end.inputTokens && end.outputTokens ? " / " : ""}{end.outputTokens ? `${formatCompactTokens(end.outputTokens)} out` : ""}
