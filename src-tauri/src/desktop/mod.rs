@@ -1025,12 +1025,16 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
     }
+    if let Some(refusal) = crate::insights::spend::hook_refusal(repo, "") {
+        return Err(refusal);
+    }
     match mode {
         "terminal" => {
             let prompt_text = prompt
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
+            crate::mcp::kickoff_guard::check_terminal_rate_limit(repo)?;
             let payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
