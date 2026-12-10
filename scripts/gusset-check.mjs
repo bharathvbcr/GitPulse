@@ -33,6 +33,7 @@ const GUSSET_MODULE = "github.com/bharathvbcr/gusset";
 // until the job timeout, and a timeout reads as "could not run", never "passed".
 export const ENV_SCRIPT_TIMEOUT_MS = 20 * 60 * 1000;
 export const CHECK_TIMEOUT_MS = 10 * 60 * 1000;
+export const GOFMT_TIMEOUT_MS = 60 * 1000;
 
 /**
  * spawnSync with an explicit deadline. A child killed at the deadline surfaces
@@ -144,10 +145,43 @@ function check() {
 }
 
 /**
+ * Run `gofmt -l .` in `goDir` and fail whenever any Go file is unformatted.
+ * `gofmt -l` exits 0 even when it lists files, so non-empty stdout is treated
+ * as exit 1. A missing binary, timeout, or non-zero gofmt exit maps to exit 2.
+ *
+ * @param {string} [goDir]
+ * @param {typeof spawnBounded} [spawn]
+ * @param {(msg: string) => void} [error]
+ * @returns {number}
+ */
+export function checkGoFormat(goDir = GO_DIR, spawn = spawnBounded, error = console.error) {
+  const result = spawn("gofmt", ["-l", "."], { cwd: goDir, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }, GOFMT_TIMEOUT_MS);
+  if (result.error) {
+    error(`gusset-check: gofmt could not run: ${result.error.message}`);
+    return 2;
+  }
+  if (result.status !== 0) {
+    error(`gusset-check: gofmt exited with ${result.status}`);
+    return 2;
+  }
+  const unformatted = String(result.stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (unformatted.length > 0) {
+    error(`gusset-check: unformatted Go files (run \`gofmt -w go\`):\n${unformatted.join("\n")}`);
+    return 1;
+  }
+  return 0;
+}
+
+/**
  * @param {string} envScript
  * @param {Record<string, string>} goWork
  */
 function run(envScript, goWork) {
+  const fmtStatus = checkGoFormat(GO_DIR);
+  if (fmtStatus !== 0) return fmtStatus;
   const envResult = spawnBounded(
     "bash",
     [envScript],

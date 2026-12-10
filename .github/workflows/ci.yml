@@ -91,6 +91,10 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: ./actionlint -color
 
+      - name: Shell Script Lint
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run check:shell
+
       # Every check below is independent: each needs only the checkout and the
       # toolchain, never the step before it. Without `!cancelled()` the first
       # failure hides all of them, so a red build reports one problem per push
@@ -1489,6 +1493,17 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
+
+      - name: Go format check
+        working-directory: go
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf 'Unformatted Go files:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
 
       - name: Go vet and test without the engine
         working-directory: go

@@ -74,6 +74,11 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+For shell scripts and Go code, run the strict local checks before pushing:
+`bun run check:shell` lints all 11 standalone shell scripts with `shellcheck -x`,
+`gofmt -l go` verifies Go formatting (output must be empty), and
+`bun run gusset:check` runs the `gofmt` pre-check and Go/gusset integration check.
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)
