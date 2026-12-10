@@ -141,21 +141,25 @@ describe("file tree array identity", () => {
  * the field stores and delete its line.
  */
 describe("array operations on $repoStore", () => {
-  const LISTS = "statuses|branches|openTabs|tags|stashEntries|recentRepos";
+  const LISTS = "statuses|branches|openTabs|tags|groupColors|stashEntries|recentRepos";
   // Anything that walks, searches, copies or re-shapes the array.
   const METHODS =
     "map|filter|flatMap|reduce|reduceRight|slice|splice|sort|toSorted|toReversed|toSpliced|reverse|concat|find|findIndex|findLast|findLastIndex|some|every|forEach|includes|indexOf|lastIndexOf|at|join|flat|with|entries|keys|values";
   // `$repoStore.statuses` or `$repoStore["statuses"]`, optionally closed by `)` for `($repoStore.statuses).x`.
   const LIST = `\\$repoStore\\s*(?:\\.\\s*(?:${LISTS})\\b|\\[\\s*["'](?:${LISTS})["']\\s*\\])`;
+  // Non-call keywords and `$derived` (a plain `$derived($repoStore.statuses)` is a memoized read, not a walk).
+  const NON_CALL = "\\$derived|if|for|while|switch|catch|return|typeof|void|await|throw|case|in|of";
+  // A slice array passed directly as a call argument (unwrapped or parenthesized), not `.length` or `.filter(...)`.
+  const ARG_LIST = `(?:${LIST}\\s*(?=[,)])|\\(\\s*${LIST}\\s*\\)\\s*(?=[,)]))`;
   const SHAPES = [
     // $repoStore.statuses.filter(...), ?.filter(...), ($repoStore.statuses).filter(...)
     `${LIST}\\s*\\)?\\s*(?:\\?\\.|\\.)\\s*(?:${METHODS})\\s*\\(`,
     // [...$repoStore.statuses]
     `\\.\\.\\.\\s*${LIST}`,
-    // Array.from($repoStore.statuses), Array.from(($repoStore.statuses), ...)
-    `Array\\s*\\.\\s*from\\s*\\(\\s*\\(?\\s*${LIST}`,
     // for (const f of $repoStore.statuses)
     `\\bof\\s+\\(?\\s*${LIST}`,
+    // helper($repoStore.tags), helper(a, $repoStore.branches), Array.from($repoStore.statuses)
+    `(?:(?<![\\w$])(?!(?:${NON_CALL})(?![\\w$]))[A-Za-z_$][\\w$]*\\s*\\(|,)\\s*${ARG_LIST}`,
   ];
   const reads = (source: string): number =>
     SHAPES.reduce((total, shape) => total + (source.match(new RegExp(shape, "g")) ?? []).length, 0);
@@ -166,6 +170,7 @@ describe("array operations on $repoStore", () => {
     // The shapes the first version let through:
     expect(reads("const i = $repoStore.branches.findIndex((b) => b.is_current);")).toBe(1);
     expect(reads("const a = Array.from($repoStore.statuses);")).toBe(1);
+    expect(reads("const a = Array.from(($repoStore.statuses), f);")).toBe(1);
     expect(reads("const a = ($repoStore.tags).filter((t) => t.name);")).toBe(1);
     expect(reads("const a = $repoStore?.statuses?.map(f);")).toBe(0); // `$repoStore?.` is not a shape the store has
     expect(reads('const a = $repoStore["statuses"].map(f);')).toBe(1);
@@ -174,18 +179,27 @@ describe("array operations on $repoStore", () => {
     }
     expect(reads("for (const f of $repoStore.statuses) use(f);")).toBe(1);
     expect(reads("for (const f of ($repoStore.openTabs)) use(f);")).toBe(1);
+    // Helper calls passing whole-store slice arrays as arguments:
+    expect(reads("const r = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));")).toBe(1);
+    expect(reads("const g = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinned));")).toBe(2);
+    expect(reads("const t = $derived(tabGroups($repoStore.openTabs, $repoStore.groupColors));")).toBe(2);
+    expect(reads("const c = lookupGroupColor($repoStore.groupColors, name);")).toBe(1);
+    expect(reads("const x = helper(\n  $repoStore.openTabs,\n  $repoStore.groupColors,\n);")).toBe(2);
     // Not walks: a plain read, a length, another field, the field stores.
     expect(reads("const s = $derived($repoStore.statuses);")).toBe(0);
     expect(reads("{$repoStore.statuses.length} {$repoStore.currentPath}")).toBe(0);
+    expect(reads("const n = helper($repoStore.statuses.length);")).toBe(0);
     expect(reads("const n = $statuses.filter(f);")).toBe(0);
     expect(reads("const n = $statusesStore.find(f);")).toBe(0);
+    expect(reads("const n = buildRefsByCommit($graphStore.refs, $tagsStore);")).toBe(0);
     expect(reads("const n = $repoStore.currentBranch.includes('x');")).toBe(0);
   });
 
   const KNOWN: Record<string, number> = {
     "App.svelte": 1,
+    "lib/components/AgentsView.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
-    "lib/components/BranchList.svelte": 6,
+    "lib/components/CodeStackViewer.svelte": 4,
     "lib/components/CommandPalette.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
     "lib/components/ConflictEditor.svelte": 2,
@@ -193,15 +207,18 @@ describe("array operations on $repoStore", () => {
     "lib/components/FileViewer.svelte": 3,
     "lib/components/FleetView.svelte": 1,
     "lib/components/GitHubPanel.svelte": 2,
+    "lib/components/MergeBranchDialog.svelte": 2,
+    "lib/components/RepoLogo.svelte": 2,
     "lib/components/RepoPanel.svelte": 1,
-    "lib/components/RepoTabBar.svelte": 11,
-    "lib/components/TaskAgentPanel.svelte": 1,
-    "lib/components/TaskBoard.svelte": 1,
-    "lib/components/TerminalDock.svelte": 2,
-    "lib/components/WorkView.svelte": 1,
+    "lib/components/RepoTabBar.svelte": 15,
+    "lib/components/TaskAgentPanel.svelte": 3,
+    "lib/components/TerminalDock.svelte": 3,
+    "lib/components/ViewBar.svelte": 1,
+    "lib/components/WorkView.svelte": 4,
     "lib/components/WorkspaceActions.svelte": 1,
     "lib/components/WorktreesPanel.svelte": 3,
     "lib/components/files/FileTreePanel.svelte": 1,
+    "lib/components/files/LivePulseDashboard.svelte": 1,
     "lib/components/pulse/PulseView.svelte": 1,
   };
 

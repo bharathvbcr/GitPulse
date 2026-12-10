@@ -368,7 +368,9 @@
   let deferredPaging = $state.raw<(() => void) | null>(null);
   function deferPaging(run: () => void) { deferredPaging = run; }
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const openTabRefs = $derived($repoStore.openTabs.map((tab) => ({ path: tab.path, label: tab.label })));
+  const openTabsStore = repoStore.openTabs;
+  const groupColorsStore = repoStore.groupColors;
+  const openTabRefs = $derived($openTabsStore.map((tab) => ({ path: tab.path, label: tab.label })));
   const catalogIds = $derived(repositories.map((repo) => repo.id));
   const selectedForMenu = $derived(pickerSelectionIds(scope.kind, workspaceMemberIds, catalogIds));
   const menuTabs = $derived(addableOpenTabs(openMembershipCandidates(openTabRefs, repositories, selectedForMenu, pathOpts)));
@@ -610,7 +612,7 @@
   const navWorkspaceMatches = $derived(orderedWorkspaces.filter(navShowsWorkspace).length);
   const navRepositoryMatches = $derived(repositories.filter(navShowsRepository).length);
   /** Named groups on the repository tab strip that could become workspaces. */
-  const importableGroups = $derived(tabGroups($repoStore.openTabs, $repoStore.groupColors));
+  const importableGroups = $derived(tabGroups($openTabsStore, $groupColorsStore));
   let movingGroup = $state(false);
   let importingGroups = $state(false);
   const columnTotals = $derived(Object.fromEntries(STATUSES.map((status) => [status, columnCount(status)])) as Partial<Record<TaskStatus, number>>);
