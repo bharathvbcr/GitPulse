@@ -359,12 +359,14 @@
   let stepResults: Record<
     string,
     {
+      label?: string;
       running: boolean;
       status?: "passed" | "failed";
       detail?: string;
       summary?: string;
       duration_ms?: number;
       runId?: number;
+      recovery?: { note: string; limitation: CoverageLimitation };
     }
   > = $state({});
   /** Issued per command invocation; see `ScriptStatus.runId`. */
@@ -379,11 +381,17 @@
    * Derived from the run statuses rather than tracked separately, so the
    * report and the panel cannot disagree about what was left out.
    */
-  let coverageExclusions = $derived(
-    Object.values(scriptStatuses)
+  let coverageExclusions = $derived([
+    ...Object.values(scriptStatuses)
       .filter((status) => status.status === "passed" && status.recovery)
       .map((status) => ({ command: status.label, limitation: status.recovery!.limitation })),
-  );
+    ...Object.values(stepResults)
+      .filter((result) => result.status === "passed" && result.recovery)
+      .map((result) => ({
+        command: result.label ?? "coverage step",
+        limitation: result.recovery!.limitation,
+      })),
+  ]);
   let runningMissing = $state(false);
   const aiFlash = createCopyFlash((value) => (generationCopied = value));
   let copiedScriptKey = $state<string | null>(null);
@@ -700,8 +708,14 @@
     await scanErrorFlash.copy(text);
   }
 
-  async function copyStepOutput(step: RunnablePlanStep, res: { detail?: string }) {
-    let text = `$ ${step.command ?? step.text}\n`;
+  async function copyStepOutput(
+    step: RunnablePlanStep,
+    res: { status?: "passed" | "failed"; detail?: string },
+  ) {
+    const label = step.command ?? step.text;
+    let text = `$ ${label}\n`;
+    const hint = res.status === "failed" ? coverageFailureHint(label, res.detail) : null;
+    if (hint) text += `Hint: ${hint}\n`;
     if (res.detail) text += `${res.detail}\n`;
     if (await copyText(text.trim())) {
       copiedStepId = step.id;
@@ -736,6 +750,25 @@
     }
   }
 
+  /**
+   * Runs one AI plan step (or its non-mutating recovery retry) strictly under
+   * the read-only `coverage` action kind so AI plan steps never gain write
+   * privileges during recovery.
+   */
+  async function invokePlanStepCommand(
+    argv: string[],
+    repoPath: string,
+    actionLabel: string,
+  ): Promise<TerminalRunResult> {
+    return runManviAction({
+      repoPath,
+      argv,
+      actionKind: "coverage",
+      journalKind: "coverage-step",
+      label: actionLabel,
+    });
+  }
+
   async function runStepOnce(
     step: RunnablePlanStep,
     argv: string[],
@@ -746,31 +779,59 @@
     let passed = false;
     const actionLabel = step.command ?? step.text;
     try {
-      const res = await runManviAction({
-        repoPath,
-        argv,
-        actionKind: "coverage",
-        journalKind: "coverage-step",
-        label: actionLabel,
-      });
+      const res = await invokePlanStepCommand(argv, repoPath, actionLabel);
       passed = runPassed(res);
       if (!guard.isLive()) return false;
 
-      const detail = formatRunDetail(res);
-      const summary = formatRunSummary(res);
+      let detail = formatRunDetail(res);
+      let summary = formatRunSummary(res);
+      let exitCode = res.exit_code;
+      let durationMs = res.duration_ms;
+      let recovery: CoverageRecovery | null = null;
+
+      if (!passed) {
+        const plan = planCoverageRecovery(argv, detail, {
+          repoPath,
+          goModules: report?.go_modules,
+          goModulesPartial: report?.go_modules_partial,
+        });
+        if (plan) {
+          stepResults[step.id] = { label: actionLabel, running: true, detail: plan.note, runId };
+          const outcome = await runRecoverySteps(plan, repoPath, guard, invokePlanStepCommand);
+          if (outcome === null) return false;
+          if (outcome.passed) {
+            passed = true;
+            recovery = plan;
+            detail = outcome.detail;
+            summary = outcome.summary;
+            exitCode = outcome.exitCode;
+            durationMs = outcome.durationMs;
+          } else {
+            detail = `${detail}\n\nAutomatic retry (${outcome.failedCommand}) also failed:\n${outcome.detail}`;
+            summary = outcome.summary;
+            exitCode = outcome.exitCode;
+            durationMs = outcome.durationMs;
+          }
+        }
+      }
+
       stepResults[step.id] = {
+        label: actionLabel,
         running: false,
         status: passed ? "passed" : "failed",
         detail,
         summary,
-        duration_ms: res.duration_ms,
+        duration_ms: durationMs,
         runId,
+        ...(recovery
+          ? { recovery: { note: recovery.note, limitation: recovery.limitation } }
+          : {}),
       };
 
       if (!passed) {
         diagnostics.error(
           "coverage",
-          failureLogEntry(actionLabel, res.exit_code, detail),
+          failureLogEntry(actionLabel, exitCode, detail),
         );
       }
     } catch (err: unknown) {
@@ -778,6 +839,7 @@
       if (!guard.isLive()) return false;
       const detail = reportPanelError("coverage", err);
       stepResults[step.id] = {
+        label: actionLabel,
         running: false,
         status: "failed",
         detail,
@@ -866,20 +928,28 @@
     plan: CoverageRecovery,
     repoPath: string,
     guard: AsyncGuard,
+    runCommand: (
+      argv: string[],
+      repoPath: string,
+      actionLabel: string,
+    ) => Promise<TerminalRunResult> = invokeCoverageCommand,
   ): Promise<{
     passed: boolean;
     detail: string;
     summary: string;
     exitCode: number | null;
+    durationMs: number;
     failedCommand: string;
   } | null> {
     const details: string[] = [];
     const label = (step: CoverageRecoveryStep, body: string) =>
       plan.steps.length > 1 ? `${step.command}:\n${body}` : body;
     let last: { res: TerminalRunResult; step: CoverageRecoveryStep } | null = null;
+    let totalDurationMs = 0;
     for (const step of plan.steps) {
-      const res = await invokeCoverageCommand(step.argv, repoPath, step.command);
+      const res = await runCommand(step.argv, repoPath, step.command);
       if (!guard.isLive()) return null;
+      totalDurationMs += res.duration_ms;
       details.push(label(step, formatRunDetail(res)));
       last = { res, step };
       if (!runPassed(res)) {
@@ -888,6 +958,7 @@
           detail: details.join("\n\n"),
           summary: formatRunSummary(res),
           exitCode: res.exit_code,
+          durationMs: totalDurationMs,
           failedCommand: step.command,
         };
       }
@@ -899,6 +970,7 @@
       detail: details.join("\n\n"),
       summary: formatRunSummary(last.res),
       exitCode: last.res.exit_code,
+      durationMs: totalDurationMs,
       failedCommand: last.step.command,
     };
   }
@@ -2232,6 +2304,10 @@
                 </div>
                 {#each aiSteps as step (step.id)}
                   {@const res = stepResults[step.id]}
+                  {@const stepHint =
+                    res?.status === "failed"
+                      ? coverageFailureHint(step.command ?? step.text, res.detail)
+                      : null}
                   <div class="p-2.5 rounded-xl border border-edge bg-background/60 space-y-1.5">
                     <div class="flex items-start justify-between gap-2">
                       <div class="space-y-1 min-w-0">
@@ -2278,6 +2354,24 @@
 
                     {#if step.error}
                       <div class="text-micro text-warn">{step.error}</div>
+                    {/if}
+
+                    {#if res?.recovery}
+                      <div
+                        data-coverage-step-recovery
+                        class="px-2 py-1.5 rounded bg-warn/10 border border-warn/35 text-micro text-warn leading-relaxed"
+                      >
+                        {res.recovery.note}
+                      </div>
+                    {/if}
+
+                    {#if stepHint}
+                      <div
+                        data-coverage-step-hint
+                        class="px-2 py-1.5 rounded bg-warn/10 border border-warn/35 text-micro text-warn leading-relaxed"
+                      >
+                        {stepHint}
+                      </div>
                     {/if}
 
                     {#if res?.detail}

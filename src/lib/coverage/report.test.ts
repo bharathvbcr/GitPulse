@@ -710,11 +710,163 @@ describe("formatFailedCoverageDiagnostics", () => {
 
   it("hints when vitest is missing the coverage provider", () => {
     expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing", provider: "@vitest/coverage-v8" });
+    expect(
       coverageFailureHint(
         "npx --no-install vitest run --coverage",
         "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
       ),
-    ).toContain("@vitest/coverage-v8");
+    ).toContain("npm install -D @vitest/coverage-v8");
+
+    expect(
+      classifyCoverageFailure(
+        "pnpm vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-istanbul'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing", provider: "@vitest/coverage-istanbul" });
+    expect(
+      coverageFailureHint(
+        "pnpm vitest run --coverage",
+        "Error: Cannot find package '@vitest/coverage-istanbul'",
+      ),
+    ).toContain("npm install -D @vitest/coverage-istanbul");
+  });
+
+  it("does not misclassify non-Vitest or non-coverage MISSING DEPENDENCY errors as vitest_provider_missing", () => {
+    expect(
+      classifyCoverageFailure("cargo llvm-cov", "MISSING DEPENDENCY: libssl-dev is required"),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure("pytest --cov", "MISSING DEPENDENCY: libxml2"),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency 'jsdom'",
+      ),
+    ).toBeNull();
+  });
+
+  it("classifies missing pytest-cov and suggests pip install pytest-cov", () => {
+    const unrecognized = [
+      "ERROR: usage: pytest [options] [file_or_dir] [file_or_dir] [...]",
+      "pytest: error: unrecognized arguments: --cov --cov-report=xml",
+    ].join("\n");
+    expect(classifyCoverageFailure("pytest --cov --cov-report=xml", unrecognized)).toEqual({
+      kind: "pytest_cov_missing",
+    });
+    expect(coverageFailureHint("pytest --cov --cov-report=xml", unrecognized)).toContain(
+      "pip install pytest-cov",
+    );
+
+    const moduleMissing = "ModuleNotFoundError: No module named 'pytest_cov'";
+    expect(classifyCoverageFailure("python -m pytest --cov=.", moduleMissing)).toEqual({
+      kind: "pytest_cov_missing",
+    });
+    expect(coverageFailureHint("python -m pytest --cov=.", moduleMissing)).toContain(
+      "pip install pytest-cov",
+    );
+
+    // Unrelated --coverage flag on another tool must not match pytest_cov_missing.
+    expect(
+      classifyCoverageFailure("mytool --coverage", "mytool: error: unrecognized arguments: --coverage"),
+    ).toBeNull();
+  });
+
+  it("does not treat React console warnings alone as a test suite failure", () => {
+    const warningsOnly = [
+      "Warning: An update to App inside a test was not wrapped in act(...).",
+      "Warning: React does not recognize the `featureKey` prop on a DOM element.",
+    ].join("\n");
+    expect(classifyCoverageFailure("npm run test:coverage", warningsOnly)).toBeNull();
+    expect(coverageFailureHint("npm run test:coverage", warningsOnly)).toBeNull();
+  });
+
+  it("recognizes multi-language test failures for Rust, PHPUnit, RSpec, .NET, Swift, and Dart", () => {
+    const cases: [string, string][] = [
+      [
+        "cargo llvm-cov --lcov",
+        "test math::tests::adds ... FAILED\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
+      ],
+      [
+        "cargo nextest run",
+        "        FAIL [   0.004s] my_crate math::adds",
+      ],
+      [
+        "vendor/bin/phpunit --coverage-clover clover.xml",
+        "FAILURES!\nTests: 12, Assertions: 20, Failures: 1.",
+      ],
+      [
+        "bundle exec rspec",
+        "Finished in 0.14 seconds\n5 examples, 2 failures",
+      ],
+      [
+        'dotnet test --collect:"XPlat Code Coverage"',
+        "  Failed MyApp.Tests.MathTests.Adds [12 ms]\nFailed!  - Failed:     1, Passed:    10, Skipped:     0, Total:    11",
+      ],
+      [
+        "swift test --enable-code-coverage",
+        "Test Case '-[MyTests testAdd]' failed (0.002 seconds).\nExecuted 4 tests, with 1 failure (0 unexpected) in 0.012",
+      ],
+      [
+        "swift test --enable-code-coverage",
+        '✘ Test "adds" failed after 0.001 seconds.\nTest run with 3 tests failed after 0.005 seconds with 1 issue.',
+      ],
+      [
+        "dart test --coverage=coverage",
+        "00:01 +2 -1: test/math_test.dart: adds [E]\nSome tests failed.",
+      ],
+    ];
+    for (const [command, detail] of cases) {
+      expect(classifyCoverageFailure(command, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan: false,
+      });
+      expect(coverageFailureHint(command, detail)).toContain(
+        "This is a test failure, not the wrong ecosystem command.",
+      );
+    }
+
+    // Passing summaries with zero failures must not classify as tests_failed.
+    expect(
+      classifyCoverageFailure("bundle exec rspec", "5 examples, 0 failures"),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        'dotnet test --collect:"XPlat Code Coverage"',
+        "Passed!  - Failed:     0, Passed:    10, Skipped:     0, Total:    10",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "swift test --enable-code-coverage",
+        "Executed 4 tests, with 0 failures (0 unexpected) in 0.010",
+      ),
+    ).toBeNull();
+  });
+
+  it("marks generatorRan true for pnpm, yarn, and bun coverage runs", () => {
+    const detail = "Test Files  1 failed (1)\nTests  2 failed (2)";
+    for (const cmd of [
+      "pnpm run coverage",
+      "pnpm test:coverage",
+      "yarn coverage",
+      "yarn run test:coverage",
+      "bun test --coverage",
+      "bun run coverage",
+    ]) {
+      expect(classifyCoverageFailure(cmd, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan: true,
+      });
+      expect(coverageFailureHint(cmd, detail)).toContain(
+        "The coverage generator ran; tests failed.",
+      );
+    }
   });
 
   // Both captured on 2026-10-01 from one repository whose Coverage page showed

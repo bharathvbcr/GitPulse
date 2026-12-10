@@ -128,6 +128,8 @@ describe("planCoverageRecovery: causes that must not be retried", () => {
     ["a refused npx install", "npx canceled due to missing packages and no YES option"],
     ["a missing gradle wrapper", "wrapper './gradlew' is not a repository file"],
     ["an allowlist refusal", "outside the purpose-specific command allowlist"],
+    ["a missing vitest coverage provider", "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'"],
+    ["a missing pytest-cov plugin", "pytest: error: unrecognized arguments: --cov --cov-report=xml"],
   ];
 
   for (const [name, detail] of cases) {

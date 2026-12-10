@@ -219,6 +219,87 @@ export async function runCoverageChecks(ctx) {
     ok("a step that settles after a repository switch is still journaled", () => journal("coverage-step").length === stepJournalStale + 1);
     await settle();
 
+    // ---- Manvi plan step recovery and inline failure hints -----------------
+    // 1) A failing AI plan step with a known non-mutating hint renders the
+    //    hint banner inline above the raw output and includes it when copied,
+    //    without auto-retrying or installing dependencies.
+    button("Manvi: analyze coverage with the selected model").click(); await tick();
+    knobs.aiHandler = () => aiResult("1. Run Python coverage: `pytest --cov=. --cov-report=xml`");
+    knobs.runHandler = (argv) => done({
+      command: argv.join(" "),
+      exit_code: 4,
+      stderr_tail: "pytest: error: unrecognized arguments: --cov=. --cov-report=xml",
+    });
+    runs.length = 0;
+    byText("Generate AI report").click();
+    await until(() => !!button("Execute this command step directly"));
+    button("Execute this command step directly").click();
+    await until(() => region().textContent.includes("Try again") && idle());
+    ok("a failed AI step with missing pytest-cov does not auto-retry or install", () => runs.length === 1, argvs);
+    ok("a failed AI step renders coverageFailureHint inline above the raw log",
+      () => {
+        const hintEl = document.querySelector("[data-coverage-step-hint]");
+        return !!hintEl && flat(hintEl).includes("pip install pytest-cov");
+      },
+      () => flat(document.querySelector("[data-coverage-step-hint]")));
+    button("Copy step diagnostics").click(); await wait();
+    ok("copying a failed AI step includes the Hint line before the raw log",
+      () => copied.at(-1).startsWith("$ pytest --cov=. --cov-report=xml\nHint: ")
+        && copied.at(-1).includes("pip install pytest-cov")
+        && copied.at(-1).includes("unrecognized arguments: --cov=."),
+      () => copied.at(-1));
+
+    // 2) A failing AI plan step with pytest_collection_abort recovers via
+    //    planCoverageRecovery strictly under the read-only `coverage` kind.
+    const STEP_ABORT = `INTERNALERROR> Traceback (most recent call last):\nINTERNALERROR>   File "${REPO}/bench/my stress.py", line 9, in <module>\nINTERNALERROR> SystemExit: 0\n\nno tests ran`;
+    const STEP_IGNORE = "--ignore=bench/my stress.py";
+    runs.length = 0;
+    knobs.runHandler = (argv) => argv.includes(STEP_IGNORE)
+      ? done({ command: argv.join(" "), stdout_tail: "step retry ok" })
+      : done({ command: argv.join(" "), exit_code: 2, stdout_tail: STEP_ABORT });
+    button("Execute this command step directly").click();
+    await until(() => runs.length === 2 && idle());
+    await settle();
+    ok("an AI plan step with pytest collection abort retries once with --ignore",
+      () => runs.length === 2 && JSON.stringify(runs[1].args) === JSON.stringify(["pytest", "--cov=.", "--cov-report=xml", STEP_IGNORE]),
+      () => runs.map(run => run.args));
+    ok("an AI plan step recovery stays strictly under the read-only coverage action kind",
+      () => runs.every(run => run.actionKind === "coverage"),
+      () => runs.map(run => run.actionKind));
+    ok("a recovered AI plan step shows its recovery note and clears any failure hint",
+      () => !!document.querySelector("[data-coverage-step-recovery]")
+        && flat(document.querySelector("[data-coverage-step-recovery]")).includes("Retried without bench/my stress.py")
+        && !document.querySelector("[data-coverage-step-hint]"),
+      () => flat(document.querySelector("[data-coverage-step-recovery]")));
+
+    // 3) A failing AI plan step with go_missing_module recovers per discovered
+    //    Go module strictly under the read-only `coverage` action kind.
+    await enter([family("go", "Go", { suggested_commands: ["go test ./... -coverprofile=coverage.out"] })], { go_modules: ["go/a", "go/b"] });
+    button("Manvi: analyze coverage with the selected model").click(); await tick();
+    knobs.aiHandler = () => aiResult("1. Run Go coverage: `go test ./... -coverprofile=coverage.out`");
+    knobs.runHandler = (argv) => {
+      if (argv[1] === "-C") return done({ command: argv.join(" "), stdout_tail: `${argv[2]}-ok` });
+      return done({
+        command: argv.join(" "),
+        exit_code: 1,
+        stderr_tail: "go: directory prefix . does not contain main module or its selected dependencies",
+      });
+    };
+    byText("Generate AI report").click();
+    await until(() => !!button("Execute this command step directly"));
+    runs.length = 0;
+    button("Execute this command step directly").click();
+    await until(() => runs.length === 3 && idle());
+    await settle();
+    ok("an AI plan step with go_missing_module retries per discovered module under coverage kind",
+      () => argvs().join("|") === "go test ./... -coverprofile=coverage.out|go -C go/a test ./... -coverprofile=coverage.out|go -C go/b test ./... -coverprofile=coverage.out"
+        && runs.every(run => run.actionKind === "coverage"),
+      () => ({ argvs: argvs(), kinds: runs.map(r => r.actionKind) }));
+    ok("a Go-recovered AI plan step renders its scoped-module recovery note",
+      () => !!document.querySelector("[data-coverage-step-recovery]")
+        && flat(document.querySelector("[data-coverage-step-recovery]")).includes("Retried per Go module (go/a, go/b)"),
+      () => flat(document.querySelector("[data-coverage-step-recovery]")));
+
     // ---- Generating a missing report: setup, alternatives, verification -----
     const js = family("javascript", "JavaScript", { tool_ready: false, tool_detail: "npm is not installed", setup_commands: ["npm install"], suggested_commands: ["npm run cov-a", "npm run cov-b"] });
     const go = family("go", "Go", { suggested_commands: ["go -C a test ./...", "go -C b test ./..."] });

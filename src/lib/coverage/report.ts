@@ -533,15 +533,47 @@ const PROJECT_BUILD_FAILED = [
   /^make(\[\d+\])?: \*\*\*/m,
 ];
 
+const VITEST_COVERAGE_PROVIDER = /@vitest\/coverage-(v8|istanbul)\b/i;
+
+const MISSING_DEPENDENCY_SIGNAL =
+  /Cannot find (?:dependency|package|module)|MISSING DEPENDENCY|Failed to (?:load|resolve)|is not installed/i;
+
+/**
+ * pytest was invoked with `--cov*` flags (or tried to import `pytest_cov`)
+ * without the `pytest-cov` plugin installed in that environment.
+ */
+const PYTEST_COV_MISSING =
+  /unrecognized arguments:[^\n]*--cov(?:\b|-)|No module named ['"]?pytest_cov['"]?/i;
+
 const TEST_SUITE_RAN_FAILURE = [
   /Test Files\s+\d+\s+failed/i,
   /Failed Tests/i,
   /\bFAIL\s+\S+\.(t|j)sx?\b/i,
   /Tests:\s+\d+\s+failed/i,
-  /not wrapped in act\s*\(/i,
-  /React does not recognize the `[A-Za-z0-9$_]+` prop on a DOM element/i,
   /^FAILED\s+\S+/m,
   /^--- FAIL:/m,
+  // Rust (cargo test / cargo llvm-cov / cargo nextest)
+  /^test result: FAILED\./m,
+  /^test \S+ \.\.\. FAILED$/m,
+  /^\s*FAIL\s+\[\s*[\d.]+s\]\s+\S+/m,
+  // PHPUnit
+  /^FAILURES!$/m,
+  /^ERRORS!$/m,
+  /Tests:\s+\d+,\s+Assertions:\s+\d+,\s+(?:Errors|Failures):\s+[1-9]\d*/i,
+  // RSpec
+  /\d+\s+examples?,\s+[1-9]\d*\s+failures?\b/i,
+  // .NET (dotnet test / VSTest)
+  /^Failed!\s+-\s+Failed:\s+[1-9]\d*,/m,
+  /^Test Run Failed\./m,
+  /^\s*Failed\s+\S+\s+\[[^\]]+\]/m,
+  // Swift (XCTest / Swift Testing)
+  /Test Case '[^']+' failed\b/i,
+  /Executed \d+ tests?, with [1-9]\d* failures?\b/i,
+  /Test run with \d+ tests? failed\b/i,
+  /✘ Test\b/,
+  // Dart / Flutter
+  /^\d{2}:\d{2}\s+(?:\+\d+\s+)?-[1-9]\d*:/m,
+  /^Some tests failed\.$/m,
 ];
 
 /**
@@ -557,7 +589,8 @@ export type CoverageFailureCause =
   | { kind: "generator_missing" }
   | { kind: "not_allowlisted" }
   | { kind: "npx_refused_install" }
-  | { kind: "vitest_provider_missing" }
+  | { kind: "vitest_provider_missing"; provider?: "@vitest/coverage-v8" | "@vitest/coverage-istanbul" }
+  | { kind: "pytest_cov_missing" }
   | { kind: "no_gradle_wrapper" }
   /** `module` is `<path>:<line>` of the importing frame, or null if unreadable. */
   | { kind: "pytest_collection_abort"; module: string | null }
@@ -578,6 +611,7 @@ export function classifyCoverageFailure(
 ): CoverageFailureCause | null {
   const output = typeof detail === "string" ? detail : "";
   if (!output.trim()) return null;
+  const cmd = typeof command === "string" ? command : "";
   if (GO_MISSING_MODULE.test(output)) {
     return { kind: "go_missing_module" };
   }
@@ -600,11 +634,22 @@ export function classifyCoverageFailure(
   ) {
     return { kind: "npx_refused_install" };
   }
+  const vitestProviderMatch = output.match(VITEST_COVERAGE_PROVIDER);
+  if (vitestProviderMatch && MISSING_DEPENDENCY_SIGNAL.test(output)) {
+    const provider = `@vitest/coverage-${vitestProviderMatch[1].toLowerCase()}` as
+      | "@vitest/coverage-v8"
+      | "@vitest/coverage-istanbul";
+    return { kind: "vitest_provider_missing", provider };
+  }
   if (
-    /Cannot find dependency '@vitest\/coverage-v8'/i.test(output) ||
-    /MISSING DEPENDENCY/i.test(output)
+    /MISSING DEPENDENCY/i.test(output) &&
+    /\bvitest\b/i.test(`${cmd}\n${output}`) &&
+    /\bcoverage\b/i.test(output)
   ) {
     return { kind: "vitest_provider_missing" };
+  }
+  if (PYTEST_COV_MISSING.test(output)) {
+    return { kind: "pytest_cov_missing" };
   }
   if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {
     return { kind: "no_gradle_wrapper" };
@@ -616,8 +661,10 @@ export function classifyCoverageFailure(
     return { kind: "build_failed" };
   }
   if (TEST_SUITE_RAN_FAILURE.some((pattern) => pattern.test(output))) {
-    const cmd = typeof command === "string" ? command : "";
-    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|npm run/.test(cmd) };
+    return {
+      kind: "tests_failed",
+      generatorRan: /\b(?:vitest|jest|pnpm|yarn|bun)\b|\bnpm run\b/.test(cmd),
+    };
   }
   return null;
 }
@@ -638,8 +685,12 @@ export function coverageFailureHint(
       return "That command is not on the coverage allowlist. The scanner should not offer it.";
     case "npx_refused_install":
       return "npx --no-install will not download a missing runner. Declare a coverage script or install the package locally.";
-    case "vitest_provider_missing":
-      return "Vitest ran without a coverage provider. Add @vitest/coverage-v8 or use the package.json coverage script.";
+    case "vitest_provider_missing": {
+      const pkg = cause.provider ?? "@vitest/coverage-v8";
+      return `Vitest ran without its coverage provider (${pkg}). Install it with \`npm install -D ${pkg}\` or use the package.json coverage script.`;
+    }
+    case "pytest_cov_missing":
+      return "pytest ran without pytest-cov installed. Install it in your test environment with `pip install pytest-cov`.";
     case "no_gradle_wrapper":
       return "No Gradle wrapper in this repository. Waylode will not invent ./gradlew.";
     case "pytest_collection_abort": {
