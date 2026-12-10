@@ -28,9 +28,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Linked worktrees examined per report. Past it the rest are counted, not
-/// examined, and the report says so.
-const MAX_EXAMINED: usize = 64;
+/// Total time spent examining linked worktrees per report. Past it the rest
+/// are counted, not examined, and the report says so.
+const SCAN_BUDGET: Duration = Duration::from_secs(30);
 /// Total time spent sizing the stale ones; each gets the walk's own file cap.
 const SIZING_BUDGET: Duration = Duration::from_secs(60);
 /// Idle days every stale worktree needs, integrated or not. A worktree made
@@ -75,7 +75,7 @@ pub struct StaleWorktreeReport {
     pub idle_days: u32,
     /// Linked worktrees the repository lists.
     pub listed: u32,
-    /// Of those, how many were examined (at most 64).
+    /// Of those, how many were examined within the scan time budget.
     pub examined: u32,
     pub worktrees: Vec<StaleWorktree>,
     pub issues: Vec<String>,
@@ -103,6 +103,24 @@ pub(crate) fn stale_worktrees_with(
     processes_in: ProcessesIn<'_>,
     measure: bool,
     now: u64,
+) -> Result<StaleWorktreeReport, CommandError> {
+    stale_worktrees_with_budget(
+        repo_path,
+        idle_days,
+        processes_in,
+        measure,
+        now,
+        SCAN_BUDGET,
+    )
+}
+
+fn stale_worktrees_with_budget(
+    repo_path: &str,
+    idle_days: u32,
+    processes_in: ProcessesIn<'_>,
+    measure: bool,
+    now: u64,
+    scan_budget: Duration,
 ) -> Result<StaleWorktreeReport, CommandError> {
     let repo = git_cli::validate_repo(repo_path)?;
     let infos = crate::engine::worktree::list_worktrees_lite(&repo.to_string_lossy())?;
@@ -137,8 +155,12 @@ pub(crate) fn stale_worktrees_with(
             tasks.error
         ));
     }
+    let scan_deadline = Instant::now() + scan_budget;
     let sizing_deadline = Instant::now() + SIZING_BUDGET;
-    for info in linked.iter().take(MAX_EXAMINED) {
+    for info in &linked {
+        if report.examined > 0 && Instant::now() >= scan_deadline {
+            break;
+        }
         report.examined += 1;
         let path = Path::new(&info.path);
         let mut row = StaleWorktree {
@@ -276,10 +298,10 @@ pub(crate) fn stale_worktrees_with(
         }
         report.worktrees.push(row);
     }
-    if linked.len() > MAX_EXAMINED {
+    let unexamined = linked.len().saturating_sub(report.examined as usize);
+    if unexamined > 0 {
         report.issues.push(format!(
-            "{} linked worktree(s) past the first {MAX_EXAMINED} were not examined",
-            linked.len() - MAX_EXAMINED
+            "{unexamined} linked worktree(s) were not examined before the scan time budget elapsed"
         ));
     }
     Ok(report)
@@ -287,7 +309,7 @@ pub(crate) fn stale_worktrees_with(
 
 /// The later of the worktree's HEAD commit time and its index file's
 /// modification time, in Unix seconds.
-fn last_activity(worktree: &Path) -> Result<u64, String> {
+pub(crate) fn last_activity(worktree: &Path) -> Result<u64, String> {
     let committed = git_cli::git_text(worktree, &["log", "-1", "--format=%ct", "HEAD", "--"])
         .map_err(|e| e.message().to_string())?
         .trim()
@@ -607,6 +629,70 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("git worktree prune")),
             "{done:?}"
+        );
+    }
+
+    #[test]
+    fn scans_linked_worktrees_past_64_within_time_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_cli::git_global(&["init", "-q", "-b", "main", repo.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        let total = 66usize;
+        for i in 0..total {
+            let name = format!("wt-{i:03}");
+            let wt = root.join(&name);
+            git(
+                &repo,
+                &["worktree", "add", "-q", "-b", &name, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+        }
+
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report = stale_worktrees_with_budget(
+            repo.to_str().unwrap(),
+            7,
+            none,
+            false,
+            later(2),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(report.listed, total as u32);
+        assert_eq!(report.examined, total as u32);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let tail = row(&report, "wt-065");
+        assert!(
+            tail.stale,
+            "lane beyond index 64 must be examined: {tail:?}"
+        );
+
+        // Tight budget stops early and reports unexamined worktrees.
+        let budgeted = stale_worktrees_with_budget(
+            repo.to_str().unwrap(),
+            7,
+            none,
+            false,
+            later(2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(budgeted.listed, total as u32);
+        assert_eq!(budgeted.examined, 1);
+        assert!(
+            budgeted
+                .issues
+                .iter()
+                .any(|issue| issue.contains("65 linked worktree(s) were not examined")),
+            "{:?}",
+            budgeted.issues
         );
     }
 }
