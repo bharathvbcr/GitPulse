@@ -27,4 +27,11 @@ describe("planInsert: text GitPulse inserts into a session", () => {
   it("refuses a block that carries a control character", () => {
     expect(planInsert(`a${String.fromCharCode(3)}\nb`, { bracketed: true, shell: true }).kind).toBe("refuse");
   });
+
+  it("refuses single-line text that carries C0, DEL, or C1 control characters", () => {
+    for (const bad of ["hi\x03there", "hi\x1b[31m", "hi\x7fthere", "hi\x9b31m", "hi\x9d0;title"]) {
+      expect(planInsert(bad, { bracketed: false, shell: false }).kind).toBe("refuse");
+      expect(planInsert(bad, { bracketed: true, shell: true }).kind).toBe("refuse");
+    }
+  });
 });

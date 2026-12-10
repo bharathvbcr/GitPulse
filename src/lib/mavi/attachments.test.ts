@@ -3,6 +3,7 @@ import {
   MAX_MAVI_ATTACHMENTS,
   MAX_MAVI_IMAGE_BYTES,
   attachmentDraftFromInfo,
+  buildElementHandoffDrafts,
   extractClipboardImageFiles,
   fallbackTitleForAttachments,
   formatAttachmentsForPlainPrompt,
@@ -299,5 +300,141 @@ describe("formatBytes", () => {
     expect(formatBytes(20 * 1024)).toBe("20 KiB");
     expect(formatBytes(2.5 * 1024 * 1024)).toBe("2.5 MiB");
     expect(formatBytes(3 * 1024 * 1024 * 1024)).toBe("3.0 GiB");
+  });
+});
+
+describe("element_context attachments and buildElementHandoffDrafts", () => {
+  const samplePick = {
+    selector: "button#deploy.cta",
+    short_selector: "button#deploy",
+    tag: "button",
+    id: "deploy",
+    classes: ["cta"],
+    text: "Deploy now",
+    url: "http://localhost:5173/dashboard",
+    rect: { x: 10, y: 20, width: 120, height: 36 },
+    viewport_width: 800,
+    viewport_height: 600,
+  };
+
+  it("builds local image attachment plus element_context draft when imagePath is provided", () => {
+    const result = buildElementHandoffDrafts(
+      {
+        picks: [samplePick],
+        note: "Fix button alignment",
+        captureMode: "crop",
+        includeStyles: false,
+        includeAncestors: false,
+        imagePath: "/tmp/captures/crop-1.png",
+        imageBase64: "iVBORw==",
+        imageMimeType: "image/png",
+        imageSizeBytes: 128,
+        previewDataUrl: "data:image/png;base64,iVBORw==",
+      },
+      { isSsh: false, root: "/repo" },
+    );
+
+    expect(result.warning).toBeNull();
+    expect(result.drafts).toHaveLength(2);
+    expect(result.drafts[0]).toMatchObject({
+      kind: "image",
+      path: "/tmp/captures/crop-1.png",
+      mimeType: "image/png",
+    });
+    expect(result.drafts[1]).toMatchObject({
+      kind: "element_context",
+      path: null,
+      elementContext: {
+        url: "http://localhost:5173/dashboard",
+        picks: [
+          expect.objectContaining({
+            selector: "button#deploy.cta",
+            url: "http://localhost:5173/dashboard",
+            text: "Deploy now",
+            width: 120,
+            height: 36,
+          }),
+        ],
+        note: "Fix button alignment",
+      },
+    });
+
+    const inputs = toAttachmentInputs(result.drafts);
+    expect(inputs[0]).toMatchObject({
+      kind: "image",
+      path: "/tmp/captures/crop-1.png",
+    });
+    expect(inputs[0]!.dataBase64).toBeUndefined();
+    expect(inputs[1]).toMatchObject({
+      kind: "element_context",
+      path: null,
+      elementContext: expect.objectContaining({ note: "Fix button alignment" }),
+    });
+  });
+
+  it("inlines base64 image for SSH threads within MAX_MAVI_IMAGE_BYTES and warns when oversized", () => {
+    const small = buildElementHandoffDrafts(
+      {
+        picks: [samplePick],
+        note: "",
+        captureMode: "crop",
+        includeStyles: false,
+        includeAncestors: false,
+        imagePath: "/tmp/captures/crop-1.png",
+        imageBase64: "iVBORw==",
+        imageMimeType: "image/png",
+        imageSizeBytes: 1024,
+        previewDataUrl: "data:image/png;base64,iVBORw==",
+      },
+      { isSsh: true, root: null },
+    );
+    expect(small.warning).toBeNull();
+    expect(small.drafts).toHaveLength(2);
+    expect(small.drafts[0]).toMatchObject({
+      kind: "image",
+      path: null,
+      dataBase64: "iVBORw==",
+      mimeType: "image/png",
+    });
+    expect(small.drafts[1]!.kind).toBe("element_context");
+
+    const oversized = buildElementHandoffDrafts(
+      {
+        picks: [samplePick],
+        note: "",
+        captureMode: "crop",
+        includeStyles: false,
+        includeAncestors: false,
+        imagePath: "/tmp/captures/huge.png",
+        imageBase64: "AAAA",
+        imageMimeType: "image/png",
+        imageSizeBytes: MAX_MAVI_IMAGE_BYTES + 1024,
+        previewDataUrl: null,
+      },
+      { isSsh: true, root: null },
+    );
+    expect(oversized.warning).toContain("5.0 MiB");
+    expect(oversized.drafts).toHaveLength(1);
+    expect(oversized.drafts[0]!.kind).toBe("element_context");
+  });
+
+  it("round-trips elementContext through attachmentDraftFromInfo and formats for plain prompt", () => {
+    const info: MaviAttachmentInfo = {
+      path: null,
+      name: "button#deploy",
+      kind: "element_context",
+      mimeType: "application/json",
+      sizeBytes: null,
+      elementContext: {
+        url: "http://localhost:5173/",
+        picks: [{ selector: "button#deploy", tag: "button", url: "http://localhost:5173/" }],
+        note: "Check focus ring",
+      },
+    };
+    const draft = attachmentDraftFromInfo(info, "/repo");
+    expect(draft.elementContext).toEqual(info.elementContext);
+    const plain = formatAttachmentsForPlainPrompt("Fix this", [draft], "/repo");
+    expect(plain).toContain("button#deploy");
+    expect(plain).toContain("element context");
   });
 });

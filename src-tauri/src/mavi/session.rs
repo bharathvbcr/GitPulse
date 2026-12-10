@@ -2556,6 +2556,7 @@ read never
                 mime_type: Some("image/png".into()),
                 data_base64: None,
                 size_bytes: Some(png.len() as u64),
+                element_context: None,
             },
             wire::MaviAttachmentInput {
                 path: Some(root.join("src/app.rs").to_string_lossy().into_owned()),
@@ -2564,6 +2565,7 @@ read never
                 mime_type: None,
                 data_base64: None,
                 size_bytes: Some(42),
+                element_context: None,
             },
         ];
         session
