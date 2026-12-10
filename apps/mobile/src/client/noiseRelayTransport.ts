@@ -478,6 +478,7 @@ export function createNoiseRelayTransport(
           return;
         }
         rawWs = socket;
+        let inboundChain: Promise<void> = Promise.resolve();
 
         socket.onopen = () => {
           if (closed) return;
@@ -617,19 +618,27 @@ export function createNoiseRelayTransport(
               );
               return;
             }
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (closed) return;
+            const sessionForFrame = tunnelSessionId;
+            const epochForFrame = activeHostEpoch;
+            inboundChain = inboundChain
+              .then(async () => {
+                if (closed || tunnelSessionId !== sessionForFrame) return;
+                const ptB64 = await crypto.tunnelDecrypt(
+                  sessionForFrame,
+                  frame.ciphertext_b64,
+                );
+                if (closed || tunnelSessionId !== sessionForFrame) return;
                 const parsedPlain: unknown = JSON.parse(base64ToUtf8(ptB64));
                 const adapted = adaptInboundWireEvent(parsedPlain, {
-                  hostEpoch: activeHostEpoch,
+                  hostEpoch: epochForFrame,
                   seq: frame.seq,
                 });
                 messageHandler?.({ data: JSON.stringify(adapted) });
               })
               .catch((err) => {
-                errorHandler?.(err);
+                if (!closed) {
+                  errorHandler?.(err);
+                }
               });
             return;
           }

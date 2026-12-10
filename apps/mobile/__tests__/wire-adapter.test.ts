@@ -541,4 +541,167 @@ describe("revokeDevice REST authentication & removal of device_revoke_req", () =
     await expect(client.revokeDevice("ios-dev-2")).rejects.toThrow(/DELETE \/v1\/devices/);
     expect(sent.some((m) => m.type === "device_revoke_req")).toBe(false);
   });
+
+  it("serializes inbound tunnelDecrypt so out-of-order decrypt completions preserve arrival order", async () => {
+    let rawSocket: {
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: ((ev?: { code?: number; reason?: string }) => void) | null;
+      onerror: ((err: unknown) => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    } | null = null;
+
+    let releaseFirstDecrypt: (() => void) | null = null;
+    const firstDecryptGate = new Promise<void>((resolve) => {
+      releaseFirstDecrypt = resolve;
+    });
+
+    const delivered: Array<{ type: string; seq?: number }> = [];
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "https://relay.gitpulse.dev",
+      getDeviceId: () => "ios-dev-1",
+      getHostEpoch: () => 7,
+      getPairedHost: () => ({
+        hostId: "host-mac-1",
+        remoteCertJson: '{"device_id":"host-mac-1"}',
+      }),
+      fetchImpl: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            version: 1,
+            issued_at: 100,
+            expires_at: 200,
+            revoked_device_ids: [],
+            identity_sig_b64: "sig",
+          }),
+        }) as unknown as Response,
+      createRawSocket: () => {
+        rawSocket = {
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: () => {},
+          close: () => {},
+        };
+        return rawSocket;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-1",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "sig",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "s-order", handshake_init_b64: "m1==" };
+        },
+        async tunnelHandshakeComplete() {
+          return { session_id: "s-order", handshake_hash_b64: "h1==" };
+        },
+        async tunnelEncrypt(_id, pt) {
+          return pt;
+        },
+        async tunnelDecrypt(_id, ct) {
+          if (ct.startsWith("slow:")) {
+            await firstDecryptGate;
+            return ct.slice("slow:".length);
+          }
+          return ct.slice("fast:".length);
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const sock = transport.connectEncrypted("/v1/tunnel/ws?after_epoch=7&after_seq=0");
+    sock.onmessage = (ev) => {
+      const parsed = JSON.parse(ev.data) as { type: string; seq?: number };
+      delivered.push({ type: parsed.type, seq: parsed.seq });
+    };
+
+    // Wait for async start() to bind socket and trigger onopen.
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Complete Noise IK handshake with GPTF v1 OuterFrame msg2.
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        v: 1,
+        frame_id: "host-mac-1:7:hs2",
+        stream_id: "host-mac-1:7",
+        seq: 0,
+        from_device: "host-mac-1",
+        to_devices: ["ios-dev-1"],
+        ttl_sec: 30,
+        class: "control",
+        ciphertext_b64: "m2==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const frame1Plain = Buffer.from(
+      JSON.stringify({
+        type: "approval_created",
+        ticket: CANONICAL_TICKET,
+      }),
+      "utf8",
+    ).toString("base64");
+    const frame2Plain = Buffer.from(
+      JSON.stringify({
+        type: "approval_resolved",
+        resolved: {
+          ticket_id: "tkt-1",
+          host_id: "host-mac-1",
+          outcome: "applied",
+          resolved_at: 1700000100,
+        },
+      }),
+      "utf8",
+    ).toString("base64");
+
+    // Frame 1 is delayed in decrypt; Frame 2 decrypts immediately.
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        v: 1,
+        frame_id: "host-mac-1:7:1",
+        stream_id: "host-mac-1:7",
+        seq: 1,
+        from_device: "host-mac-1",
+        to_devices: ["ios-dev-1"],
+        ttl_sec: 120,
+        class: "approval",
+        ciphertext_b64: `slow:${frame1Plain}`,
+      }),
+    });
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        v: 1,
+        frame_id: "host-mac-1:7:2",
+        stream_id: "host-mac-1:7",
+        seq: 2,
+        from_device: "host-mac-1",
+        to_devices: ["ios-dev-1"],
+        ttl_sec: 120,
+        class: "approval",
+        ciphertext_b64: `fast:${frame2Plain}`,
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    // Frame 2 must NOT have been delivered ahead of Frame 1.
+    expect(delivered).toHaveLength(0);
+
+    releaseFirstDecrypt!();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(delivered).toEqual([
+      { type: "approval_created", seq: 1 },
+      { type: "approval_resolved", seq: 2 },
+    ]);
+  });
 });

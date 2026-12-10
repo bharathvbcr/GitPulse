@@ -468,8 +468,16 @@ impl HostNoiseManager {
                     frame.from_device
                 ))
             })?;
+        let encoded = frame.ciphertext_b64.trim();
+        let max_b64_len = MAX_CONTROL_FRAME_BYTES.div_ceil(3) * 4;
+        if encoded.len() > max_b64_len {
+            return Err(ProtocolError::TooLarge(format!(
+                "handshake ciphertext_b64 {} bytes exceeds max encoded size {max_b64_len}",
+                encoded.len()
+            )));
+        }
         let msg1 = base64::engine::general_purpose::STANDARD
-            .decode(frame.ciphertext_b64.trim())
+            .decode(encoded)
             .map_err(|e| ProtocolError::Malformed(format!("handshake ciphertext_b64: {e}")))?;
         if msg1.len() > MAX_CONTROL_FRAME_BYTES {
             return Err(ProtocolError::TooLarge(format!(
@@ -1301,6 +1309,13 @@ mod tests {
             Err(ProtocolError::Malformed(_))
         ));
 
+        let mut oversized = hs_frame_1.clone();
+        oversized.ciphertext_b64 = "A".repeat((MAX_CONTROL_FRAME_BYTES.div_ceil(3) * 4) + 4);
+        assert!(matches!(
+            host_mgr.accept_handshake_frame(&host_x_secret, &oversized, &rev_cache, now),
+            Err(ProtocolError::TooLarge(_))
+        ));
+
         // Valid handshake OuterFrame produces a GPTF v1 OuterFrame msg2 and establishes transport.
         let hs_frame_2 = host_mgr
             .accept_handshake_frame(&host_x_secret, &hs_frame_1, &rev_cache, now)
@@ -1474,8 +1489,10 @@ mod tests {
         let rev_arc = Arc::new(Mutex::new(rev_cache));
         let mgr_arc = Arc::new(Mutex::new(host_mgr));
         let snap_provider = StaticInboxSnapshotProvider::default();
+        // Local 127.0.0.1 loopback test harness only (production enforces wss:// in remote::config).
+        const LOOPBACK_TEST_SCHEME: &str = "ws";
         let params = HostTunnelParams {
-            relay_url: format!("ws://{addr}"),
+            relay_url: format!("{LOOPBACK_TEST_SCHEME}://{addr}"),
             host_device_id: "host-mac-hs".into(),
             state_dir: state_dir.path().to_path_buf(),
             after_epoch: 9,
