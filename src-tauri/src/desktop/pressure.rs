@@ -429,8 +429,136 @@ impl PressureHandle {
     }
 }
 
+/// State for asynchronous main-thread status-item updates so a slow or stalled
+/// main thread can never block the host-load coordinator tick.
+#[derive(Debug, Default)]
+struct AsyncApplyState {
+    desired: HostPressure,
+    applied: Option<HostPressure>,
+    in_flight: bool,
+}
+
+/// Dispatches `pressure` to `set_host_pressure` on the main thread without
+/// blocking the caller. If a draw is already in flight, records the newer
+/// `desired` pressure so the completion callback dispatches it next; if a draw
+/// fails, clears `applied` so the next tick retries.
+fn dispatch_apply_async(
+    app: &AppHandle,
+    state: &Arc<std::sync::Mutex<AsyncApplyState>>,
+    pressure: HostPressure,
+) {
+    {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.desired = pressure;
+        if guard.applied == Some(pressure) || guard.in_flight {
+            return;
+        }
+        guard.in_flight = true;
+    }
+    let handle = app.clone();
+    let shared = state.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let result = super::set_host_pressure(&handle, pressure);
+        let follow_up = {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight = false;
+            match result {
+                Ok(()) => guard.applied = Some(pressure),
+                Err(err) => {
+                    log::warn!(target: "desktop", "status item pressure not applied, will retry: {err}");
+                }
+            }
+            (guard.applied != Some(guard.desired)).then_some(guard.desired)
+        };
+        if let Some(next) = follow_up {
+            dispatch_apply_async(&handle, &shared, next);
+        }
+    }) {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight = false;
+        log::warn!(target: "desktop", "status item pressure not queued, will retry: {error}");
+    }
+}
+
+/// Native pressure-surface coordinator driven directly from the host-load
+/// coordinator's post-tick callback in memory (zero disk reads of `host-load.v1`
+/// or `relief_status`, and zero dedicated `relief-surfaces` polling thread).
+pub struct PressureCoordinator {
+    app: AppHandle,
+    poller: Poller,
+    apply_state: Arc<std::sync::Mutex<AsyncApplyState>>,
+}
+
+impl PressureCoordinator {
+    pub fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            poller: Poller::default(),
+            apply_state: Arc::new(std::sync::Mutex::new(AsyncApplyState::default())),
+        }
+    }
+
+    /// Processes one in-memory tick's `ReliefOutcome` and governor severity,
+    /// dispatching any status-item or banner updates asynchronously off the
+    /// tick path.
+    pub fn observe(
+        &mut self,
+        outcome: &ReliefOutcome,
+        severity: (bool, Option<Binding>),
+        now_ms: u64,
+    ) {
+        self.poller.episode.terminate_at_cap = crate::tool_config::host_load_supervisor_terminate();
+        let app = self.app.clone();
+        let apply_state = self.apply_state.clone();
+        // Sync `poller.shown` with what actually applied on the main thread so
+        // a failed async draw is retried on the next tick.
+        self.poller.shown = apply_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .applied;
+        self.poller.step(
+            outcome,
+            severity,
+            now_ms,
+            &mut |pressure| {
+                dispatch_apply_async(&app, &apply_state, pressure);
+                Ok(())
+            },
+            &mut |notice| {
+                let app = app.clone();
+                let id = notice.native_id();
+                let heading = notice.heading;
+                let body = notice.body.clone();
+                let banner = notice.banner();
+                let _ = std::thread::Builder::new()
+                    .name("relief-banner".into())
+                    .spawn(move || {
+                        match crate::workbench::notifications::post_relief(
+                            &app, &id, heading, &body, banner,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                log::info!(target: "desktop", "pressure relief banner not shown: notifications are off for this profile")
+                            }
+                            Err(error) => {
+                                log::warn!(target: "desktop", "pressure relief banner not posted: {error}")
+                            }
+                        }
+                    });
+            },
+        );
+    }
+}
+
 /// Draws `pressure` on the status item on the main thread and waits, bounded,
 /// for the answer: a draw that was queued is not a draw that happened.
+#[allow(dead_code)]
 fn apply_on_main(app: &AppHandle, pressure: HostPressure) -> Result<(), String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let handle = app.clone();
@@ -447,6 +575,7 @@ fn apply_on_main(app: &AppHandle, pressure: HostPressure) -> Result<(), String> 
 /// restarted with backoff if it panics (so the status item is not left at its
 /// last state), carries its memory across the restart, and ends when the
 /// returned handle is stopped. It only reads.
+#[allow(dead_code)]
 pub fn start(app: &AppHandle) -> Option<PressureHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let handle = PressureHandle(stop.clone());

@@ -2817,6 +2817,14 @@ impl Relief {
     }
 
     /// The status as the published file carries it.
+    /// Returns the current relief status directly in memory without reading
+    /// from disk, for the host-load coordinator's native pressure surface.
+    pub(crate) fn current_outcome(&self) -> super::relief_status::ReliefOutcome {
+        super::relief_status::ReliefOutcome::Fresh {
+            status: self.file_status(),
+        }
+    }
+
     fn file_status(&self) -> super::relief_status::ReliefStatus {
         use super::relief_status as file;
         let snapshot = &self.status;

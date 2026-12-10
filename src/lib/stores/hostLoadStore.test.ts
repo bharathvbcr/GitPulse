@@ -911,4 +911,35 @@ describe("hostLoadStore", () => {
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
     });
   });
+
+  describe("subscribeHostLoadPulses", () => {
+    it("ref-counts subscribers and sends cmd_host_load_pulse_subscribe only on transitions", async () => {
+      const { subscribeHostLoadPulses } = await import("./hostLoadStore");
+      vi.mocked(invoke).mockResolvedValue(undefined as never);
+
+      const unsub1 = subscribeHostLoadPulses();
+      const unsub2 = subscribeHostLoadPulses();
+      const subCalls = () =>
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_pulse_subscribe");
+
+      expect(subCalls()).toEqual([["cmd_host_load_pulse_subscribe", { active: true }]]);
+
+      // Unsubscribing one of two keeps subscription active without redundant IPC.
+      unsub1();
+      expect(subCalls()).toEqual([["cmd_host_load_pulse_subscribe", { active: true }]]);
+
+      // Unsubscribing the last subscriber disables backend pulse IPC.
+      unsub2();
+      expect(subCalls()).toEqual([
+        ["cmd_host_load_pulse_subscribe", { active: true }],
+        ["cmd_host_load_pulse_subscribe", { active: false }],
+      ]);
+
+      // Double-unsubscribing is a no-op.
+      unsub2();
+      expect(subCalls()).toHaveLength(2);
+    });
+  });
 });

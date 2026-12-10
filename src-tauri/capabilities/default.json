@@ -222,6 +222,7 @@
     "allow-cmd-host-load-idle",
     "allow-cmd-host-load-leases",
     "allow-cmd-host-load-park",
+    "allow-cmd-host-load-pulse-subscribe",
     "allow-cmd-host-load-settings",
     "allow-cmd-host-load-settings-save",
     "allow-cmd-host-load-status",

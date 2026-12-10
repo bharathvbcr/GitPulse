@@ -274,14 +274,42 @@ mod imp {
         };
         let sampler_dir = temp.path().join("sampler");
         std::fs::create_dir_all(&sampler_dir).expect("sampler dir");
-        let idle_host_load = || -> Sample {
-            let handle = waylode_lib::sysload::start(waylode_lib::sysload::SamplerOptions::new(
-                sampler_dir.clone(),
-            ))
-            .unwrap_or_else(|error| panic!("host-load sampler: {error}"));
-            // The first tick (full process scan, writer election) settles first.
-            std::thread::sleep(Duration::from_millis(3000));
-            assert!(handle.status().is_some(), "the sampler never ticked");
+        let idle_host_load = |state: waylode_lib::sysload::LifecycleState| -> Sample {
+            let state_dir = sampler_dir.join(format!("{state:?}").to_lowercase());
+            std::fs::create_dir_all(&state_dir).expect("state sampler dir");
+            let mut options = waylode_lib::sysload::SamplerOptions::new(state_dir);
+            options.active_work = Box::new(|_| false);
+            options.awake_active = Box::new(|| false);
+            match state {
+                waylode_lib::sysload::LifecycleState::ActiveForeground => {
+                    options.enabled = Box::new(|| true);
+                    options.window_visible = Box::new(|| true);
+                    options.hibernated = Box::new(|| false);
+                }
+                waylode_lib::sysload::LifecycleState::HiddenIdle => {
+                    options.enabled = Box::new(|| true);
+                    options.window_visible = Box::new(|| false);
+                    options.hibernated = Box::new(|| false);
+                }
+                waylode_lib::sysload::LifecycleState::Hibernated => {
+                    options.enabled = Box::new(|| true);
+                    options.window_visible = Box::new(|| false);
+                    options.hibernated = Box::new(|| true);
+                }
+                waylode_lib::sysload::LifecycleState::Disabled => {
+                    options.enabled = Box::new(|| false);
+                    options.window_visible = Box::new(|| false);
+                    options.hibernated = Box::new(|| false);
+                }
+            }
+            let handle = waylode_lib::sysload::start(options)
+                .unwrap_or_else(|error| panic!("host-load coordinator ({state:?}): {error}"));
+            // The first tick (writer election, initial snapshot / disabled park) settles first.
+            std::thread::sleep(Duration::from_millis(2500));
+            assert!(
+                handle.status().is_some(),
+                "the coordinator never ticked in {state:?}"
+            );
             let (before, started) = (counters(), Instant::now());
             std::thread::sleep(window);
             let (elapsed, after) = (started.elapsed(), counters());
@@ -289,7 +317,7 @@ mod imp {
             std::thread::sleep(Duration::from_millis(300));
             let secs = elapsed.as_secs_f64();
             Sample::default()
-                .counter("sampler", 1)
+                .counter("coordinator", 1)
                 .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
@@ -371,7 +399,27 @@ mod imp {
         #[cfg(target_os = "macos")]
         cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
         cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
-        cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        for (label, state) in [
+            (
+                "idle host-load coordinator (active_foreground)",
+                waylode_lib::sysload::LifecycleState::ActiveForeground,
+            ),
+            (
+                "idle host-load coordinator (hidden_idle)",
+                waylode_lib::sysload::LifecycleState::HiddenIdle,
+            ),
+            (
+                "idle host-load coordinator (hibernated)",
+                waylode_lib::sysload::LifecycleState::Hibernated,
+            ),
+            (
+                "idle host-load coordinator (disabled)",
+                waylode_lib::sysload::LifecycleState::Disabled,
+            ),
+        ] {
+            let run_state = idle_host_load.clone();
+            cases.push(Case::new(label, move || run_state(state)).ungated());
+        }
         for n in [8usize, 24] {
             cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
         }

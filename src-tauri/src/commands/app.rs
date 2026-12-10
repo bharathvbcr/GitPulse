@@ -493,16 +493,25 @@ pub async fn cmd_host_load_settings() -> Result<crate::tool_config::HostLoadSett
     off_thread(|| Ok(crate::tool_config::host_load_settings())).await
 }
 
-/// Stores the kill switch; the sampler publishes it on its next tick.
+/// Stores the kill switch; wakes the host-load coordinator immediately so a
+/// parked `Disabled` coordinator resumes or a running one transitions to `Disabled`.
 #[tauri::command(async)]
 pub async fn cmd_host_load_settings_save(
     settings: crate::tool_config::HostLoadSettings,
 ) -> Result<crate::tool_config::HostLoadSettings, IpcError> {
     off_thread(move || {
         crate::tool_config::set_host_load_settings(settings)?;
+        crate::sysload::notify_settings_changed();
         Ok(crate::tool_config::host_load_settings())
     })
     .await
+}
+
+/// Registers whether a visible frontend subscriber (`HostLoadSegment` or
+/// Health view) is actively listening for `host-load-pulse` IPC events.
+#[tauri::command]
+pub fn cmd_host_load_pulse_subscribe(active: bool) {
+    crate::sysload::set_pulse_subscribed(active);
 }
 
 /// Current idle memory efficiency settings, as stored.

@@ -232,8 +232,27 @@ pub(crate) fn collect(
         .collect()
 }
 
+/// Records WebContent samples collected during a single-pass process scan.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_samples(at: Instant, procs: Vec<ProcSample>) {
+    ring().record(at, procs);
+}
+
+/// Records a process-table read failure into the WebContent ring.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_failure(reason: String) {
+    ring().record_failure(reason);
+}
+
+#[cfg(all(not(target_os = "macos"), test))]
+pub(crate) fn record_samples(_at: std::time::Instant, _procs: Vec<ProcSample>) {}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn record_failure(_reason: String) {}
+
 /// Reads every WebContent process now and adds the sample to the ring.
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(crate) fn sample_now() {
     let sample = super::procscan::all_pids().map(|pids| {
         collect(
@@ -242,14 +261,14 @@ pub(crate) fn sample_now() {
             super::procscan::footprint_cpu_of,
         )
     });
-    let mut ring = ring();
     match sample {
-        Ok(procs) => ring.record(Instant::now(), procs),
-        Err(reason) => ring.record_failure(reason),
+        Ok(procs) => record_samples(Instant::now(), procs),
+        Err(reason) => record_failure(reason),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn sample_now() {}
 
 #[cfg(test)]
