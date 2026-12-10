@@ -48,6 +48,19 @@ describe("shortcutGuards", () => {
     expect(isSurfaceShortcutEligible(visibleRoot, el({ isContentEditable: true }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[data-terminal-dock]"] }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='dialog']"] }), cleanDoc)).toBe(false);
+    expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='alertdialog']"] }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(el({ matchesClosest: [".hidden"] }), el({ tagName: "BODY" }), cleanDoc)).toBe(false);
+  });
+
+  it("queries for alertdialog in addition to dialog when checking modal visibility", () => {
+    const queried: string[] = [];
+    const spyingDoc: GuardDocumentLike = {
+      querySelector(selector: string) {
+        queried.push(selector);
+        return selector.includes('[role="alertdialog"]') ? {} : null;
+      },
+    };
+    expect(isSurfaceShortcutVisible(el(), spyingDoc)).toBe(false);
+    expect(queried[0]).toContain('[role="alertdialog"]');
   });
 });

@@ -6,12 +6,8 @@
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
+  import Dialog from "./Dialog.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
   let { request, onClose }: { request: MergeRequest; onClose: () => void } = $props();
   let selectedRef = $state(untrack(() => request.sourceRef));
@@ -109,34 +105,25 @@
   }
 </script>
 
-<div
-  use:portal={"body"}
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby="merge-branch-title"
-  aria-describedby="merge-branch-description"
-  aria-busy={busy}
-  tabindex="-1"
-  in:fade|global={backdropFade()}
-  out:fade|global={backdropFadeOut()}
-  class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
-  style="z-index: {LAYERS.MODAL}"
-  onclick={(event) => event.target === event.currentTarget && close()}
-  onkeydown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}
+<Dialog
+  open={true}
+  size="md"
+  portalTarget="body"
+  dismissable={!busy}
+  ariaBusy={busy}
+  closeLabel="Close merge dialog"
+  description="Choose a source branch to merge into your checked-out branch."
+  initialFocus={() => searchInput ?? null}
+  onclose={close}
+  cardClass="max-h-[90vh]"
+  bodyClass="p-0! flex flex-col overflow-hidden"
 >
-  <div
-    use:trapFocus={{ autofocus: false }}
-    in:scale|global={cardScale()}
-    out:scale|global={cardScaleOut()}
-    class="gp-card gp-gpu w-full max-w-lg max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
-  >
-    <div class="p-5 pb-3 flex items-start justify-between gap-3">
-      <div>
-        <h2 id="merge-branch-title" class="flex items-center gap-2 text-base font-semibold"><GitMerge size={18} class="text-accent" /> Merge branches</h2>
-        <p id="merge-branch-description" class="mt-1.5 text-textMuted">Choose a source branch to merge into your checked-out branch.</p>
-      </div>
-      <button type="button" class="gp-icon-btn shrink-0" data-size="md" aria-label="Close merge dialog" disabled={busy} onclick={close}><X size={16} /></button>
-    </div>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-base font-semibold">
+      <GitMerge size={18} class="text-accent shrink-0" />
+      <span>Merge branches</span>
+    </span>
+  {/snippet}
 
     <div class="mx-5 mb-4 p-3 rounded-xl bg-background grid grid-cols-[1fr_auto_1fr] items-center gap-3 max-h-36 overflow-y-auto shrink-0">
       <div class="min-w-0">
@@ -207,11 +194,11 @@
         {/each}
       </fieldset>
       {#if busy}<HookRunNotice />{/if}
-      <div class="flex items-center justify-end gap-2 pt-1">
-        {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
-        <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
-      </div>
     </div>
-  </div>
-</div>
+
+  {#snippet footer()}
+    {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
+    <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
+    <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
+  {/snippet}
+</Dialog>

@@ -40,6 +40,71 @@
       "file": "src/lib/components/HarnessBadge.svelte",
       "term": "<select>",
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/AgentCommitMenu.svelte",
+      "reason": "Anchored non-modal popover menu for agent commit options; does not use a backdrop scrim or full modal dialog shell."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/CommandPalette.svelte",
+      "reason": "Command palette overlay with custom combobox keyboard navigation, search list, and quick-jump positioning rather than a standard Dialog card."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/HostLoadSegment.svelte",
+      "reason": "Status-bar popover panel anchored to the host load segment; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/LanguageSegment.svelte",
+      "reason": "Status-bar popover picker anchored to the language segment; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/NativeNotificationBridgeView.svelte",
+      "reason": "Standalone OS notification bridge window rendered in its own native frameless webview rather than an in-app modal overlay."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/TaskDuePicker.svelte",
+      "reason": "Anchored calendar date-picker popover for task due dates; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/TerminalPanel.svelte",
+      "reason": "Inline floating popovers inside the terminal toolbar (session/snippet controls); anchored non-modal disclosures rather than modal dialogs."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/WorkspaceActions.svelte",
+      "reason": "Anchored workspace action popover menu; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/mavi/MaviCustomizePopover.svelte",
+      "reason": "Anchored customization popover in the Mavi composer; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/mavi/MaviModePicker.svelte",
+      "reason": "Anchored mode-picker popover in the Mavi composer; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/mavi/MaviNewThread.svelte",
+      "reason": "Anchored inline popovers in the Mavi new-thread composer; lightweight floating disclosures rather than modal dialogs."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/mavi/MaviShareContext.svelte",
+      "reason": "Anchored context-sharing popover in the Mavi composer; lightweight floating disclosure rather than a modal dialog."
+    },
+    {
+      "rule": 20,
+      "file": "src/lib/components/onboarding/ProductTour.svelte",
+      "reason": "Non-modal spotlight coachmark callout anchored to target UI elements during the interactive product tour."
     }
   ],
   "deferred": []

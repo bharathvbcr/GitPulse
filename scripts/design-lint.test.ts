@@ -50,7 +50,7 @@ function hits(rule: number, name: string, as?: string): Violation[] {
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** rule -> [positive count, svelte negative file exists] */
-const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5 };
+const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 20: 3 };
 
 describe("design-lint rules: one positive and one negative fixture each", () => {
   for (const [rule, expected] of Object.entries(SVELTE_RULES)) {
@@ -101,6 +101,12 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
   it("rule 10 leaves its owners alone", () => {
     expect(lintSource("src/lib/motion/tokens.ts", fixture("rule-10.positive.ts.txt")).filter((v) => v.rule === 10)).toEqual([]);
     expect(lintSource("src/lib/ui/transitions.ts", fixture("rule-10.positive.ts.txt")).filter((v) => v.rule === 10)).toEqual([]);
+  });
+
+  it("rule 20 leaves Dialog.svelte alone and ignores role props on Svelte components", () => {
+    expect(lintSource("src/lib/components/Dialog.svelte", '<div role="dialog"></div><div role="alertdialog"></div>').filter((v) => v.rule === 20)).toEqual([]);
+    expect(lintSource("src/lib/components/ConfirmModal.svelte", '<Dialog role="alertdialog" title="Confirm" onclose={() => {}}>ok</Dialog>').filter((v) => v.rule === 20)).toEqual([]);
+    expect(lintSource("src/lib/components/RawModal.svelte", '<div role="dialog" aria-modal="true">raw</div>').filter((v) => v.rule === 20)).toHaveLength(1);
   });
 
   it("rule 9 flags arbitrary animations and layout transitions written as arbitrary values, and stays silent on the compositor ones", () => {
@@ -421,8 +427,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
@@ -924,7 +930,7 @@ describe("the committed gate config", () => {
     for (const e of cfg.deferred) expect(e.owner).not.toBe("");
   });
 
-  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14)", () => {
+  it("allow-lists only the brand marks (rule 4), the model picker's invisible native select (rule 12), approved copy terms (rule 14), and non-modal popovers/overlays (rule 20)", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
       "4:src/lib/components/Logo.svelte",
@@ -934,6 +940,19 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "20:src/lib/components/AgentCommitMenu.svelte",
+      "20:src/lib/components/CommandPalette.svelte",
+      "20:src/lib/components/HostLoadSegment.svelte",
+      "20:src/lib/components/LanguageSegment.svelte",
+      "20:src/lib/components/NativeNotificationBridgeView.svelte",
+      "20:src/lib/components/TaskDuePicker.svelte",
+      "20:src/lib/components/TerminalPanel.svelte",
+      "20:src/lib/components/WorkspaceActions.svelte",
+      "20:src/lib/components/mavi/MaviCustomizePopover.svelte",
+      "20:src/lib/components/mavi/MaviModePicker.svelte",
+      "20:src/lib/components/mavi/MaviNewThread.svelte",
+      "20:src/lib/components/mavi/MaviShareContext.svelte",
+      "20:src/lib/components/onboarding/ProductTour.svelte",
     ]);
   });
 

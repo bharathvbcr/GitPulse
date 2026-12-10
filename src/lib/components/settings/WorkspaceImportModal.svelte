@@ -1,15 +1,12 @@
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
-  import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
+  import { FolderGit2, Plug, RefreshCw } from "@lucide/svelte";
   import {
     previewWorkspaceImport,
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
-  import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
+  import Dialog from "../Dialog.svelte";
 
   let {
     isOpen = false,
@@ -47,32 +44,14 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
-    style:z-index={LAYERS.MODAL}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-  >
-    <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="workspace-importer-title"
-      class="gp-card w-full max-w-2xl max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      data-testid="workspace-import-modal"
-    >
-      <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
-        <h2 id="workspace-importer-title" class="text-sm font-semibold text-textPrimary">
-          Import from Cursor / VS Code / GitKraken
-        </h2>
-        <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>
-          <X size={14} />
-        </button>
-      </header>
-      <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+<Dialog
+  open={isOpen}
+  size="lg"
+  title="Import from Cursor / VS Code / GitKraken"
+  testId="workspace-import-modal"
+  onclose={onClose}
+>
+  <div class="flex flex-col gap-3">
         <div class="flex items-center gap-2 flex-wrap">
           <select class="gp-select" bind:value={sourceKind} aria-label="Import source">
             <option value="">All sources</option>
@@ -170,7 +149,5 @@
             {/if}
           </div>
         {/if}
-      </div>
-    </div>
   </div>
-{/if}
+</Dialog>

@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -1960,6 +1960,46 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "raw-dialog-role",
+    summary: 'a raw HTML element with role="dialog" or role="alertdialog" outside Dialog.svelte',
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      // Dedicated modals, alert dialogs, and side sheets must mount through Dialog.svelte
+      // so focus trapping, Escape handling, portal mounting, reduced-motion transitions,
+      // and ARIA wiring stay in one place. Lightweight non-modal popovers and menus are
+      // explicitly allow-listed in scripts/design-lint.config.json.
+      if (m.file === "src/lib/components/Dialog.svelte") return;
+      for (const a of m.attrs ?? []) {
+        if (a.name !== "role" || /^[A-Z]/.test(a.tagName)) continue;
+        let matched = "";
+        for (const sg of a.segs) {
+          if (sg.type === "text") {
+            const val = m.clean.slice(sg.start, sg.end).trim();
+            if (/^(?:alert)?dialog$/.test(val)) {
+              matched = val;
+              break;
+            }
+          } else {
+            const hit = m.clean.slice(sg.start, sg.end).match(/["']((?:alert)?dialog)["']/);
+            if (hit) {
+              matched = hit[1];
+              break;
+            }
+          }
+        }
+        if (matched) {
+          report(
+            a.nameStart,
+            `role="${matched}": use Dialog.svelte for modals, alert dialogs, and side sheets (or allow-list non-modal popovers in scripts/design-lint.config.json)`,
+          );
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2427,7 +2467,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-19) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

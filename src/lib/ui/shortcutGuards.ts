@@ -9,8 +9,9 @@ export interface GuardDocumentLike {
 }
 
 const INACTIVE_CONTAINER_SELECTOR = ".hidden, [hidden], [inert]";
-const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"], dialog[open]';
-const INTERACTIVE_BLOCK_SELECTOR = "[data-terminal-dock], [role='dialog']";
+const MODAL_DIALOG_SELECTOR =
+  '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="alertdialog"], dialog[open]';
+const INTERACTIVE_BLOCK_SELECTOR = "[data-terminal-dock], [role='dialog'], [role='alertdialog']";
 
 /**
  * Returns true only when `surfaceRoot` is mounted and visible (not inside

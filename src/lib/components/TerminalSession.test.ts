@@ -493,11 +493,17 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   );
 
   it("does not claim modality over the app, and names itself", () => {
+    const dialogSource = readFileSync(new URL("./Dialog.svelte", import.meta.url), "utf8");
     expect(prompt.length).toBeGreaterThan(0);
     expect(source).not.toContain("aria-modal");
+    expect(prompt).toContain("<Dialog");
     expect(prompt).toContain('role="alertdialog"');
-    expect(prompt).toContain("aria-labelledby=");
-    expect(prompt).toContain("aria-describedby=");
+    expect(prompt).toContain("contained={true}");
+    expect(prompt).toContain("{#snippet title()}");
+    expect(prompt).toContain("{#snippet description()}");
+    expect(dialogSource).toContain('aria-modal={contained ? undefined : "true"}');
+    expect(dialogSource).toContain("aria-labelledby={resolvedTitleId}");
+    expect(dialogSource).toContain("aria-describedby={description ? descriptionId : undefined}");
   });
 
   it("focuses the safer answer, only for the tab being looked at", () => {

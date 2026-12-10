@@ -107,6 +107,25 @@
       "name": "page-width-cap",
       "total": 0,
       "files": {}
+    },
+    "20": {
+      "name": "raw-dialog-role",
+      "total": 15,
+      "files": {
+        "src/lib/components/AgentCommitMenu.svelte": 1,
+        "src/lib/components/CommandPalette.svelte": 1,
+        "src/lib/components/HostLoadSegment.svelte": 1,
+        "src/lib/components/LanguageSegment.svelte": 1,
+        "src/lib/components/NativeNotificationBridgeView.svelte": 1,
+        "src/lib/components/TaskDuePicker.svelte": 1,
+        "src/lib/components/TerminalPanel.svelte": 2,
+        "src/lib/components/WorkspaceActions.svelte": 1,
+        "src/lib/components/mavi/MaviCustomizePopover.svelte": 1,
+        "src/lib/components/mavi/MaviModePicker.svelte": 1,
+        "src/lib/components/mavi/MaviNewThread.svelte": 2,
+        "src/lib/components/mavi/MaviShareContext.svelte": 1,
+        "src/lib/components/onboarding/ProductTour.svelte": 1
+      }
     }
   }
 }

@@ -81,6 +81,35 @@ describe("Dialog markup", () => {
       expect(180 * 4).toBe(720);
     });
 
+    it("supports sm (400px) and xl (max-w-5xl) widths", () => {
+      const sm = dialog({ size: "sm" });
+      expect(sm).toContain('data-dialog-size="sm"');
+      expect(sm).toContain("max-w-100");
+      const xl = dialog({ size: "xl" });
+      expect(xl).toContain('data-dialog-size="xl"');
+      expect(xl).toContain("max-w-5xl");
+    });
+
+    it("supports role='alertdialog', description with aria-describedby, headerActions, and contained mode", () => {
+      const html = dialog({
+        role: "alertdialog",
+        description: "This action cannot be undone.",
+        headerActions: text("extra controls"),
+        contained: true,
+        testId: "alert-test",
+      });
+      expect(html).toContain('role="alertdialog"');
+      expect(html).toContain('data-testid="alert-test"');
+      expect(html).toContain('data-dialog-contained="true"');
+      expect(html).toContain("absolute inset-0");
+      expect(html).not.toContain('aria-modal="true"');
+      const describedBy = /aria-describedby="([^"]+)"/.exec(html)?.[1];
+      expect(describedBy).toBeTruthy();
+      expect(html).toContain(`id="${describedBy}"`);
+      expect(html).toContain("This action cannot be undone.");
+      expect(html).toContain("extra controls");
+    });
+
     it("sheet is a full-height panel anchored to the chosen edge", () => {
       const right = dialog({ size: "sheet" });
       expect(right).toContain('data-dialog-size="sheet"');

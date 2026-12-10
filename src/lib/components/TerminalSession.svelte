@@ -334,6 +334,7 @@
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
+  import Dialog from "./Dialog.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
@@ -4006,46 +4007,55 @@
       <!-- Covers the grid rather than sitting beside it: nothing has spawned,
            and an empty terminal next to a notice reads as a session that
            started and printed nothing. -->
-      <div
-        data-terminal-acknowledge
-        style="z-index: {LAYERS.MODAL}"
-        class="absolute inset-2 bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center"
-        role="alertdialog"
-        aria-labelledby="gp-bypass-title-{tabId}"
-        aria-describedby="gp-bypass-body-{tabId}"
-      >
-        <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
-        <span id="gp-bypass-title-{tabId}" class="text-textPrimary text-xs font-medium">
-          Start {launcherLabel(launcher)} with no permission checks?
-        </span>
-        <p id="gp-bypass-body-{tabId}" class="text-textMuted text-meta leading-snug max-w-sm">
-          Your saved default for {launcherLabel(launcher)} is
-          <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will
-          run without permission prompts and without a sandbox, in
-          <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time
-          rather than remembering the answer.
-        </p>
-        <div class="flex items-center gap-2 mt-1">
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="bypass-acknowledge"
-            onclick={acknowledgeBypass}
-          >
-            Start this session
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="bypass-decline"
-            bind:this={declineButton}
-            onclick={declineBypass}
-          >
-            Use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
-          </button>
-        </div>
+      <div data-terminal-acknowledge class="contents">
+        <Dialog
+          open={awaitingAcknowledgement}
+          role="alertdialog"
+          contained={true}
+          size="sm"
+          initialFocus={() => declineButton ?? null}
+          onclose={declineBypass}
+          scrimClass="inset-2"
+        >
+          {#snippet title()}
+            <span class="flex items-center gap-2 text-xs font-medium text-textPrimary">
+              <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
+              <span>Start {launcherLabel(launcher)} with no permission checks?</span>
+            </span>
+          {/snippet}
+
+          {#snippet description()}
+            Your saved default for {launcherLabel(launcher)} is
+            <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will
+            run without permission prompts and without a sandbox, in
+            <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time
+            rather than remembering the answer.
+          {/snippet}
+
+          <div class="sr-only">Confirm or decline starting without permission checks.</div>
+
+          {#snippet footer()}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="bypass-acknowledge"
+              onclick={acknowledgeBypass}
+            >
+              Start this session
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="bypass-decline"
+              bind:this={declineButton}
+              onclick={declineBypass}
+            >
+              Use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
+            </button>
+          {/snippet}
+        </Dialog>
       </div>
     {/if}
   </div>

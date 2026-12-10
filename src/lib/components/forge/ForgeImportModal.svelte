@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -18,12 +17,10 @@
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
-  import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import Dialog from "../Dialog.svelte";
 
   let {
     isOpen = false,
@@ -212,58 +209,38 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
-    style:z-index={LAYERS.MODAL}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-  >
-    <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="forge-import-modal-title"
-      class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      data-testid="forge-import-modal"
-    >
-      <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
-        <div class="flex items-center gap-2">
-          <GitPullRequest size={15} class="text-accent" />
-          <h2 id="forge-import-modal-title" class="text-sm font-semibold text-textPrimary">
-            Multi-Forge &amp; Issue Trackers
-          </h2>
-        </div>
-        <div class="flex items-center gap-2">
-          <div class="gp-segmented" role="group" aria-label="Forge or tracker source">
-            <button
-              type="button"
-              class="gp-seg-btn"
-              aria-pressed={activeTab === "forge"}
-              data-active={activeTab === "forge"}
-              onclick={() => (tabOverride = "forge")}
-            >
-              GitLab / Bitbucket
-            </button>
-            <button
-              type="button"
-              class="gp-seg-btn"
-              aria-pressed={activeTab === "trackers"}
-              data-active={activeTab === "trackers"}
-              onclick={() => (tabOverride = "trackers")}
-            >
-              Linear / Jira
-            </button>
-          </div>
-          <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>
-            <X size={14} />
-          </button>
-        </div>
-      </header>
+<Dialog open={isOpen} size="lg" titleId="forge-import-modal-title" testId="forge-import-modal" onclose={onClose}>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
+      <GitPullRequest size={15} class="text-accent shrink-0" />
+      <span>Multi-Forge &amp; Issue Trackers</span>
+    </span>
+  {/snippet}
 
-      <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+  {#snippet headerActions()}
+    <div class="gp-segmented" role="group" aria-label="Forge or tracker source">
+      <button
+        type="button"
+        class="gp-seg-btn"
+        aria-pressed={activeTab === "forge"}
+        data-active={activeTab === "forge"}
+        onclick={() => (tabOverride = "forge")}
+      >
+        GitLab / Bitbucket
+      </button>
+      <button
+        type="button"
+        class="gp-seg-btn"
+        aria-pressed={activeTab === "trackers"}
+        data-active={activeTab === "trackers"}
+        onclick={() => (tabOverride = "trackers")}
+      >
+        Linear / Jira
+      </button>
+    </div>
+  {/snippet}
+
+  <div class="flex flex-col gap-3">
         {#if error}
           <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
         {/if}
@@ -473,7 +450,5 @@
             </div>
           {/if}
         {/if}
-      </div>
-    </div>
   </div>
-{/if}
+</Dialog>

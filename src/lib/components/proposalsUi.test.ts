@@ -129,9 +129,12 @@ describe("glass that floats over content is blurred", () => {
     expect(offenders).toEqual([]);
   });
   it.each(FLOAT_TIER)("%s: each gp-glass element also carries the float tier", (file) => {
-    const tags = [...read(file).matchAll(/class="([^"]*\bgp-glass\b[^"]*)"/g)].map((m) => m[1]!);
-    expect(tags.length).toBeGreaterThan(0);
+    const src = read(file);
+    const tags = [...src.matchAll(/class="([^"]*\bgp-glass\b[^"]*)"/g)].map((m) => m[1]!);
+    const dialogGlass = [...src.matchAll(/cardClass="([^"]*\bgp-glass\b[^"]*)"/g)].map((m) => m[1]!);
+    expect(tags.length + dialogGlass.length).toBeGreaterThan(0);
     for (const classes of tags) expect(classes, classes).toMatch(/shadow-(float|pop)/);
+    if (dialogGlass.length > 0) expect(read("Dialog.svelte")).toContain("shadow-float");
   });
   it.each(["TaskBoard.svelte", "TaskArchive.svelte", "AttentionInbox.svelte", "TaskEditor.svelte", "WorkspaceEditor.svelte"])("%s: its gp-glass panels never overlay content", (file) => {
     const css = read(file).split("<style>")[1] ?? "";

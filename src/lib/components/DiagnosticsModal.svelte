@@ -65,7 +65,7 @@
 </script>
 
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
+  import Dialog from "./Dialog.svelte";
   import {
     APP_VERSION,
     diagnostics,
@@ -77,15 +77,7 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
   import {
@@ -556,53 +548,44 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Diagnostics"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
-      <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
-        <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
-          <Activity size={16} class="text-accent" />
-          <span>Diagnostics</span>
-          <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
-        </div>
-        <div class="gp-segmented" role="group" aria-label="Filter by severity">
-          {#each FILTERS as option (option.value)}
-            <button
-              type="button"
-              onclick={() => (filter = option.value)}
-              aria-pressed={filter === option.value}
-              data-active={filter === option.value ? "true" : "false"}
-              class="gp-seg-btn"
-              title="Show {option.label.toLowerCase()} only"
-            >
-              <span>{option.label}</span>
-              {#if option.value === "error" && errorCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
-              {:else if option.value === "warning" && warningCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
-              {/if}
-            </button>
-          {/each}
-        </div>
-      </div>
+<Dialog
+  open={isOpen}
+  size="xl"
+  onclose={onClose}
+  cardClass="max-w-4xl! max-h-[calc(100vh-2rem)] min-h-0"
+  bodyClass="p-0! flex flex-col overflow-hidden"
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
+      <Activity size={16} class="text-accent" />
+      <span>Diagnostics</span>
+      <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+    </span>
+  {/snippet}
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+  {#snippet headerActions()}
+    <div class="gp-segmented" role="group" aria-label="Filter by severity">
+      {#each FILTERS as option (option.value)}
+        <button
+          type="button"
+          onclick={() => (filter = option.value)}
+          aria-pressed={filter === option.value}
+          data-active={filter === option.value ? "true" : "false"}
+          class="gp-seg-btn"
+          title="Show {option.label.toLowerCase()} only"
+        >
+          <span>{option.label}</span>
+          {#if option.value === "error" && errorCount > 0}
+            <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
+          {:else if option.value === "warning" && warningCount > 0}
+            <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/snippet}
+
+      <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" use:scrollEdgeFade>
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"
@@ -948,6 +931,4 @@
           </div>
         </div>
       </div>
-    </div>
-  </div>
-{/if}
+</Dialog>
