@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import {
     Bot,
     Check,
@@ -2127,7 +2128,9 @@
                       {/if}
                     </div>
                   {:else}
-                    <p class="message-text">{msg.body}</p>
+                    <div class="message-text">
+                      <MarkdownBody source={msg.body} density="dense" class="select-text" />
+                    </div>
                   {/if}
                 </div>
               </div>
@@ -2637,7 +2640,6 @@
     margin: 0;
     max-width: 110ch;
     font-size:var(--text-xs);
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
     line-height: 1.4;
   }

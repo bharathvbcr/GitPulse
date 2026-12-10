@@ -46,6 +46,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
@@ -1663,7 +1664,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
+                <MarkdownBody source={plan.text} class="text-textSecondary select-text" />
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">

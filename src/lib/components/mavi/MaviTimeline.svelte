@@ -352,7 +352,9 @@
             {#each parts.contexts as context, i (i)}
               <details class="mavi-user-shared text-meta">
                 <summary class="cursor-pointer text-textMuted">Shared {sharedContextLabel(context.kind)} from “{context.fromTitle}”</summary>
-                <pre class="whitespace-pre-wrap select-text text-micro text-textMuted">{context.text}</pre>
+                <div class="mavi-user-shared-body text-micro text-textMuted">
+                  <MarkdownBody source={context.text} density="dense" class="text-micro text-textMuted select-text" />
+                </div>
               </details>
             {/each}
           {/snippet}
@@ -363,7 +365,7 @@
               {/if}
               {@render sharedFrom()}
               {#if parts.body}
-                <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                <MarkdownBody source={parts.body} density="dense" class="{textClass} text-textPrimary select-text" />
               {/if}
             </div>
           {:else}
@@ -374,17 +376,21 @@
                 {/if}
                 {@render sharedFrom()}
                 {#if parts.body}
-                  <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                  <MarkdownBody source={parts.body} density="dense" class="{textClass} text-textPrimary select-text" />
                 {/if}
               </div>
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
+          {@const isStreaming = !row.item.final || !!row.item.streaming}
           <div class="mavi-row {textClass} text-textPrimary">
-            {#if row.item.final && !row.item.streaming}
-              <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
-            {:else}
-              <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
+            <MarkdownBody
+              source={row.item.text}
+              streaming={isStreaming}
+              class="{textClass} text-textPrimary select-text"
+            />
+            {#if isStreaming}
+              <span class="mavi-caret animate-pulse" aria-hidden="true"></span>
             {/if}
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
@@ -407,8 +413,8 @@
                 <span class="truncate">{firstThoughtLine(row.item.text)}</span>
               </button>
               {#if thoughtOpen}
-                <div class="mavi-thinking-body text-meta text-textMuted whitespace-pre-wrap select-text mt-1">
-                  {row.item.text}
+                <div class="mavi-thinking-body text-meta text-textMuted mt-1">
+                  <MarkdownBody source={row.item.text} density="dense" class="text-meta text-textMuted select-text" />
                 </div>
               {/if}
             </div>
@@ -574,7 +580,7 @@
   .mavi-user-shared summary {
     list-style-position: inside;
   }
-  .mavi-user-shared pre {
+  .mavi-user-shared-body {
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
