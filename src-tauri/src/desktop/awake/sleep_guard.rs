@@ -522,12 +522,7 @@ pub struct MacAssertionBackend;
 #[cfg(target_os = "macos")]
 mod iokit_assertion {
     use super::ScreenAssertionKind;
-    use std::ffi::c_void;
-
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
+    use crate::macos_cf::{cf_dictionary_try, cf_number_i64, cf_string, CFTypeRef};
 
     #[link(name = "IOKit", kind = "framework")]
     extern "C" {
@@ -543,85 +538,27 @@ mod iokit_assertion {
         fn IOPMAssertionRelease(assertion_id: u32) -> libc::kern_return_t;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFDictionaryCreate(
-            allocator: CFTypeRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num_values: CFIndex,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> CFTypeRef;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFNumberCreate(
-            allocator: CFTypeRef,
-            the_type: CFIndex,
-            value_ptr: *const c_void,
-        ) -> CFTypeRef;
-    }
-
-    struct OwnedCf(CFTypeRef);
-    impl Drop for OwnedCf {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn cf_str(s: &str) -> OwnedCf {
-        OwnedCf(unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        })
-    }
-
-    fn cf_i64(v: i64) -> OwnedCf {
-        OwnedCf(unsafe {
-            CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT64_TYPE,
-                (&raw const v).cast(),
-            )
-        })
-    }
-
     pub(super) fn create(kind: ScreenAssertionKind, timeout_secs: u64) -> Result<u32, String> {
-        let k_type = cf_str("AssertType");
-        let k_name = cf_str("AssertName");
-        let k_timeout = cf_str("TimeoutSeconds");
-        let k_action = cf_str("TimeoutAction");
+        let k_type = cf_string("AssertType");
+        let k_name = cf_string("AssertName");
+        let k_timeout = cf_string("TimeoutSeconds");
+        let k_action = cf_string("TimeoutAction");
 
-        let v_type = cf_str(kind.iokit_type_name());
-        let v_name = cf_str("Waylode Keep Awake");
+        let v_type = cf_string(kind.iokit_type_name());
+        let v_name = cf_string("Waylode Keep Awake");
         let timeout_i64 = i64::try_from(timeout_secs.max(1)).unwrap_or(i64::MAX);
-        let v_timeout = cf_i64(timeout_i64);
-        let v_action = cf_str("TimeoutActionRelease");
+        let v_timeout = cf_number_i64(timeout_i64);
+        let v_action = cf_string("TimeoutActionRelease");
 
         if [
-            k_type.0,
-            k_name.0,
-            k_timeout.0,
-            k_action.0,
-            v_type.0,
-            v_name.0,
-            v_timeout.0,
-            v_action.0,
+            k_type.as_ptr(),
+            k_name.as_ptr(),
+            k_timeout.as_ptr(),
+            k_action.as_ptr(),
+            v_type.as_ptr(),
+            v_name.as_ptr(),
+            v_timeout.as_ptr(),
+            v_action.as_ptr(),
         ]
         .iter()
         .any(|p| p.is_null())
@@ -629,24 +566,18 @@ mod iokit_assertion {
             return Err("failed to allocate CoreFoundation assertion properties".into());
         }
 
-        let keys = [k_type.0, k_name.0, k_timeout.0, k_action.0];
-        let vals = [v_type.0, v_name.0, v_timeout.0, v_action.0];
-        let dict = OwnedCf(unsafe {
-            CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                4,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-            )
-        });
-        if dict.0.is_null() {
-            return Err("CFDictionaryCreate returned null".into());
-        }
+        let dict = cf_dictionary_try(
+            &[
+                (k_type.as_ptr(), v_type.as_ptr()),
+                (k_name.as_ptr(), v_name.as_ptr()),
+                (k_timeout.as_ptr(), v_timeout.as_ptr()),
+                (k_action.as_ptr(), v_action.as_ptr()),
+            ],
+            || "CFDictionaryCreate returned null".to_string(),
+        )?;
 
         let mut assertion_id: u32 = 0;
-        let kr = unsafe { IOPMAssertionCreateWithProperties(dict.0, &mut assertion_id) };
+        let kr = unsafe { IOPMAssertionCreateWithProperties(dict.as_ptr(), &mut assertion_id) };
         if kr != libc::KERN_SUCCESS || assertion_id == 0 {
             return Err(format!("IOPMAssertionCreateWithProperties failed: kr={kr}"));
         }
@@ -654,12 +585,12 @@ mod iokit_assertion {
     }
 
     pub(super) fn renew(id: u32, timeout_secs: u64) -> Result<(), String> {
-        let k_timeout = cf_str("TimeoutSeconds");
-        let v_timeout = cf_i64(i64::try_from(timeout_secs.max(1)).unwrap_or(i64::MAX));
-        if k_timeout.0.is_null() || v_timeout.0.is_null() {
+        let k_timeout = cf_string("TimeoutSeconds");
+        let v_timeout = cf_number_i64(i64::try_from(timeout_secs.max(1)).unwrap_or(i64::MAX));
+        if k_timeout.is_null() || v_timeout.is_null() {
             return Err("failed to allocate CoreFoundation timeout property".into());
         }
-        let kr = unsafe { IOPMAssertionSetProperty(id, k_timeout.0, v_timeout.0) };
+        let kr = unsafe { IOPMAssertionSetProperty(id, k_timeout.as_ptr(), v_timeout.as_ptr()) };
         if kr != libc::KERN_SUCCESS {
             return Err(format!("IOPMAssertionSetProperty failed: kr={kr}"));
         }

@@ -64,6 +64,8 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_cf;
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;

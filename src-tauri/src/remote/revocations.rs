@@ -168,90 +168,37 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
 #[cfg(target_os = "macos")]
 mod macos_data_protection {
     use super::TrustAnchorError;
-    use std::ffi::c_void;
+    use crate::macos_cf::{
+        cf_dictionary_try, cf_string_try, kCFBooleanTrue, CFDataGetBytePtr, CFDataGetLength,
+        CFTypeRef, OwnedCf,
+    };
     use zeroize::Zeroizing;
 
-    type CFTypeRef = *const c_void;
-    type CFStringRef = *const c_void;
-    type CFDataRef = *const c_void;
-    type CFDictionaryRef = *const c_void;
-    type CFBooleanRef = *const c_void;
-    type CFAllocatorRef = *const c_void;
-    type CFIndex = i64;
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     #[link(name = "Security", kind = "framework")]
     extern "C" {
-        static kSecClass: CFStringRef;
-        static kSecClassGenericPassword: CFStringRef;
-        static kSecAttrService: CFStringRef;
-        static kSecAttrAccount: CFStringRef;
-        static kSecAttrAccessGroup: CFStringRef;
-        static kSecUseDataProtectionKeychain: CFStringRef;
-        static kSecReturnData: CFStringRef;
-        static kSecMatchLimit: CFStringRef;
-        static kSecMatchLimitOne: CFStringRef;
-        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecAttrAccessGroup: CFTypeRef;
+        static kSecUseDataProtectionKeychain: CFTypeRef;
+        static kSecReturnData: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
+        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: CFBooleanRef;
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-        fn CFStringCreateWithBytes(
-            alloc: CFAllocatorRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFStringRef;
-        fn CFDictionaryCreate(
-            allocator: CFAllocatorRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num_values: CFIndex,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> CFDictionaryRef;
-        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
-        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
-        fn CFRelease(cf: CFTypeRef);
-    }
-
-    struct CfGuard(CFTypeRef);
-    impl Drop for CfGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is a valid owned CoreFoundation object.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn cf_string(s: &str) -> Result<CfGuard, TrustAnchorError> {
-        // SAFETY: `s.as_ptr()` is valid UTF-8 for `s.len()` bytes.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        if ptr.is_null() {
-            return Err(TrustAnchorError::Unavailable(
-                "CFStringCreateWithBytes returned null".into(),
-            ));
-        }
-        Ok(CfGuard(ptr))
+    fn cf_string(s: &str) -> Result<OwnedCf, TrustAnchorError> {
+        cf_string_try(s, || {
+            TrustAnchorError::Unavailable("CFStringCreateWithBytes returned null".into())
+        })
     }
 
     /// Reads a 32-byte key from the macOS Data Protection Keychain Access Group
@@ -267,52 +214,25 @@ mod macos_data_protection {
 
         // SAFETY: Security.framework and CoreFoundation extern statics are valid
         // constant CFTypeRefs for the lifetime of the process.
-        let (keys, values) = unsafe {
-            (
-                [
-                    kSecClass as CFTypeRef,
-                    kSecAttrService as CFTypeRef,
-                    kSecAttrAccount as CFTypeRef,
-                    kSecAttrAccessGroup as CFTypeRef,
-                    kSecUseDataProtectionKeychain as CFTypeRef,
-                    kSecReturnData as CFTypeRef,
-                    kSecMatchLimit as CFTypeRef,
+        let dict = unsafe {
+            cf_dictionary_try(
+                &[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecAttrService, cf_service.as_ptr()),
+                    (kSecAttrAccount, cf_account.as_ptr()),
+                    (kSecAttrAccessGroup, cf_group.as_ptr()),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecReturnData, kCFBooleanTrue),
+                    (kSecMatchLimit, kSecMatchLimitOne),
                 ],
-                [
-                    kSecClassGenericPassword as CFTypeRef,
-                    cf_service.0,
-                    cf_account.0,
-                    cf_group.0,
-                    kCFBooleanTrue as CFTypeRef,
-                    kCFBooleanTrue as CFTypeRef,
-                    kSecMatchLimitOne as CFTypeRef,
-                ],
-            )
+                || TrustAnchorError::Unavailable("CFDictionaryCreate returned null".into()),
+            )?
         };
-
-        // SAFETY: `keys` and `values` have identical length (7) and remain alive
-        // throughout `CFDictionaryCreate`.
-        let dict_ptr = unsafe {
-            CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                keys.len() as CFIndex,
-                &kCFTypeDictionaryKeyCallBacks as *const c_void,
-                &kCFTypeDictionaryValueCallBacks as *const c_void,
-            )
-        };
-        if dict_ptr.is_null() {
-            return Err(TrustAnchorError::Unavailable(
-                "CFDictionaryCreate returned null".into(),
-            ));
-        }
-        let _dict = CfGuard(dict_ptr);
 
         let mut out: CFTypeRef = std::ptr::null();
-        // SAFETY: `dict_ptr` is a valid CFDictionaryRef and `out` is a valid out-pointer.
-        let status = unsafe { SecItemCopyMatching(dict_ptr, &mut out) };
-        let _out_guard = CfGuard(out);
+        // SAFETY: `dict` is a valid CFDictionaryRef and `out` is a valid out-pointer.
+        let status = unsafe { SecItemCopyMatching(dict.as_ptr(), &mut out) };
+        let _out_guard = OwnedCf::new(out);
 
         match status {
             ERR_SEC_SUCCESS => {
@@ -322,14 +242,14 @@ mod macos_data_protection {
                     )));
                 }
                 // SAFETY: `kSecReturnData = true` guarantees `out` is a CFDataRef on success.
-                let len = unsafe { CFDataGetLength(out as CFDataRef) };
+                let len = unsafe { CFDataGetLength(out) };
                 if len != 32 {
                     return Err(TrustAnchorError::InvalidKeyMaterial(format!(
                         "Keychain item '{account}' expected 32 bytes, got {len}"
                     )));
                 }
                 // SAFETY: `len == 32`, non-null CFDataRef kept alive by `_out_guard`.
-                let slice = unsafe { std::slice::from_raw_parts(CFDataGetBytePtr(out as CFDataRef), 32) };
+                let slice = unsafe { std::slice::from_raw_parts(CFDataGetBytePtr(out), 32) };
                 let mut key = Zeroizing::new([0u8; 32]);
                 key.copy_from_slice(slice);
                 Ok(key)

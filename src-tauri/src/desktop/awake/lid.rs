@@ -208,16 +208,16 @@ pub fn sleep_closed_lid_with(
 #[cfg(target_os = "macos")]
 pub mod mac {
     use super::*;
+    use crate::macos_cf::{
+        cf_string, kCFRunLoopDefaultMode, CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID,
+        CFRetain, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRun,
+        CFRunLoopSourceRef, CFRunLoopStop, CFTypeRef, OwnedCf,
+    };
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
-    type CFTypeID = libc::c_ulong;
     type CGDirectDisplayID = u32;
     type IONotificationPortRef = *mut c_void;
-    type CFRunLoopRef = *mut c_void;
-    type CFRunLoopSourceRef = *const c_void;
     type CGDisplayReconfigurationCallBack =
         unsafe extern "C" fn(display: CGDirectDisplayID, flags: u32, user_info: *mut c_void);
     type IOServiceInterestCallback = unsafe extern "C" fn(
@@ -226,8 +226,6 @@ pub mod mac {
         message_type: u32,
         message_argument: *mut c_void,
     );
-
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     #[link(name = "IOKit", kind = "framework")]
     extern "C" {
@@ -261,27 +259,6 @@ pub mod mac {
         ) -> libc::kern_return_t;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFRunLoopDefaultMode: CFTypeRef;
-        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
-        fn CFBooleanGetTypeID() -> CFTypeID;
-        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFTypeRef);
-        fn CFRunLoopRun();
-        fn CFRunLoopStop(rl: CFRunLoopRef);
-    }
-
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGGetOnlineDisplayList(
@@ -299,15 +276,6 @@ pub mod mac {
             callback: CGDisplayReconfigurationCallBack,
             user_info: *mut c_void,
         ) -> i32;
-    }
-
-    struct OwnedCf(CFTypeRef);
-    impl Drop for OwnedCf {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) };
-            }
-        }
     }
 
     struct OwnedIo(u32);
@@ -336,25 +304,17 @@ pub mod mac {
             return None;
         }
         let entry = OwnedIo(entry_raw);
-        let key = OwnedCf(unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                b"AppleClamshellState".as_ptr(),
-                "AppleClamshellState".len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        });
-        if key.0.is_null() {
+        let key = cf_string("AppleClamshellState");
+        if key.is_null() {
             return None;
         }
-        let prop = OwnedCf(unsafe {
-            IORegistryEntryCreateCFProperty(entry.0, key.0, std::ptr::null(), 0)
+        let prop = OwnedCf::new(unsafe {
+            IORegistryEntryCreateCFProperty(entry.0, key.as_ptr(), std::ptr::null(), 0)
         });
-        if prop.0.is_null() || unsafe { CFGetTypeID(prop.0) != CFBooleanGetTypeID() } {
+        if prop.is_null() || unsafe { CFGetTypeID(prop.as_ptr()) != CFBooleanGetTypeID() } {
             return None;
         }
-        Some(unsafe { CFBooleanGetValue(prop.0) })
+        Some(unsafe { CFBooleanGetValue(prop.as_ptr()) })
     }
 
     /// Counts online non-builtin displays, excluding unknown/virtual vendor
@@ -548,7 +508,7 @@ pub mod mac {
                 let _ = handle.join();
             }
             if self.run_loop_raw != 0 {
-                unsafe { CFRelease((self.run_loop_raw as CFTypeRef).cast()) };
+                drop(OwnedCf::new(self.run_loop_raw as CFTypeRef));
             }
             unsafe {
                 drop(Box::from_raw(self.ctx));
