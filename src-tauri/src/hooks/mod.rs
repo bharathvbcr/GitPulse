@@ -63,6 +63,7 @@ pub mod lease_env;
 #[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
+pub mod remote_gate;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
 /// of the heavy table (`heavy_commands::leased`) the lease wrapper acts on and

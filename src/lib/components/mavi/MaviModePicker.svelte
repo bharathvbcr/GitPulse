@@ -18,7 +18,15 @@
     ShieldQuestion,
     Sparkles,
   } from "@lucide/svelte";
-  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import {
+    MAVI_ISOLATION_BYPASS_NOTE,
+    MAVI_MODES,
+    MAVI_SSH_MODE_NOTE,
+    maviModesFor,
+    type MaviModeId,
+  } from "../../mavi/client";
+  import { isBypassProhibitedByPosture } from "../../isolation/coverage";
+  import { isolationStore } from "../../stores/isolationStore";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -41,6 +49,7 @@
     place = "below",
     requireBypassAck = false,
     remote = false,
+    bypassDisabled,
     testId,
     onSelect,
   }: {
@@ -51,6 +60,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** Explicitly disables Bypass mode (defaults to active isolation posture != native). */
+    bypassDisabled?: boolean;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -66,6 +77,9 @@
 
   let modeInfo = $derived(MAVI_MODES.find((m) => m.id === mode) ?? MAVI_MODES[1]);
   let modes = $derived(maviModesFor(remote));
+  let isBypassBlocked = $derived(
+    bypassDisabled ?? isBypassProhibitedByPosture($isolationStore.policy.posture),
+  );
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
 
@@ -110,6 +124,7 @@
 
   async function pick(next: MaviModeId) {
     if (disabled || isBusy) return;
+    if (next === "bypass" && isBypassBlocked) return;
     if (next === mode) {
       close();
       restoreFocusTo(triggerEl);
@@ -134,7 +149,7 @@
   }
 
   async function confirmBypass() {
-    if (!bypassAck || isBusy) return;
+    if (!bypassAck || isBusy || isBypassBlocked) return;
     submitting = true;
     localError = null;
     try {
@@ -234,11 +249,16 @@
         <div class="p-1.5 flex flex-col gap-0.5">
           {#each modes as m (m.id)}
             {@const Icon = MODE_ICONS[m.id]}
+            {@const itemDisabled = m.id === "bypass" && isBypassBlocked}
             <button
               type="button"
               class="gp-menu-item items-start py-2"
               class:bg-surfaceHover={modeInfo.id === m.id}
+              class:opacity-50={itemDisabled}
               data-mode={m.id}
+              disabled={itemDisabled}
+              aria-disabled={itemDisabled || undefined}
+              title={itemDisabled ? MAVI_ISOLATION_BYPASS_NOTE : undefined}
               onclick={() => void pick(m.id)}
             >
               <Icon
@@ -248,7 +268,9 @@
               />
               <span class="min-w-0 flex-1 flex flex-col gap-0.5">
                 <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">{m.label}</span>
-                <span class="text-micro text-textMuted leading-snug">{m.hint}</span>
+                <span class="text-micro text-textMuted leading-snug">
+                  {itemDisabled ? MAVI_ISOLATION_BYPASS_NOTE : m.hint}
+                </span>
               </span>
               {#if modeInfo.id === m.id}
                 <Check size={12} class="mt-0.5 text-accent shrink-0" aria-hidden="true" />
@@ -257,6 +279,8 @@
           {/each}
           {#if remote}
             <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+          {:else if isBypassBlocked}
+            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-isolation-note">{MAVI_ISOLATION_BYPASS_NOTE}</p>
           {/if}
         </div>
       {/if}

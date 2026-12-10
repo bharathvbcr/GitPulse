@@ -225,6 +225,31 @@ describe("plugin hooks", () => {
     }
   });
 
+  it("keeps waylode-gate-proxy DEFAULT_DEADLINE strictly shorter than every PreToolUse hook timeout (spec 004 T-38)", () => {
+    const proxySource = readFileSync(
+      path.join(ROOT, "crates", "waylode-gate-proxy", "src", "lib.rs"),
+      "utf8",
+    );
+    const match = proxySource.match(
+      /pub const DEFAULT_DEADLINE:\s*Duration\s*=\s*Duration::from_secs\((\d+)\);/,
+    );
+    expect(match, "DEFAULT_DEADLINE constant in crates/waylode-gate-proxy/src/lib.rs").not.toBeNull();
+    const proxyDeadlineSecs = Number(match![1]);
+    expect(proxyDeadlineSecs).toBeGreaterThan(0);
+
+    const preToolUseGroups = hooks.hooks.PreToolUse ?? [];
+    expect(preToolUseGroups.length).toBeGreaterThan(0);
+    for (const group of preToolUseGroups) {
+      for (const handler of group.hooks) {
+        const hookTimeoutSecs = Number(handler.timeout);
+        expect(
+          proxyDeadlineSecs,
+          `waylode-gate-proxy DEFAULT_DEADLINE (${proxyDeadlineSecs}s) must be strictly shorter than PreToolUse hook '${handler.command}' timeout (${hookTimeoutSecs}s)`,
+        ).toBeLessThan(hookTimeoutSecs);
+      }
+    }
+  });
+
   it("advertises the build-lease wrapper on the --version line without declaring it a hook", () => {
     const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"), "utf8");
     const modes = source.match(/pub const BINARY_MODES: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
