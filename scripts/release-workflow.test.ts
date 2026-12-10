@@ -547,6 +547,7 @@ it("generates SBOMs in a read-only no-token job, attaches checksums and SBOMs in
   expect(attest).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish, sbom]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain("name: release-sboms");
+  expect(attest).toContain("RELEASE_CHECKSUMS_OUT:");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   expect(attest).toContain("name: release-checksums-manifest");
   expect(attest).toContain("retention-days: 1");
