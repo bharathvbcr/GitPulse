@@ -2466,6 +2466,18 @@ impl RunnerService {
             }
         };
 
+        // When the host was already in the user's known_hosts, ssh succeeded
+        // without an explicit pin or scan. Copy the matched key lines into
+        // Waylode's own pinned file so approvals and future calls stay bound
+        // to that host key set (fail closed if no key can be matched).
+        if pinned_path.is_none() {
+            let lines =
+                super::hostkey::lookup_user_known_hosts(&env, &config.stdout, &host, &port)?;
+            let path = self.write_pinned_known_hosts(&id, &lines)?;
+            env.known_hosts_file = Some(path.clone());
+            pinned_path = Some(path);
+        }
+
         // Reconcile the verified host-key fingerprint against an ephemeral
         // MachineIdentityIndex built from existing runners' pinned known_hosts
         // files before confirming or persisting.

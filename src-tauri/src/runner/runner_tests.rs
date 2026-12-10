@@ -58,6 +58,7 @@ const ALL_ON: GateConfig = GateConfig {
 
 const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
 const FAKE_KEYSCAN: &str = include_str!("testdata/fake-ssh-keyscan");
+const FAKE_KEYGEN: &str = "#!/bin/sh\nif [ -x /usr/bin/ssh-keygen ]; then exec /usr/bin/ssh-keygen \"$@\"; fi\nhost=''; file=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -F) host=$2; shift 2 ;;\n    -f) file=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n[ -n \"$host\" ] && [ -f \"$file\" ] || exit 1\nfound=$(grep -E \"(^|,)${host}(,| )\" \"$file\" || true)\nif [ -n \"$found\" ]; then printf '%s\\n' \"$found\"; exit 0; fi\nexit 1\n";
 const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
 const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
 const FAKE_DF: &str = include_str!("testdata/fake-df");
@@ -239,6 +240,7 @@ impl World {
         if ssh_exists {
             write_exec(&ssh, FAKE_SSH);
             write_exec(&root.join("ssh-keyscan"), FAKE_KEYSCAN);
+            write_exec(&root.join("ssh-keygen"), FAKE_KEYGEN);
         }
         std::fs::create_dir_all(root.join("runners")).unwrap();
         let tools_path = root.join("tools.json");
@@ -315,6 +317,12 @@ impl World {
         write_exec(&base.join("bin/df"), df);
         write_exec(&base.join("bin/login-shell"), FAKE_LOGIN_SHELL);
         std::fs::create_dir_all(base.join("home")).unwrap();
+        let kh = self.root().join("runners/known_hosts");
+        let existing = std::fs::read_to_string(&kh).unwrap_or_default();
+        let entry = format!("{alias}.test {HOST_KEY}\n");
+        if !existing.contains(&entry) {
+            std::fs::write(&kh, format!("{existing}{entry}")).unwrap();
+        }
     }
 
     /// Makes `alias` a strict host: its key is `<type> <base64>`, ssh refuses it
@@ -325,6 +333,16 @@ impl World {
             line,
         )
         .unwrap();
+        let kh = self.root().join("runners/known_hosts");
+        if let Ok(existing) = std::fs::read_to_string(&kh) {
+            let prefix = format!("{alias}.test ");
+            let filtered: String = existing
+                .lines()
+                .filter(|l| !l.starts_with(&prefix))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&kh, filtered).unwrap();
+        }
     }
 
     fn keyscans(&self) -> Vec<String> {
@@ -3299,6 +3317,47 @@ fn a_declined_host_key_writes_nothing() {
     assert!(pinned_files(&w).is_empty(), "{:?}", pinned_files(&w));
     assert!(w.registry().runners.is_empty());
     assert_eq!(w.asked.lock().unwrap().len(), 1, "only the key was asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_an_already_known_host_pins_from_user_known_hosts_and_allows_approvals() {
+    let w = World::new();
+    w.yes.store(true, Ordering::SeqCst);
+    let view = w
+        .service
+        .add("mini", Some("Known mini"), None)
+        .expect("already-known host is added and pinned");
+    let stored = &w.registry().runners[0];
+    let kh = stored
+        .ssh
+        .known_hosts_file
+        .as_deref()
+        .expect("pinned known_hosts_file persisted");
+    assert_eq!(
+        std::fs::read_to_string(kh).unwrap(),
+        format!("mini.test {HOST_KEY}\n")
+    );
+    let approval = w
+        .service
+        .approval_grant(&view.id, Tier::Host, None)
+        .expect("approval succeeds against pinned already-known host");
+    assert_eq!(approval.tier, Tier::Host);
+    assert_eq!(approval.status, "valid");
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_a_host_with_no_matching_user_known_hosts_key_fails_closed() {
+    let w = World::new();
+    // Empty known_hosts: probe_via succeeds on non-strict fake machine,
+    // but ssh-keygen -F finds no key to pin, so add_runner must refuse.
+    std::fs::write(w.root().join("runners/known_hosts"), "").unwrap();
+    w.yes.store(true, Ordering::SeqCst);
+    let err = w.service.add("mini", Some("Unpinned mini"), None);
+    assert_eq!(code_of(err), Code::HostKeyUnknown);
+    assert!(pinned_files(&w).is_empty(), "{:?}", pinned_files(&w));
+    assert!(w.registry().runners.is_empty());
 }
 
 #[cfg(unix)]
