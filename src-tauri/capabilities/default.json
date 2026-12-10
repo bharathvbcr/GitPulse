@@ -260,6 +260,7 @@
     "allow-cmd-list-op-snapshots",
     "allow-cmd-list-remotes",
     "allow-cmd-list-repo-files",
+    "allow-cmd-stream-repo-files",
     "allow-cmd-list-submodules",
     "allow-cmd-list-tags",
     "allow-cmd-list-trusted-repositories",

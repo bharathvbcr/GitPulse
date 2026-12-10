@@ -385,6 +385,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_reset_preview",
     "cmd_stash_list",
     "cmd_stash_show",
+    "cmd_stream_repo_files",
 ];
 
 /// The `cmd_*` function a command body's closure belongs to, from the closure's

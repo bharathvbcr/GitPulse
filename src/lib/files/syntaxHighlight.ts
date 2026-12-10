@@ -499,9 +499,13 @@ export function tokenizeLine(line: string, language: SupportedLanguage): SyntaxT
  * inside already-visited territory costs nothing.
  */
 export function createCarryIndex(
-  lines: readonly string[],
+  lines: readonly string[] | { readonly length: number; at(index: number): string },
   language: SupportedLanguage,
 ): (index: number) => LineCarry {
+  const read =
+    typeof (lines as { at?: unknown }).at === "function" && !Array.isArray(lines)
+      ? (index: number) => (lines as { at(index: number): string }).at(index) ?? ""
+      : (index: number) => (lines as readonly string[])[index] ?? "";
   // carries[n] is the state line n STARTS in; line 0 starts clean.
   const carries: LineCarry[] = [null];
   let computedTo = 0;
@@ -510,7 +514,7 @@ export function createCarryIndex(
     const target = Math.min(index, lines.length);
     while (computedTo < target) {
       const carry = tokenizeLineWithCarry(
-        lines[computedTo] ?? "",
+        read(computedTo),
         language,
         carries[computedTo] ?? null,
       ).carry;

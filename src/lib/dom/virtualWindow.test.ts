@@ -1,6 +1,15 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  clampScrollTop,
+  computeScrollMetrics,
+  computeWindow,
+  domScrollTopToLogical,
+  ensureNonEmptyWindow,
+  logicalScrollTopToDom,
+  MAX_VIRTUAL_SPACER_HEIGHT,
+  rowTranslateY,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -283,3 +292,41 @@ describe("every fixed-row list windows through this owner", () => {
     }
   });
 });
+
+describe("virtual scroll height scaling for 120k–250k+ rows", () => {
+  it("leaves lists under MAX_VIRTUAL_SPACER_HEIGHT unscaled", () => {
+    const m = computeScrollMetrics(10_000, 20, 600);
+    expect(m.scaled).toBe(false);
+    expect(m.spacerHeight).toBe(200_000);
+    expect(logicalScrollTopToDom(40_000, 10_000, 20, 600)).toBe(40_000);
+    expect(domScrollTopToLogical(40_000, 10_000, 20, 600)).toBe(40_000);
+    expect(rowTranslateY(100, 2_000, 2_000, 20, false)).toBe(2_000);
+  });
+
+  it("caps DOM spacer height at MAX_VIRTUAL_SPACER_HEIGHT and round-trips logical scrollTop for 120k and 250k rows", () => {
+    for (const total of [120_000, 250_000]) {
+      const rowHeight = 20;
+      const viewport = 600;
+      const m = computeScrollMetrics(total, rowHeight, viewport);
+      expect(m.scaled).toBe(true);
+      expect(m.spacerHeight).toBe(MAX_VIRTUAL_SPACER_HEIGHT);
+
+      // Top, middle, and bottom round-trip cleanly.
+      const maxLogical = total * rowHeight - viewport;
+      for (const logical of [0, maxLogical * 0.5, maxLogical]) {
+        const domTop = logicalScrollTopToDom(logical, total, rowHeight, viewport);
+        expect(domTop).toBeGreaterThanOrEqual(0);
+        expect(domTop).toBeLessThanOrEqual(MAX_VIRTUAL_SPACER_HEIGHT - viewport);
+        const recovered = domScrollTopToLogical(domTop, total, rowHeight, viewport);
+        expect(Math.abs(recovered - logical)).toBeLessThan(1);
+
+        // First visible row translates near domTop so it stays inside the viewport.
+        const win = computeWindow(logical, viewport, total, rowHeight, 0);
+        const y = rowTranslateY(win.start, logical, domTop, rowHeight, true);
+        expect(y).toBeGreaterThanOrEqual(domTop - rowHeight);
+        expect(y).toBeLessThanOrEqual(domTop + rowHeight);
+      }
+    }
+  });
+});
+

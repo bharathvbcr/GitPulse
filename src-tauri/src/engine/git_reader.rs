@@ -52,14 +52,24 @@ pub const REFS_TAG_CAP: usize = 200;
 /// before `cat-file blob`.
 const MAX_WORKING_TREE_BYTES: u64 = budget::MAX_FILE_BYTES;
 
-/// Hard ceiling on [`GitReader::list_repo_files`]'s payload.
+/// Number of sorted repository-relative paths emitted per IPC batch by
+/// [`GitReader::stream_repo_files`].
 ///
-/// The file explorer ships every visible path over IPC in one `Vec<String>`;
-/// without a bound, a monorepo with millions of entries would serialize an
-/// unbounded allocation into the frontend on every open. Past the cap the
-/// call fails loudly instead of truncating silently — a partial tree rendered
-/// as complete would read as fact.
-const MAX_REPO_FILES: usize = 200_000;
+/// Streaming in fixed-size batches keeps per-message serialization bounded and
+/// lets the frontend Web Worker begin indexing and rendering root folders
+/// immediately on monorepos with more than 200,000 files instead of rejecting
+/// them outright.
+pub const REPO_FILES_BATCH_SIZE: usize = 10_000;
+
+/// One sorted batch of repository-relative paths emitted by
+/// [`GitReader::stream_repo_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoFileBatch {
+    pub paths: Vec<String>,
+    pub batch_index: usize,
+    pub total_sent: usize,
+    pub done: bool,
+}
 
 /// Ceiling on the changed-file list shipped with a single commit.
 ///
@@ -1590,13 +1600,47 @@ impl GitReader {
                 "--exclude-standard",
             ],
         )?;
-        let files = parse_ls_files_entries(&stdout);
-        if files.len() > MAX_REPO_FILES {
-            return Err(format!(
-                "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
+        Ok(parse_ls_files_entries(&stdout))
+    }
+
+    /// Streams sorted repository-relative paths in batches of
+    /// [`REPO_FILES_BATCH_SIZE`] (10,000) entries from
+    /// `git ls-files -z --cached --others --exclude-standard`.
+    ///
+    /// Always emits at least one batch with `done: true` (even for an empty
+    /// repository) so the consumer has an unambiguous completion signal.
+    pub fn stream_repo_files<F>(repo_path: &str, mut emit: F) -> Result<usize, CommandError>
+    where
+        F: FnMut(RepoFileBatch) -> Result<(), CommandError>,
+    {
+        let files = Self::list_repo_files(repo_path)?;
+        let total = files.len();
+        if total == 0 {
+            emit(RepoFileBatch {
+                paths: Vec::new(),
+                batch_index: 0,
+                total_sent: 0,
+                done: true,
+            })?;
+            return Ok(0);
         }
-        Ok(files)
+
+        let mut total_sent = 0usize;
+        let mut iter = files.into_iter();
+        let mut batch_index = 0usize;
+        while total_sent < total {
+            let chunk: Vec<String> = iter.by_ref().take(REPO_FILES_BATCH_SIZE).collect();
+            total_sent += chunk.len();
+            let done = total_sent >= total;
+            emit(RepoFileBatch {
+                paths: chunk,
+                batch_index,
+                total_sent,
+                done,
+            })?;
+            batch_index += 1;
+        }
+        Ok(total)
     }
 
     /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
@@ -13959,26 +14003,31 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             .expect("spawn update-index");
         {
             let stdin = child.stdin.as_mut().expect("stdin pipe");
-            for i in 0..=MAX_REPO_FILES {
+            for i in 0..200_005usize {
                 writeln!(stdin, "100644 {oid} 0\tbulk-{i:06}.txt").unwrap();
             }
         }
         assert!(child.wait().unwrap().success());
 
-        let err = GitReader::list_repo_files(&dir.path().to_string_lossy())
-            .expect_err("over-cap listing must fail loudly");
-        assert!(
-            err.message()
-                .to_lowercase()
-                .contains("file explorer unavailable"),
-            "got: {err}",
-            err = err.message()
-        );
-        assert!(
-            err.contains(&MAX_REPO_FILES.to_string()),
-            "got: {err}",
-            err = err.message()
-        );
+        let mut batches = Vec::new();
+        let total = GitReader::stream_repo_files(&dir.path().to_string_lossy(), |batch| {
+            batches.push(batch);
+            Ok(())
+        })
+        .expect("repositories above 200,000 files must stream without failing");
+
+        assert_eq!(total, 200_005);
+        assert_eq!(batches.len(), 21);
+        assert_eq!(batches[0].paths.len(), REPO_FILES_BATCH_SIZE);
+        assert_eq!(batches[0].batch_index, 0);
+        assert_eq!(batches[0].total_sent, REPO_FILES_BATCH_SIZE);
+        assert!(!batches[0].done);
+        let last = batches.last().expect("final batch");
+        assert_eq!(last.paths.len(), 5);
+        assert_eq!(last.total_sent, 200_005);
+        assert!(last.done);
+        assert_eq!(batches[0].paths[0], "bulk-000000.txt");
+        assert_eq!(last.paths[4], "bulk-200004.txt");
     }
 
     #[test]

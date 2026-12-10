@@ -75,7 +75,7 @@ describe("palette search lifecycle", () => {
   it("loads files through their existing bounded IPC owner and reports errors", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
     scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
-    expect(deps.files).toHaveBeenCalledWith("/repo");
+    expect(deps.files).toHaveBeenCalledWith("/repo", "test");
     expect(publish.mock.lastCall?.[0].files).toEqual(["README.md"]);
     deps.files.mockRejectedValueOnce(Error("File count limit"));
     scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();

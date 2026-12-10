@@ -345,6 +345,21 @@ pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcEr
 }
 
 #[tauri::command(async)]
+pub async fn cmd_stream_repo_files(
+    repo_path: String,
+    on_batch: tauri::ipc::Channel<crate::engine::git_reader::RepoFileBatch>,
+) -> Result<usize, IpcError> {
+    off_thread(move || {
+        GitReader::stream_repo_files(&repo_path, |batch| {
+            on_batch
+                .send(batch)
+                .map_err(|err| CommandError::from(err.to_string()))
+        })
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_resolve_path_target(
     path: String,
     base_dir: Option<String>,

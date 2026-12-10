@@ -40,9 +40,50 @@ export interface FileRow {
   name: string;
   /** 0 at the root listing level. */
   depth: number;
+  /**
+   * Global row index of the enclosing directory row in the flattened tree, or
+   * `-1` at the root / in flat sort modes. Allows ARIA ArrowLeft navigation to
+   * locate the parent directory in O(1) even when the main thread holds only a
+   * windowed slice of rows.
+   */
+  parentIndex?: number;
 }
 
+type PreSortedChild =
+  | { kind: "dir"; name: string; dir: FileTreeDir }
+  | { kind: "file"; name: string; file: string };
+
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/**
+ * Pre-sorted interleaved child lists keyed by tree/dir node.
+ *
+ * Populated once during `buildFileTree` so `flattenFileTree` never runs
+ * `Intl.Collator` sorting on directory expand/collapse toggles, while keeping
+ * `FileTree` / `FileTreeDir` JSON serialization unchanged.
+ */
+const preSortedChildren = new WeakMap<FileTree | FileTreeDir, readonly PreSortedChild[]>();
+
+function mergeSortedChildren(
+  dirs: readonly FileTreeDir[],
+  files: readonly string[],
+): readonly PreSortedChild[] {
+  const merged: PreSortedChild[] = [];
+  for (let i = 0; i < dirs.length; i += 1) {
+    const dir = dirs[i];
+    merged.push({ kind: "dir", name: dir.name, dir });
+  }
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    merged.push({ kind: "file", name: file.slice(file.lastIndexOf("/") + 1), file });
+  }
+  merged.sort((a, b) => {
+    const byName = collator.compare(a.name, b.name);
+    if (byName !== 0) return byName;
+    return a.kind === b.kind ? 0 : a.kind === "dir" ? -1 : 1;
+  });
+  return merged;
+}
 
 /** True when `raw` is a safe repo-relative path (no absolute, drive, or `..`). */
 export function isValidRelativePath(raw: string): boolean {
@@ -137,17 +178,20 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     childFiles.sort(collator.compare);
     dir.dirs = childDirs;
     dir.files = childFiles;
+    preSortedChildren.set(dir, mergeSortedChildren(childDirs, childFiles));
   }
   rootDirs.sort((a, b) => collator.compare(a.name, b.name));
   rootFiles.sort(collator.compare);
 
-  return { dirs: rootDirs, files: rootFiles };
+  const tree: FileTree = { dirs: rootDirs, files: rootFiles };
+  preSortedChildren.set(tree, mergeSortedChildren(rootDirs, rootFiles));
+  return tree;
 }
 
 /**
- * Depth-first rows honoring collapsed dirs. Children interleave alphabetically
- * (one shared ordering per level, matching the tree sorts); collapsing a dir
- * hides its entire subtree.
+ * Depth-first rows honoring collapsed dirs. Uses pre-sorted child lists built
+ * in `buildFileTree` so folder toggles never re-sort with `Intl.Collator`;
+ * collapsing a dir hides its entire subtree.
  */
 export function flattenFileTree(
   tree: FileTree,
@@ -156,32 +200,31 @@ export function flattenFileTree(
   const rows: FileRow[] = [];
 
   const emitChildren = (
-    dirs: readonly FileTreeDir[],
-    files: readonly string[],
+    node: FileTree | FileTreeDir,
     depth: number,
+    parentIndex: number,
   ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
-    const merged: Child[] = [
-      ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
-    ];
-    merged.sort((a, b) => {
-      const byName = collator.compare(a.name, b.name);
-      return byName !== 0 ? byName : a.order - b.order;
-    });
+    let children = preSortedChildren.get(node);
+    if (!children) {
+      children = mergeSortedChildren(node.dirs, node.files);
+      preSortedChildren.set(node, children);
+    }
 
-    for (const child of merged) {
-      if (child.order === 0) {
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child.kind === "dir") {
         const dir = child.dir;
-        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+        const rowIndex = rows.length;
+        rows.push({
+          kind: "dir",
+          key: `d:${dir.path}`,
+          path: dir.path,
+          name: dir.name,
+          depth,
+          parentIndex,
+        });
         if (!isCollapsed(dir.path)) {
-          emitChildren(dir.dirs, dir.files, depth + 1);
+          emitChildren(dir, depth + 1, rowIndex);
         }
       } else {
         rows.push({
@@ -190,12 +233,13 @@ export function flattenFileTree(
           path: child.file,
           name: child.name,
           depth,
+          parentIndex,
         });
       }
     }
   };
 
-  emitChildren(tree.dirs, tree.files, 0);
+  emitChildren(tree, 0, -1);
   return rows;
 }
 
@@ -235,6 +279,7 @@ export function ancestorsOf(path: string): string[] {
 export function parentDirectoryRowIndex(rows: readonly FileRow[], index: number): number {
   const row = rows[index];
   if (!row) return -1;
+  if (typeof row.parentIndex === "number") return row.parentIndex;
   const separator = row.path.lastIndexOf("/");
   if (separator <= 0) return -1;
   const parentPath = row.path.slice(0, separator);

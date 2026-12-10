@@ -55,13 +55,15 @@ describe("in-file search is bounded and debounced", () => {
   });
 });
 
-describe("the open file is split once per change", () => {
-  it("derives the truncation flag from the same split as the lines", () => {
-    // Two `content.split("\\n")` calls meant a second full pass and a second
-    // full allocation over a string that can be 80,000 lines long.
+describe("the open file is indexed without redundant main-thread splits", () => {
+  it("uses LineTable offset indexing and worker offload without an 80k line truncation cap", () => {
+    // Line indexing uses compact Uint32Array offsets via `codeViewerEngine`
+    // (and offloads large files to a Web Worker) rather than splitting the
+    // whole string into an array of substrings on the main thread.
     const splits = viewer.match(/text\.split\("\\n"\)/g) ?? [];
-    expect(splits).toHaveLength(1);
-    expect(viewer).toContain("let rawLines = $derived(splitFile.lines)");
-    expect(viewer).toContain("let linesTruncated = $derived(splitFile.truncated)");
+    expect(splits).toHaveLength(0);
+    expect(viewer).toContain("computeLineOffsets");
+    expect(viewer).toContain("createCodeViewerWorkerClient");
+    expect(viewer).not.toContain("linesTruncated");
   });
 });

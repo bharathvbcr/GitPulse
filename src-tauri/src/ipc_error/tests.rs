@@ -422,6 +422,7 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_reset_preview",
             "cmd_stash_list",
             "cmd_stash_show",
+            "cmd_stream_repo_files",
         ]
     );
 }
