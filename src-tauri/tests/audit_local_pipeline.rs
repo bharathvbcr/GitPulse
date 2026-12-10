@@ -187,9 +187,13 @@ fn legacy_v2_database_migrates_to_v3_with_genesis_boundary() {
 #[test]
 fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
     let (repo_dir, repo_str) = init_trusted_repo();
+    let fake_token = ["ghp_", "123456789012345678901234567890123456"].concat();
+    let argv = serde_json::to_string(&["git", "push", fake_token.as_str()]).unwrap();
+    let worktree_str = format!("{repo_str}/wt-feature");
 
     append(Draft {
         repo_path: repo_str.clone(),
+        worktree_path: Some(worktree_str.clone()),
         action: "policy.eval".into(),
         actor_kind: Some(ActorKind::Agent),
         actor_id: Some("offline-dev".into()),
@@ -197,7 +201,7 @@ fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
         task_id: Some("task-offline-1".into()),
         before_ref: Some("deadbeef1".into()),
         after_ref: Some("cafebabe2".into()),
-        argv_json: Some(r#"["git","push","ghp_123456789012345678901234567890123456"]"#.into()),
+        argv_json: Some(argv),
         verdict_json: Some(r#"{"decision":"allow","rule_id":"r-local"}"#.into()),
         duration_ms: Some(42),
         outcome: Some(Outcome::Ok),
@@ -222,9 +226,7 @@ fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
 
         assert_eq!(report.event_count, 1);
         assert!(
-            !report
-                .content
-                .contains("ghp_123456789012345678901234567890123456"),
+            !report.content.contains(&fake_token),
             "secret must be redacted in {format:?}"
         );
         assert!(
@@ -232,13 +234,16 @@ fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
                 && report.content.contains("sess-offline-1")
                 && report.content.contains("task-offline-1")
                 && report.content.contains("deadbeef1")
-                && report.content.contains("cafebabe2"),
+                && report.content.contains("cafebabe2")
+                && report.content.contains(&worktree_str),
             "attribution fields must be present in {format:?}"
         );
 
         if format == AuditExportFormat::Csv {
             let header = report.content.lines().next().unwrap();
             for col in [
+                "repo_path",
+                "worktree_path",
                 "verdict_json",
                 "before_ref",
                 "after_ref",
@@ -269,4 +274,75 @@ fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
     let exported = std::fs::read_to_string(&out_file).unwrap();
     assert!(exported.contains("\"class_uid\":6003"));
     assert!(exported.contains("offline-dev"));
+
+    // Verify `--output` pointing to the repository ledger itself is rejected without corrupting it.
+    let db_path = ledger_path(&repo_str);
+    let bad_export_cmd = parse_audit(&[
+        OsString::from("export"),
+        OsString::from("--repo"),
+        OsString::from(&repo_str),
+        OsString::from("--format"),
+        OsString::from("json"),
+        OsString::from("--output"),
+        db_path.as_os_str().to_os_string(),
+    ])
+    .unwrap();
+    assert_ne!(
+        run_audit_cli(bad_export_cmd),
+        0,
+        "export must refuse to overwrite its own ledger"
+    );
+    assert!(
+        verify_audit_chain(&repo_str).unwrap().valid,
+        "ledger must remain intact after rejected overwrite"
+    );
+}
+
+#[test]
+fn damaged_v3_ledger_missing_chain_columns_fails_verification() {
+    let (_repo_dir, repo_str) = init_trusted_repo();
+    let db_path = ledger_path(&repo_str);
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA user_version = 3;
+            CREATE TABLE events (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                ulid           TEXT    NOT NULL UNIQUE,
+                ts_utc         TEXT    NOT NULL,
+                schema_version INTEGER NOT NULL,
+                repo_path      TEXT    NOT NULL,
+                worktree_path  TEXT,
+                actor_kind     TEXT    NOT NULL,
+                actor_id       TEXT,
+                session_id     TEXT,
+                task_id        TEXT,
+                action         TEXT    NOT NULL,
+                object         TEXT,
+                argv_json      TEXT,
+                outcome        TEXT    NOT NULL CHECK (outcome IN ('ok','failed','blocked')),
+                verdict_json   TEXT,
+                before_ref     TEXT,
+                after_ref      TEXT,
+                duration_ms    INTEGER,
+                detail_json    TEXT
+            );
+            ",
+        )
+        .unwrap();
+    }
+
+    let check = verify_audit_chain(&repo_str).expect("verify damaged v3 ledger");
+    assert!(
+        !check.valid,
+        "v3 ledger missing hash chain columns must fail verification"
+    );
+    assert!(check
+        .mismatch_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("missing required hash chain columns"));
 }

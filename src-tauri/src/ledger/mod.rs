@@ -427,7 +427,8 @@ fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
         .map_err(failed)?;
     Ok(schema_object_names()
         .iter()
-        .all(|name| present.contains(*name)))
+        .all(|name| present.contains(*name))
+        && present.contains("idx_events_chain_seq"))
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -694,7 +695,23 @@ pub struct LocalChainVerification {
 pub fn verify_local_chain_in_conn(
     conn: &Connection,
 ) -> Result<LocalChainVerification, LedgerError> {
+    let stamped = stamped_writer_version(conn)?;
     let has_chain = has_chain_columns(conn);
+    if stamped >= 3 && !has_chain {
+        return Ok(LocalChainVerification {
+            valid: false,
+            total_events: 0,
+            legacy_unchained_count: 0,
+            verified_count: 0,
+            genesis_event_id: None,
+            head_seq: None,
+            head_sha256: None,
+            mismatch_event_id: None,
+            mismatch_reason: Some(format!(
+                "ledger stamped at writer generation {stamped} is missing required hash chain columns"
+            )),
+        });
+    }
     let select_sql = if has_chain {
         "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                 actor_kind, actor_id, session_id, task_id, action, object,

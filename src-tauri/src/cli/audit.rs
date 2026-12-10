@@ -149,10 +149,75 @@ fn resolve_repo_arg(repo: Option<&str>) -> Result<String, String> {
     }
 }
 
+fn canonical_or_parent_canonical(path: &std::path::Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent_dir) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn ensure_output_not_ledger(repo_path: &str, output: &std::path::Path) -> Result<(), String> {
+    let ledger = waylode_lib::ledger::ledger_path(repo_path);
+    let target_canon = canonical_or_parent_canonical(output);
+    let ledger_canon = canonical_or_parent_canonical(&ledger);
+    let mut forbidden = vec![ledger_canon.clone()];
+    if let Some(base) = ledger_canon.to_str() {
+        forbidden.push(PathBuf::from(format!("{base}-wal")));
+        forbidden.push(PathBuf::from(format!("{base}-shm")));
+    }
+    if forbidden.iter().any(|p| p == &target_canon) {
+        return Err(format!(
+            "refusing to overwrite ledger file {}",
+            output.display()
+        ));
+    }
+    Ok(())
+}
+
 fn write_result(output: Option<&PathBuf>, content: &str) -> Result<(), String> {
     match output {
-        Some(path) => std::fs::write(path, content)
-            .map_err(|e| format!("could not write {}: {e}", path.display())),
+        Some(path) => {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audit-export");
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp_path, path)?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("could not write {}: {err}", path.display()));
+            }
+            Ok(())
+        }
         None => {
             let mut out = std::io::stdout().lock();
             out.write_all(content.as_bytes())
@@ -193,6 +258,9 @@ fn run_inner(cmd: AuditSubcommand) -> Result<i32, String> {
                 format,
             })
             .map_err(|e| e.into_message())?;
+            if let Some(out_path) = output.as_ref() {
+                ensure_output_not_ledger(&report.repo_path, out_path)?;
+            }
             write_result(output.as_ref(), &report.content)?;
             Ok(0)
         }

@@ -144,7 +144,7 @@ fn csv_cell(raw: &str) -> String {
 
 fn format_csv(events: &[RedactedAuditEvent]) -> String {
     let mut out = String::from(
-        "id,ulid,ts_utc,actor_kind,actor_id,session_id,task_id,action,object,argv_json,outcome,verdict_json,before_ref,after_ref,duration_ms,detail_json,chain_seq,prev_sha256,row_sha256\n",
+        "id,ulid,ts_utc,repo_path,worktree_path,actor_kind,actor_id,session_id,task_id,action,object,argv_json,outcome,verdict_json,before_ref,after_ref,duration_ms,detail_json,chain_seq,prev_sha256,row_sha256\n",
     );
     for ev in events {
         let duration_str = ev.duration_ms.map(|d| d.to_string()).unwrap_or_default();
@@ -153,6 +153,8 @@ fn format_csv(events: &[RedactedAuditEvent]) -> String {
             ev.id.to_string(),
             csv_cell(&ev.ulid),
             csv_cell(&ev.ts_utc),
+            csv_cell(&ev.repo_path),
+            csv_cell(ev.worktree_path.as_deref().unwrap_or("")),
             csv_cell(&ev.actor_kind),
             csv_cell(ev.actor_id.as_deref().unwrap_or("")),
             csv_cell(ev.session_id.as_deref().unwrap_or("")),
@@ -307,6 +309,8 @@ fn format_cef(events: &[RedactedAuditEvent]) -> String {
         push_cef_ext(&mut exts, "suid", Some(&ev.actor_kind));
         push_cef_ext(&mut exts, "suser", ev.actor_id.as_deref());
         push_cef_ext(&mut exts, "outcome", Some(&ev.outcome));
+        push_cef_ext(&mut exts, "filePath", Some(&ev.repo_path));
+        push_cef_ext(&mut exts, "oldFilePath", ev.worktree_path.as_deref());
         push_cef_ext(&mut exts, "fname", ev.object.as_deref());
         push_cef_ext(&mut exts, "msg", ev.argv_json.as_deref());
         if ev.session_id.is_some() {
