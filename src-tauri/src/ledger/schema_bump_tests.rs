@@ -110,6 +110,7 @@ fn assert_new_shape(conn: &Connection) {
     assert!(columns(conn, "events").contains(&"occurred_at".to_string()));
     assert!(columns(conn, "events").contains(&"reflog_ordinal".to_string()));
     assert!(columns(conn, "transcript_cursors").contains(&"fingerprint".to_string()));
+    assert!(columns(conn, "transcript_cursors").contains(&"parser_state".to_string()));
     for table in NEW_TABLES {
         assert!(has_object(conn, "table", table), "missing table {table}");
     }
@@ -747,4 +748,44 @@ fn a_current_ledger_missing_any_one_schema_object_is_repaired_on_the_next_open()
         let reopened = open(&db_path).unwrap();
         assert!(has_current_schema(&reopened).unwrap(), "{dropped:?}");
     }
+}
+
+/// An existing writer-generation-2 ledger created before `parser_state` was
+/// added upgrades automatically on open without bumping `WRITER_VERSION` and
+/// fast-paths on subsequent opens.
+#[test]
+fn writer_2_ledger_missing_parser_state_upgrades_automatically_on_open() {
+    let (_dir, repo) = repo_dir();
+    let db_path = ledger_path(&repo);
+    drop(open(&db_path).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE transcript_cursors;
+             CREATE TABLE transcript_cursors (
+               worktree_key TEXT NOT NULL,
+               file_key     TEXT NOT NULL,
+               byte_offset  INTEGER NOT NULL,
+               fingerprint  TEXT,
+               PRIMARY KEY (worktree_key, file_key)
+             );
+             INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
+             VALUES ('w1', 'f1', 42, 'fp1');",
+        )
+        .unwrap();
+        assert!(!has_current_schema(&conn).unwrap());
+    }
+    let reopened = open(&db_path).unwrap();
+    assert!(has_current_schema(&reopened).unwrap());
+    assert!(columns(&reopened, "transcript_cursors").contains(&"parser_state".to_string()));
+    assert_eq!(version(&db_path), WRITER_VERSION);
+    let row: (i64, Option<String>, Option<String>) = reopened
+        .query_row(
+            "SELECT byte_offset, fingerprint, parser_state FROM transcript_cursors
+             WHERE worktree_key = 'w1' AND file_key = 'f1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (42, Some("fp1".to_string()), None));
 }

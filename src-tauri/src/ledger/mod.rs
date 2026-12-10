@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS transcript_cursors (
   file_key       TEXT NOT NULL,
   byte_offset    INTEGER NOT NULL,
   fingerprint    TEXT,
+  parser_state   TEXT,
   PRIMARY KEY (worktree_key, file_key)
 );
 -- CARD 27 (ft-9d043f74...4671), S6-08/S6-09: where reflog replay stopped, per
@@ -419,7 +420,8 @@ fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
         .map_err(failed)?;
     Ok(schema_object_names()
         .iter()
-        .all(|name| present.contains(*name)))
+        .all(|name| present.contains(*name))
+        && has_column(conn, "transcript_cursors", "parser_state").map_err(failed)?)
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -465,8 +467,18 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
+        add_column_if_missing(&tx, "transcript_cursors", "parser_state", "TEXT").map_err(failed)?;
     }
     tx.commit().map_err(failed)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    Ok(present > 0)
 }
 
 fn add_column_if_missing(
@@ -475,12 +487,7 @@ fn add_column_if_missing(
     column: &str,
     definition: &str,
 ) -> rusqlite::Result<()> {
-    let present: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
-        params![table, column],
-        |row| row.get(0),
-    )?;
-    if present == 0 {
+    if !has_column(conn, table, column)? {
         conn.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {definition}"
         ))?;
@@ -513,6 +520,7 @@ fn migrate_to_writer_2(conn: &Connection) -> rusqlite::Result<()> {
     add_column_if_missing(conn, "events", "occurred_at", "TEXT")?;
     add_column_if_missing(conn, "events", "reflog_ordinal", "INTEGER")?;
     add_column_if_missing(conn, "transcript_cursors", "fingerprint", "TEXT")?;
+    add_column_if_missing(conn, "transcript_cursors", "parser_state", "TEXT")?;
     let wanted = reflog_identity_index_sql();
     let stored: Option<String> = conn
         .query_row(
@@ -2474,6 +2482,10 @@ pub(crate) struct TranscriptProgress {
     /// by the same key. Absent for a cursor written before fingerprints existed
     /// (a NULL column), which is trusted on its offset alone.
     pub fingerprints: HashMap<String, String>,
+    /// Serialized non-secret parser state at each offset, by the same key.
+    /// Absent for sources that need no parser state or cursors written before
+    /// parser state persistence existed.
+    pub parser_states: HashMap<String, String>,
     /// The timestamp watermark that governed catch-up before byte offsets
     /// existed, frozen the first time this worktree was caught up under
     /// offsets. `None` until then; empty when there was no watermark.
@@ -2507,7 +2519,7 @@ pub(crate) fn transcript_progress_many(
             .map_err(failed)?;
         let mut offsets_stmt = conn
             .prepare(
-                "SELECT file_key, byte_offset, fingerprint FROM transcript_cursors
+                "SELECT file_key, byte_offset, fingerprint, parser_state FROM transcript_cursors
                  WHERE worktree_key = ?1",
             )
             .map_err(failed)?;
@@ -2523,6 +2535,7 @@ pub(crate) fn transcript_progress_many(
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?,
                             row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
                         ))
                     })
                     .map_err(failed)?
@@ -2530,15 +2543,20 @@ pub(crate) fn transcript_progress_many(
                     .map_err(failed)?;
                 let mut offsets = HashMap::new();
                 let mut fingerprints = HashMap::new();
-                for (key, offset, fingerprint) in rows {
+                let mut parser_states = HashMap::new();
+                for (key, offset, fingerprint, parser_state) in rows {
                     if let Some(fingerprint) = fingerprint {
                         fingerprints.insert(key.clone(), fingerprint);
+                    }
+                    if let Some(parser_state) = parser_state {
+                        parser_states.insert(key.clone(), parser_state);
                     }
                     offsets.insert(key, u64::try_from(offset).unwrap_or(0));
                 }
                 Ok(TranscriptProgress {
                     offsets,
                     fingerprints,
+                    parser_states,
                     baseline,
                 })
             })
@@ -2586,6 +2604,9 @@ pub(crate) struct TranscriptAdvance {
     /// from one rewritten past that offset. `None` leaves the check off for this
     /// cursor (the last line was too long to keep, or nothing was read).
     pub fingerprint: Option<String>,
+    /// Serialized non-secret parser state at `to`, for sources whose lines
+    /// depend on earlier context lines (e.g., Codex `session_meta` / `turn_context`).
+    pub parser_state: Option<String>,
     pub drafts: Vec<Draft>,
 }
 
@@ -2805,16 +2826,18 @@ pub(crate) fn advance_transcripts_family(
                     }
                 }
                 tx.execute(
-                    "INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint, parser_state)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(worktree_key, file_key) DO UPDATE SET
                         byte_offset = excluded.byte_offset,
-                        fingerprint = excluded.fingerprint",
+                        fingerprint = excluded.fingerprint,
+                        parser_state = excluded.parser_state",
                     params![
                         worktree,
                         advance.file_key,
                         i64::try_from(advance.to).unwrap_or(i64::MAX),
-                        advance.fingerprint
+                        advance.fingerprint,
+                        advance.parser_state
                     ],
                 )
                 .map_err(failed)?;

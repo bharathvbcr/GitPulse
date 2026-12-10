@@ -54,6 +54,7 @@ fn a1a_a_stale_cursor_behind_recorded_rows_replays_them() {
                 from: Some(full),
                 to: first,
                 fingerprint: None,
+                parser_state: None,
                 drafts: vec![],
             }],
         )
@@ -289,6 +290,7 @@ fn a2c_the_stored_identity_is_the_drafted_identity_under_redaction_and_caps() {
         from,
         to,
         fingerprint: None,
+        parser_state: None,
         drafts,
     };
     let first =

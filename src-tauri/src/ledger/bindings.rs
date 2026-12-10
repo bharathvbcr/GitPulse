@@ -1815,6 +1815,7 @@ mod tests {
                 from,
                 to: 1,
                 fingerprint: None,
+                parser_state: None,
                 drafts: vec![transcript_draft(repo, key)],
             }],
         )

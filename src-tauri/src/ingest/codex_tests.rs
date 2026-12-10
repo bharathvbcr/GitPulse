@@ -654,6 +654,12 @@ fn a_resume_deferred_by_the_budget_leaves_the_pass_truncated_and_is_read_next_pa
 
     let (first, deferred, next) = with_roots(Some(claude.path()), Some(codex.path()), || {
         let first = pair.pass();
+        // Clear saved parser_state to exercise the fallback prefix-replay
+        // budget deferral path (legacy cursors without parser_state).
+        rusqlite::Connection::open(ledger::ledger_path(w1))
+            .unwrap()
+            .execute("UPDATE transcript_cursors SET parser_state = NULL", [])
+            .unwrap();
         append_text(&path, &(run(5, "later", w1) + "\n"));
         pass::RESUME_BUDGET.with(|budget| budget.set(Some(0)));
         let deferred = pair.pass();
@@ -870,6 +876,386 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
     );
+}
+
+fn turn_context(second: u32, cwd: &str) -> String {
+    envelope(
+        second,
+        "turn_context",
+        serde_json::json!({ "turn_id": format!("t_{second}"), "cwd": cwd }),
+    )
+}
+
+#[test]
+fn a_resumed_codex_rollout_with_saved_parser_state_spends_zero_resume_budget_and_skips_recover() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "SAVED-STATE");
+    write_lines(
+        &path,
+        &[
+            session_meta("SAVED-STATE", w1),
+            run(1, "first-cmd", w1),
+            turn_context(2, w2),
+        ],
+    );
+
+    let (first, second, recovers) = with_roots(Some(claude.path()), Some(codex.path()), || {
+        let first = pair.pass();
+        // Verify saved parser_state contains only non-secret protocol metadata.
+        let progress = ledger::transcript_progress(w1, w1).unwrap();
+        let file_key = ledger::transcript_key(&path);
+        let saved = progress
+            .parser_states
+            .get(&file_key)
+            .expect("parser_state persisted on commit");
+        let parsed: serde_json::Value = serde_json::from_str(saved).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.len(), 4, "only thread, cwd, version, lost: {obj:?}");
+        assert_eq!(obj["thread"], "SAVED-STATE");
+        assert_eq!(obj["cwd"], w2.as_str());
+        assert_eq!(obj["version"], "0.149.1");
+        assert_eq!(obj["lost"], false);
+        assert!(
+            !saved.contains("first-cmd"),
+            "commands/prompts must never be stored in parser_state"
+        );
+
+        append_text(&path, &(patch(3, "*** Update File: rel.rs") + "\n"));
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        pass::RESUME_BUDGET.with(|budget| budget.set(Some(0)));
+        let _restore = std::mem::DropGuard::new((), |()| {
+            pass::RESUME_BUDGET.with(|budget| budget.set(None));
+        });
+        let second = pair.pass();
+        let recovers = codex::RECOVER_CALLS.with(std::cell::Cell::get);
+        (first, second, recovers)
+    });
+
+    assert!(first.finished(), "{first:?}");
+    assert!(second.finished(), "{second:?}");
+    assert_eq!(
+        recovers, 0,
+        "saved parser_state must skip CodexParser::recover completely"
+    );
+    assert_eq!(second.recorded, 1, "{second:?}");
+    let all = rows(w1);
+    assert_eq!(all.len(), 2);
+    let second_row = all
+        .iter()
+        .find(|e| e.object.as_deref().is_some_and(|o| o.ends_with("rel.rs")))
+        .expect("appended relative patch attributed using restored turn_context cwd");
+    assert_eq!(second_row.session_id.as_deref(), Some("SAVED-STATE"));
+    assert_eq!(second_row.worktree_path.as_deref(), Some(w2.as_str()));
+}
+
+#[test]
+fn a_codex_rollout_past_resume_file_bytes_continues_attributing_with_saved_parser_state() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "HUGE-ROLLOUT");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // Build a sparse rollout file larger than RESUME_FILE_BYTES (128 MiB):
+    // head at 0, a line ending past 128 MiB so cursor offset > 128 MiB.
+    let head = session_meta("HUGE-ROLLOUT", repo) + "\n";
+    let past_limit: u64 = (128 << 20) + 4096;
+    let tail = run(1, "before-cursor", repo) + "\n";
+    let cursor_offset = past_limit + tail.len() as u64;
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(head.as_bytes()).unwrap();
+        f.seek(SeekFrom::Start(past_limit)).unwrap();
+        f.write_all(tail.as_bytes()).unwrap();
+        f.sync_data().unwrap();
+    }
+    let meta = std::fs::metadata(&path).unwrap();
+    let stat = meta.modified().ok().and_then(|m| {
+        let d = m.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((meta.len(), u64::try_from(d.as_nanos()).ok()?))
+    });
+    let head_bytes = &head.as_bytes()[..head.len().min(ledger::CURSOR_FINGERPRINT_BYTES)];
+    let tail_start = tail.len().saturating_sub(ledger::CURSOR_FINGERPRINT_BYTES);
+    let tail_bytes = &tail.as_bytes()[tail_start..];
+    let fingerprint = ledger::cursor_fingerprint(head_bytes, tail_bytes, stat);
+    let saved_state = serde_json::json!({
+        "thread": "HUGE-ROLLOUT",
+        "cwd": repo,
+        "version": "0.149.1",
+        "lost": false,
+    })
+    .to_string();
+
+    let file_key = ledger::transcript_key(&path);
+    ledger::advance_transcripts(
+        repo,
+        repo,
+        vec![ledger::TranscriptAdvance {
+            file_key: file_key.clone(),
+            from: None,
+            to: cursor_offset,
+            fingerprint,
+            parser_state: Some(saved_state),
+            drafts: Vec::new(),
+        }],
+    )
+    .unwrap();
+
+    // Append a new tool call past 128 MiB and verify attribution without lost=true.
+    append_text(&path, &(run(2, "after-128mib", repo) + "\n"));
+    let (out, recovers) = with_roots(Some(claude.path()), Some(codex.path()), || {
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        pass::RESUME_BUDGET.with(|budget| budget.set(Some(0)));
+        let _restore = std::mem::DropGuard::new((), |()| {
+            pass::RESUME_BUDGET.with(|budget| budget.set(None));
+        });
+        let out = ingest_transcripts(repo);
+        (out, codex::RECOVER_CALLS.with(std::cell::Cell::get))
+    });
+
+    assert!(out.finished(), "{out:?}");
+    assert_eq!(recovers, 0, "must not call recover past 128 MiB");
+    assert_eq!(out.recorded, 1, "{out:?}");
+    assert_eq!(out.skipped_lines, 0, "{out:?}");
+    let events = rows(repo);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].object.as_deref(), Some("after-128mib"));
+    assert_eq!(events[0].session_id.as_deref(), Some("HUGE-ROLLOUT"));
+    let progress = ledger::transcript_progress(repo, repo).unwrap();
+    let persisted: serde_json::Value =
+        serde_json::from_str(progress.parser_states.get(&file_key).unwrap()).unwrap();
+    assert_eq!(persisted["lost"], false);
+}
+
+#[test]
+fn legacy_cursor_without_parser_state_or_malformed_state_recovers_once_then_persists() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "LEGACY-UPGRADE");
+    write_lines(
+        &path,
+        &[session_meta("LEGACY-UPGRADE", repo), run(1, "c1", repo)],
+    );
+
+    with_roots(Some(claude.path()), Some(codex.path()), || {
+        assert_eq!(ingest_transcripts(repo).recorded, 1);
+
+        // 1. Legacy NULL parser_state: falls back to recover once, then persists.
+        rusqlite::Connection::open(ledger::ledger_path(repo))
+            .unwrap()
+            .execute("UPDATE transcript_cursors SET parser_state = NULL", [])
+            .unwrap();
+        append_text(&path, &(run(2, "c2", repo) + "\n"));
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        let upgraded = ingest_transcripts(repo);
+        assert_eq!(upgraded.recorded, 1, "{upgraded:?}");
+        assert_eq!(codex::RECOVER_CALLS.with(std::cell::Cell::get), 1);
+
+        // Next append uses persisted parser_state with 0 recovers.
+        append_text(&path, &(run(3, "c3", repo) + "\n"));
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        let steady = ingest_transcripts(repo);
+        assert_eq!(steady.recorded, 1, "{steady:?}");
+        assert_eq!(codex::RECOVER_CALLS.with(std::cell::Cell::get), 0);
+
+        // 2. Malformed parser_state: falls back to recover once, overwrites with valid JSON.
+        rusqlite::Connection::open(ledger::ledger_path(repo))
+            .unwrap()
+            .execute(
+                "UPDATE transcript_cursors SET parser_state = '{not-json'",
+                [],
+            )
+            .unwrap();
+        append_text(&path, &(run(4, "c4", repo) + "\n"));
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        let repaired = ingest_transcripts(repo);
+        assert_eq!(repaired.recorded, 1, "{repaired:?}");
+        assert_eq!(codex::RECOVER_CALLS.with(std::cell::Cell::get), 1);
+    });
+    assert_eq!(rows(repo).len(), 4);
+}
+
+#[test]
+fn a_rebased_codex_rollout_ignores_stale_parser_state_and_falls_back_to_recover() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "REBASED");
+    let first_line = session_meta("REBASED", w1);
+    let second_line = run(1, "initial", w1);
+    write_lines(&path, &[first_line, second_line.clone()]);
+
+    with_roots(Some(claude.path()), Some(codex.path()), || {
+        assert_eq!(pair.pass().recorded, 1);
+
+        // Edit the early context line before the cursor (keeping the tail line
+        // intact so Standing::Rebased triggers) and append a relative patch.
+        write_lines(
+            &path,
+            &[
+                session_meta("REBASED", w2),
+                turn_context(1, w2),
+                second_line,
+                patch(2, "*** Update File: moved.rs"),
+            ],
+        );
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        let rebased = pair.pass();
+        assert_eq!(rebased.recorded, 1, "{rebased:?}");
+        assert_eq!(
+            codex::RECOVER_CALLS.with(std::cell::Cell::get),
+            1,
+            "rebased cursor must ignore stale parser_state and call recover"
+        );
+    });
+
+    let moved = rows(w1)
+        .into_iter()
+        .find(|e| e.object.as_deref().is_some_and(|o| o.ends_with("moved.rs")))
+        .expect("rebased call recorded under updated worktree");
+    assert_eq!(moved.worktree_path.as_deref(), Some(w2.as_str()));
+}
+
+#[test]
+fn catch_up_many_walks_global_roots_once_opens_appended_files_once_and_prunes_each_repo() {
+    let r1_dir = tempfile::tempdir().unwrap();
+    let r2_dir = tempfile::tempdir().unwrap();
+    let r3_dir = tempfile::tempdir().unwrap();
+    for dir in [&r1_dir, &r2_dir, &r3_dir] {
+        use crate::test_support::{git_in, trust_repo};
+        let root = dir.path();
+        git_in(root, &["init", "-b", "main"]);
+        std::fs::write(root.join("seed.txt"), "seed").unwrap();
+        git_in(root, &["add", "seed.txt"]);
+        git_in(root, &["commit", "-m", "seed"]);
+        trust_repo(root);
+    }
+    let repos: Vec<String> = [&r1_dir, &r2_dir, &r3_dir]
+        .iter()
+        .map(|d| {
+            d.path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let claude = tempfile::tempdir().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let claude_file = claude.path().join_parts("slug/shared.jsonl");
+    let codex_file = rollout_path(codex.path(), "SHARED-CODEX");
+    write_lines(
+        &claude_file,
+        &[
+            claude_edit(&repos[0], "C1", 1, &format!("{}/a.rs", repos[0])),
+            claude_edit(&repos[1], "C1", 2, &format!("{}/b.rs", repos[1])),
+        ],
+    );
+    write_lines(
+        &codex_file,
+        &[
+            session_meta("SHARED-CODEX", &repos[2]),
+            run(3, "cargo check", &repos[2]),
+            run(4, "cargo test", &repos[0]),
+        ],
+    );
+    let pairs: Vec<(&str, &str)> = repos.iter().map(|r| (r.as_str(), r.as_str())).collect();
+
+    with_roots(Some(claude.path()), Some(codex.path()), || {
+        pass::ROOT_WALKS.with(|w| w.set(0));
+        pass::FILE_OPENS.with(|o| o.set(0));
+        let first = catch_up_many_bounded(&pairs, None);
+        assert_eq!(first.len(), 3);
+        assert_eq!(
+            pass::ROOT_WALKS.with(std::cell::Cell::get),
+            2,
+            "1 Claude root + 1 Codex root walked once across all 3 repos"
+        );
+        assert_eq!(
+            pass::FILE_OPENS.with(std::cell::Cell::get),
+            2,
+            "1 Claude file + 1 Codex file opened once across all 3 repos"
+        );
+        assert_eq!(rows(&repos[0]).len(), 2, "{:?}", first[0]);
+        assert_eq!(rows(&repos[1]).len(), 1, "{:?}", first[1]);
+        assert_eq!(rows(&repos[2]).len(), 1, "{:?}", first[2]);
+        assert!(first.iter().all(|c| !c.truncated), "{first:?}");
+
+        // Append new calls for all 3 repos to the Codex rollout: only the Codex
+        // file opens once, roots walk once, and 0 prefix recovers run.
+        append_text(
+            &codex_file,
+            &format!(
+                "{}\n{}\n{}\n",
+                run(5, "r0-next", &repos[0]),
+                run(6, "r1-next", &repos[1]),
+                run(7, "r2-next", &repos[2]),
+            ),
+        );
+        pass::ROOT_WALKS.with(|w| w.set(0));
+        pass::FILE_OPENS.with(|o| o.set(0));
+        codex::RECOVER_CALLS.with(|c| c.set(0));
+        let second = catch_up_many_bounded(&pairs, None);
+        assert_eq!(pass::ROOT_WALKS.with(std::cell::Cell::get), 2);
+        assert_eq!(
+            pass::FILE_OPENS.with(std::cell::Cell::get),
+            1,
+            "only the appended Codex rollout should be opened once"
+        );
+        assert_eq!(codex::RECOVER_CALLS.with(std::cell::Cell::get), 0);
+        for (i, out) in second.iter().enumerate() {
+            assert_eq!(out.recorded, 1, "repo {i}: {out:?}");
+            assert_eq!(out.transcripts, 1, "repo {i}: {out:?}");
+            assert!(!out.truncated, "repo {i}: {out:?}");
+        }
+
+        // Remove the Claude transcript and verify stale cursor forgetting runs
+        // independently for each repo while keeping each repo error-free.
+        let claude_key = ledger::transcript_key(&claude_file);
+        let cursor_count = |repo: &str| -> i64 {
+            let conn = rusqlite::Connection::open(ledger::ledger_path(repo)).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM transcript_cursors WHERE file_key = ?1",
+                [&claude_key],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        for (i, repo) in repos.iter().enumerate() {
+            assert_eq!(
+                cursor_count(repo),
+                1,
+                "Claude cursor present before delete for repo {i}"
+            );
+        }
+        std::fs::remove_file(&claude_file).unwrap();
+        let third = catch_up_many_bounded(&pairs, None);
+        for (i, out) in third.iter().enumerate() {
+            assert!(!out.truncated, "repo {i}: {out:?}");
+            assert!(
+                out.error.is_empty(),
+                "repo {i} should finish cleanly: {out:?}"
+            );
+            assert_eq!(
+                out.stale_cursors, 0,
+                "vanished cursor forgotten for repo {i}"
+            );
+            assert_eq!(
+                cursor_count(&repos[i]),
+                0,
+                "vanished Claude cursor removed from ledger for repo {i}"
+            );
+        }
+    });
 }
 
 mod adv2_w4l1;
