@@ -273,6 +273,90 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Saves `.gitpulse/hooks.json` without auto-approving it. Returns the fresh
+/// preview so the UI can show the exact file text for explicit user approval.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, &config)
+    })
+    .await
+}
+
+/// Imports `conductor.json` scripts into `.gitpulse/hooks.json` as an
+/// unapproved draft. Never executes or auto-approves anything.
+#[tauri::command(async)]
+pub async fn cmd_import_conductor_hooks(
+    repo_path: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::import_conductor_hooks(&repo)
+    })
+    .await
+}
+
+/// Reads `.worktreeinclude` and runs `scan_worktree_include` for secret-copy warnings.
+#[tauri::command(async)]
+pub async fn cmd_read_worktree_include(
+    repo_path: String,
+) -> Result<crate::leak_scan::worktree_include::WorktreeIncludeFile, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::leak_scan::worktree_include::read_worktree_include_file(&repo)
+    })
+    .await
+}
+
+/// Saves `.worktreeinclude` and returns its secret-copy scan report.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_include(
+    repo_path: String,
+    content: String,
+) -> Result<crate::leak_scan::worktree_include::WorktreeIncludeFile, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::leak_scan::worktree_include::save_worktree_include_file(&repo, &content)
+    })
+    .await
+}
+
+/// Executes a named approved Run action inside `worktree_path` with its
+/// allocated 10-port block and repository environment variables.
+#[tauri::command(async)]
+pub async fn cmd_run_worktree_action(
+    repo_path: String,
+    worktree_path: String,
+    action_name: String,
+) -> Result<crate::engine::worktree_hooks::HookExecutionResult, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let wt = crate::engine::git_cli::validate_repo(&worktree_path)?;
+        let entries = crate::engine::worktree::read_worktree_entries(&repo)?;
+        let target_id = crate::engine::worktree::lane_identity(&wt);
+        let branch = entries
+            .iter()
+            .find(|e| {
+                crate::engine::worktree::lane_identity(std::path::Path::new(&e.path)) == target_id
+            })
+            .and_then(|e| e.branch.clone())
+            .unwrap_or_default();
+        let port_range = crate::engine::worktree_ports::acquire_port_lease(&repo, &wt).ok();
+        let env_owned =
+            crate::engine::worktree_ports::build_hook_env(&repo, &wt, &branch, None, port_range);
+        let env_refs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        crate::engine::run_repo_action(&repo, &wt, &action_name, &env_refs)
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(
@@ -314,7 +398,57 @@ pub(crate) fn remove_worktree_guarded(
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
     let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
     let policy = gate(repo_path, &refs)?;
-    let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+
+    let mut hook_notice = None;
+    let mut hook_error = None;
+    let plain_target = crate::engine::process::plain_path_text(target_path);
+    let target_dir = std::path::Path::new(&plain_target);
+    if target_dir.is_dir() {
+        if let Ok(repo) = crate::engine::git_cli::validate_repo(repo_path) {
+            let entries = crate::engine::worktree::read_worktree_entries(&repo).unwrap_or_default();
+            let target_id = crate::engine::worktree::lane_identity(target_dir);
+            let is_primary = entries.first().is_some_and(|primary| {
+                crate::engine::worktree::lane_identity(std::path::Path::new(&primary.path))
+                    == target_id
+            });
+            if !is_primary {
+                let branch = entries
+                    .iter()
+                    .find(|e| {
+                        crate::engine::worktree::lane_identity(std::path::Path::new(&e.path))
+                            == target_id
+                    })
+                    .and_then(|e| e.branch.clone())
+                    .unwrap_or_default();
+                let port_range = crate::engine::worktree_ports::lookup_port_lease(
+                    &repo, target_dir,
+                )
+                .or_else(|| {
+                    crate::engine::worktree_ports::acquire_port_lease(&repo, target_dir).ok()
+                });
+                let env_owned = crate::engine::worktree_ports::build_hook_env(
+                    &repo, target_dir, &branch, None, port_range,
+                );
+                let env_refs: Vec<(&str, &str)> = env_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                match crate::engine::run_repo_hooks(&repo, target_dir, "pre_remove", &env_refs) {
+                    Ok(outcome) => hook_notice = outcome.skipped,
+                    Err(e) => {
+                        if !force {
+                            return Err(e);
+                        }
+                        hook_error = Some(e.into_message());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+    output.hook_notice = hook_notice;
+    output.hook_error = hook_error;
     Ok(Guarded { policy, output })
 }
 
@@ -2129,5 +2263,104 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_guarded_runs_approved_pre_remove_blocks_on_failure_and_releases_ports() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_ok = wt_parent.path().join("wt-teardown-ok");
+        let wt_fail = wt_parent.path().join("wt-teardown-fail");
+        let marker = wt_parent.path().join("pre_remove.marker");
+
+        crate::engine::worktree::add_worktree_extended(
+            repo.to_str().unwrap(),
+            wt_ok.to_str().unwrap(),
+            Some("feat/teardown-ok"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let lease_ok = crate::engine::worktree_ports::acquire_port_lease(repo, &wt_ok).unwrap();
+
+        let hooks_ok = crate::engine::worktree_hooks::WorktreeHooksConfig {
+            pre_remove: vec![format!(
+                "echo $WAYLODE_PORT:$WAYLODE_PORT_END:$WAYLODE_WORKSPACE_NAME > \"{}\"",
+                marker.display()
+            )],
+            ..Default::default()
+        };
+        let preview = crate::engine::save_worktree_hooks(repo, &hooks_ok).unwrap();
+        crate::engine::approve_worktree_hooks(repo, &preview.content).unwrap();
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let removed = remove_worktree_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            wt_ok.to_str().unwrap(),
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .unwrap();
+        assert!(removed.output.hook_error.is_none());
+        assert!(removed.output.hook_notice.is_none());
+        assert!(!wt_ok.exists());
+        let written = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            written.trim(),
+            format!("{}:{}:wt-teardown-ok", lease_ok.start, lease_ok.end)
+        );
+        assert!(
+            crate::engine::worktree_ports::lookup_port_lease(repo, &wt_ok).is_none(),
+            "port lease must be released on removal"
+        );
+
+        // Failing pre_remove hook blocks non-forced deletion and keeps the worktree intact.
+        crate::engine::worktree::add_worktree_extended(
+            repo.to_str().unwrap(),
+            wt_fail.to_str().unwrap(),
+            Some("feat/teardown-fail"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let hooks_fail = crate::engine::worktree_hooks::WorktreeHooksConfig {
+            pre_remove: vec!["exit 9".to_string()],
+            ..Default::default()
+        };
+        let preview_fail = crate::engine::save_worktree_hooks(repo, &hooks_fail).unwrap();
+        crate::engine::approve_worktree_hooks(repo, &preview_fail.content).unwrap();
+
+        let err = remove_worktree_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            wt_fail.to_str().unwrap(),
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .unwrap_err();
+        assert!(err.contains("pre_remove"), "{}", err.message());
+        assert!(
+            wt_fail.exists(),
+            "worktree must remain intact when non-forced pre_remove fails"
+        );
+
+        // Force-removal records hook_error and removes the worktree.
+        let forced = remove_worktree_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            wt_fail.to_str().unwrap(),
+            true,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .unwrap();
+        assert!(forced.output.hook_error.is_some());
+        assert!(!wt_fail.exists());
     }
 }

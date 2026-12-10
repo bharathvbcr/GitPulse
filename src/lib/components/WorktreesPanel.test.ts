@@ -456,3 +456,48 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+describe("WorktreesPanel Hooks & Environment drawer, Run actions, and port blocks", () => {
+  const drawerSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "WorktreeHooksDrawer.svelte"),
+    "utf8",
+  );
+
+  it("renders a Hooks and Environment toggle in the panel header", () => {
+    const { body } = render(WorktreesPanel);
+    expect(body).toContain('aria-label="Hooks and Environment"');
+    expect(body).toContain('data-testid="worktree-hooks-drawer-toggle"');
+  });
+
+  it("wires the inline Hooks & Environment drawer for hooks, run actions, Conductor import, .worktreeinclude, and explicit approval", () => {
+    expect(source).toContain("loadWorktreeHooksDrawer");
+    expect(source).toContain('import("./WorktreeHooksDrawer.svelte")');
+    expect(drawerSource).toContain('"cmd_save_worktree_hooks"');
+    expect(drawerSource).toContain('"cmd_import_conductor_hooks"');
+    expect(drawerSource).toContain('"cmd_read_worktree_include"');
+    expect(drawerSource).toContain('"cmd_save_worktree_include"');
+    expect(drawerSource).toContain('"cmd_approve_worktree_hooks"');
+    expect(drawerSource).toContain("post_create");
+    expect(drawerSource).toContain("pre_remove");
+    expect(drawerSource).toContain("pre_merge");
+    expect(drawerSource).toContain("post_merge");
+    expect(drawerSource).toContain('data-testid="worktree-include-live-warnings"');
+    expect(drawerSource).toContain('data-testid="worktree-include-scan-warnings"');
+  });
+
+  it("exposes a Run action button on each row rail and displays the allocated port range on line two", () => {
+    expect(source).toContain('data-testid="worktree-run-action"');
+    expect(source).toContain('"cmd_run_worktree_action"');
+    expect(source).toContain('data-testid="worktree-port-range"');
+    expect(source).toContain(":{wt.port_start}-{wt.port_end}");
+
+    const reset = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    );
+    expect(reset).toContain("showHooksDrawer = false;");
+    expect(reset).toContain("actionPickerPath = null;");
+    expect(reset).toContain("actionResults = {};");
+    expect(reset).toContain("actionErrors = {};");
+  });
+});

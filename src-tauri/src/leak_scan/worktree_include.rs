@@ -57,6 +57,13 @@ pub struct WorktreeIncludeScan {
     pub unreadable_reason: Option<String>,
 }
 
+/// Contents of `.worktreeinclude` paired with its secret-copy scan report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorktreeIncludeFile {
+    pub content: String,
+    pub scan: WorktreeIncludeScan,
+}
+
 impl WorktreeIncludeScan {
     pub fn has_warnings(&self) -> bool {
         !self.warnings.is_empty() || self.unreadable_reason.is_some()
@@ -380,6 +387,70 @@ pub fn scan_worktree_include(repo_root: &Path) -> WorktreeIncludeScan {
         warnings,
         unreadable_reason: None,
     }
+}
+
+/// Reads `<repo_root>/.worktreeinclude` (returning empty string if absent)
+/// alongside its secret-copy scan report.
+pub fn read_worktree_include_file(
+    repo_root: &Path,
+) -> Result<WorktreeIncludeFile, crate::ipc_error::CommandError> {
+    let include_path = repo_root.join(WORKTREE_INCLUDE_FILE);
+    let content = match std::fs::symlink_metadata(&include_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "{WORKTREE_INCLUDE_FILE} is a symlink or non-regular file and was not followed"
+                )
+                .into());
+            }
+            if meta.len() > MAX_INCLUDE_FILE_BYTES {
+                return Err(format!(
+                    "{WORKTREE_INCLUDE_FILE} exceeds {MAX_INCLUDE_FILE_BYTES} bytes"
+                )
+                .into());
+            }
+            std::fs::read_to_string(&include_path)
+                .map_err(|e| format!("Could not read {WORKTREE_INCLUDE_FILE}: {e}"))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Could not inspect {WORKTREE_INCLUDE_FILE}: {e}").into()),
+    };
+    let scan = scan_worktree_include(repo_root);
+    Ok(WorktreeIncludeFile { content, scan })
+}
+
+/// Writes `<repo_root>/.worktreeinclude` atomically (after checking repository
+/// trust, symlink safety, and size cap) and returns the saved content alongside
+/// a fresh `scan_worktree_include` secret-copy warning report.
+pub fn save_worktree_include_file(
+    repo_root: &Path,
+    content: &str,
+) -> Result<WorktreeIncludeFile, crate::ipc_error::CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    if (content.len() as u64) > MAX_INCLUDE_FILE_BYTES {
+        return Err(
+            format!("{WORKTREE_INCLUDE_FILE} exceeds {MAX_INCLUDE_FILE_BYTES} bytes").into(),
+        );
+    }
+    let include_path = repo_root.join(WORKTREE_INCLUDE_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&include_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing {WORKTREE_INCLUDE_FILE}: it is a symlink or non-regular file"
+            )
+            .into());
+        }
+    }
+    let staged = repo_root.join(".worktreeinclude.tmp");
+    std::fs::write(&staged, content)
+        .map_err(|e| format!("Could not write {WORKTREE_INCLUDE_FILE}: {e}"))?;
+    std::fs::rename(&staged, &include_path)
+        .map_err(|e| format!("Could not commit {WORKTREE_INCLUDE_FILE}: {e}"))?;
+    let scan = scan_worktree_include(repo_root);
+    Ok(WorktreeIncludeFile {
+        content: content.to_string(),
+        scan,
+    })
 }
 
 #[cfg(test)]

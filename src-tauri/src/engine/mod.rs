@@ -39,6 +39,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod worktree_ports;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
@@ -49,8 +50,12 @@ pub use agent_bus::{
 pub use cow_clone::{reflink_copy_dir, reflink_ignored_caches, ReflinkResult};
 pub use portless::{detect_worktree_routes, hash_port, read_portless_routes, WorktreeRouteInfo};
 pub use worktree_hooks::{
-    approve_worktree_hooks, preview_worktree_hooks, run_repo_hooks, HookExecutionResult,
-    HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
+    approve_worktree_hooks, import_conductor_hooks, preview_worktree_hooks, run_repo_action,
+    run_repo_hooks, save_worktree_hooks, HookExecutionResult, HookOutcome, WorktreeHooksConfig,
+    WorktreeHooksPreview, WorktreeRunAction,
+};
+pub use worktree_ports::{
+    acquire_port_lease, build_hook_env, lookup_port_lease, release_port_lease, WorktreePortRange,
 };
 
 pub use commit_signature::{CommitSignature, CommitSignatureCheck, SignatureStatus};

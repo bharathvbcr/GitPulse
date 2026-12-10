@@ -260,6 +260,10 @@ export interface WorktreeInfo {
   diff_stat: WorktreeDiffStat | null;
   main_divergence: WorktreeDivergence | null;
   active_routes: WorktreeRouteInfo[];
+  /** Start of the deterministic 10-port block leased to this worktree, if any. */
+  port_start?: number;
+  /** End of the deterministic 10-port block leased to this worktree, if any. */
+  port_end?: number;
   /**
    * Why measurements are absent or partial: a bare entry, one past the scan
    * limit, a missing directory, or a read that failed or was deferred under
@@ -322,6 +326,10 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** A `pre_remove` hook failed during forced removal. */
+  hook_error?: string | null;
+  /** `pre_remove` hooks were listed by the repository but not approved, so none ran. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -352,11 +360,68 @@ export type MergeTeardownError =
 /** `engine::merge_tree::HeldReason`. */
 export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_locked" | "commit_hooks";
 
+/** `engine::worktree_hooks::WorktreeRunAction`. */
+export interface WorktreeRunAction {
+  name: string;
+  command: string;
+}
+
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {
   post_create: string[];
+  pre_remove: string[];
   pre_merge: string[];
   post_merge: string[];
+  run_actions: WorktreeRunAction[];
+}
+
+/** `engine::worktree_hooks::HookExecutionResult`. */
+export interface HookExecutionResult {
+  hook_name: string;
+  command: string;
+  success: boolean;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
+
+/** `leak_scan::Hit`. */
+export interface Hit {
+  rule: string;
+  path: string;
+  line: number;
+}
+
+/** `leak_scan::worktree_include::SecretCopyCategory`. */
+export type SecretCopyCategory =
+  | "env_file"
+  | "private_key"
+  | "certificate"
+  | "credential_file"
+  | "detected_secret";
+
+/** `leak_scan::worktree_include::WorktreeIncludeWarning`. */
+export interface WorktreeIncludeWarning {
+  pattern: string;
+  line: number;
+  category: SecretCopyCategory;
+  matched_paths: string[];
+  secret_hits: Hit[];
+  message: string;
+}
+
+/** `leak_scan::worktree_include::WorktreeIncludeScan`. */
+export interface WorktreeIncludeScan {
+  present: boolean;
+  warnings: WorktreeIncludeWarning[];
+  unreadable_reason: string | null;
+}
+
+/** `leak_scan::worktree_include::WorktreeIncludeFile`. */
+export interface WorktreeIncludeFile {
+  content: string;
+  scan: WorktreeIncludeScan;
 }
 
 /**
@@ -446,7 +511,9 @@ export function worktreeSetupNotices(
   if (done.hook_error) {
     notices.push(when === "create"
       ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+      : when === "remove"
+        ? `The worktree was removed, but its pre-remove hook did not finish: ${done.hook_error}`
+        : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);

@@ -7,6 +7,8 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadWorktreeHooksDrawer: ViewLoader = () => import("./WorktreeHooksDrawer.svelte");
+  const loadWorktreeActionBar: ViewLoader = () => import("./WorktreeActionBar.svelte");
 </script>
 
 <script lang="ts">
@@ -14,7 +16,13 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import {
+    worktreeSetupNotices,
+    type HookExecutionResult,
+    type WorktreeHooksPreview,
+    type WorktreeInfo,
+    type WorktreeRouteInfo,
+  } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
@@ -42,6 +50,8 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    Play,
+    SlidersHorizontal,
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
@@ -111,6 +121,14 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let showHooksDrawer = $state(false);
+  let repoHooksLoaded = $state(false);
+  let repoHooksPreview = $state<WorktreeHooksPreview | null>(null);
+  let actionPickerPath = $state<string | null>(null);
+  let runningActionPath = $state<string | null>(null);
+  let actionResults = $state<Record<string, HookExecutionResult>>({});
+  let actionErrors = $state<Record<string, string>>({});
+  const configuredRunActions = $derived(repoHooksPreview?.config.run_actions ?? []);
 
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
@@ -267,6 +285,13 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      showHooksDrawer = false;
+      repoHooksLoaded = false;
+      repoHooksPreview = null;
+      actionPickerPath = null;
+      runningActionPath = null;
+      actionResults = {};
+      actionErrors = {};
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
@@ -584,6 +609,76 @@
 
   function open(wt: WorktreeInfo) {
     void repoStore.openRepo(wt.path);
+  }
+
+  async function refreshRepoHooksPreview(repo: string) {
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      if ($repoStore.currentPath === repo) {
+        repoHooksPreview = preview;
+        repoHooksLoaded = true;
+      }
+      return preview;
+    } catch {
+      return null;
+    }
+  }
+
+  async function runWorktreeAction(wt: WorktreeInfo, actionName: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const epoch = tabScope.epoch;
+    actionPickerPath = null;
+    runningActionPath = wt.path;
+    const nextErrors = { ...actionErrors };
+    delete nextErrors[wt.path];
+    actionErrors = nextErrors;
+    try {
+      const result = await invoke<HookExecutionResult>("cmd_run_worktree_action", {
+        repoPath: repo,
+        worktreePath: wt.path,
+        actionName,
+      });
+      if (!tabScope.isCurrent(epoch)) return;
+      actionResults = { ...actionResults, [wt.path]: result };
+    } catch (err: unknown) {
+      if (!tabScope.isCurrent(epoch)) return;
+      actionErrors = { ...actionErrors, [wt.path]: reportPanelError("worktrees", err) };
+    } finally {
+      if (tabScope.isCurrent(epoch) && runningActionPath === wt.path) {
+        runningActionPath = null;
+      }
+    }
+  }
+
+  async function triggerRowRunAction(wt: WorktreeInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const epoch = tabScope.epoch;
+    let actions = configuredRunActions;
+    if (!repoHooksLoaded) {
+      const preview = await refreshRepoHooksPreview(repo);
+      if (!tabScope.isCurrent(epoch)) return;
+      actions = preview?.config.run_actions ?? [];
+    }
+    if (actions.length === 0) {
+      showHooksDrawer = true;
+      return;
+    }
+    if (actions.length === 1) {
+      void runWorktreeAction(wt, actions[0].name);
+      return;
+    }
+    actionPickerPath = actionPickerPath === wt.path ? null : wt.path;
+  }
+
+  function dismissActionOutput(wtPath: string) {
+    const nextRes = { ...actionResults };
+    delete nextRes[wtPath];
+    actionResults = nextRes;
+    const nextErr = { ...actionErrors };
+    delete nextErr[wtPath];
+    actionErrors = nextErr;
   }
 
   async function forkLane(wt: WorktreeInfo) {
@@ -997,6 +1092,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={() => (showHooksDrawer = !showHooksDrawer)}
+        title="Configure worktree hooks, Run actions, and .worktreeinclude"
+        aria-label="Hooks and Environment"
+        data-testid="worktree-hooks-drawer-toggle"
+        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors {showHooksDrawer ? 'text-accent' : ''}"
+      >
+        <SlidersHorizontal size={11} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1099,6 +1203,22 @@
         </button>
       </div>
     </form>
+  {/if}
+
+  {#if showHooksDrawer && $repoStore.currentPath}
+    <LazyView
+      load={loadWorktreeHooksDrawer}
+      name="hooks and environment editor"
+      props={{
+        repoPath: $repoStore.currentPath,
+        onClose: () => (showHooksDrawer = false),
+        onHooksUpdated: (preview: WorktreeHooksPreview | null) => {
+          repoHooksPreview = preview;
+          repoHooksLoaded = true;
+          if (runHooks) hooksPreview = preview;
+        },
+      }}
+    />
   {/if}
 
   {#if error}
@@ -1282,6 +1402,24 @@
               <ExternalLink size={11} />
             </button>
             <button
+              onclick={() => triggerRowRunAction(wt)}
+              disabled={runningActionPath === wt.path}
+              title={
+                runningActionPath === wt.path
+                  ? "Running action…"
+                  : configuredRunActions.length === 0
+                    ? "Configure Run actions in Hooks and Environment"
+                    : configuredRunActions.length === 1
+                      ? `Run ${configuredRunActions[0].name}`
+                      : `Run an action in ${wt.name}`
+              }
+              aria-label="Run action for {wt.name}"
+              data-testid="worktree-run-action"
+              class="p-0.5 rounded-full {runningActionPath === wt.path ? 'opacity-50 cursor-not-allowed' : actionPickerPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
+            >
+              <Play size={11} />
+            </button>
+            <button
               onclick={() => void forkLane(wt)}
               disabled={forkingPath === wt.path}
               title={forkingPath === wt.path ? "Forking…" : forkConfirmPath === wt.path ? "Click Fork once more to create forked worktree" : "Fork this worktree and its Claude session"}
@@ -1387,6 +1525,15 @@
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
             {/if}
+            {#if wt.port_start && wt.port_end}
+              <span
+                class="gp-chip shrink-0 font-mono"
+                data-tone="neutral"
+                data-kind="count"
+                data-testid="worktree-port-range"
+                title="Allocated 10-port block (WAYLODE_PORT={wt.port_start}..{wt.port_end})"
+              >:{wt.port_start}-{wt.port_end}</span>
+            {/if}
             <span
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
@@ -1477,6 +1624,22 @@
             <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
               Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
             </div>
+          {/if}
+
+          {#if actionPickerPath === wt.path || actionErrors[wt.path] || actionResults[wt.path]}
+            <LazyView
+              load={loadWorktreeActionBar}
+              name="worktree action output"
+              props={{
+                showPicker: actionPickerPath === wt.path,
+                actions: configuredRunActions,
+                busy: runningActionPath === wt.path,
+                error: actionErrors[wt.path],
+                result: actionResults[wt.path],
+                onRun: (name: string) => void runWorktreeAction(wt, name),
+                onDismiss: () => dismissActionOutput(wt.path),
+              }}
+            />
           {/if}
 
           {#if aiSummaries[wt.path]}
