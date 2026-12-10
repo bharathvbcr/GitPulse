@@ -235,13 +235,68 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Diff side for an inline GitHub pull request review comment or thread. */
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  database_id: number | null;
+  author: string;
+  avatar_url: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: PrReviewCommentSide;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+}
+
+/** Mirrors `PullRequestReviewThreads` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThreads {
+  number: number;
+  threads: PullRequestReviewThread[];
+}
+
+/** Mirrors `PrThreadAction` in src-tauri/src/github/mod.rs. */
+export type PrThreadAction =
+  | { kind: "reply"; thread_id: string; body: string }
+  | { kind: "resolve"; thread_id: string }
+  | { kind: "unresolve"; thread_id: string };
+
+/** Mirrors `PrReviewInlineComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewInlineComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+  body: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      head_oid?: string;
+      comments?: PrReviewInlineComment[];
+    }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**

@@ -83,5 +83,71 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-publish-review-github"');
+    expect(prSource).toContain('data-testid="pr-inline-review-verdict"');
+    expect(prSource).toContain('data-testid="pr-inline-review-summary"');
+    expect(prSource).toContain("cmd_github_pr_review_threads");
+    expect(prSource).toContain('data-testid="pr-review-threads-degraded"');
+  });
+
+  it("renders active GitHub review threads inline and groups outdated threads in a collapsible drawer", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        reviewThreads: [
+          {
+            id: "PRRT_active",
+            path: "src/auth.ts",
+            line: 11,
+            original_line: 11,
+            side: "RIGHT",
+            is_resolved: false,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_1",
+                database_id: 1,
+                author: "alexchen",
+                avatar_url: "",
+                body: "Pin commit_id to head_oid so stale diffs reject cleanly.",
+                created_at: "2026-12-09T15:58:00Z",
+                url: "https://github.com/acme/gitpulse/pull/42#discussion_r1",
+              },
+            ],
+          },
+          {
+            id: "PRRT_outdated",
+            path: "src/legacy.ts",
+            line: null,
+            original_line: 5,
+            side: "RIGHT",
+            is_resolved: true,
+            is_outdated: true,
+            comments: [
+              {
+                id: "PRRC_2",
+                database_id: 2,
+                author: "bharathvbcr",
+                avatar_url: "",
+                body: "Outdated comment",
+                created_at: "2026-12-08T10:00:00Z",
+                url: "https://github.com/acme/gitpulse/pull/42#discussion_r2",
+              },
+            ],
+          },
+        ],
+        onReplyThread: () => {},
+        onToggleThreadResolved: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-github-thread"');
+    expect(body).toContain("@alexchen");
+    expect(body).toContain("Unresolved");
+    expect(body).toContain("Pin commit_id to head_oid so stale diffs reject cleanly.");
+    expect(body).toContain('data-testid="unified-github-thread-reply-btn"');
+    expect(body).toContain('data-testid="unified-github-thread-resolve-btn"');
+    expect(body).toContain('data-testid="unified-outdated-threads"');
+    expect(body).toContain("Outdated threads (1)");
   });
 });

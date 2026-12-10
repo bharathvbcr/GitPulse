@@ -198,6 +198,35 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Pull request review threads (`gh api graphql`). Read-only and lazily loaded
+/// when the Files tab opens.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestReviewThreads, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_threads(&repo_path, number)).await
+}
+
+/// Replies to, resolves, or unresolves an existing GitHub pull request review
+/// thread through `gh api graphql --input -`. Judged by the command gate first.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_thread_action(
+    repo_path: String,
+    action: crate::github::PrThreadAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let (argv, stdin_json) = crate::github::pr_thread_action_request(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_thread_action(&repo_path, &argv, &stdin_json)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
@@ -213,10 +242,15 @@ pub async fn cmd_github_pr_action(
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let (argv, stdin_json) =
+            crate::github::pr_action_request(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action_with_stdin(
+            &repo_path,
+            &argv,
+            stdin_json.as_deref().map(str::as_bytes),
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
