@@ -457,6 +457,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // _run, _replay and _reset.
     // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
     // _export_folder, _open_session, _close_session and _apply_session.
+    // cmd_agent_connect_resolve_conflict (#168's Agent Connect duplicate conflict
+    // fix) is already part of the counts above; #168's own bump recorded it as 474
+    // against 473.
     // This is the annotated-command count `bun run check:ipc` reports.
     expect(found.size).toBe(565);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
@@ -517,6 +520,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_host_load_park")).toBe(true);
     expect(found.has("cmd_agent_connect_plan")).toBe(true);
     expect(found.has("cmd_agent_connect_apply")).toBe(true);
+    expect(found.has("cmd_agent_connect_resolve_conflict")).toBe(true);
     expect(found.has("cmd_list_op_snapshots")).toBe(true);
     expect(found.has("cmd_undo_op_snapshot")).toBe(true);
     expect(found.has("cmd_terminal_deliver_peer")).toBe(true);
