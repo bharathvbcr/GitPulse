@@ -432,7 +432,11 @@
   const RAIL_MIN_BOARD_PX = 860;
   /** 0 until the board has been measured; a hidden pane measures 0 and keeps the last real width. */
   let boardWidth = $state(0);
-  const railNarrow = $derived(boardWidth > 0 && boardWidth < RAIL_MIN_BOARD_PX);
+  /** Width of any open side docks (.editor-dock, .workspace-editor) sharing .workbench beside .board-main. */
+  let dockWidth = $state(0);
+  let editorDockEl: HTMLDivElement | undefined = $state();
+  const availableBoardWidth = $derived(Math.max(0, boardWidth - dockWidth));
+  const railNarrow = $derived(boardWidth > 0 && availableBoardWidth < RAIL_MIN_BOARD_PX);
   const railPinnedAway = $derived($interfaceStore.taskNavigatorCollapsed);
   const railDocked = $derived(!railNarrow && !railPinnedAway);
   let railOpen = $state(false);
@@ -442,11 +446,20 @@
   let railEl: HTMLElement | undefined = $state();
   $effect(() => {
     const el = boardEl;
+    const editorDock = editorDockEl;
+    const activeWorkspaceEditor = workspaceEditor;
     if (!el) return;
-    const read = () => { if (el.clientWidth > 0) boardWidth = el.clientWidth; };
+    const workspaceDock = activeWorkspaceEditor ? el.querySelector<HTMLElement>(":scope > .workspace-editor") : null;
+    const docks = [editorDock, workspaceDock].filter((node): node is HTMLElement => node !== undefined && node !== null);
+    const read = () => {
+      if (el.clientWidth <= 0) return;
+      boardWidth = el.clientWidth;
+      dockWidth = docks.reduce((sum, dock) => sum + dock.offsetWidth, 0);
+    };
     read();
     const observation = createResizeObservation(read);
     observation.observe(el);
+    for (const dock of docks) observation.observe(dock);
     return () => observation.disconnect();
   });
   $effect(() => { if (railDocked) railOpen = false; });
@@ -3560,7 +3573,7 @@
     {/key}
   {/if}
   {#if taskTabs.tabs.length}
-    <div class="editor-dock">
+    <div bind:this={editorDockEl} class="editor-dock">
       <div class="task-tabs">
         <div
           bind:this={tabStrip}
@@ -3708,10 +3721,10 @@
   button,input,select{font-size:var(--text-xs)}
   button:disabled{opacity:.5}
   .hint{font-size:var(--text-meta);color:rgb(var(--c-text-muted));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  /* The header's tool groups. A group never splits across lines; the
-     toolbar wraps whole groups, and Manvi's group keeps to the right edge. */
-  .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:nowrap;min-width:0}
-  .tool-group-end{margin-left:auto}
+  /* The header's tool groups. Groups wrap cleanly inside narrow board widths
+     instead of clipping, and Manvi's group aligns cleanly to the right edge. */
+  .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:wrap;min-width:0;max-width:100%}
+  .tool-group-end{margin-left:auto;justify-content:flex-end}
   .tool-sep{width:1px;height:16px;margin-inline:2px;flex-shrink:0;background:rgb(var(--c-border) / .7)}
   /* The archived total: muted text beside the icon, on the same 24px pill. */
   .tally{margin-left:3px;font-size:var(--text-micro);font-variant-numeric:tabular-nums;line-height:1}

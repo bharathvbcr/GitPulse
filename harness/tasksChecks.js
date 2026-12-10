@@ -1163,6 +1163,7 @@ if (params.has("check")) {
     const title = field("Title"); await change(title, "Unsaved task title");
     confirmations = 0;
     confirmAnswer = false;
+    if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); }
     await click("New workspace");
     check("opening a workspace cannot silently discard a task draft", Boolean(editor()) && field("Title")?.value === "Unsaved task title" && confirmations === 1);
     confirmAnswer = true;
@@ -1173,8 +1174,8 @@ if (params.has("check")) {
     holdSave = true; await change(field("Title"), "Saved task title");
     await click("Save task");
     check("task close is disabled while its save is in flight", button("Close task details").disabled);
-    holdSave = false; releaseSave(); await wait(() => !button("Save task")?.disabled);
-    await click("Close task details");
+    holdSave = false; releaseSave(); await wait(() => button("Save task") && !button("Save task").disabled);
+    await click("Close task details"); await wait(() => !editor());
     const ready = root.querySelector('[data-task-column="ready"]');
     await wait(() => ready.querySelectorAll("[data-task-card]").length === 32);
     check("the board reads a column past its first page on its own, keeping the cards it had",
@@ -3465,13 +3466,16 @@ if (params.has("check")) {
         ["the sheet's close button", () => button("Close task details").click()],
         ["Escape in the sheet", () => revisedTitle().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))],
         ["New task", () => button("New task").click()],
-        ["New workspace", () => button("New workspace").click()],
+        ["New workspace", async () => {
+          if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); }
+          button("New workspace").click();
+        }],
         ["a terminal's back link to another task", () => requestTaskOpen("task-1")],
       ];
       confirmAnswer = false;
       for (const [name, go] of routes) {
         confirmations = 0;
-        go(); await settle(200);
+        await go(); await settle(200);
         check(`${name} asks before dropping unsaved suggestion edits, and Keep editing keeps them`, confirmations === 1 && stillEditing());
       }
       guardStep = "discard";
@@ -4802,6 +4806,83 @@ if (params.has("check")) {
         button("All", scopesNav()).click(); await wait(() => !scopesNav());
         appBox.style.width = ""; await wait(() => scopesNav());
         check("widening the window docks the rail again", Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay"));
+
+        step = "editor dock collapses rail and wraps toolbar";
+        {
+          const manviButtons = () => [...root.querySelectorAll('[aria-label="Manvi"] button')];
+          const allWithinBoardMain = () => {
+            const mainRect = root.querySelector(".board-main").getBoundingClientRect();
+            const btns = manviButtons();
+            return btns.length >= 5 && btns.every(btn => {
+              const r = btn.getBoundingClientRect();
+              return r.width > 0 && r.left >= mainRect.left - 1 && r.right <= mainRect.right + 1;
+            });
+          };
+          appBox.style.width = "1280px";
+          await wait(() => scopesNav() && !scopesNav().classList.contains("is-overlay"));
+          check("at 1280px with TaskEditor closed the scope rail stays docked at 188px",
+            Math.round(scopesNav().getBoundingClientRect().width) === 188);
+
+          card("task-1").click();
+          await wait(() => editor() && !scopesNav());
+          const wbW1280 = root.querySelector(".workbench").getBoundingClientRect().width;
+          const dockW1280 = root.querySelector(".editor-dock").getBoundingClientRect().width;
+          const mainW1280 = root.querySelector(".board-main").getBoundingClientRect().width;
+          check(`at 1280px with TaskEditor open the scope rail collapses and board-main widens (${Math.round(mainW1280)}px = ${Math.round(wbW1280)} - ${Math.round(dockW1280)})`,
+            !scopesNav() && toggle()?.getAttribute("aria-label") === "Show task scopes" && mainW1280 >= 650 && Math.abs(mainW1280 - (wbW1280 - dockW1280)) <= 2);
+          check("at 1280px with TaskEditor open all Manvi toolbar buttons stay inside board-main", allWithinBoardMain());
+
+          toggle().click();
+          await wait(() => scopesNav()?.classList.contains("is-overlay"));
+          check("clicking task-nav-toggle while TaskEditor is open shows the overlay directly below PageHeader",
+            scopesNav().getBoundingClientRect().top >= root.querySelector(".board-main header").getBoundingClientRect().bottom - 1
+            && !button("Dock the task scopes beside the board", scopesNav()));
+          button("All", scopesNav()).click();
+          await wait(() => !scopesNav());
+          check("selecting a scope from the overlay while TaskEditor is open closes it and restores focus to task-nav-toggle",
+            !scopesNav() && (await settled(() => document.activeElement === toggle())));
+
+          appBox.style.width = "900px";
+          await settle(150);
+          check("at 900px with TaskEditor open all Manvi toolbar buttons wrap inside board-main without clipping", allWithinBoardMain());
+
+          // Sweep across 1450px..1550px with TaskEditor open and verify zero oscillation.
+          let transitions = 0;
+          let prevDocked = Boolean(scopesNav() && !scopesNav().classList.contains("is-overlay"));
+          for (const width of [1450, 1470, 1490, 1510, 1530, 1550]) {
+            appBox.style.width = `${width}px`;
+            await settle(120);
+            const sample1 = Boolean(scopesNav() && !scopesNav().classList.contains("is-overlay"));
+            await settle(120);
+            const sample2 = Boolean(scopesNav() && !scopesNav().classList.contains("is-overlay"));
+            if (sample1 !== sample2) transitions += 10;
+            if (sample1 !== prevDocked) { transitions += 1; prevDocked = sample1; }
+          }
+          check(`resizing across 1450px to 1550px with TaskEditor open is stable with zero oscillation (transitions: ${transitions})`,
+            transitions <= 1);
+
+          // Close editor at 1280px: rail restores automatically unless manually pinned away.
+          appBox.style.width = "1280px";
+          await wait(() => !scopesNav());
+          await click("Close task details");
+          await wait(() => !editor() && scopesNav() && !scopesNav().classList.contains("is-overlay"));
+          check("closing TaskEditor at 1280px restores the docked scope rail",
+            Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay"));
+
+          // Preserve manual collapse preference across editor open/close.
+          toggle().click();
+          await wait(() => !scopesNav());
+          card("task-1").click();
+          await wait(editor);
+          await click("Close task details");
+          await wait(() => !editor());
+          await settle(150);
+          check("manual rail collapse preference stays collapsed after closing TaskEditor",
+            !scopesNav() && get(interfaceStore).taskNavigatorCollapsed === true);
+          interfaceStore.setTaskNavigatorCollapsed(false);
+          appBox.style.width = "";
+          await wait(() => scopesNav() && !scopesNav().classList.contains("is-overlay"));
+        }
       } catch (error) { check(`the navigator rail checks ran to the end (${error.message} at ${step})`, false); }
       finally { appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
 
