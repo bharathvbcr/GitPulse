@@ -184,7 +184,7 @@
   function filterByAuthor() {
     closeMenu();
     if (row.author_name) {
-      filterStore.setSearch(`author:${row.author_name}`);
+      filterStore.setAuthors([row.author_name]);
     }
   }
 

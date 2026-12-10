@@ -14,7 +14,11 @@
   import { installBackgroundScope } from "./lib/async/backgroundScope";
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
-  import { filterStore } from "./lib/stores/filterStore";
+  import {
+    filterStore,
+    normalizeCommitGraphFilterInput,
+    validateCommitGraphFilter,
+  } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
@@ -1655,23 +1659,28 @@
    * untouched; only a real key change re-arms the window.
    */
   const graphScheduler = createGraphFetchScheduler({
-    load: ({ path, query, revision, refScope }) =>
-      void graphStore.loadGraph(path, query, revision, { refScope }),
+    load: ({ path, query, revision, refScope, filter }) =>
+      void graphStore.loadGraph(path, query, revision, { refScope, filter }),
     debounceMs: GRAPH_FETCH_DEBOUNCE_MS,
   });
   onDestroy(() => graphScheduler.reset());
 
   const trustRequired = $derived($repoStore.trustRequired);
   $effect(() => {
+    const currentFilter = $filterStore;
+    if (!validateCommitGraphFilter(currentFilter).valid) {
+      return;
+    }
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
-      query: $filterStore.searchQuery,
-      revision: $filterStore.selectedBranch,
+      query: currentFilter.searchQuery,
+      revision: currentFilter.selectedBranch,
       // Which refs the graph walks is part of WHICH GRAPH this is, so a
       // change to it re-arms a fetch through the same single owner as a
       // filter edit. Without it the setting was inert: the key never moved,
       // the scheduler saw an already-served request, and nothing reloaded.
       refScope: $interfaceStore.graphRefScope,
+      filter: normalizeCommitGraphFilterInput(currentFilter),
     });
   });
 

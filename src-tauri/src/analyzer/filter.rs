@@ -1,5 +1,360 @@
 use crate::graph::RawCommitNode;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Which part of a commit a structured text query searches.
+///
+/// Mirrors `CommitSearchScope` in `src/lib/graph/commitFilter.ts`
+/// (`enum-variant-contract.test.ts` pins both sides).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitSearchScope {
+    /// Commit subject line only.
+    #[default]
+    Summary,
+    /// Full commit message (subject + body) via `git log --grep`.
+    Message,
+    /// Pickaxe literal change count (`git log -S`).
+    PickaxeLiteral,
+    /// Pickaxe diff regex (`git log -G`).
+    PickaxeRegex,
+}
+
+/// Commit-graph merge topology mode pushed down to `git log`.
+///
+/// Mirrors `CommitTopology` in `src/lib/graph/commitFilter.ts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitTopology {
+    /// All reachable commits.
+    #[default]
+    All,
+    /// Follow only the first parent upon seeing a merge (`--first-parent`).
+    FirstParent,
+    /// Exclude merge commits (`--no-merges`).
+    NoMerges,
+    /// Include only merge commits (`--merges`).
+    MergesOnly,
+}
+
+/// Commit signature filter applied via conditional `%G?` formatting.
+///
+/// Mirrors `CommitSignatureFilter` in `src/lib/graph/commitFilter.ts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitSignatureFilter {
+    /// Do not inspect signatures (zero GPG overhead).
+    #[default]
+    Any,
+    /// Valid signature (`%G?` is `G` or `U`).
+    Good,
+    /// Bad, expired, revoked, or unverifiable signature (`B`, `X`, `Y`, `R`, `E`).
+    Bad,
+    /// Unsigned commit (`%G?` is `N`).
+    Unsigned,
+}
+
+impl CommitSignatureFilter {
+    /// Returns whether a git `%G?` code satisfies this signature filter.
+    pub fn matches_code(self, code: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Good => matches!(code, Some("G" | "U")),
+            Self::Bad => matches!(code, Some("B" | "X" | "Y" | "R" | "E")),
+            Self::Unsigned => matches!(code, Some("N") | None),
+        }
+    }
+}
+
+/// Typed structured filter accepted by `cmd_get_commit_graph`.
+///
+/// Every field maps directly to a `git log` pushdown flag (plus post-walk
+/// verification for `Summary`-only matching and `%G?` signature verdicts) so
+/// paths and authors with spaces never rely on whitespace tokenization.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitGraphFilterInput {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub search_scope: CommitSearchScope,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+    #[serde(default)]
+    pub topology: CommitTopology,
+    #[serde(default)]
+    pub signature: CommitSignatureFilter,
+}
+
+impl CommitGraphFilterInput {
+    /// Canonicalizes whitespace and removes empty/duplicate entries so cache
+    /// keys and `view_key` hashes agree on semantically identical filters.
+    pub fn normalized(&self) -> Self {
+        let mut authors = Vec::new();
+        for raw in &self.authors {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !authors.iter().any(|a| a == trimmed) {
+                authors.push(trimmed.to_string());
+            }
+        }
+        let mut paths = Vec::new();
+        for raw in &self.paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !paths.iter().any(|p| p == trimmed) {
+                paths.push(trimmed.to_string());
+            }
+        }
+        Self {
+            text: self.text.trim().to_string(),
+            search_scope: self.search_scope,
+            regex: self.regex,
+            case_sensitive: self.case_sensitive,
+            authors,
+            paths,
+            date_from: self
+                .date_from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            date_to: self
+                .date_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            topology: self.topology,
+            signature: self.signature,
+        }
+    }
+
+    /// True when no structured facet or search text is active.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.search_scope == CommitSearchScope::Summary
+            && !self.regex
+            && !self.case_sensitive
+            && self.authors.iter().all(|a| a.trim().is_empty())
+            && self.paths.iter().all(|p| p.trim().is_empty())
+            && self
+                .date_from
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self
+                .date_to
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self.topology == CommitTopology::All
+            && self.signature == CommitSignatureFilter::Any
+    }
+
+    /// Validates date bounds and regular expressions before spawning `git log`.
+    /// Returns a map of field name -> human-readable error message on failure.
+    pub fn validate(&self) -> Result<(), BTreeMap<String, String>> {
+        let mut errors = BTreeMap::new();
+        let text = self.text.trim();
+        let uses_regex = self.regex || self.search_scope == CommitSearchScope::PickaxeRegex;
+
+        if !text.is_empty() && uses_regex {
+            if let Err(err) = RegexBuilder::new(text)
+                .case_insensitive(!self.case_sensitive)
+                .build()
+            {
+                errors.insert(
+                    "text".to_string(),
+                    format!("Invalid regular expression: {err}"),
+                );
+            }
+        }
+
+        let from_key = match self
+            .date_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match parse_comparable_date(raw, false) {
+                Some(key) => Some(key),
+                None => {
+                    errors.insert(
+                        "dateFrom".to_string(),
+                        "Enter a valid start date (YYYY-MM-DD).".to_string(),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let to_key = match self
+            .date_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match parse_comparable_date(raw, true) {
+                Some(key) => Some(key),
+                None => {
+                    errors.insert(
+                        "dateTo".to_string(),
+                        "Enter a valid end date (YYYY-MM-DD).".to_string(),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
+        if let (Some(from), Some(to)) = (from_key, to_key) {
+            if to < from {
+                errors.insert(
+                    "dateRange".to_string(),
+                    "End date must be on or after the start date.".to_string(),
+                );
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Returns true if `assemble_commit_graph` needs to run post-walk
+    /// predicates (currently `Summary`-only text matching after `--grep`
+    /// pushdown, or `%G?` signature filtering).
+    pub fn needs_post_walk_filter(&self) -> bool {
+        let has_summary_text =
+            !self.text.trim().is_empty() && self.search_scope == CommitSearchScope::Summary;
+        has_summary_text || self.signature != CommitSignatureFilter::Any
+    }
+
+    /// Evaluates post-walk predicates on a commit returned by `git log`.
+    pub fn matches_post_walk(&self, commit: &RawCommitNode) -> bool {
+        if self.signature != CommitSignatureFilter::Any
+            && !self
+                .signature
+                .matches_code(commit.signature_status.as_deref())
+        {
+            return false;
+        }
+        let text = self.text.trim();
+        if !text.is_empty() && self.search_scope == CommitSearchScope::Summary {
+            if self.regex {
+                let Ok(re) = RegexBuilder::new(text)
+                    .case_insensitive(!self.case_sensitive)
+                    .build()
+                else {
+                    return false;
+                };
+                if !re.is_match(&commit.summary) {
+                    return false;
+                }
+            } else if self.case_sensitive {
+                if !commit.summary.contains(text) {
+                    return false;
+                }
+            } else if !commit.summary.to_lowercase().contains(&text.to_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Parses a `YYYY-MM-DD` date or ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS...`)
+/// into a comparable `(year, month, day, hour, minute, second)` tuple in UTC
+/// (or local wall-clock when no offset is given), returning `None` if invalid.
+fn parse_comparable_date(raw: &str, end_of_day: bool) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    if raw.len() == 10 {
+        let (y, m, d) = parse_ymd(raw)?;
+        return Some(if end_of_day {
+            (y, m, d, 23, 59, 59)
+        } else {
+            (y, m, d, 0, 0, 0)
+        });
+    }
+    if raw.len() >= 19 && raw.as_bytes().get(10) == Some(&b'T') {
+        let (y, m, d) = parse_ymd(&raw[..10])?;
+        let time_part = &raw[11..19];
+        if time_part.as_bytes().get(2) != Some(&b':') || time_part.as_bytes().get(5) != Some(&b':')
+        {
+            return None;
+        }
+        let hh: u32 = time_part[0..2].parse().ok()?;
+        let mm: u32 = time_part[3..5].parse().ok()?;
+        let ss: u32 = time_part[6..8].parse().ok()?;
+        if hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        let rest = &raw[19..];
+        let tz_part = if let Some(after_dot) = rest.strip_prefix('.') {
+            let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            &after_dot[digits..]
+        } else {
+            rest
+        };
+        let valid_tz = tz_part.is_empty()
+            || tz_part == "Z"
+            || (tz_part.len() == 6
+                && matches!(tz_part.as_bytes()[0], b'+' | b'-')
+                && tz_part.as_bytes()[3] == b':'
+                && tz_part[1..3].parse::<u32>().is_ok_and(|h| h <= 23)
+                && tz_part[4..6].parse::<u32>().is_ok_and(|m| m <= 59));
+        if !valid_tz {
+            return None;
+        }
+        return Some((y, m, d, hh, mm, ss));
+    }
+    None
+}
+
+fn parse_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    if raw.len() != 10 || raw.as_bytes()[4] != b'-' || raw.as_bytes()[7] != b'-' {
+        return None;
+    }
+    let y: i32 = raw[0..4].parse().ok()?;
+    let m: u32 = raw[5..7].parse().ok()?;
+    let d: u32 = raw[8..10].parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
+        return None;
+    }
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d > max_day {
+        return None;
+    }
+    Some((y, m, d))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitFilter {
@@ -141,6 +496,7 @@ mod tests {
             author_name: author.to_string(),
             author_email: format!("{}@example.com", author.to_lowercase()),
             summary: summary.to_string(),
+            signature_status: None,
         }
     }
 
@@ -183,5 +539,72 @@ mod tests {
         let filter = CommitFilter::parse("alice oauth");
         assert!(filter.matches_commit(&commit("feat: oauth flow", "Alice", "aaa111")));
         assert!(!filter.matches_commit(&commit("feat: oauth flow", "Bob", "aaa111")));
+    }
+
+    #[test]
+    fn structured_filter_validates_regex_and_date_range() {
+        let bad_regex = CommitGraphFilterInput {
+            text: "[unclosed".to_string(),
+            regex: true,
+            ..Default::default()
+        };
+        let err = bad_regex.validate().expect_err("invalid regex must fail");
+        assert!(err.contains_key("text"));
+
+        let bad_pickaxe_regex = CommitGraphFilterInput {
+            text: "(unclosed".to_string(),
+            search_scope: CommitSearchScope::PickaxeRegex,
+            ..Default::default()
+        };
+        let err = bad_pickaxe_regex
+            .validate()
+            .expect_err("pickaxe regex must validate even when regex flag is false");
+        assert!(err.contains_key("text"));
+
+        let inverted_dates = CommitGraphFilterInput {
+            date_from: Some("2026-09-15".to_string()),
+            date_to: Some("2026-09-10".to_string()),
+            ..Default::default()
+        };
+        let err = inverted_dates
+            .validate()
+            .expect_err("inverted date range must fail");
+        assert!(err.contains_key("dateRange"));
+
+        let invalid_calendar_date = CommitGraphFilterInput {
+            date_from: Some("2026-02-30".to_string()),
+            ..Default::default()
+        };
+        let err = invalid_calendar_date
+            .validate()
+            .expect_err("Feb 30 must fail");
+        assert!(err.contains_key("dateFrom"));
+
+        let valid = CommitGraphFilterInput {
+            text: "^feat\\(".to_string(),
+            search_scope: CommitSearchScope::Message,
+            regex: true,
+            date_from: Some("2026-09-01".to_string()),
+            date_to: Some("2026-09-14".to_string()),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn structured_filter_signature_verdict_matching() {
+        assert!(CommitSignatureFilter::Good.matches_code(Some("G")));
+        assert!(CommitSignatureFilter::Good.matches_code(Some("U")));
+        assert!(!CommitSignatureFilter::Good.matches_code(Some("B")));
+        assert!(!CommitSignatureFilter::Good.matches_code(Some("N")));
+
+        assert!(CommitSignatureFilter::Bad.matches_code(Some("B")));
+        assert!(CommitSignatureFilter::Bad.matches_code(Some("X")));
+        assert!(CommitSignatureFilter::Bad.matches_code(Some("R")));
+        assert!(!CommitSignatureFilter::Bad.matches_code(Some("G")));
+
+        assert!(CommitSignatureFilter::Unsigned.matches_code(Some("N")));
+        assert!(CommitSignatureFilter::Unsigned.matches_code(None));
+        assert!(!CommitSignatureFilter::Unsigned.matches_code(Some("G")));
     }
 }

@@ -29,6 +29,7 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
     )
 }
 
@@ -91,6 +92,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -102,6 +104,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(
@@ -230,7 +233,7 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         let holder = graph_token_repo();
         let root = holder.path().to_string_lossy().into_owned();
         let token = page(&root, 100, None).unwrap().graph_token.unwrap();
-        let view = view_key(&root, 100, None, RefScope::Named);
+        let view = view_key(&root, 100, None, RefScope::Named, None);
         let stamp = graph_stamp(&root, RefScope::Named).expect("a settled stamp");
 
         assert!(token_may_hold(&token, view, stamp), "the state it names");
@@ -580,6 +583,7 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
             )
             .unwrap()
         };

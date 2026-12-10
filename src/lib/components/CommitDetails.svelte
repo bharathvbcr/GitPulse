@@ -43,7 +43,7 @@
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
-  import { filterStore } from "../stores/filterStore";
+  import { filterStore, hasActiveCommitFilter } from "../stores/filterStore";
   // The canonical wire types, not local copies: both were declared here as
   // well, and the CommitDetails one had silently fallen four fields behind.
   // `import type` is erased, so this pulls in no store at runtime.
@@ -152,9 +152,7 @@
   let suspect = $derived(
     selectedCommit ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null) : null,
   );
-  let filterActive = $derived(
-    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
-  );
+  let filterActive = $derived(hasActiveCommitFilter($filterStore));
   // What the list that selected this commit calls it (a reflog selector), for
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));

@@ -1,5 +1,5 @@
 import { get, writable } from "svelte/store";
-import { invoke } from "../ipc/invoke";
+import { invoke, readIpcError } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
 import type { VisualCommitRow, LaneConnection } from "../canvas/GraphRenderer";
@@ -9,6 +9,12 @@ import {
   nextLoadLimit,
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
+import {
+  normalizeCommitGraphFilterInput,
+  serializeCommitGraphFilterKey,
+  type CommitGraphFilterInput,
+  type FilterValidationErrors,
+} from "../graph/commitFilter";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
@@ -264,6 +270,8 @@ export interface GraphState {
   visiblePath: string | null;
   /** Why the last load failed, when it did. Never silently emptied. */
   error: string | null;
+  /** Per-field validation errors returned by `invalid_filter` IPC rejections. */
+  filterErrors: FilterValidationErrors;
   /** The request behind `error`; null whenever `error` is. */
   errorRequest: GraphErrorRequest | null;
   /** True when older history exists past the current page. */
@@ -309,6 +317,7 @@ interface CachedGraph {
   selectedCommitDetailsStatus: CommitDetailsStatus;
   selectedCommitDetailsError: string | null;
   query: string;
+  filterKey: string;
   revision: string | null;
   /**
    * The ref scope this page was walked under. Part of the cache key: the
@@ -380,6 +389,7 @@ function emptyVisible(
     maxCommits,
     visiblePath: path,
     error: null,
+    filterErrors: {},
     errorRequest: null,
     hasMore: false,
     warnings: [],
@@ -803,6 +813,7 @@ export function createGraphStore(
           mainlineId: cached.mainlineId,
           mainlineName: cached.mainlineName,
           error: null,
+          filterErrors: {},
           errorRequest: null,
           isLoading: false,
           visiblePath: path,
@@ -886,10 +897,17 @@ export function createGraphStore(
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: {
+        forceLimit?: number;
+        refScope?: RefScope;
+        withoutToken?: boolean;
+        filter?: CommitGraphFilterInput | null;
+      } = {}
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
+      const normalizedFilter = normalizeCommitGraphFilterInput(opts.filter);
+      const filterKey = serializeCommitGraphFilterKey(normalizedFilter);
       const token = bump(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
       // Stale-while-revalidate: a background reload of the SAME view must
@@ -902,6 +920,7 @@ export function createGraphStore(
       const refining =
         cached !== undefined &&
         (cached.query !== query ||
+          cached.filterKey !== filterKey ||
           cached.revision !== revision ||
           cached.refScope !== refScope);
       if ((!cached || refining) && visiblePath === repoPath) {
@@ -909,6 +928,7 @@ export function createGraphStore(
           ...s,
           isLoading: true,
           error: null,
+          filterErrors: {},
           errorRequest: null,
           visiblePath: repoPath,
         }));
@@ -930,16 +950,20 @@ export function createGraphStore(
       try {
         let pending: Promise<CommitGraphPayload>;
         try {
+          const invokeArgs: Record<string, unknown> = {
+            repoPath,
+            maxCommits: max,
+            query: query || null,
+            revision: revision || null,
+            refScope,
+            knownToken,
+          };
+          if (normalizedFilter !== null) {
+            invokeArgs.filter = normalizedFilter;
+          }
           pending = invokeFn<CommitGraphPayload>(
             "cmd_get_commit_graph",
-            {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
-            },
+            invokeArgs,
             { signal: controller.signal },
           );
         } finally {
@@ -1008,6 +1032,7 @@ export function createGraphStore(
             previous !== undefined &&
             previous.graphToken === knownToken &&
             previous.query === query &&
+            previous.filterKey === filterKey &&
             previous.revision === revision &&
             previous.refScope === refScope &&
             previous.maxCommits === max
@@ -1045,6 +1070,7 @@ export function createGraphStore(
                 warnings: previous.warnings,
                 isLoading: false,
                 error: null,
+                filterErrors: {},
                 errorRequest: null,
               }));
             }
@@ -1063,6 +1089,7 @@ export function createGraphStore(
             previous !== undefined &&
             previous.graphToken === knownToken &&
             previous.query === query &&
+            previous.filterKey === filterKey &&
             previous.revision === revision &&
             previous.refScope === refScope &&
             previous.maxCommits === max
@@ -1079,6 +1106,7 @@ export function createGraphStore(
         if (
           previous &&
           previous.query === query &&
+          previous.filterKey === filterKey &&
           previous.revision === revision &&
           previous.refScope === refScope &&
           previous.maxCommits === max &&
@@ -1125,6 +1153,7 @@ export function createGraphStore(
           selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
           selectedCommitDetailsError: null,
           query,
+          filterKey,
           revision,
           refScope,
           maxCommits: max,
@@ -1158,6 +1187,7 @@ export function createGraphStore(
             mainlineId: next.mainlineId,
             mainlineName: next.mainlineName,
             error: null,
+            filterErrors: {},
             errorRequest: null,
             isLoading: false,
             visiblePath: repoPath,
@@ -1189,6 +1219,25 @@ export function createGraphStore(
         if (visiblePath !== repoPath) {
           reportFailure("graph-load", `graph load failed for ${repoPath}: ${formatErrorRaw(err)}`);
         }
+        const ipcErr = readIpcError(err);
+        if (ipcErr?.kind === "invalid_filter") {
+          const detail = ipcErr.detail as { fields?: FilterValidationErrors } | undefined;
+          const fields: FilterValidationErrors =
+            detail && typeof detail.fields === "object" && detail.fields !== null
+              ? detail.fields
+              : {};
+          if (visiblePath === repoPath) {
+            update((s) => ({
+              ...s,
+              isLoading: false,
+              error: null,
+              filterErrors: fields,
+              errorRequest: null,
+              visiblePath: repoPath,
+            }));
+          }
+          return;
+        }
         if (visiblePath === repoPath) {
           update((s) => ({
             ...s,
@@ -1198,6 +1247,7 @@ export function createGraphStore(
             // does not vanish because one reload timed out.
             hasMore: s.hasMore,
             error: formatError(err),
+            filterErrors: {},
             // Retry repeats THIS request (its page size, and whether the
             // rows on screen belong to a different filter).
             errorRequest: { limit: max, refining },
@@ -1207,11 +1257,16 @@ export function createGraphStore(
       }
     },
     /** Raises the page ceiling for a repository and reloads. */
-    loadMore: async (repoPath: string, query = "", revision: string | null = null) => {
+    loadMore: async (
+      repoPath: string,
+      query = "",
+      revision: string | null = null,
+      opts: { filter?: CommitGraphFilterInput | null; refScope?: RefScope } = {}
+    ) => {
       const current = limitFor(repoPath);
       const next = nextLoadLimit(current);
       if (next === null || !repoPath) return false;
-      await api.loadGraph(repoPath, query, revision, { forceLimit: next });
+      await api.loadGraph(repoPath, query, revision, { ...opts, forceLimit: next });
       return true;
     },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */

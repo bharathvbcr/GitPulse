@@ -19,7 +19,7 @@
   import { buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "../graph/graphDecorations";
   import { invoke } from "../ipc/invoke";
   import { freshnessStore } from "../provenance/store";
-  import { filterStore } from "../stores/filterStore";
+  import { filterStore, normalizeCommitGraphFilterInput } from "../stores/filterStore";
   import { graphStore } from "../stores/graphStore";
   import { nextLoadLimit } from "../stores/graphLimits";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -67,7 +67,9 @@
     loadingMore = true;
     loadError = null;
     try {
-      await graphStore.loadMore(path, $filterStore.searchQuery, $filterStore.selectedBranch);
+      await graphStore.loadMore(path, $filterStore.searchQuery, $filterStore.selectedBranch, {
+        filter: normalizeCommitGraphFilterInput($filterStore),
+      });
       // The store records a failed load on itself rather than throwing.
       const failed = get(graphStore).error;
       if (failed) loadError = failed;

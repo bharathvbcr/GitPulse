@@ -4,7 +4,12 @@
   import { graphStore } from "../stores/graphStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
-  import { filterStore } from "../stores/filterStore";
+  import {
+    filterStore,
+    hasActiveCommitFilter,
+    normalizeCommitGraphFilterInput,
+    serializeCommitGraphFilterKey,
+  } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -95,7 +100,9 @@
     if (!path || isLoadingMore) return;
     isLoadingMore = true;
     try {
-      await graphStore.loadMore(path, $filterStore.searchQuery, $filterStore.selectedBranch);
+      await graphStore.loadMore(path, $filterStore.searchQuery, $filterStore.selectedBranch, {
+        filter: normalizeCommitGraphFilterInput($filterStore),
+      });
     } finally {
       isLoadingMore = false;
     }
@@ -785,7 +792,7 @@
   // load-more keep the signature and so keep the position, and a repository
   // switch only records the new baseline (the list is a different one).
   const listFilterSignature = $derived(
-    `${normalizeGraphQuery($filterStore.searchQuery)}\u0000${$filterStore.selectedBranch ?? ""}`,
+    `${normalizeGraphQuery($filterStore.searchQuery)}\u0000${$filterStore.selectedBranch ?? ""}\u0000${serializeCommitGraphFilterKey($filterStore)}`,
   );
   let landedPath: string | null | undefined;
   let landedRows: readonly VisualCommitRow[] | null = null;
@@ -964,11 +971,13 @@
             // Repeat the request that failed, page size included: a bare
             // reload would ask for the old, smaller page.
             const limit = $graphStore.errorRequest?.limit;
+            const filter = normalizeCommitGraphFilterInput($filterStore);
+            const limitOpts = limit === undefined ? {} : { forceLimit: limit };
             void graphStore.loadGraph(
               path,
               $filterStore.searchQuery,
               $filterStore.selectedBranch,
-              limit === undefined ? {} : { forceLimit: limit },
+              { ...limitOpts, filter },
             );
           }}
         >
@@ -1041,10 +1050,10 @@
     </div>
     {#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}
       <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-        {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
+        {#if !hasActiveCommitFilter($filterStore)}
           <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
         {:else}
-          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
+          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear or adjust the active filters to see the full history." compact />
         {/if}
       </div>
     {/if}

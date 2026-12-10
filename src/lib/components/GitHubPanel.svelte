@@ -25,7 +25,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { filterStore } from "../stores/filterStore";
+  import { filterStore, normalizeCommitGraphFilterInput } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
   import {
@@ -780,7 +780,9 @@
       // loadGraph(repo) reset the graph to query=""/HEAD while the search field
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
-      await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
+      await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch, {
+        filter: normalizeCommitGraphFilterInput($filterStore),
+      });
       actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
@@ -816,7 +818,9 @@
     try {
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
-      await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
+      await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch, {
+        filter: normalizeCommitGraphFilterInput($filterStore),
+      });
       actionNotice = message;
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) repoStore.setError(failure("refresh", "the checkout", err));

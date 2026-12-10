@@ -1,4 +1,7 @@
-use crate::analyzer::{DiffChurn, LanguageDetector, LanguageInfo, LocCounter};
+use crate::analyzer::{
+    CommitGraphFilterInput, CommitSearchScope, CommitSignatureFilter, CommitTopology, DiffChurn,
+    LanguageDetector, LanguageInfo, LocCounter,
+};
 use crate::engine::budget;
 use crate::engine::churn_store::{self, Churn, ZERO_CHURN};
 use crate::engine::commit_signature::{read_walk_signatures, CommitSignature, WalkSignatures};
@@ -996,19 +999,34 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let filter = HistoryLogFilter::from_path(path);
+        Self::read_commit_history_paged_filtered(
+            repo_path, skip, max_count, revision, &filter, scope,
+        )
+    }
+
+    /// Reads a page of commit history with structured facets pushed directly
+    /// into `git log` (date bounds, topology, grep/pickaxe, authors, multiple
+    /// literal pathspecs, `--parents`, and conditional `%G?` signature status).
+    pub fn read_commit_history_paged_filtered(
+        repo_path: &str,
+        skip: usize,
+        max_count: usize,
+        revision: Option<&str>,
+        filter: &HistoryLogFilter,
+        scope: RefScope,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
-        let spec = match path {
-            Some(file_path) => {
-                sandbox_join(&repo, file_path)?;
-                Some(literal_pathspec(file_path))
-            }
-            None => None,
-        };
+        let mut specs = Vec::with_capacity(filter.paths.len());
+        for file_path in &filter.paths {
+            sandbox_join(&repo, file_path)?;
+            specs.push(literal_pathspec(file_path));
+        }
         let chunk = history_chunk_size();
         // Each kept chunk is `chunk` rows plus the first row of the next one.
         // The graph asks for cap + 1 rows (the has_more probe), and a window
@@ -1029,15 +1047,7 @@ impl GitReader {
                 last_start: skipped,
                 ahead_tried: std::cell::Cell::new(false),
             };
-            Self::history_chunk(
-                &repo,
-                skipped,
-                count,
-                revision,
-                spec.as_deref(),
-                scope,
-                &run,
-            )?
+            Self::history_chunk(&repo, skipped, count, revision, &specs, filter, scope, &run)?
         } else {
             // A long window is read as aligned chunks, each kept on its own.
             // One 100k-commit answer exceeded the cache's per-entry cap and
@@ -1062,15 +1072,8 @@ impl GitReader {
             let mut taken_to = skipped;
             let mut commits = Vec::with_capacity(count);
             while start.saturating_add(1) < end {
-                let rows = Self::history_chunk(
-                    &repo,
-                    start,
-                    wire,
-                    revision,
-                    spec.as_deref(),
-                    scope,
-                    &run,
-                )?;
+                let rows =
+                    Self::history_chunk(&repo, start, wire, revision, &specs, filter, scope, &run)?;
                 let ended = rows.len() < wire;
                 let to = end.min(start + rows.len());
                 if to > taken_to {
@@ -1090,16 +1093,18 @@ impl GitReader {
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
         count: usize,
         revision: Option<&str>,
-        spec: Option<&str>,
+        specs: &[String],
+        filter: &HistoryLogFilter,
         scope: RefScope,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let argv = history_log_args(skip, count, revision, specs, filter, scope)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1115,7 +1120,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, specs, filter, scope)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -1132,15 +1137,20 @@ impl GitReader {
             git_cli::git_text_shared(repo, &args).map(|text| (text, true))
         })?;
 
-        // Each record is exactly six NUL-delimited fields plus its terminator.
-        // `format:` separates entries with a bare newline AFTER our %x00, so
+        // Each record is NUL-delimited fields plus its terminator.
+        // `format:` separates entries with a bare newline AFTER our %x00.
         let mut commits = Vec::new();
         for record in stdout.split('\x00') {
             let record = record.trim_matches('\n');
             if record.is_empty() {
                 continue;
             }
-            if let Some(node) = parse_history_record(record) {
+            let parsed = if filter.include_signature {
+                parse_history_record_with_sig(record)
+            } else {
+                parse_history_record(record)
+            };
+            if let Some(node) = parsed {
                 commits.push(node);
             }
         }
@@ -5617,18 +5627,93 @@ fn history_namespaces(revision: Option<&str>, scope: RefScope) -> &'static [&'st
     }
 }
 
-/// The `git log` argv for `count` rows after `skip`.
+/// Structured pushdown parameters forwarded directly into `git log`.
+///
+/// Built either from a legacy `path:` query token (`HistoryLogFilter::from_path`)
+/// or from a validated [`CommitGraphFilterInput`] (`HistoryLogFilter::from_structured`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryLogFilter {
+    pub paths: Vec<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub topology: CommitTopology,
+    pub search_text: Option<String>,
+    pub search_scope: CommitSearchScope,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub authors: Vec<String>,
+    pub include_signature: bool,
+}
+
+impl HistoryLogFilter {
+    /// Builds a path-only filter for legacy `read_commit_history_paged` callers.
+    pub fn from_path(path: Option<&str>) -> Self {
+        Self {
+            paths: path.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Builds a pushdown filter from a validated, normalized structured input.
+    pub fn from_structured(input: &CommitGraphFilterInput) -> Self {
+        let norm = input.normalized();
+        Self {
+            paths: norm.paths,
+            date_from: norm.date_from,
+            date_to: norm.date_to,
+            topology: norm.topology,
+            search_text: (!norm.text.is_empty()).then_some(norm.text),
+            search_scope: norm.search_scope,
+            regex: norm.regex,
+            case_sensitive: norm.case_sensitive,
+            authors: norm.authors,
+            include_signature: norm.signature != CommitSignatureFilter::Any,
+        }
+    }
+
+    /// True when any pushdown facet is active, so `git log --parents` rewrites
+    /// parent OIDs to keep the filtered graph connected across full history.
+    pub fn is_filtered(&self) -> bool {
+        !self.paths.is_empty()
+            || self.date_from.is_some()
+            || self.date_to.is_some()
+            || self.topology != CommitTopology::All
+            || self.search_text.is_some()
+            || !self.authors.is_empty()
+            || self.include_signature
+    }
+}
+
+/// Formats a `YYYY-MM-DD` date bound to include the full local calendar day
+/// (`00:00:00` for `--since`, `23:59:59` for `--until`); passes explicit ISO
+/// timestamps through untouched.
+fn format_git_date_bound(raw: &str, end_of_day: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 10 && !trimmed.contains('T') {
+        if end_of_day {
+            format!("{trimmed} 23:59:59")
+        } else {
+            format!("{trimmed} 00:00:00")
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The `git log` argv for `count` rows after `skip`, with all active
+/// structured facets pushed down directly to git.
 fn history_log_args(
     skip: usize,
     count: usize,
     revision: Option<&str>,
-    spec: Option<&str>,
+    specs: &[String],
+    filter: &HistoryLogFilter,
     scope: RefScope,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
-    if spec.is_some() {
+    if !specs.is_empty() {
         // Path bytes reach us raw rather than octal-escaped, matching the
-        // pathspec we hand back to git.
+        // pathspecs we hand back to git.
         args.extend(["-c", "core.quotepath=off"].map(String::from));
     }
     args.extend([
@@ -5637,12 +5722,77 @@ fn history_log_args(
         format!("--skip={skip}"),
         "--topo-order".to_string(),
     ]);
-    if spec.is_some() {
+    if !specs.is_empty() || filter.is_filtered() {
         // Parent rewriting only. `--parents` prepends parent oids to the
         // DEFAULT log line; with a custom `--format` it adds no fields, so
         // the record layout below is untouched.
         args.push("--parents".to_string());
     }
+    if let Some(from) = filter.date_from.as_deref() {
+        args.push(format!("--since={}", format_git_date_bound(from, false)));
+    }
+    if let Some(to) = filter.date_to.as_deref() {
+        args.push(format!("--until={}", format_git_date_bound(to, true)));
+    }
+    match filter.topology {
+        CommitTopology::All => {}
+        CommitTopology::FirstParent => args.push("--first-parent".to_string()),
+        CommitTopology::NoMerges => args.push("--no-merges".to_string()),
+        CommitTopology::MergesOnly => args.push("--merges".to_string()),
+    }
+
+    let mut added_ignore_case = false;
+    let mut added_fixed_strings = false;
+    if let Some(text) = filter.search_text.as_deref().filter(|s| !s.is_empty()) {
+        match filter.search_scope {
+            CommitSearchScope::Summary | CommitSearchScope::Message => {
+                args.push(format!("--grep={text}"));
+                if filter.regex {
+                    args.push("--extended-regexp".to_string());
+                } else {
+                    args.push("--fixed-strings".to_string());
+                    added_fixed_strings = true;
+                }
+                if !filter.case_sensitive {
+                    args.push("--regexp-ignore-case".to_string());
+                    added_ignore_case = true;
+                }
+            }
+            CommitSearchScope::PickaxeLiteral => {
+                args.push(format!("-S{text}"));
+                if filter.regex {
+                    args.push("--pickaxe-regex".to_string());
+                }
+                if !filter.case_sensitive {
+                    args.push("--regexp-ignore-case".to_string());
+                    added_ignore_case = true;
+                }
+            }
+            CommitSearchScope::PickaxeRegex => {
+                args.push(format!("-G{text}"));
+                if !filter.case_sensitive {
+                    args.push("--regexp-ignore-case".to_string());
+                    added_ignore_case = true;
+                }
+            }
+        }
+    }
+
+    if !filter.authors.is_empty() {
+        if !filter.case_sensitive && !added_ignore_case {
+            args.push("--regexp-ignore-case".to_string());
+        }
+        if !filter.regex
+            && !added_fixed_strings
+            && filter.search_scope != CommitSearchScope::PickaxeRegex
+        {
+            args.push("--fixed-strings".to_string());
+        }
+        for author in &filter.authors {
+            args.push(format!("--author={author}"));
+        }
+    }
+
     // Subjects may legally contain any byte except NUL, so the RECORD
     // terminator is %x00 — a hostile subject can no longer split the
     // stream into bogus records. Fields use %x01, which a subject,
@@ -5651,7 +5801,11 @@ fn history_log_args(
     // and parsing works from the RIGHT (see [`parse_history_record`]),
     // so such a byte can only truncate the one field it landed in —
     // never shift id, parents or timestamp.
-    args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    if filter.include_signature {
+        args.push("--format=format:%H%x01%P%x01%ct%x01%G?%x01%s%x01%an%x01%ae%x00".to_string());
+    } else {
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    }
     if let Some(rev) = revision {
         validate_ref_name(rev)?;
         args.push(rev.to_string());
@@ -5667,9 +5821,9 @@ fn history_log_args(
                 .map(|arg| (*arg).to_string()),
         );
     }
-    if let Some(spec) = spec {
+    if !specs.is_empty() {
         args.push("--".to_string());
-        args.push(spec.to_string());
+        args.extend(specs.iter().cloned());
     }
     Ok(args)
 }
@@ -5874,6 +6028,41 @@ fn parse_history_record(record: &str) -> Option<RawCommitNode> {
         author_name,
         author_email,
         summary,
+        signature_status: None,
+    })
+}
+
+/// Decodes one `\x01`-separated history record that includes the `%G?`
+/// signature status field (`id, parents, timestamp, sig_code, subject,
+/// author name, author email`), preserving the same hostile-`\x01` safety.
+fn parse_history_record_with_sig(record: &str) -> Option<RawCommitNode> {
+    let mut head = record.splitn(5, '\x01');
+    let id = head.next().map(str::trim).filter(|s| !s.is_empty())?;
+    let parent_str = head.next().unwrap_or("");
+    let parent_ids = if parent_str.is_empty() {
+        Vec::new()
+    } else {
+        parent_str.split_whitespace().map(String::from).collect()
+    };
+    let timestamp = head.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let sig_code = head
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let core = head.next().unwrap_or("");
+    let mut tail = core.rsplitn(3, '\x01');
+    let author_email = tail.next().unwrap_or("").to_string();
+    let author_name = tail.next().unwrap_or("").to_string();
+    let summary = tail.next().unwrap_or("").to_string();
+    Some(RawCommitNode {
+        id: id.to_string(),
+        parent_ids,
+        timestamp,
+        author_name,
+        author_email,
+        summary,
+        signature_status: sig_code,
     })
 }
 
@@ -20398,5 +20587,64 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn history_log_args_pushes_all_structured_facets_and_conditional_signature_format() {
+        let filter = HistoryLogFilter {
+            paths: vec!["src/my dir".to_string(), "docs/notes.md".to_string()],
+            date_from: Some("2026-09-01".to_string()),
+            date_to: Some("2026-09-14".to_string()),
+            topology: CommitTopology::NoMerges,
+            search_text: Some("auth.*token".to_string()),
+            search_scope: CommitSearchScope::Message,
+            regex: true,
+            case_sensitive: false,
+            authors: vec!["Ada Lovelace".to_string()],
+            include_signature: true,
+        };
+        let specs = vec![
+            literal_pathspec("src/my dir"),
+            literal_pathspec("docs/notes.md"),
+        ];
+        let args =
+            history_log_args(0, 50, Some("main"), &specs, &filter, RefScope::Named).expect("args");
+        assert!(args.contains(&"--parents".to_string()));
+        assert!(args.contains(&"--since=2026-09-01 00:00:00".to_string()));
+        assert!(args.contains(&"--until=2026-09-14 23:59:59".to_string()));
+        assert!(args.contains(&"--no-merges".to_string()));
+        assert!(args.contains(&"--grep=auth.*token".to_string()));
+        assert!(args.contains(&"--extended-regexp".to_string()));
+        assert!(args.contains(&"--regexp-ignore-case".to_string()));
+        assert!(args.contains(&"--author=Ada Lovelace".to_string()));
+        assert!(args.iter().any(|a| a.contains("%G?")));
+        assert!(args.contains(&":(literal)src/my dir".to_string()));
+        assert!(args.contains(&":(literal)docs/notes.md".to_string()));
+
+        // Without signature filter, %G? must not appear in --format.
+        let plain_args = history_log_args(
+            0,
+            50,
+            None,
+            &[],
+            &HistoryLogFilter::default(),
+            RefScope::Named,
+        )
+        .expect("plain args");
+        assert!(!plain_args.iter().any(|a| a.contains("%G?")));
+        assert!(!plain_args.contains(&"--parents".to_string()));
+    }
+
+    #[test]
+    fn parse_history_record_with_sig_extracts_code_and_preserves_hostile_fields() {
+        let rec = "abc123\x01p1 p2\x011700000000\x01G\x01feat: sub\x01ject\x01Ada Lovelace\x01ada@example.com";
+        let node = parse_history_record_with_sig(rec).expect("parsed");
+        assert_eq!(node.id, "abc123");
+        assert_eq!(node.parent_ids, vec!["p1", "p2"]);
+        assert_eq!(node.timestamp, 1_700_000_000);
+        assert_eq!(node.signature_status.as_deref(), Some("G"));
+        assert_eq!(node.summary, "feat: sub\x01ject");
+        assert_eq!(node.author_name, "Ada Lovelace");
+        assert_eq!(node.author_email, "ada@example.com");
     }
 }
