@@ -104,6 +104,8 @@
   let statuses = $state<Record<string, RoutineRuntimeStatus>>({});
   let loading = $state(false);
   let error = $state("");
+  /** Live updates could not be subscribed; kept apart from `error`, which every refresh clears. */
+  let liveNotice = $state("");
   let busyId = $state<string | null>(null);
 
   // Expanded run history state
@@ -447,7 +449,7 @@
         }
       },
       unavailable: (message) => {
-        if (!disposed) error = `Couldn't watch for live updates. ${message} Use Refresh.`;
+        if (!disposed) liveNotice = `Couldn't watch for live updates. ${message} Use Refresh.`;
       },
     });
     return () => {
@@ -511,6 +513,9 @@
     <div class="gp-notice" data-tone="danger" role="alert" data-testid="task-routines-error">
       {error}
     </div>
+  {/if}
+  {#if liveNotice}
+    <div class="gp-notice" role="status" data-testid="task-routines-live-unavailable">{liveNotice}</div>
   {/if}
 
   {#if formOpen}
