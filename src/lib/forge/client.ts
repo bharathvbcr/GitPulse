@@ -65,8 +65,9 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+export function loadForgeContext(repo: ForgeRepoRef, limit?: number): Promise<GitHubContext> {
+  const args = limit !== undefined ? { repo, limit } : { repo };
+  return invoke<GitHubContext>("cmd_forge_load_context", args);
 }
 
 export function postForgeNote(

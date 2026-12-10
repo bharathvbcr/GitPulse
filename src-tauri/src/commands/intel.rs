@@ -567,8 +567,12 @@ pub async fn cmd_forge_discover(
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
+    limit: Option<usize>,
 ) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+    off_thread(move || {
+        Ok(crate::github::forge::load_non_github_forge_context_with_limit(&repo, limit))
+    })
+    .await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.

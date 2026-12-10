@@ -10,8 +10,8 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    clamp_display_limit, discover_github_remote, gh_cli_reported_present, gh_unavailable_reason,
+    probe_gh_cli, GitHubRepoRef, DEFAULT_DISPLAY_LIMIT, MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Upper bound on workflows shown. One extra row is fetched so a capped list
-/// is reported instead of silently looking complete.
-pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
+/// Default upper bound on workflows shown. One extra row is fetched so a capped
+/// list is reported instead of silently looking complete.
+pub const WORKFLOW_DISPLAY_LIMIT: usize = DEFAULT_DISPLAY_LIMIT;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
@@ -119,7 +119,16 @@ fn workflow_file_label(path: &str) -> String {
 }
 
 pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
+    list_workflows_with_limit(remote, None)
+}
+
+/// Lists GitHub Actions workflows with a bounded display cap (`50..=500`).
+pub fn list_workflows_with_limit(
+    remote: &GitHubRepoRef,
+    limit: Option<usize>,
+) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let display_limit = clamp_display_limit(limit);
+    let fetch_limit = (display_limit + 1).to_string();
     let mut args = workflow_list_leading_args(&fetch_limit);
     args.extend(super::gh_repo_flags(remote));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -132,7 +141,7 @@ pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool
             err.trim().to_string().into()
         });
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_list(&stdout.stdout, display_limit).map_err(CommandError::from)
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real

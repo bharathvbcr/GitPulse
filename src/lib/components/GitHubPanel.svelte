@@ -97,6 +97,17 @@
     runsOnBranch,
     type PrFacet,
   } from "../github/remoteFilter";
+  import {
+    DEFAULT_DISPLAY_CAP,
+    DISPLAY_CAP_OPTIONS,
+    formatFilterScope,
+    formatShowingBanner,
+    isPartiallyLoaded,
+    remoteSectionUrl,
+    sectionTotalCount,
+    type DisplayCap,
+    type RemoteSectionKind,
+  } from "../github/displayCap";
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
@@ -219,6 +230,8 @@
   let prFacet = $state<PrFacet>("all");
   let prQuery = $state("");
   let issueQuery = $state("");
+  /** Configurable per-section remote fetch cap (50, 100, 250, or 500). */
+  let displayCap = $state<DisplayCap>(DEFAULT_DISPLAY_CAP);
   /**
    * Latest release only, by default. The backend fetches up to fifty and the
    * rail rendered every one of them above the deploy section; what a reader
@@ -304,6 +317,27 @@
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
   );
   const prFilterOn = $derived(prFacet !== "all" || prQuery.trim() !== "");
+  const issueFilterOn = $derived(issueQuery.trim() !== "");
+  const prTotalCount = $derived(sectionTotalCount(ctx?.pull_requests.length ?? 0, ctx?.prs_total));
+  const issueTotalCount = $derived(sectionTotalCount(ctx?.issues.length ?? 0, ctx?.issues_total));
+  const runTotalCount = $derived(
+    sectionTotalCount(runs.length, runsFromPoll ? null : ctx?.runs_total),
+  );
+  const releaseTotalCount = $derived(
+    sectionTotalCount(ctx?.releases.length ?? 0, ctx?.releases_total),
+  );
+  const prsPartiallyLoaded = $derived(
+    isPartiallyLoaded(ctx?.pull_requests.length ?? 0, ctx?.prs_total, ctx?.prs_truncated),
+  );
+  const issuesPartiallyLoaded = $derived(
+    isPartiallyLoaded(ctx?.issues.length ?? 0, ctx?.issues_total, ctx?.issues_truncated),
+  );
+  const runsPartiallyLoaded = $derived(
+    isPartiallyLoaded(runs.length, runsFromPoll ? null : ctx?.runs_total, runsTruncated),
+  );
+  const releasesPartiallyLoaded = $derived(
+    isPartiallyLoaded(ctx?.releases.length ?? 0, ctx?.releases_total, ctx?.releases_truncated),
+  );
 
   /** When the context on screen was fetched; drives the staleness stamp. */
   let fetchedAt = $state<number | null>(null);
@@ -461,7 +495,10 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next =
+        displayCap === DEFAULT_DISPLAY_CAP
+          ? await readGitHubContext<GitHubContext>(repo, { force })
+          : await readGitHubContext<GitHubContext>(repo, { force, limit: displayCap });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -511,7 +548,10 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next =
+        displayCap === DEFAULT_DISPLAY_CAP
+          ? await readGitHubContext<GitHubContext>(repo, { force: false })
+          : await readGitHubContext<GitHubContext>(repo, { force: false, limit: displayCap });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
@@ -576,6 +616,15 @@
     actionNotice = null;
     actionError = null;
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+  }
+
+  /** Raises or lowers the remote fetch cap and reloads the repository context. */
+  function setDisplayCap(nextCap: DisplayCap) {
+    if (displayCap === nextCap) return;
+    displayCap = nextCap;
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    void loadFor(repo, true);
   }
 
   /**
@@ -663,6 +712,7 @@
       // branch switch either — rows missing for a reason that scrolled away
       // with the previous repository is worse than showing all of them.
       fetchedAt = null;
+      displayCap = DEFAULT_DISPLAY_CAP;
       clearPrFilter();
       issueQuery = "";
       runsThisBranch = false;
@@ -1142,6 +1192,43 @@
     <!-- The snippet below runs after the branch is left behind in the type
          checker's eyes, so it reads the context through this binding. -->
     {@const c = ctx}
+    {#snippet truncationBanner(loaded: number, total: number | null | undefined, kind: RemoteSectionKind)}
+      {@const remoteUrl = remoteSectionUrl(c.html_url, kind)}
+      <div
+        class="my-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-edge/80 bg-surface/60 px-3 py-2 text-meta"
+        data-testid="truncation-banner-{kind}"
+      >
+        <span class="text-warn">{formatShowingBanner(loaded, total, kind)}</span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-textMuted">Show up to:</span>
+          <div class="inline-flex items-center gap-1" role="group" aria-label="Display cap for {kind}">
+            {#each DISPLAY_CAP_OPTIONS as cap (cap)}
+              <button
+                type="button"
+                class="gp-chip cursor-pointer disabled:opacity-50"
+                data-tone={displayCap === cap ? "accent" : "neutral"}
+                aria-pressed={displayCap === cap}
+                disabled={loading || displayCap === cap}
+                onclick={() => setDisplayCap(cap)}
+                data-testid="cap-option-{kind}-{cap}"
+              >
+                {cap}
+              </button>
+            {/each}
+          </div>
+          {#if remoteUrl}
+            <button
+              type="button"
+              class="text-accent underline ml-1 inline-flex items-center gap-1"
+              onclick={() => openExternal(remoteUrl)}
+              data-testid="open-all-{kind}"
+            >
+              Open on remote <ExternalLink size={11} />
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/snippet}
     {#if actionNotice || actionError}
       <div
         class="gp-notice flex-col! gap-0!"
@@ -1171,12 +1258,29 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if prTotalCount > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="prs-total-badge">
+                  {prTotalCount.toLocaleString("en-US")}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                {@const pullsUrl = remoteSectionUrl(ctx.html_url, "pulls")}
+                <span class="text-meta text-textMuted font-mono" data-testid="pr-filter-scope">
+                  {formatFilterScope(visiblePrs.length, ctx.pull_requests.length, ctx.prs_total, ctx.prs_truncated)}
                 </span>
+                {#if prsPartiallyLoaded && pullsUrl}
+                  <button
+                    type="button"
+                    class="text-meta text-accent underline"
+                    onclick={() => openExternal(pullsUrl)}
+                  >
+                    Open all
+                  </button>
+                {/if}
               {/if}
               <button
                 type="button"
@@ -1243,7 +1347,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{(candidate === "all" ? prTotalCount : prCounts[candidate]).toLocaleString("en-US")}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1264,13 +1368,19 @@
               {/if}
             </div>
 
+            {#if prsPartiallyLoaded}
+              {@render truncationBanner(ctx.pull_requests.length, ctx.prs_total, "pulls")}
+            {/if}
+
             {#if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
                    pull requests, and must not borrow its wording. -->
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint={prsPartiallyLoaded && ctx.prs_total != null
+                  ? `Search filters the ${ctx.pull_requests.length.toLocaleString("en-US")} loaded pull requests (${prTotalCount.toLocaleString("en-US")} total on remote).`
+                  : `${ctx.pull_requests.length} open pull requests are loaded.`}
                 compact
                 action={{ label: "Clear filter", onClick: clearPrFilter }}
               />
@@ -1361,27 +1471,48 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
-            {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
-            {#if ctx.issues.length > 3}
-              <label class="relative w-48">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!" data-size="sm"
-                  type="search"
-                  placeholder="Filter issues"
-                  aria-label="Filter issues"
-                  bind:value={issueQuery}
-                />
-              </label>
-            {/if}
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if issueTotalCount > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="issues-total-badge">
+                  {issueTotalCount.toLocaleString("en-US")}
+                </span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-2">
+              {#if issueFilterOn}
+                {@const issuesUrl = remoteSectionUrl(ctx.html_url, "issues")}
+                <span class="text-meta text-textMuted font-mono" data-testid="issue-filter-scope">
+                  {formatFilterScope(visibleIssues.length, ctx.issues.length, ctx.issues_total, ctx.issues_truncated)}
+                </span>
+                {#if issuesPartiallyLoaded && issuesUrl}
+                  <button
+                    type="button"
+                    class="text-meta text-accent underline"
+                    onclick={() => openExternal(issuesUrl)}
+                  >
+                    Open all
+                  </button>
+                {/if}
+              {/if}
+              {#if ctx.issues.length > 3}
+                <label class="relative w-48">
+                  <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+                  <input
+                    class="gp-field w-full pl-7!" data-size="sm"
+                    type="search"
+                    placeholder="Filter issues"
+                    aria-label="Filter issues"
+                    bind:value={issueQuery}
+                  />
+                </label>
+              {/if}
+            </div>
           </div>
           <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
@@ -1397,11 +1528,16 @@
             <EmptyState
               icon={Search}
               title="No issue matches this filter"
-              hint="{c.issues.length} open issues are loaded."
+              hint={issuesPartiallyLoaded && c.issues_total != null
+                ? `Search filters the ${c.issues.length.toLocaleString("en-US")} loaded issues (${issueTotalCount.toLocaleString("en-US")} total on remote).`
+                : `${c.issues.length} open issues are loaded.`}
               compact
               action={{ label: "Clear filter", onClick: () => (issueQuery = "") }}
             />
           {:else}
+            {#if issuesPartiallyLoaded}
+              {@render truncationBanner(c.issues.length, c.issues_total, "issues")}
+            {/if}
             <div class="grid gap-2 @2xl:grid-cols-2">
               {#each visibleIssues as issue (issue.number)}
                 <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
@@ -1435,9 +1571,6 @@
                 </div>
               {/each}
             </div>
-          {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1536,7 +1669,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runTotalCount > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="runs-total-badge">
+                  {runTotalCount.toLocaleString("en-US")}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1681,8 +1821,8 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {#if runsPartiallyLoaded}
+            {@render truncationBanner(runs.length, runsFromPoll ? null : ctx.runs_total, "runs")}
           {/if}
         </section>
 
@@ -1690,8 +1830,10 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if releaseTotalCount > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="releases-total-badge">
+                  {releaseTotalCount.toLocaleString("en-US")}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1764,8 +1906,8 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+            {#if releasesPartiallyLoaded}
+              {@render truncationBanner(ctx.releases.length, ctx.releases_total, "releases")}
             {/if}
           {/if}
           <ReleasePublish

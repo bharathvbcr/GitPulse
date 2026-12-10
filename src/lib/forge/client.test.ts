@@ -49,6 +49,10 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
+    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
+    await loadForgeContext(repo, 250);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo, limit: 250 });
+
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
