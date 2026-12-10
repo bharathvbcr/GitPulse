@@ -3836,7 +3836,7 @@
         "type": "string"
       },
       "remove_worktree": {
-        "description": "Remove worktree and delete branch after successful merge (default false; respects gitpulse.lockedBranch and archive/ and writes a backup ref before branch deletion)",
+        "description": "Remove worktree and delete branch after successful merge (defaults to true for GitPulse agent lanes under .gitpulse/worktrees/, false otherwise; pass false explicitly to keep; respects gitpulse.lockedBranch and archive/ and writes a backup ref before branch deletion)",
         "type": "boolean"
       },
       "repo_path": {
@@ -3928,7 +3928,7 @@
         "type": "array"
       },
       "remove_worktrees": {
-        "description": "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        "description": "Remove clean lane worktrees and delete their branches after landing (defaults to true for GitPulse agent lanes under .gitpulse/worktrees/, false otherwise; pass false explicitly to keep; respects lockedBranch/archive/ and creates backup refs)",
         "type": "boolean"
       },
       "repo_path": {

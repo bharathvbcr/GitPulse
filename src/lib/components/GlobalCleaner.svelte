@@ -156,7 +156,7 @@
     </div>
     {#if scopes && budget}
     <div class="gp-card p-3 space-y-2" aria-label="Reclaim more">
-      <strong>Reclaim more (build caches and agent scratch builds are on by default)</strong>
+      <strong>Reclaim more (build caches, stale worktrees, and agent scratch builds are on by default)</strong>
       {#if scheduleWait}<p role="status" class="gp-notice" data-tone="warn" data-testid="scheduled-wait">{scheduleWait}</p>{/if}
       {#if scopesAwaitPreview}<p role="status" class="gp-notice" data-tone="warn">No run, scheduled or manual, uses these scopes until you inspect saved roots with this exact set. Saving a change to them clears that.</p>{/if}
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Reclaim build caches in idle linked worktrees" checked={scopes.worktree_caches} onchange={(next) => setScope("worktree_caches", next)} />Reclaim build caches in idle linked worktrees</label>

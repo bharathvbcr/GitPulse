@@ -1912,15 +1912,15 @@ fn a_shed_run_brings_the_schedule_forward_with_a_bounded_backoff() {
 
 /// Retired by owner decision: this was `every_reclaim_scope_is_off_by_default_
 /// and_absent_from_saved_state`, which asserted every scope off. The owner made
-/// `worktree_caches` and `agent_scratch_builds` default on; `per_tree_vetoes`
-/// and `prune_worktrees` stay off, and a default is still never written.
+/// `worktree_caches`, `prune_worktrees`, and `agent_scratch_builds` default on;
+/// `per_tree_vetoes` stays off, and a default is still never written.
 #[test]
 fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_state() {
     let config = CleanerConfig::default();
     assert!(config.scopes.worktree_caches);
     assert!(config.scopes.agent_scratch_builds);
     assert!(!config.scopes.per_tree_vetoes);
-    assert!(!config.scopes.prune_worktrees);
+    assert!(config.scopes.prune_worktrees);
     assert!(config.scopes.any());
     assert_eq!(config.scopes.worktree_idle_days, 7);
     assert_eq!(
@@ -1952,9 +1952,10 @@ fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_sta
 /// omitted field now means on.
 #[test]
 fn turning_each_default_on_scope_off_round_trips_through_save_and_load() {
-    for field in ["worktree_caches", "agent_scratch_builds"] {
+    for field in ["worktree_caches", "prune_worktrees", "agent_scratch_builds"] {
         let off = |scopes: &mut super::ReclaimScopes| match field {
             "worktree_caches" => scopes.worktree_caches = false,
+            "prune_worktrees" => scopes.prune_worktrees = false,
             _ => scopes.agent_scratch_builds = false,
         };
         let mut scopes = super::ReclaimScopes::default();
@@ -1978,6 +1979,7 @@ fn turning_each_default_on_scope_off_round_trips_through_save_and_load() {
 fn scopes_field(scopes: &super::ReclaimScopes, field: &str) -> bool {
     match field {
         "worktree_caches" => scopes.worktree_caches,
+        "prune_worktrees" => scopes.prune_worktrees,
         _ => scopes.agent_scratch_builds,
     }
 }
@@ -2106,6 +2108,51 @@ fn a_version_1_preview_that_wrote_every_field_keeps_its_approval() {
         .scopes
         .effective(saved.previewed_scopes, 0, super::current_time());
     assert!(used.worktree_caches && !used.agent_scratch_builds);
+}
+
+/// A policy version 2 file whose scopes sat at version 2's defaults (omitted)
+/// and whose preview recorded `prune_worktrees: false` (or omitted it) reads
+/// `prune_worktrees: true` in saved policy while pinning the preview off so
+/// nothing runs until the user inspects saved roots again.
+#[test]
+fn a_version_2_state_reads_prune_worktrees_on_and_requires_fresh_inspect() {
+    let (_temp, cleaner, _root) = fixture();
+    cleaner.ensure_dir().unwrap();
+    let now = super::current_time();
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = 2.into();
+    state["config"].as_object_mut().unwrap().remove("scopes");
+    state["previewed_scopes"] = serde_json::json!({
+        "worktree_caches": true,
+        "per_tree_vetoes": false,
+        "worktree_idle_days": 7
+    });
+    state["previewed_at"] = now.into();
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.config.version, VERSION);
+    assert!(saved.config.scopes.prune_worktrees);
+    let previewed = saved.previewed_scopes.unwrap();
+    assert!(previewed.worktree_caches);
+    assert!(previewed.agent_scratch_builds);
+    assert!(
+        !previewed.prune_worktrees,
+        "omitted prune_worktrees in a v2 preview must stay pinned false"
+    );
+    assert!(!cleaner.state().unwrap().scopes_previewed);
+    assert!(
+        !saved
+            .config
+            .scopes
+            .effective(saved.previewed_scopes, saved.previewed_at, now)
+            .any(),
+        "a v2 preview must not approve v3 prune_worktrees unseen"
+    );
 }
 
 fn legacy_state_bytes(version: u64) -> Vec<u8> {

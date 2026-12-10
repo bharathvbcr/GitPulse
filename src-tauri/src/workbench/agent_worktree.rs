@@ -350,7 +350,8 @@ fn provision_with(
                     })
                     .unwrap_or_default();
                 return Err(refused(format!(
-                    "Waylode could not record which branch the new worktree was cut from, so the agent was not started: {error}.{cleanup}", error = error.message()
+                    "Waylode could not record which branch the new worktree was cut from, so the agent was not started: {error}.{cleanup}",
+                    error = error.message()
                 )));
             }
         }
@@ -429,21 +430,16 @@ pub fn plan_fork_target(
         }
     }
 
-    for n in 1usize..=64 {
-        let lane = if n == 1 {
-            format!("{stemmed}-fork")
-        } else {
-            format!("{stemmed}-fork-{n}")
-        };
-        let path = container.join(&lane);
+    let try_candidate = |lane: &str| -> Result<Option<(String, String)>, CommandError> {
+        let path = container.join(lane);
         if path.exists() {
-            continue;
+            return Ok(None);
         }
         let branch = explicit_branch
             .map(str::to_string)
-            .unwrap_or_else(|| lane_branch(&lane));
+            .unwrap_or_else(|| lane_branch(lane));
         if existing(&main, &path, &branch).map_err(|e| CommandError::plain(e.message))? {
-            continue;
+            return Ok(None);
         }
         let branch_taken = crate::engine::git_cli::git_captured(
             &main,
@@ -455,18 +451,56 @@ pub fn plan_fork_target(
             ],
         )?;
         if branch_taken.success {
-            continue;
+            return Ok(None);
         }
         let path_text = path
             .to_str()
             .ok_or_else(|| CommandError::plain("The forked worktree path is not valid Unicode."))?
             .to_owned();
-        return Ok((path_text, branch));
+        Ok(Some((path_text, branch)))
+    };
+
+    for n in 1usize..=64 {
+        let lane = if n == 1 {
+            format!("{stemmed}-fork")
+        } else {
+            format!("{stemmed}-fork-{n}")
+        };
+        if let Some(target) = try_candidate(&lane)? {
+            return Ok(target);
+        }
+    }
+
+    for attempt in 0usize..64 {
+        let lane = format!("{stemmed}-fork-{}", fork_fallback_token(attempt));
+        if let Some(target) = try_candidate(&lane)? {
+            return Ok(target);
+        }
     }
 
     Err(CommandError::plain(
-        "All candidate fork worktree names (-fork-1..64) already exist; clean up old forks or specify a target path and branch.",
+        "Could not allocate a unique fork worktree name; clean up old forks or specify a target path and branch.",
     ))
+}
+
+/// Generates a short lowercase hex token for collision-free fork naming once
+/// `-fork` through `-fork-64` are all occupied.
+fn fork_fallback_token(attempt: usize) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u64(seq);
+    hasher.write_usize(attempt);
+    format!("{:08x}", hasher.finish() as u32)
 }
 
 /// What a removal left to say beyond "removed": the files that could not be
@@ -602,14 +636,14 @@ fn reclaim_unshed(
                 format!(
                     "it is no longer a worktree on {branch}, so it is not this attempt's to remove"
                 ),
-            ))
+            ));
         }
         Err(error) => {
             return Some(Reclaimed::kept(
                 &path,
                 &branch,
                 format!("its worktree could not be confirmed: {}", error.message),
-            ))
+            ));
         }
     }
     if let Err(why) = open_files(Path::new(&path)) {
@@ -1505,5 +1539,40 @@ mod tests {
             shared_bytes,
             "removal followed the target link and deleted the shared directory"
         );
+    }
+
+    #[test]
+    fn plan_fork_target_assigns_collision_free_suffix_after_64_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let container = super::gitpulse_lane_container(&root);
+        std::fs::create_dir_all(&container).unwrap();
+        let source = container.join("busy-lane");
+        std::fs::create_dir_all(&source).unwrap();
+
+        // Occupy -fork through -fork-64 on disk.
+        std::fs::create_dir_all(container.join("busy-lane-fork")).unwrap();
+        for n in 2usize..=64 {
+            std::fs::create_dir_all(container.join(format!("busy-lane-fork-{n}"))).unwrap();
+        }
+
+        let (path1, branch1) =
+            super::plan_fork_target(root.to_str().unwrap(), source.to_str().unwrap(), None)
+                .expect("plan_fork_target must succeed past 64 forks");
+        assert!(
+            path1.contains(".gitpulse/worktrees/busy-lane-fork-"),
+            "unexpected path1: {path1}"
+        );
+        assert!(
+            branch1.starts_with("gitpulse/busy-lane-fork-"),
+            "unexpected branch1: {branch1}"
+        );
+        std::fs::create_dir_all(&path1).unwrap();
+
+        let (path2, branch2) =
+            super::plan_fork_target(root.to_str().unwrap(), source.to_str().unwrap(), None)
+                .expect("second fallback fork must also succeed");
+        assert_ne!(path1, path2);
+        assert_ne!(branch1, branch2);
     }
 }
