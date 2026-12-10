@@ -1834,34 +1834,32 @@ pub fn start_desktop_broker() -> Result<Arc<ApprovalBroker>, String> {
         crate::alerts::control_plane::ControlPlaneOwnerMode::Desktop,
         &socket_path,
     ) {
-        Ok(Some(lock)) => Some(lock),
+        Ok(Some(lock)) => lock,
         Ok(None) => {
             log::info!(
                 target: "alerts",
                 "control-plane.lock held by another owner; desktop approval broker will not claim socket"
             );
-            None
+            return Err("control-plane.lock held by another owner".to_string());
         }
         Err(err) => {
             log::warn!(target: "alerts", "control-plane.lock acquisition failed: {err}");
-            None
+            return Err(format!("control-plane.lock acquisition failed: {err}"));
         }
     };
     #[cfg(unix)]
-    let server = if lock.is_some() {
+    let server =
         match ApprovalBrokerServer::bind_and_start(socket_path.clone(), Arc::clone(&broker)) {
             Ok(srv) => Some(srv),
             Err(err) => {
                 log::warn!(target: "alerts", "approval broker socket start failed: {err}");
-                None
+                drop(lock);
+                return Err(format!("approval broker socket start failed: {err}"));
             }
-        }
-    } else {
-        None
-    };
+        };
     *guard = Some(DesktopBrokerSlot {
         broker: Arc::clone(&broker),
-        _lock: lock,
+        _lock: Some(lock),
         #[cfg(unix)]
         server,
     });

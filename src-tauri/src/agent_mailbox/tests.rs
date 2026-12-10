@@ -1830,6 +1830,62 @@ fn approval_broker_verifies_recorded_issuance_and_downgrades_unrecorded_sidecar(
     ));
 }
 
+/// Exercises the real desktop `ledger: None` deposit path while the desktop
+/// approval broker is started, verifying that `record_desktop_human_issuance`
+/// forwards the issuance to the running broker socket and that shutting down
+/// the desktop broker causes verification to fail closed.
+#[cfg(unix)]
+#[test]
+fn desktop_mailbox_deposit_forwards_issuance_to_desktop_broker() {
+    use crate::alerts::approval_broker::{
+        query_human_issuance_via_socket, shutdown_desktop_broker, start_desktop_broker,
+        IssuanceAnswer, SOCKET_ENV,
+    };
+
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("approval-broker.sock");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("XDG_CONFIG_HOME", dir.path())
+        .set("HOME", dir.path())
+        .set(SOCKET_ENV, &sock);
+
+    shutdown_desktop_broker();
+    let _broker = start_desktop_broker().expect("desktop broker starts in isolated config dir");
+
+    let root = dir.path().join("agent-mailbox");
+    let desktop_mailbox = Mailbox {
+        root,
+        ledger: None,
+        verifier: None,
+        query_broker_socket: true,
+    };
+    let now = SystemTime::now();
+    let text = "desktop forwarded confirmation";
+    desktop_mailbox
+        .deposit(SESSION, "desktop-fwd-1", text, now)
+        .unwrap();
+
+    let sha = text_sha256_hex(text);
+    assert_eq!(
+        query_human_issuance_via_socket(&sock, SESSION, "desktop-fwd-1", &sha),
+        IssuanceAnswer::Verified,
+        "desktop ledger: None deposit must be verifiable via the desktop approval broker"
+    );
+    assert_eq!(
+        query_human_issuance_via_socket(&sock, SESSION, "desktop-unrecorded", &sha),
+        IssuanceAnswer::Refused,
+        "unrecorded request_id must be refused by the desktop approval broker"
+    );
+
+    shutdown_desktop_broker();
+    assert_eq!(
+        query_human_issuance_via_socket(&sock, SESSION, "desktop-fwd-1", &sha),
+        IssuanceAnswer::NoBroker,
+        "after shutdown_desktop_broker, socket verification must fail closed"
+    );
+}
+
 #[test]
 fn a_symlinked_high_water_mark_is_refused() {
     let (_dir, mailbox) = mailbox();
