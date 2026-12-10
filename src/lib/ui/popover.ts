@@ -36,6 +36,7 @@
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
 import { shouldDismissOverlay } from "./dismiss";
+import { cycleFocus, enumerateFocusables } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -125,6 +126,37 @@ export interface PopoverDismissOptions {
   escape?: "capture" | "bubble" | "none";
 }
 
+export interface PopoverFocusOptions {
+  /**
+   * Whether the action manages dialog focus: initial focus placement on mount,
+   * `Tab` / `Shift+Tab` cycling inside the panel, and trigger focus restoration
+   * on Escape or internal close.
+   *
+   * Defaults to `true` when `node.getAttribute("role") === "dialog"` and
+   * `false` otherwise so menus with roving focus keep their own keyboard
+   * handlers untouched.
+   */
+  enabled?: boolean;
+  /**
+   * Preferred initial-focus target when the popover mounts. Consulted before
+   * falling back to the first focusable descendant and finally `node` itself
+   * (with `tabindex="-1"`). Ignored if focus is already inside `node`.
+   */
+  initial?: () => HTMLElement | null | undefined;
+  /**
+   * Whether to intercept `Tab` / `Shift+Tab` inside the popover using
+   * `cycleFocus`. Defaults to `true` whenever dialog focus management is
+   * enabled.
+   */
+  trap?: boolean;
+  /**
+   * Explicit element to restore focus to on close. When omitted, falls back
+   * to `anchor.element` (when `anchor.kind === "element"`), then the
+   * `document.activeElement` recorded on mount.
+   */
+  restoreTo?: HTMLElement | null;
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -142,6 +174,8 @@ export interface PopoverOptions {
   /** Keep-out margin from every viewport edge. */
   inset?: number;
   dismiss?: PopoverDismissOptions;
+  /** Dialog focus entry, Tab containment, and trigger focus restoration. */
+  focus?: PopoverFocusOptions;
   onDismiss?: (reason: DismissReason) => void;
   /**
    * Re-measure and re-place when this value changes. Position already
@@ -162,6 +196,14 @@ type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
  */
 function isNodeLike(value: unknown): value is Node {
   return typeof value === "object" && value !== null && "nodeType" in value;
+}
+
+function isFocusableElement(value: unknown): value is HTMLElement {
+  return isNodeLike(value) && typeof (value as { focus?: unknown }).focus === "function";
+}
+
+function getActiveElement(): unknown {
+  return typeof document === "undefined" ? null : (document.activeElement as unknown);
 }
 
 /** One window listener: event name, handler, capture phase. */
@@ -199,8 +241,50 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   const active = new Map<ListenerKind, () => void>();
+  let destroyed = false;
+  let restored = false;
+  let suppressRestoreOnDestroy = false;
 
-  const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+  const isFocusEnabled = (): boolean => {
+    if (config.focus?.enabled !== undefined) return config.focus.enabled;
+    return typeof node.getAttribute === "function" && node.getAttribute("role") === "dialog";
+  };
+
+  const isTrapEnabled = (): boolean => isFocusEnabled() && (config.focus?.trap ?? true);
+
+  const isNodeOrDescendant = (target: unknown): boolean =>
+    isNodeLike(target) && (target === node || node.contains(target));
+
+  // Recorded on mount before initial focus moves, as the last-resort opener
+  // when neither `focus.restoreTo` nor an element anchor is provided.
+  const activeOnMount = getActiveElement();
+  const opener: HTMLElement | null = isFocusableElement(activeOnMount) ? activeOnMount : null;
+
+  const resolveRestoreTarget = (): HTMLElement | null =>
+    config.focus?.restoreTo ??
+    (config.anchor?.kind === "element" ? config.anchor.element : null) ??
+    opener;
+
+  const restoreFocus = () => {
+    if (restored) return;
+    restored = true;
+    restoreFocusTo(resolveRestoreTarget());
+  };
+
+  const fire = (reason: DismissReason) => {
+    if (reason === "escape") {
+      suppressRestoreOnDestroy = false;
+    } else {
+      // Outside pointer/contextmenu/scroll/resize dismissals must not pull
+      // focus back to the trigger even if `document.activeElement` is still
+      // inside `node` when capture-phase `pointerdown` fires.
+      suppressRestoreOnDestroy = true;
+    }
+    config.onDismiss?.(reason);
+    if (reason === "escape" && isFocusEnabled()) {
+      restoreFocus();
+    }
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -354,8 +438,81 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
   };
 
+  const onFocusKeyDown = (event: KeyboardEvent) => {
+    if (!isTrapEnabled()) return;
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    cycleFocus(node, !event.shiftKey);
+  };
+
+  let focusKeyAttached = false;
+  const syncFocusListener = () => {
+    const want = isTrapEnabled() && typeof node.addEventListener === "function";
+    if (want === focusKeyAttached) return;
+    if (want) {
+      node.addEventListener("keydown", onFocusKeyDown);
+      focusKeyAttached = true;
+    } else if (typeof node.removeEventListener === "function") {
+      node.removeEventListener("keydown", onFocusKeyDown);
+      focusKeyAttached = false;
+    }
+  };
+
+  const placeInitialFocus = () => {
+    if (destroyed || !isFocusEnabled()) return;
+    // Compliant callers that already moved focus inside the dialog (for example
+    // via `tick().then(() => customEl?.focus())`) keep their chosen target.
+    if (isNodeOrDescendant(getActiveElement())) return;
+
+    const preferred = config.focus?.initial?.();
+    if (isFocusableElement(preferred) && preferred.isConnected !== false) {
+      preferred.focus();
+      return;
+    }
+
+    if (typeof node.querySelectorAll === "function") {
+      const focusables = enumerateFocusables(node);
+      for (const candidate of focusables) {
+        if (!isFocusableElement(candidate)) continue;
+        candidate.focus();
+        const after = getActiveElement();
+        if (!after || after === candidate || isNodeOrDescendant(after)) return;
+      }
+    }
+
+    // Dialog with no enabled focusable controls: ensure the container itself
+    // is programmatically focusable (`tabindex="-1"`, never positive) so screen
+    // readers announce it and Escape still dismisses it.
+    if (
+      typeof node.hasAttribute === "function" &&
+      typeof node.setAttribute === "function" &&
+      !node.hasAttribute("tabindex")
+    ) {
+      node.setAttribute("tabindex", "-1");
+    }
+    if (isFocusableElement(node)) {
+      node.focus();
+    }
+  };
+
   syncListeners();
+  syncFocusListener();
   place();
+
+  // Schedule initial focus after Svelte renders inner controls and after any
+  // caller `tick().then(...)` microtasks run.
+  let focusRafId = 0;
+  if (isFocusEnabled()) {
+    if (typeof window.requestAnimationFrame === "function") {
+      focusRafId = window.requestAnimationFrame(() => {
+        focusRafId = 0;
+        placeInitialFocus();
+      });
+    } else {
+      queueMicrotask(placeInitialFocus);
+    }
+  }
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe
@@ -388,13 +545,26 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     update(next: PopoverOptions) {
       config = next;
       syncListeners();
+      syncFocusListener();
       place();
       schedulePlace();
     },
     destroy() {
+      destroyed = true;
+      if (focusRafId && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(focusRafId);
+        focusRafId = 0;
+      }
       if (rafId && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
+      }
+      if (focusKeyAttached && typeof node.removeEventListener === "function") {
+        node.removeEventListener("keydown", onFocusKeyDown);
+        focusKeyAttached = false;
+      }
+      if (isFocusEnabled() && !restored && !suppressRestoreOnDestroy && isNodeOrDescendant(getActiveElement())) {
+        restoreFocus();
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
