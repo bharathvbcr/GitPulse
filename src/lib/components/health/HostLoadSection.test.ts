@@ -424,4 +424,33 @@ describe("HostLoadSection refresh while a read is slow", () => {
       stop();
     }
   });
+
+  it("renders queued launches with position, priority, reason, and cancel action", async () => {
+    const withQueue = {
+      ...hostLoadStatusFixture(),
+      launch_queue: [
+        {
+          ticket_id: "ticket-1",
+          position: 1,
+          priority: "interactive" as const,
+          label: "Task handoff: Fix race",
+          task_id: "task-1",
+          run_id: "run-1",
+          binding: "memory_pressure" as const,
+          message: "memory pressure critical (kernel level 4)",
+          waited_s: 21,
+          enqueued_wall_ms: 1_700_000_000_000,
+        },
+      ],
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(withQueue);
+    await refreshHostLoad();
+    const html = render(HostLoadSection).body;
+    expect(html).toContain('data-testid="host-load-launch-queue"');
+    expect(html).toContain("Queued launches");
+    expect(html).toContain("1st");
+    expect(html).toContain("Task handoff: Fix race");
+    expect(html).toContain("Interactive");
+    expect(html).toContain("Cancel");
+  });
 });

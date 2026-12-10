@@ -432,7 +432,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     }
     // Nothing prepared under this id (`own_prepared` answered every other
     // case), so this attempt needs room and a tree of its own.
-    ensure_room(state, &input.repo_path)?;
+    ensure_room(state, &input, &input.repo_path)?;
     let task = state
         .with_store(|store| query(store, "items.get", &json!({"id":input.task_id}).to_string()))?;
     let title = task["item"]["title"].as_str().unwrap_or_default();
@@ -647,16 +647,58 @@ fn recorded_model_choice(input: &Preparation, kind: &str) -> Result<Value, Workb
 }
 
 /// Asks the load governor before a launch step costs anything: under severe
-/// memory pressure the step is refused with `host_pressure`, which the form
-/// answers with Retry and "Admit anyway". Only launches call this; stop,
-/// cancel, release and reconcile never do (`sysload::Site`).
+/// memory pressure or the session cap, an in-process governor queues the launch
+/// until pressure clears or a person confirms "Admit anyway", before any
+/// worktree, `post_create` hook, or PTY is created. Only launches call this;
+/// stop, cancel, release and reconcile never do (`sysload::Site`).
 pub(super) fn admit_launch(
     site: crate::sysload::Site,
     repo_path: &str,
 ) -> Result<(), WorkbenchError> {
-    crate::sysload::admit(site, repo_path)
+    admit_launch_with_options(
+        site,
+        repo_path,
+        None,
+        None,
+        None,
+        crate::sysload::WaitOptions::default(),
+    )
+}
+
+pub(super) fn admit_launch_with_options(
+    site: crate::sysload::Site,
+    repo_path: &str,
+    ticket_id: Option<&str>,
+    task_id: Option<&str>,
+    provider: Option<&str>,
+    opts: crate::sysload::WaitOptions,
+) -> Result<(), WorkbenchError> {
+    let repo_name = Path::new(repo_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo_path);
+    let label = match provider.filter(|p| !p.trim().is_empty()) {
+        Some(p) => format!("{p} · {repo_name}"),
+        None => format!("Agent · {repo_name}"),
+    };
+    let req = crate::sysload::LaunchQueueRequest {
+        ticket_id: ticket_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::sysload::LaunchQueueRequest::next_ticket_id("launch")),
+        priority: crate::sysload::LaunchPriority::Interactive,
+        site,
+        repo_path: repo_path.to_string(),
+        label,
+        task_id: task_id.map(str::to_owned),
+        run_id: ticket_id.map(str::to_owned),
+        binding: None,
+        reason: crate::sysload::Reason::Pressure,
+        message: String::new(),
+    };
+    crate::sysload::admit_or_queue(req, opts)
         .map(|_| ())
-        .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+        .map_err(|err| WorkbenchError::new(err.code(), err.message()))
 }
 
 fn prepare_in(
@@ -668,7 +710,14 @@ fn prepare_in(
 ) -> Result<Value, WorkbenchError> {
     // Before the checkout probes: they are child processes, and a launch into
     // a machine at its limit is the thing the governor exists to stop.
-    admit_launch(crate::sysload::Site::CheckoutProbe, repo_path)?;
+    admit_launch_with_options(
+        crate::sysload::Site::CheckoutProbe,
+        repo_path,
+        Some(&input.id),
+        Some(&input.task_id),
+        Some(&input.provider),
+        crate::sysload::WaitOptions::default(),
+    )?;
     let checkout = checkout(repo_path)?;
     let body = json!({
         "model_choice": model_choice,
@@ -718,8 +767,19 @@ fn setting_up() -> WorkbenchError {
 /// add` and the whole `post_create` hook. Read-only, with the same one
 /// release of provably stranded attempts the store refusal gets; the store
 /// still decides, since this count can only be low.
-fn ensure_room(state: &WorkbenchState, repo_path: &str) -> Result<(), WorkbenchError> {
-    admit_launch(crate::sysload::Site::EnsureRoom, repo_path)?;
+fn ensure_room(
+    state: &WorkbenchState,
+    input: &Preparation,
+    repo_path: &str,
+) -> Result<(), WorkbenchError> {
+    admit_launch_with_options(
+        crate::sysload::Site::EnsureRoom,
+        repo_path,
+        Some(&input.id),
+        Some(&input.task_id),
+        Some(&input.provider),
+        crate::sysload::WaitOptions::default(),
+    )?;
     let limit = state.live_runs();
     if super::reconcile::live_count(state)? < u64::from(limit) {
         return Ok(());

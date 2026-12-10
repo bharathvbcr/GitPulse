@@ -116,12 +116,13 @@
   let hostLoadRefusing = $derived(
     Boolean(
       $hostLoadPulse &&
-        $hostLoadPulse.enabled &&
-        ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
-        $hostLoadPulse.role !== "unsupported" &&
-        $hostLoadPulse.role !== "not_sampling" &&
-        !$hostLoadPulse.governor.admit &&
-        !$hostLoadPulse.governor.overridden,
+        (($hostLoadPulse.launch_queue?.length ?? 0) > 0 ||
+          ($hostLoadPulse.enabled &&
+            ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
+            $hostLoadPulse.role !== "unsupported" &&
+            $hostLoadPulse.role !== "not_sampling" &&
+            !$hostLoadPulse.governor.admit &&
+            !$hostLoadPulse.governor.overridden)),
     ),
   );
   let resolved = $derived(

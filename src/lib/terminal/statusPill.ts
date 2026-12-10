@@ -12,7 +12,8 @@ import { formatPillAlertSummary, type AgentAlertSeverity } from "../agents/alert
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import { waitingLabel } from "../health/leases";
-import type { LeaseWaiter } from "../stores/hostLoadStore";
+import { launchQueuePillLabel } from "../health/hostLoad";
+import type { LeaseWaiter, QueuedLaunch } from "../stores/hostLoadStore";
 import { isProvablyIdle, type TerminalContext } from "./sessionContext";
 import {
   cleanTabName,
@@ -248,6 +249,8 @@ export function terminalPillView(
     activity?: Readonly<Record<string, TerminalContext | null | undefined>>;
     /** Builds waiting for a lease slot; a session at its head of one says so. Absent says nothing. */
     buildQueue?: readonly LeaseWaiter[];
+    /** Agent launches waiting in the Host-Load Governor admission queue. */
+    launchQueue?: readonly QueuedLaunch[];
     identity?: PathIdentityOptions;
     /** Open dock tab count in the current repository (including Browser/File tabs). */
     openTabs?: number;
@@ -362,6 +365,7 @@ export function terminalPillView(
   const attentionLabel: string | null = urgent?.attention ?? null;
 
   const focusKey = views.length === 1 && views[0].canReveal ? views[0].key : null;
+  const hostQueueLabel = launchQueuePillLabel(input.launchQueue);
   if (alertSummary && alertTone) {
     const sessionPart =
       views.length > 0 ? ` · ${views.length} ${views.length === 1 ? "session" : "sessions"}` : "";
@@ -374,13 +378,29 @@ export function terminalPillView(
       attentionTone,
       attentionCount,
       attentionLabel,
-      detail: `${alertSummary}${sessionPart}`,
+      detail: `${alertSummary}${sessionPart}${hostQueueLabel ? ` · ${hostQueueLabel}` : ""}`,
       alive: views.length,
       sessions: views,
       focusKey,
     };
   }
   if (views.length === 0) {
+    if (hostQueueLabel) {
+      return {
+        summary: hostQueueLabel,
+        alertSummary: null,
+        alertCount: 0,
+        alertTone: null,
+        highlightedLauncher: null,
+        attentionTone: null,
+        attentionCount: 0,
+        attentionLabel: null,
+        detail: hostQueueLabel,
+        alive: 0,
+        sessions: [],
+        focusKey: null,
+      };
+    }
     const openCount = Math.max(0, Math.trunc(input.openTabs ?? 0));
     if (openCount > 0) {
       const tabsLabel = openCount === 1 ? "1 tab" : `${openCount} tabs`;
@@ -416,8 +436,14 @@ export function terminalPillView(
   }
   if (views.length === 1) {
     const only = views[0];
-    const summary = only.attention ? only.name : line(only.name, only.phrase);
-    const detail = line(only.name, only.attention || only.phrase);
+    const ownDetail = line(only.name, only.attention || only.phrase);
+    const summary =
+      hostQueueLabel && !only.attention
+        ? hostQueueLabel
+        : only.attention
+          ? only.name
+          : line(only.name, only.phrase);
+    const detail = hostQueueLabel ? `${ownDetail} · ${hostQueueLabel}` : ownDetail;
     return {
       summary,
       alertSummary: null,
@@ -437,14 +463,19 @@ export function terminalPillView(
     ? views.find((view) => Boolean(view.isActive) && view.isCurrentRepo)
     : undefined;
   const highlighted = urgent ?? activeHere ?? null;
-  const summary = highlighted
-    ? highlighted.attention
-      ? highlighted.name
-      : line(highlighted.name, highlighted.phrase)
-    : null;
+  const summary = urgent
+    ? urgent.name
+    : hostQueueLabel ??
+      (highlighted
+        ? highlighted.attention
+          ? highlighted.name
+          : line(highlighted.name, highlighted.phrase)
+        : null);
   const detail = urgent
     ? `${views.length} sessions · ${line(urgent.name, urgent.attention || null)}`
-    : `${views.length} sessions`;
+    : hostQueueLabel
+      ? `${views.length} sessions · ${hostQueueLabel}`
+      : `${views.length} sessions`;
   return {
     summary,
     alertSummary: null,

@@ -19,9 +19,17 @@
   import { invoke } from "../ipc/invoke";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
+  import TaskHandoffQueuedCard from "./TaskHandoffQueuedCard.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import {
+    admitAnyway,
+    cancelQueuedLaunch,
+    hostLoadPulse,
+    HOST_PRESSURE_REFUSAL,
+    LAUNCH_QUEUE_CANCELLED,
+    type QueuedLaunch,
+  } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -82,6 +90,7 @@
     onBusy,
     onPending,
     onPreparing,
+    onQueued,
   }: {
     taskId: string;
     revision: number;
@@ -113,6 +122,8 @@
      * the moment Launch is pressed, keyed as the run it becomes.
      */
     onPreparing?: (draft: { id: string; provider: AgentProvider; kind: RunKind; worktree: boolean } | null) => void;
+    /** True while this launch is waiting in the Host-Load Governor's admission queue. */
+    onQueued?: (queued: boolean) => void;
   } = $props();
 
   /** How long the checkout field must stay unchanged before its Git identity is read. */
@@ -125,6 +136,9 @@
   let error = $state("");
   /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
   let refusedByPressure = $state(false);
+  let cancellingQueue = $state(false);
+  let admittingQueue = $state(false);
+  let queueClockNow = $state(Date.now());
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -155,6 +169,31 @@
    * believing it retries what the form now shows. It does not, and cannot —
    * changing the request would risk a second run for the same attempt.
    */
+  const queuedTicket = $derived.by<QueuedLaunch | null>(() => {
+    const queue = $hostLoadPulse?.launch_queue;
+    if (!queue || queue.length === 0) return null;
+    if (pending) {
+      const byRun = queue.find((entry) => entry.ticket_id === pending!.id || entry.run_id === pending!.id);
+      if (byRun) return byRun;
+    }
+    return queue.find((entry) => entry.task_id === taskId) ?? null;
+  });
+  const queuedElapsedSeconds = $derived.by(() => {
+    if (!queuedTicket) return 0;
+    if (queuedTicket.enqueued_wall_ms > 0) {
+      return Math.max(queuedTicket.waited_s, Math.floor((queueClockNow - queuedTicket.enqueued_wall_ms) / 1000));
+    }
+    return queuedTicket.waited_s;
+  });
+  $effect(() => {
+    if (!queuedTicket) return;
+    queueClockNow = Date.now();
+    const timer = setInterval(() => {
+      queueClockNow = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
   const locked = $derived(busy || disabled || pending !== null);
   const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
   const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
@@ -226,8 +265,9 @@
   });
 
   $effect(() => { onGate?.(gate); });
-  $effect(() => { onBusy?.(busy); });
+  $effect(() => { onBusy?.(busy && !queuedTicket); });
   $effect(() => { onPending?.(pending !== null); });
+  $effect(() => { onQueued?.(queuedTicket !== null); });
 
   // The checkout follows the repository. A reader who typed one keeps it; an
   // untouched field takes the best candidate for whatever is now selected.
@@ -297,6 +337,37 @@
       return;
     }
     await launch();
+  }
+
+  /**
+   * "Admit anyway" while this launch is queued: opens the native confirmation
+   * dialog; on approval the backend wakes the waiting ticket automatically.
+   */
+  async function admitQueued() {
+    if (!queuedTicket || admittingQueue) return;
+    admittingQueue = true;
+    error = "";
+    try {
+      await admitAnyway();
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) admittingQueue = false;
+    }
+  }
+
+  /** Cancels the active queued ticket before any worktree or PTY is created. */
+  async function cancelQueued() {
+    if (!queuedTicket || cancellingQueue) return;
+    cancellingQueue = true;
+    error = "";
+    try {
+      await cancelQueuedLaunch(queuedTicket.ticket_id);
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) cancellingQueue = false;
+    }
   }
 
   /**
@@ -397,6 +468,13 @@
       const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
       if (disposed) return;
+      if (cause instanceof WorkbenchError && cause.code === LAUNCH_QUEUE_CANCELLED) {
+        pending = null;
+        refusedByPressure = false;
+        error = "";
+        note = "Queued launch cancelled before creating a worktree or terminal.";
+        return;
+      }
       error = explainError(cause);
       refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
       if (settled) pending = null;
@@ -568,15 +646,23 @@
     </label>
   {/if}
 
-  {#if pending}
+  {#if queuedTicket}
+    <TaskHandoffQueuedCard
+      ticket={queuedTicket}
+      elapsedSeconds={queuedElapsedSeconds}
+      busy={cancellingQueue || admittingQueue}
+      onCancel={() => void cancelQueued()}
+      onAdmitAnyway={() => void admitQueued()}
+    />
+  {:else if pending}
     <p role="status" class="warn">
       The preparation result is uncertain. Try this exact run again before creating another.
       <button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>
     </p>
   {/if}
-  {#if note}<p role="status" class="meta">{note}</p>{/if}
+  {#if note && !queuedTicket}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
-  {#if refusedByPressure}
+  {#if refusedByPressure && !queuedTicket}
     <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
          asks again; Admit anyway asks in a system dialog, then asks again. -->
     <p class="meta" data-testid="handoff-pressure-actions">

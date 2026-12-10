@@ -7,7 +7,7 @@
   import { BellRing, PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
   import { agentAlertStore } from "../agents/alertStore.svelte";
-  import type { LeaseWaiter } from "../stores/hostLoadStore";
+  import { hostLoadPulse, type LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, classifyAttentionUrgency, sessionActivity } from "../terminal/sessionActivity";
@@ -115,6 +115,7 @@
   ]);
   let openDockTabs = $derived(panelTabCounts.countFor($panelTabCounts, $repoStore.currentPath));
   let alertSnapshot = $derived(agentAlertStore.snapshot);
+  let hasQueuedLaunch = $derived(($hostLoadPulse?.launch_queue?.length ?? 0) > 0);
   let terminalPill = $derived(
     terminalPillView(pillSessions, {
       open: $repoStore.terminalOpen,
@@ -129,6 +130,7 @@
         waiting: alertSnapshot.waitingCount,
         highestSeverity: alertSnapshot.highestSeverity,
       },
+      launchQueue: $hostLoadPulse?.launch_queue ?? [],
     }),
   );
   let pillLabel = $derived.by(() => {
@@ -149,6 +151,9 @@
     }
     if (pillTone === "warn") {
       return "border-warn/65 bg-warn/15 text-warn hover:border-warn hover:bg-warn/20";
+    }
+    if (hasQueuedLaunch) {
+      return "border-warn/35 bg-warn/10 text-warn";
     }
     if ($repoStore.terminalOpen) {
       return "border-accent bg-accent/10 text-accent";
@@ -275,7 +280,7 @@
       title={terminalPill.alertSummary
         ? `${terminalPill.alertSummary} — hover or press ↓ to triage urgent alerts; click to toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`
         : `Toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`}
-      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {pillChrome}"
+      class="inline-flex h-6 {hasQueuedLaunch ? 'max-w-[20rem]' : 'max-w-[16rem]'} shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {pillChrome}"
     >
       {#if terminalPill.alertSummary}
         <BellRing size={12} class="shrink-0" aria-hidden="true" />
@@ -287,7 +292,7 @@
           {#if terminalPill.highlightedLauncher}
             <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
           {/if}
-          <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
+          <span class="min-w-0 {hasQueuedLaunch ? 'max-w-[14rem]' : 'max-w-[8rem]'} truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
         {/if}
         {#if terminalPill.attentionLabel}
           <span

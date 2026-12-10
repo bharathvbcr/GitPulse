@@ -412,6 +412,14 @@ pub async fn cmd_host_load_admit_anyway() -> Result<String, IpcError> {
     .await
 }
 
+/// Cancels a queued agent launch ticket in the in-process Host-Load Governor
+/// queue before any worktree or PTY is created. Returns `true` if the ticket
+/// was waiting and removed, or `false` if it was already admitted or gone.
+#[tauri::command(async)]
+pub async fn cmd_host_load_cancel_queued_launch(ticket_id: String) -> Result<bool, IpcError> {
+    off_thread(move || Ok(crate::sysload::cancel_queued_launch(&ticket_id))).await
+}
+
 /// What the pressure-relief supervisor has published (`host-relief.v1.json`):
 /// absent, fresh, stale or unreadable, never a bare "nothing paused" for a
 /// file that could not be read. Read-only.

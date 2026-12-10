@@ -173,6 +173,13 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             log::debug!(target: "host_load", "pulse not delivered: {error}");
         }
     }));
+    let queue_emitter = app.clone();
+    sysload::launch_queue::set_on_change(Some(std::sync::Arc::new(move || {
+        let pulse = sysload::pulse_of(&sysload::status());
+        if let Err(error) = queue_emitter.emit("host-load-pulse", pulse) {
+            log::debug!(target: "host_load", "queue pulse not delivered: {error}");
+        }
+    })));
     match sysload::start_app(options) {
         // Runs for the life of the process; the handle is not needed to stop
         // it, because the process exiting is what stops it.
@@ -1060,6 +1067,7 @@ pub fn run() {
             cmd_host_load_park,
             cmd_host_load_terminate_orphan,
             cmd_host_load_admit_anyway,
+            cmd_host_load_cancel_queued_launch,
             cmd_host_load_settings,
             cmd_host_load_settings_save,
             cmd_attempt_review,

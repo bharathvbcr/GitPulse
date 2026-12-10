@@ -220,6 +220,7 @@
     "allow-cmd-harness-reconnect",
     "allow-cmd-harness-status",
     "allow-cmd-host-load-admit-anyway",
+    "allow-cmd-host-load-cancel-queued-launch",
     "allow-cmd-host-load-idle",
     "allow-cmd-host-load-leases",
     "allow-cmd-host-load-park",
