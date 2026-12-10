@@ -2210,3 +2210,154 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn empty_mailbox_wait_acquires_zero_session_locks() {
+    let (_dir, mailbox) = mailbox();
+    mailbox.ensure_session(SESSION, SystemTime::now()).unwrap();
+    // Hold the session lock across the entire idle wait; if `wait_with_cap`
+    // tried to acquire `lock_session`, the waiter thread would block until this
+    // lock is dropped.
+    let _session_lock = mailbox.lock_session(SESSION).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let outcome = mailbox.wait(SESSION, Duration::from_millis(600));
+            let _ = tx.send(outcome);
+        });
+        let outcome = rx
+            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
+                5,
+            )))
+            .expect("empty-mailbox wait blocked on the session lock")
+            .expect("wait failed");
+        assert_eq!(outcome, Wait::TimedOut);
+    });
+}
+
+#[test]
+fn idle_backoff_grows_to_cap_and_short_wait_clamps_to_limit() {
+    assert_eq!(POLL, Duration::from_millis(250));
+    assert_eq!(POLL_MAX, Duration::from_secs(2));
+    assert_eq!(HEARTBEAT, Duration::from_secs(10));
+    assert_eq!(WAITER_STALE, Duration::from_secs(30));
+
+    let mut interval = POLL;
+    interval = next_poll_interval(interval);
+    assert_eq!(interval, Duration::from_millis(500));
+    interval = next_poll_interval(interval);
+    assert_eq!(interval, Duration::from_secs(1));
+    interval = next_poll_interval(interval);
+    assert_eq!(interval, Duration::from_secs(2));
+    interval = next_poll_interval(interval);
+    assert_eq!(interval, Duration::from_secs(2));
+
+    let (_dir, mailbox) = mailbox();
+    let started = Instant::now();
+    let outcome = mailbox.wait(SESSION, Duration::from_millis(120)).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(outcome, Wait::TimedOut);
+    assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
+    assert!(
+        elapsed < crate::test_support::coverage_relaxed(Duration::from_millis(1000)),
+        "short wait overslept: {elapsed:?}"
+    );
+}
+
+#[test]
+fn refused_envelope_locks_session_once_and_does_not_relock_while_pending_set_is_unchanged() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "at-limit",
+            "peer at its hop limit",
+            peer_provenance("at-limit", 6, 6),
+            now,
+        )
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let outcome = mailbox.wait_in_pool_filtered(
+                SESSION,
+                Duration::from_millis(900),
+                WaitPool::Hosted,
+                hop_filter,
+            );
+            let _ = tx.send(outcome);
+        });
+        // Wait for the waiter to register and complete its first claim pass on
+        // the refused envelope.
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "the waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Hold the session lock for the remainder of the wait. Because the
+        // pending `p-*` set does not change, the waiter must not call
+        // `claim_batch_reporting_refused` again and must still exit at timeout
+        // with `PAUSED_AT_HOP_LIMIT`.
+        let _session_lock = mailbox.lock_session(SESSION).unwrap();
+        let outcome = rx
+            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
+                5,
+            )))
+            .expect("refused-envelope waiter re-locked the session while pending set was unchanged")
+            .expect("wait failed");
+        assert_eq!(outcome, EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into()));
+    });
+}
+
+#[test]
+fn waiter_registration_succeeds_while_root_lock_is_held_and_live_waiters_reads_only_flat_index() {
+    let (_dir, mailbox) = mailbox();
+    let dir = mailbox.ensure_session(SESSION, SystemTime::now()).unwrap();
+
+    // Plant a stray legacy `w-*` file directly inside the session directory;
+    // `live_waiters` must read only `.waiters/` and ignore session directories.
+    let stray = dir.join(format!("w-{:013}-wh-1-00000001", millis(SystemTime::now())));
+    let _stray_file = create_private(&stray).unwrap();
+    assert!(
+        mailbox.live_waiters(SystemTime::now()).is_empty(),
+        "live_waiters should read only .waiters/, not session directories"
+    );
+
+    // Hold `lock_root()` and register a waiter for the existing session on
+    // another thread; registration must use `.waiters.lock` and not block.
+    let _root_lock = mailbox.lock_root().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let res = Waiter::register_in_pool_with_cap(
+                &mailbox,
+                &dir,
+                SESSION,
+                WaitPool::Hosted,
+                MAX_WAITERS_HOSTED,
+            );
+            let _ = tx.send(res);
+        });
+        let waiter = rx
+            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
+                5,
+            )))
+            .expect("Waiter::register_in_pool_with_cap blocked on lock_root()")
+            .expect("waiter registration failed");
+        assert!(
+            waiter.path.starts_with(mailbox.waiters_dir()),
+            "waiter file should live under .waiters/: {}",
+            waiter.path.display()
+        );
+        let live = mailbox.live_waiters(SystemTime::now());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, SESSION);
+        assert_eq!(live[0].1, waiter.name);
+        drop(waiter);
+    });
+}
