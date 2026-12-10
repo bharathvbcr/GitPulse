@@ -14,6 +14,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { hostPlatform } from "../stores/platformStore";
+  import { keymapStore } from "../stores/keymapStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -257,7 +258,7 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    if (!dropdown && keymapStore.matchesAction(event, "palette.open", $hostPlatform.os)) {
       // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
       if (shellOwnsKey(event)) return;
       if (modalOccupied()) return;

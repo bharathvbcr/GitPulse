@@ -4,10 +4,12 @@
   import { featureStore } from "../../features/featureStore";
   import {
     WORKSPACE_PRESETS,
+    applyProfileKeymapOverrides,
     buildSavedProfile,
     exportProfileDocument,
     validateProfileImport,
   } from "../../settings/profiles";
+  import { hostPlatform } from "../../stores/platformStore";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
 
   /**
@@ -64,6 +66,9 @@
         return;
       }
       interfaceStore.applySettingsPatch(res.patch);
+      if (res.patch.keymapOverrides) {
+        applyProfileKeymapOverrides(res.patch.keymapOverrides, $hostPlatform.os);
+      }
       interfaceStore.saveProfile(
         buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
       );
