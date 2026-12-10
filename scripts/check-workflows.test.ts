@@ -8,6 +8,7 @@ import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
+  concurrencyFindings,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
@@ -143,6 +144,174 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  describe("concurrency policy rules", () => {
+    it("requires a top-level concurrency block on every workflow triggered by pull_request", () => {
+      const missingMapping = [
+        "on:",
+        "  pull_request:",
+        "    branches: [main]",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const missingScalar = "on: pull_request\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
+      const missingArray = "on: [push, pull_request]\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
+      const jobLevelOnly = [
+        "on:",
+        "  pull_request:",
+        "jobs:",
+        "  a:",
+        "    concurrency:",
+        "      group: job-only",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+
+      for (const yaml of [missingMapping, missingScalar, missingArray, jobLevelOnly]) {
+        expect(concurrencyFindings(yaml), yaml).toEqual([
+          "triggered on pull_request without a top-level concurrency block",
+        ]);
+      }
+
+      const withTopLevel = [
+        "on:",
+        "  pull_request:",
+        "    branches: [main]",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      expect(concurrencyFindings(withTopLevel)).toEqual([]);
+    });
+
+    it("rejects unconditional cancel-in-progress: true on workflows triggered by branch pushes", () => {
+      const branchPush = [
+        "on:",
+        "  push:",
+        "    branches: [main]",
+        "  pull_request:",
+        "    branches: [main]",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const pathFilteredPush = [
+        "on:",
+        "  push:",
+        "    paths:",
+        "      - package.json",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const barePushWithExprTrue = [
+        "on: push",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: ${{ true }}",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+
+      for (const yaml of [branchPush, pathFilteredPush, barePushWithExprTrue]) {
+        expect(concurrencyFindings(yaml), yaml).toEqual([
+          "triggered on push to branch refs with unconditional cancel-in-progress: true",
+        ]);
+      }
+    });
+
+    it("allows conditional PR cancellation, cancel-in-progress: false, tag-only pushes, and non-PR workflows", () => {
+      const conditionalPrCancel = [
+        "on:",
+        "  push:",
+        "    branches: [main]",
+        "  pull_request:",
+        "    branches: [main]",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const pushCancelFalse = [
+        "on:",
+        "  push:",
+        "    branches: [main]",
+        "  schedule:",
+        "    - cron: '17 3 * * *'",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}",
+        "  cancel-in-progress: false",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const tagOnlyPush = [
+        "on:",
+        "  push:",
+        "    tags:",
+        "      - 'v*'",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref_name }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const pullRequestTarget = [
+        "on:",
+        "  pull_request_target:",
+        "    types: [opened, synchronize]",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const scheduledOnly = [
+        "on:",
+        "  schedule:",
+        "    - cron: '37 5 * * *'",
+        "  workflow_dispatch:",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      const scorecardStyle = [
+        "on:",
+        "  push:",
+        "    branches: [main]",
+        "  schedule:",
+        "    - cron: '30 6 * * 2'",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+
+      for (const yaml of [
+        conditionalPrCancel,
+        pushCancelFalse,
+        tagOnlyPush,
+        pullRequestTarget,
+        scheduledOnly,
+        scorecardStyle,
+      ]) {
+        expect(concurrencyFindings(yaml), yaml).toEqual([]);
+      }
+    });
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {

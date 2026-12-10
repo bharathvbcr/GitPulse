@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed. `actions: write` is the upload-artifact job's own need, not a
 # convenience — without it a restricted GITHUB_TOKEN cannot store the LCOV

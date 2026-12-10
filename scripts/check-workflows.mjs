@@ -389,6 +389,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...concurrencyFindings(text).map((issue) => `${name}: ${issue}`),
     ];
   });
 }
@@ -819,6 +820,125 @@ function conditionText(/** @type {YamlNode} */ node) {
   const wrapped = /^\$\{\{\s*(.*?)\s*\}\}$/.exec(text);
   if (wrapped && !wrapped[1].includes("${{") && !wrapped[1].includes("}}")) text = wrapped[1];
   return text.includes("${{") || text.includes("}}") ? null : text;
+}
+
+/**
+ * Whether `on:` triggers on `pull_request` (not `pull_request_target`) and
+ * whether `on:` triggers on `push` to branch refs (excluding tag-only `push`
+ * rules that specify `tags` or `tags-ignore` without `branches` or
+ * `branches-ignore`).
+ *
+ * @param {YamlNode | undefined} onNode
+ * @returns {{ pullRequest: boolean, branchPush: boolean }}
+ */
+function workflowTriggers(onNode) {
+  if (onNode === undefined) return { pullRequest: false, branchPush: false };
+  if (Array.isArray(onNode)) {
+    const events = onNode.flatMap((item) => (!Array.isArray(item) && !isMap(item) && item.kind === "scalar" ? [item.value.trim()] : []));
+    return {
+      pullRequest: events.includes("pull_request"),
+      branchPush: events.includes("push"),
+    };
+  }
+  if (!isMap(onNode)) {
+    if (onNode.kind === "scalar") {
+      const event = onNode.value.trim();
+      return { pullRequest: event === "pull_request", branchPush: event === "push" };
+    }
+    if (onNode.kind === "flow" && onNode.items) {
+      return {
+        pullRequest: onNode.items.includes("pull_request"),
+        branchPush: onNode.items.includes("push"),
+      };
+    }
+    return { pullRequest: false, branchPush: false };
+  }
+  const pullRequest = onNode.has("pull_request");
+  let branchPush = false;
+  if (onNode.has("push")) {
+    const pushConfig = onNode.get("push");
+    if (!isMap(pushConfig)) {
+      branchPush = true;
+    } else {
+      const hasBranchFilter = pushConfig.has("branches") || pushConfig.has("branches-ignore");
+      const hasTagFilter = pushConfig.has("tags") || pushConfig.has("tags-ignore");
+      branchPush = hasBranchFilter || !hasTagFilter;
+    }
+  }
+  return { pullRequest, branchPush };
+}
+
+/**
+ * True when `concurrency` declares a top-level concurrency setting (a
+ * non-empty string shorthand or a mapping with a non-empty `group:`).
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function hasTopLevelConcurrency(node) {
+  if (node === undefined || Array.isArray(node)) return false;
+  if (isMap(node)) {
+    const group = node.get("group");
+    return group !== undefined && !Array.isArray(group) && !isMap(group) && group.kind === "scalar" && group.value.trim() !== "";
+  }
+  if (node.kind === "scalar") return node.value.trim() !== "";
+  if (node.kind === "flow") return node.text.startsWith("{") && /\bgroup\s*:\s*[^}\s,]/.test(node.text);
+  return false;
+}
+
+/**
+ * True when a top-level `concurrency` block sets unconditional
+ * `cancel-in-progress: true` (including quoted `"true"` or `${{ true }}`).
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function hasUnconditionalCancelInProgress(node) {
+  if (node === undefined || Array.isArray(node)) return false;
+  if (isMap(node)) {
+    const cancel = node.get("cancel-in-progress");
+    if (cancel === undefined) return false;
+    const text = conditionText(cancel);
+    return text !== null && text.toLowerCase() === "true";
+  }
+  if (node.kind === "flow" && node.text.startsWith("{")) {
+    return /\bcancel-in-progress\s*:\s*(?:true|['"]true['"]|\$\{\{\s*true\s*\}\})(?=\s*[,}])/i.test(node.text);
+  }
+  return false;
+}
+
+/**
+ * Static concurrency policy rules over a workflow's parsed top-level YAML:
+ * 1. Every workflow triggered on `pull_request` must declare a top-level
+ *    `concurrency` block so superseded PR runs do not queue duplicate capacity.
+ * 2. No workflow triggered on `push` to branch refs may set unconditional
+ *    `cancel-in-progress: true`, which aborts in-flight default-branch runs on
+ *    back-to-back pushes and breaks release-gate commit eligibility.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function concurrencyFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed for concurrency policy (${error.message})`];
+  }
+  if (!isMap(root)) return [];
+  const { pullRequest, branchPush } = workflowTriggers(root.get("on"));
+  const concurrency = root.get("concurrency");
+  /** @type {string[]} */
+  const findings = [];
+  if (pullRequest && !hasTopLevelConcurrency(concurrency)) {
+    findings.push("triggered on pull_request without a top-level concurrency block");
+  }
+  if (branchPush && hasUnconditionalCancelInProgress(concurrency)) {
+    findings.push("triggered on push to branch refs with unconditional cancel-in-progress: true");
+  }
+  return findings;
 }
 
 /**
