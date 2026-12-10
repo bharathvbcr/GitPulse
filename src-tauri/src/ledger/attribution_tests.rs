@@ -3242,3 +3242,416 @@ fn w9w_a_plain_commit_in_a_windows_worktree_is_proved_to_run_there() {
         Target::Unknown
     );
 }
+
+#[test]
+fn indexed_attribution_matches_bruteforce_reference_across_worktrees_and_rules() {
+    use super::attribution::link_commits_bruteforce_reference;
+
+    let (_dir, repo) = repo_dir();
+    let base = t0();
+    let wt_a = "/wt/alpha";
+    let wt_b = "/wt/beta";
+
+    let mut asked = Vec::new();
+    let mut track = |id: usize| -> String {
+        let s = sha(id);
+        asked.push(s.clone());
+        s
+    };
+
+    // 1. Anchor worktree: plain commit + tie-breaking earliest origin (same second, two ids)
+    let c_plain = track(1);
+    command_row_timed(
+        &repo,
+        None,
+        "S1",
+        "git commit -m first",
+        base - 4 * SEC,
+        6_000,
+    );
+    command_row_timed(
+        &repo,
+        None,
+        "S1",
+        "git commit -m nearer",
+        base - 2 * SEC,
+        4_000,
+    );
+    reflog_row(&repo, None, &c_plain, "commit", base);
+    reflog_row(&repo, None, &c_plain, "commit (amend): same", base);
+
+    // 2. Rebase run with picks, closing (finish), and a post-finish commit (spent)
+    let c_pick1 = track(2);
+    let c_pick2 = track(3);
+    let c_after_finish = track(4);
+    let t_rebase = base + 300 * SEC;
+    command_row_timed(&repo, None, "S2", "git rebase main", t_rebase, 20_000);
+    reflog_row(
+        &repo,
+        None,
+        &c_pick1,
+        "rebase (pick): p1",
+        t_rebase + 2 * SEC,
+    );
+    reflog_row(
+        &repo,
+        None,
+        &c_pick2,
+        "rebase (pick): p2",
+        t_rebase + 4 * SEC,
+    );
+    reflog_row(
+        &repo,
+        None,
+        &c_pick2,
+        "rebase (finish): returning to refs/heads/feat",
+        t_rebase + 5 * SEC,
+    );
+    reflog_row(
+        &repo,
+        None,
+        &c_after_finish,
+        "rebase (pick): after-finish",
+        t_rebase + 6 * SEC,
+    );
+
+    // 3. Contested single-commit window (two commits during one command) + untimed origin
+    //    (Contested must beat Unordered)
+    let c_contested_a = track(5);
+    let c_contested_b = track(6);
+    let t_cont = base + 600 * SEC;
+    command_row_timed(
+        &repo,
+        Some(wt_a),
+        "S3",
+        "git commit -m slow",
+        t_cont,
+        10_000,
+    );
+    reflog_row(
+        &repo,
+        Some(wt_a),
+        &c_contested_a,
+        "commit",
+        t_cont + 2 * SEC,
+    );
+    reflog_row(
+        &repo,
+        Some(wt_a),
+        &c_contested_b,
+        "commit",
+        t_cont + 4 * SEC,
+    );
+
+    // 4. Untimed origin with same SHA self-exclusion vs different SHA unordered
+    let c_self_untimed = track(7);
+    let t_self = base + 900 * SEC;
+    command_row_timed(&repo, Some(wt_b), "S4", "git commit -m self", t_self, 5_000);
+    reflog_row(
+        &repo,
+        Some(wt_b),
+        &c_self_untimed,
+        "commit",
+        t_self + 2 * SEC,
+    );
+    // Untimed origin for the SAME commit must be self-excluded and not mark Unordered.
+    append(Draft {
+        repo_path: repo.clone(),
+        worktree_path: Some(wt_b.into()),
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("reflog".into()),
+        action: "reflog.commit".into(),
+        object: Some(format!("{c_self_untimed} dup")),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(c_self_untimed.clone()),
+        event_stamp: Some(stamp(t_self + 2 * SEC, "ingest")),
+        ..Draft::default()
+    })
+    .unwrap();
+
+    // 5. Untimed origin for another SHA in wt_a with valid recent ts_utc -> Unordered
+    let c_unordered = track(8);
+    let t_unord = base + 1_200 * SEC;
+    command_row_timed(&repo, Some(wt_a), "S5", "git commit -m u", t_unord, 5_000);
+    reflog_row(&repo, Some(wt_a), &c_unordered, "commit", t_unord + 2 * SEC);
+    append(Draft {
+        repo_path: repo.clone(),
+        worktree_path: Some(wt_a.into()),
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("reflog".into()),
+        action: "reflog.commit".into(),
+        object: Some(format!("{} mystery", sha(999))),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(sha(999)),
+        event_stamp: Some(stamp(t_unord + SEC, "ingest")),
+        ..Draft::default()
+    })
+    .unwrap();
+    with_conn(&repo, |conn| {
+        conn.execute(
+            "UPDATE events SET ts_utc = ?1 WHERE after_ref = ?2",
+            rusqlite::params![ids::iso8601_utc(t_unord + SEC), sha(999)],
+        )
+        .map_err(|e| LedgerError::new("t", e.to_string()))
+    })
+    .unwrap();
+
+    // 6. Before-window, after-reflog, masked, unknown-target, non-origin, untimed-origin, missing
+    let c_before = track(9);
+    let t_before = base + 1_600 * SEC;
+    command_row_timed(
+        &repo,
+        Some("/wt/before"),
+        "S6",
+        "git commit -m early",
+        t_before - LINK_WINDOW_MS - 5 * SEC,
+        2_000,
+    );
+    reflog_row(&repo, Some("/wt/before"), &c_before, "commit", t_before);
+
+    let c_after = track(10);
+    let t_after = base + 2_000 * SEC;
+    command_row_timed(
+        &repo,
+        Some("/wt/after"),
+        "S7",
+        "git commit -m late",
+        t_after + 5 * SEC,
+        2_000,
+    );
+    reflog_row(&repo, Some("/wt/after"), &c_after, "commit", t_after);
+
+    let c_untimed_cmd = track(11);
+    let t_uc = base + 2_400 * SEC;
+    append(Draft {
+        repo_path: repo.clone(),
+        worktree_path: Some("/wt/malformed_cmd".into()),
+        actor_kind: Some(ActorKind::Agent),
+        session_id: Some("S8".into()),
+        action: "session.command".into(),
+        object: Some("git commit -m badts".into()),
+        outcome: Some(Outcome::Ok),
+        detail_json: Some(command_detail("ok", "/wt/malformed_cmd", false)),
+        ..Draft::default()
+    })
+    .unwrap();
+    with_conn(&repo, |conn| {
+        conn.execute(
+            "UPDATE events SET ts_utc = 'not-a-timestamp' WHERE session_id = 'S8'",
+            [],
+        )
+        .map_err(|e| LedgerError::new("t", e.to_string()))
+    })
+    .unwrap();
+    reflog_row(
+        &repo,
+        Some("/wt/malformed_cmd"),
+        &c_untimed_cmd,
+        "commit",
+        t_uc,
+    );
+
+    let c_non_origin = track(12);
+    reflog_row(
+        &repo,
+        None,
+        &c_non_origin,
+        "pull: Fast-forward",
+        base + 2_800 * SEC,
+    );
+
+    let c_missing = track(13);
+    let _ = &c_missing;
+
+    let indexed = link_commits(&repo, &asked);
+    let reference = link_commits_bruteforce_reference(&repo, &asked);
+    assert_eq!(indexed.len(), asked.len());
+    for sha in &asked {
+        assert_eq!(
+            indexed.get(sha),
+            reference.get(sha),
+            "mismatch for commit {sha}"
+        );
+    }
+
+    // Sanity-check key basis outcomes were exercised.
+    assert_eq!(indexed[&c_plain].basis, basis::INFERRED);
+    assert_eq!(
+        indexed[&c_plain].command.as_deref(),
+        Some("git commit -m nearer")
+    );
+    assert_eq!(indexed[&c_pick1].basis, basis::INFERRED);
+    assert_eq!(indexed[&c_pick2].basis, basis::INFERRED);
+    assert_eq!(indexed[&c_after_finish].basis, basis::COMMAND_SPENT);
+    assert_eq!(indexed[&c_contested_a].basis, basis::AMBIGUOUS);
+    assert_eq!(indexed[&c_self_untimed].basis, basis::INFERRED);
+    assert_eq!(indexed[&c_unordered].basis, basis::COMMAND_ORDER_UNKNOWN);
+    assert_eq!(indexed[&c_before].basis, basis::COMMAND_OUTSIDE_WINDOW);
+    assert_eq!(indexed[&c_after].basis, basis::COMMAND_AFTER_REFLOG);
+    assert_eq!(indexed[&c_untimed_cmd].basis, basis::COMMAND_UNTIMED);
+    assert_eq!(indexed[&c_non_origin].basis, basis::NO_ORIGIN_ENTRY);
+    assert_eq!(indexed[&c_missing].basis, basis::NO_REFLOG_ENTRY);
+}
+
+#[test]
+fn scale_20000_rows_256_commits_matches_reference_and_stays_fast() {
+    use super::attribution::link_commits_bruteforce_reference;
+    use std::time::Instant;
+
+    let (_dir, repo) = repo_dir();
+    let base = t0().saturating_sub(40_000 * SEC);
+    // Initialise the ledger first via a real append, then bulk-insert 20,000 rows.
+    let worktrees = [
+        None,
+        Some("/wt/lane-1"),
+        Some("/wt/lane-2"),
+        Some("/wt/lane-3"),
+    ];
+    let mut target_commits = Vec::with_capacity(LINK_MAX_COMMITS);
+
+    // Trigger ledger schema creation, then clear the seed row so the 20,000
+    // rows below sit exactly at LINK_SCAN_ROWS with no hidden rows.
+    reflog_row(&repo, None, &sha(999_999), "commit", base - 10 * SEC);
+
+    with_conn(&repo, |conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        tx.execute("DELETE FROM events", [])
+            .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO events (
+                        ulid, ts_utc, repo_path, worktree_path, actor_kind, actor_id,
+                        session_id, action, object, outcome, after_ref, duration_ms, detail_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+                .map_err(|e| LedgerError::new("t", e.to_string()))?;
+
+            // Insert 10,000 command rows + 10,000 reflog rows = 20,000 rows total
+            // (matching LINK_SCAN_ROWS).
+            let mut ulid_seq: u64 = 1;
+            for i in 0..10_000usize {
+                let wt = worktrees[i % worktrees.len()];
+                let cwd = wt.unwrap_or(&repo);
+                let ts = base + (i as u64) * 3 * SEC;
+                let ts_iso = ids::iso8601_utc(ts);
+                let cmd_iso = ids::iso8601_utc(ts.saturating_sub(SEC));
+                let session = format!("S{}", (i % 8) + 1);
+                let commit_sha = sha(10_000 + i);
+                if i < LINK_MAX_COMMITS {
+                    target_commits.push(commit_sha.clone());
+                }
+
+                // Command row
+                let cmd_text = if i % 10 == 0 {
+                    "git rebase main"
+                } else {
+                    "git commit -m work"
+                };
+                let cmd_detail = serde_json::json!({
+                    "occurred_at": cmd_iso,
+                    "occurred_at_basis": "transcript",
+                    "result": "ok",
+                    "command_meta": COMMAND_META_VERSION,
+                    "cwd": cwd,
+                    "background": false,
+                    "cwd_trusted": true,
+                })
+                .to_string();
+                stmt.execute(rusqlite::params![
+                    format!("{ulid_seq:026}"),
+                    ts_iso,
+                    &repo,
+                    wt,
+                    "agent",
+                    "claude",
+                    &session,
+                    "session.command",
+                    cmd_text,
+                    "ok",
+                    Option::<&str>::None,
+                    2_000i64,
+                    cmd_detail,
+                ])
+                .map_err(|e| LedgerError::new("t", e.to_string()))?;
+                ulid_seq += 1;
+
+                // Reflog row
+                let (action, object) = if i % 10 == 0 {
+                    ("reflog.rebase__pick_", format!("{commit_sha} pick"))
+                } else {
+                    ("reflog.commit", format!("{commit_sha} work"))
+                };
+                let reflog_detail = serde_json::json!({
+                    "occurred_at": ts_iso,
+                    "occurred_at_basis": "reflog",
+                })
+                .to_string();
+                stmt.execute(rusqlite::params![
+                    format!("{ulid_seq:026}"),
+                    ts_iso,
+                    &repo,
+                    wt,
+                    "system",
+                    "reflog",
+                    Option::<&str>::None,
+                    action,
+                    object,
+                    "ok",
+                    &commit_sha,
+                    Option::<i64>::None,
+                    reflog_detail,
+                ])
+                .map_err(|e| LedgerError::new("t", e.to_string()))?;
+                ulid_seq += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|e| LedgerError::new("t", e.to_string()))
+    })
+    .unwrap();
+
+    let t_indexed = Instant::now();
+    let indexed = link_commits(&repo, &target_commits);
+    let indexed_elapsed = t_indexed.elapsed();
+
+    let t_ref = Instant::now();
+    let reference = link_commits_bruteforce_reference(&repo, &target_commits);
+    let ref_elapsed = t_ref.elapsed();
+
+    eprintln!(
+        "[attribution scale 20k rows x 256 commits] indexed={:?}, bruteforce_reference={:?}, speedup={:.1}x",
+        indexed_elapsed,
+        ref_elapsed,
+        ref_elapsed.as_secs_f64() / indexed_elapsed.as_secs_f64().max(1e-9),
+    );
+
+    assert_eq!(indexed.len(), LINK_MAX_COMMITS);
+    assert!(
+        indexed
+            .values()
+            .all(|link| link.basis != basis::SCAN_CAPPED && link.basis != basis::NO_REFLOG_ENTRY),
+        "scale test commits must be examined without scan cap"
+    );
+    let inferred_count = indexed
+        .values()
+        .filter(|link| link.basis == basis::INFERRED)
+        .count();
+    assert!(
+        inferred_count > 0,
+        "expected inferred links in 20k-row scale batch"
+    );
+    for commit in &target_commits {
+        assert_eq!(
+            indexed.get(commit),
+            reference.get(commit),
+            "scale mismatch for {commit}"
+        );
+    }
+    assert!(
+        indexed_elapsed < ref_elapsed,
+        "indexed ({indexed_elapsed:?}) should be faster than brute-force reference ({ref_elapsed:?})"
+    );
+}
