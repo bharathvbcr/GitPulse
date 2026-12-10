@@ -1,7 +1,9 @@
 //! Read-only, non-destructive importers for migrating repositories, workspace
 //! groups, and MCP server entries from VS Code / Cursor (`.code-workspace`
 //! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, Claude Code
-//! (`~/.claude.json`), and Codex (`~/.codex/config.toml`).
+//! (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Conductor
+//! (`~/.conductor/settings.toml`, `.conductor/settings.toml`,
+//! `.conductor/settings.local.toml`, `conductor.json`).
 //!
 //! Never mutates any external configuration file.
 
@@ -39,6 +41,13 @@ pub struct ImportedMcpEntry {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportApplyReceipt {
+    pub saved_count: usize,
+    pub total_count: usize,
+    pub servers: Vec<crate::tool_config::ImportedMcpServer>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSourceFilter {
     All,
@@ -47,6 +56,7 @@ pub enum ImportSourceFilter {
     GitKraken,
     ClaudeCode,
     Codex,
+    Conductor,
     CodeWorkspace,
 }
 
@@ -62,6 +72,7 @@ impl ImportSourceFilter {
             "gitkraken" | "git_kraken" => Ok(Self::GitKraken),
             "claude" | "claude_code" | "claudecode" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
+            "conductor" => Ok(Self::Conductor),
             "code_workspace" | "workspace" => Ok(Self::CodeWorkspace),
             other => Err(CommandError::plain(format!(
                 "Unsupported workspace import source '{other}'"
@@ -87,6 +98,55 @@ pub async fn cmd_workspace_import_preview(
     })
     .await
     .map_err(|e| IpcError::from(format!("workspace import preview task failed: {e}")))?
+}
+
+/// Validates and persists user-selected MCP servers into Waylode's `tools.json`
+/// without mutating any external editor configuration file.
+#[cfg_attr(feature = "gui", tauri::command(async))]
+pub async fn cmd_workspace_import_apply(
+    mcp_servers: Vec<ImportedMcpEntry>,
+) -> Result<WorkspaceImportApplyReceipt, IpcError> {
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply"), move || {
+            apply_workspace_import(mcp_servers)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("workspace import apply task failed: {e}")))?
+}
+
+/// Converts discovered MCP entries into validated `ImportedMcpServer` records
+/// and merges them into Waylode's `tools.json`.
+pub fn apply_workspace_import(
+    mcp_servers: Vec<ImportedMcpEntry>,
+) -> Result<WorkspaceImportApplyReceipt, CommandError> {
+    let saved_count = mcp_servers.len();
+    let incoming: Vec<crate::tool_config::ImportedMcpServer> = mcp_servers
+        .into_iter()
+        .map(|entry| {
+            let source = entry.source.trim();
+            let name = entry.name.trim();
+            let id = if source.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{source}:{name}")
+            };
+            crate::tool_config::ImportedMcpServer {
+                id,
+                name: entry.name,
+                command: entry.command,
+                args: entry.args,
+                source: entry.source,
+            }
+        })
+        .collect();
+    let servers = crate::tool_config::merge_imported_mcp_servers(incoming)
+        .map_err(CommandError::plain)?;
+    Ok(WorkspaceImportApplyReceipt {
+        saved_count,
+        total_count: servers.len(),
+        servers,
+    })
 }
 
 /// Scans configured external workspace/MCP files read-only and returns a
@@ -166,6 +226,17 @@ pub fn preview_workspace_imports_with_roots(
         let codex_toml = home.join(".codex/config.toml");
         if codex_toml.is_file() {
             scan_codex_toml(&codex_toml, &mut acc);
+        }
+    }
+
+    if filter.includes(ImportSourceFilter::Conductor) {
+        let conductor_toml = home.join(".conductor/settings.toml");
+        if conductor_toml.is_file() {
+            scan_conductor_toml(&conductor_toml, &mut acc);
+        }
+        let conductor_local_toml = home.join(".conductor/settings.local.toml");
+        if conductor_local_toml.is_file() {
+            scan_conductor_toml(&conductor_local_toml, &mut acc);
         }
     }
 
@@ -314,6 +385,24 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         if dot_mcp.is_file() {
             scan_mcp_json_file(&dot_mcp, "claude_code", acc);
         }
+        for rel in [
+            ".conductor/settings.toml",
+            ".conductor/settings.local.toml",
+            "settings.toml",
+            "settings.local.toml",
+        ] {
+            let candidate = path.join(rel);
+            if candidate.is_file()
+                && (rel.starts_with(".conductor/")
+                    || path.file_name().and_then(|n| n.to_str()) == Some(".conductor"))
+            {
+                scan_conductor_toml(&candidate, acc);
+            }
+        }
+        let conductor_json = path.join("conductor.json");
+        if conductor_json.is_file() {
+            scan_conductor_json(&conductor_json, acc);
+        }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten().take(128) {
                 let p = entry.path();
@@ -332,6 +421,10 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         scan_code_workspace_file(path, "code_workspace", acc);
     } else if name == "config.toml" {
         scan_codex_toml(path, acc);
+    } else if name == "settings.toml" || name == "settings.local.toml" {
+        scan_conductor_toml(path, acc);
+    } else if name == "conductor.json" {
+        scan_conductor_json(path, acc);
     } else if name == ".claude.json" {
         scan_claude_json(path, acc);
     } else if name.ends_with(".json") {
@@ -784,6 +877,256 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
     (repos, entries)
 }
 
+fn scan_conductor_toml(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(e);
+            return;
+        }
+    };
+    let base_dir = conductor_base_dir(path);
+    if let Some(repo_root) = base_dir.filter(|d| d.join(".git").exists()) {
+        acc.push_resolved_repo(repo_root, None, "conductor", None);
+    }
+    let (repos, mcps) = parse_conductor_toml(&text);
+    for (raw_path, group) in repos {
+        if let Some(resolved) = normalize_repo_path(&raw_path, base_dir) {
+            acc.push_resolved_repo(&resolved, None, "conductor", group.as_deref());
+        }
+    }
+    for m in mcps {
+        acc.push_mcp(&m.name, &m.command, m.args, "conductor");
+    }
+}
+
+fn conductor_base_dir(config_path: &Path) -> Option<&Path> {
+    let parent = config_path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some(".conductor") {
+        parent.parent()
+    } else {
+        Some(parent)
+    }
+}
+
+/// Parses Conductor `settings.toml` / `settings.local.toml` read-only for
+/// repository entries and `[mcp_servers.<name>]` / `[mcpServers.<name>]` tables.
+pub fn parse_conductor_toml(text: &str) -> (Vec<(String, Option<String>)>, Vec<ImportedMcpEntry>) {
+    #[derive(Default)]
+    struct PendingMcp {
+        command: Option<String>,
+        url: Option<String>,
+        args: Vec<String>,
+        disabled: bool,
+    }
+
+    enum Section {
+        Top,
+        Mcp(String),
+        Workspace(String),
+        Other,
+    }
+
+    let mut repos: Vec<(String, Option<String>)> = Vec::new();
+    let mut mcps: std::collections::BTreeMap<String, PendingMcp> =
+        std::collections::BTreeMap::new();
+    let mut section = Section::Top;
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            let header = header.trim().trim_matches(|c| c == '[' || c == ']').trim();
+            section = Section::Other;
+            if let Some(rest) = header
+                .strip_prefix("mcp_servers.")
+                .or_else(|| header.strip_prefix("mcpServers."))
+                .or_else(|| header.strip_prefix("mcp."))
+            {
+                let server = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
+                if !server.is_empty() && !rest.contains(".env") {
+                    mcps.entry(server.clone()).or_default();
+                    section = Section::Mcp(server);
+                }
+            } else if let Some(rest) = header
+                .strip_prefix("projects.")
+                .or_else(|| header.strip_prefix("repositories."))
+                .or_else(|| header.strip_prefix("repos."))
+            {
+                let proj = unquote_toml_key(rest);
+                if !proj.is_empty() {
+                    repos.push((proj, None));
+                }
+            } else if let Some(rest) = header.strip_prefix("workspaces.") {
+                let ws_name = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
+                if !ws_name.is_empty() {
+                    section = Section::Workspace(ws_name);
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match &section {
+            Section::Mcp(server) => {
+                let entry = mcps.entry(server.clone()).or_default();
+                match key {
+                    "command" => entry.command = parse_toml_string(val),
+                    "url" => entry.url = parse_toml_string(val),
+                    "args" => entry.args = parse_toml_string_array(val),
+                    "enabled" if val == "false" => entry.disabled = true,
+                    "disabled" if val == "true" => entry.disabled = true,
+                    _ => {}
+                }
+            }
+            Section::Workspace(ws_name) => match key {
+                "path" | "root" | "repoPath" | "repo_path" => {
+                    if let Some(p) = parse_toml_string(val) {
+                        repos.push((p, Some(ws_name.clone())));
+                    }
+                }
+                "repositories" | "repos" | "projects" | "folders" => {
+                    for p in parse_toml_string_array(val) {
+                        repos.push((p, Some(ws_name.clone())));
+                    }
+                }
+                _ => {}
+            },
+            Section::Top | Section::Other => match key {
+                "repositories" | "repos" | "projects" | "workspace_roots" | "workspaces" => {
+                    for p in parse_toml_string_array(val) {
+                        repos.push((p, None));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let entries = mcps
+        .into_iter()
+        .filter_map(|(name, spec)| {
+            if spec.disabled {
+                return None;
+            }
+            let command = spec.command.or(spec.url)?;
+            Some(ImportedMcpEntry {
+                name,
+                command: dc_redact::redact_secrets(&command),
+                args: spec
+                    .args
+                    .into_iter()
+                    .map(|a| dc_redact::redact_secrets(&a))
+                    .collect(),
+                source: "conductor".to_owned(),
+            })
+        })
+        .collect();
+    (repos, entries)
+}
+
+fn scan_conductor_json(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(e);
+            return;
+        }
+    };
+    let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(v) => v,
+        Err(e) => {
+            acc.warnings
+                .push(format!("Could not parse {}: {e}", path.display()));
+            return;
+        }
+    };
+    let base_dir = path.parent();
+    if let Some(repo_root) = base_dir.filter(|d| d.join(".git").exists()) {
+        acc.push_resolved_repo(repo_root, None, "conductor", None);
+    }
+
+    extract_mcp_servers_map(&val, "conductor", acc);
+    if let Some(servers) = val.get("mcp_servers").and_then(Value::as_object) {
+        for (name, spec) in servers {
+            if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+                || spec.get("enabled").and_then(Value::as_bool) == Some(false)
+            {
+                continue;
+            }
+            let command = spec
+                .get("command")
+                .and_then(Value::as_str)
+                .or_else(|| spec.get("url").and_then(Value::as_str))
+                .unwrap_or_default();
+            let args = spec
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            acc.push_mcp(name, command, args, "conductor");
+        }
+    }
+
+    let default_group = val
+        .get("workspaceName")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str);
+
+    for key in [
+        "repositories",
+        "repos",
+        "projects",
+        "workspaces",
+        "folders",
+    ] {
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        if let Some(resolved) = normalize_repo_path(s, base_dir) {
+                            acc.push_resolved_repo(&resolved, None, "conductor", default_group);
+                        }
+                    }
+                    Value::Object(obj) => {
+                        let raw = obj
+                            .get("path")
+                            .or_else(|| obj.get("repoPath"))
+                            .or_else(|| obj.get("root"))
+                            .and_then(Value::as_str);
+                        let name = obj.get("name").and_then(Value::as_str);
+                        let group = obj
+                            .get("group")
+                            .and_then(Value::as_str)
+                            .or(default_group);
+                        if let Some(raw) = raw {
+                            if let Some(resolved) = normalize_repo_path(raw, base_dir) {
+                                acc.push_resolved_repo(&resolved, name, "conductor", group);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 fn strip_toml_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
@@ -1179,5 +1522,158 @@ mod tests {
         assert_eq!(preview.repositories[0].group.as_deref(), Some("custom"));
 
         assert!(ImportSourceFilter::parse(Some("unknown_ide")).is_err());
+        assert_eq!(
+            ImportSourceFilter::parse(Some("conductor")).unwrap(),
+            ImportSourceFilter::Conductor
+        );
+    }
+
+    #[test]
+    fn previews_conductor_home_and_custom_paths_without_mutating_files() {
+        let home = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let repo_a = repos.path().join("svc-api");
+        let repo_b = repos.path().join("svc-web");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let quoted = |path: &Path| serde_json::to_string(&path.to_string_lossy()).unwrap();
+
+        // 1. ~/.conductor/settings.toml
+        std::fs::create_dir_all(home.path().join(".conductor")).unwrap();
+        let home_toml = format!(
+            "[workspaces.backend]\npath = {}\n\n[mcp_servers.waylode]\ncommand = \"waylode-mcp\"\nargs = [\"--stdio\"]\n",
+            quoted(&repo_a)
+        );
+        std::fs::write(home.path().join(".conductor/settings.toml"), &home_toml).unwrap();
+
+        let home_preview = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::Conductor,
+            None,
+        )
+        .unwrap();
+        assert!(home_preview.warnings.is_empty(), "{:?}", home_preview.warnings);
+        assert!(
+            home_preview.repositories.iter().any(|r| r.source == "conductor"
+                && r.group.as_deref() == Some("backend")
+                && r.path == repo_a.to_string_lossy()
+                && r.exists),
+            "{:?}",
+            home_preview.repositories
+        );
+        assert!(
+            home_preview.mcp_servers.iter().any(|m| m.source == "conductor"
+                && m.name == "waylode"
+                && m.command == "waylode-mcp"),
+            "{:?}",
+            home_preview.mcp_servers
+        );
+
+        // 2. Custom path directory with .conductor/settings.local.toml and conductor.json
+        std::fs::create_dir_all(repo_a.join(".conductor")).unwrap();
+        let local_toml =
+            "[mcp_servers.local_devmap]\ncommand = \"devmap\"\nargs = [\"mcp\"]\n";
+        std::fs::write(repo_a.join(".conductor/settings.local.toml"), local_toml).unwrap();
+
+        let conductor_json = format!(
+            r#"{{
+                "workspaceName": "Conductor Suite",
+                "repositories": [{{ "path": {}, "name": "Web" }}],
+                "mcpServers": {{ "linear": {{ "command": "npx", "args": ["-y", "linear-mcp"] }} }}
+            }}"#,
+            quoted(&repo_b)
+        );
+        std::fs::write(repo_a.join("conductor.json"), &conductor_json).unwrap();
+
+        let custom_preview = preview_workspace_imports_with_roots(
+            None,
+            None,
+            ImportSourceFilter::Conductor,
+            Some(&repo_a),
+        )
+        .unwrap();
+        assert!(
+            custom_preview.warnings.is_empty(),
+            "{:?}",
+            custom_preview.warnings
+        );
+        assert!(
+            custom_preview
+                .repositories
+                .iter()
+                .any(|r| r.source == "conductor"
+                    && r.name == "Web"
+                    && r.group.as_deref() == Some("Conductor Suite")
+                    && r.path == repo_b.to_string_lossy()),
+            "{:?}",
+            custom_preview.repositories
+        );
+        assert!(
+            custom_preview
+                .mcp_servers
+                .iter()
+                .any(|m| m.source == "conductor" && m.name == "local_devmap"),
+            "{:?}",
+            custom_preview.mcp_servers
+        );
+        assert!(
+            custom_preview
+                .mcp_servers
+                .iter()
+                .any(|m| m.source == "conductor" && m.name == "linear"),
+            "{:?}",
+            custom_preview.mcp_servers
+        );
+
+        // Non-destructive verification
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".conductor/settings.toml")).unwrap(),
+            home_toml
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("conductor.json")).unwrap(),
+            conductor_json
+        );
+    }
+
+    #[test]
+    fn apply_workspace_import_validates_and_persists_mcp_servers() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let receipt = apply_workspace_import(vec![
+            ImportedMcpEntry {
+                name: "waylode".into(),
+                command: "waylode-mcp".into(),
+                args: vec!["--stdio".into()],
+                source: "cursor".into(),
+            },
+            ImportedMcpEntry {
+                name: "devmap".into(),
+                command: "devmap".into(),
+                args: vec!["mcp".into()],
+                source: "conductor".into(),
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(receipt.saved_count, 2);
+        assert_eq!(receipt.total_count, 2);
+        assert_eq!(crate::tool_config::imported_mcp_servers().len(), 2);
+
+        // Rejects shell metacharacters in command
+        let bad = apply_workspace_import(vec![ImportedMcpEntry {
+            name: "evil".into(),
+            command: "sh; rm -rf /".into(),
+            args: vec![],
+            source: "cursor".into(),
+        }]);
+        assert!(bad.is_err());
     }
 }

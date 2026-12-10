@@ -207,6 +207,7 @@
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   const loadPatchDrawer = () => import("./lib/components/PatchDrawer.svelte");
+  const loadWorkspaceImportModal = () => import("./lib/components/settings/WorkspaceImportModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -216,6 +217,7 @@
   import {
     ArrowRight,
     FolderOpen,
+    FolderGit2,
     Download,
     Clock,
     Bug,
@@ -324,6 +326,7 @@
   let isPatchDrawerOpen = $state(false);
   let patchDrawerTab = $state<"export" | "apply">("export");
   let patchDrawerCommitId = $state<string | null>(null);
+  let isWorkspaceImportOpen = $state(false);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -336,6 +339,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let patchDrawerMounted = $state(false);
+  let workspaceImportMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
@@ -351,6 +355,7 @@
     patchDrawerCommitId = typeof detail?.commitId === "string" && detail.commitId.length > 0 ? detail.commitId : null;
     isPatchDrawerOpen = true;
   }
+  function openWorkspaceImportDialog() { isWorkspaceImportOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -405,6 +410,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if (isPatchDrawerOpen) patchDrawerMounted = true;
+    if (isWorkspaceImportOpen) workspaceImportMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -838,6 +844,7 @@
         isDiagnosticsOpen ||
         isBranchCleanupOpen ||
         isPatchDrawerOpen ||
+        isWorkspaceImportOpen ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
     });
@@ -2161,6 +2168,15 @@
             <Download size={15} />
             <span>Clone repository</span>
           </button>
+          <button
+            type="button"
+            onclick={openWorkspaceImportDialog}
+            class="gp-btn w-full justify-center py-2.5! px-5! text-sm! sm:col-span-2"
+            data-testid="welcome-import-workspace-btn"
+          >
+            <FolderGit2 size={15} />
+            <span>Import workspace…</span>
+          </button>
         </div>
 
         {#if $repoStore.recentRepos.length > 0}
@@ -2445,6 +2461,15 @@
     {/if}
     {#if patchDrawerMounted}
       <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, onClose: () => (isPatchDrawerOpen = false) }} />
+    {/if}
+    {#if workspaceImportMounted}
+      <LazyMount
+        load={loadWorkspaceImportModal}
+        name="The workspace importer"
+        props={{ isOpen: isWorkspaceImportOpen, onClose: () => (isWorkspaceImportOpen = false) }}
+        onError={() => { workspaceImportMounted = false; isWorkspaceImportOpen = false; }}
+        onRetry={openWorkspaceImportDialog}
+      />
     {/if}
     <LeaderHud />
     <Tooltip />

@@ -4870,6 +4870,259 @@ pub async fn cmd_custom_launchers_save(
     .await
 }
 
+/// Top-level key under `tools.json` storing Waylode-managed imported MCP servers.
+/// Stored in `ToolConfig::unknown` so `ToolConfig` / `ToolConfigView` keep
+/// exact IPC type parity with `scripts/check-coverage-types.mjs`.
+pub const IMPORTED_MCP_SERVERS_KEY: &str = "imported_mcp_servers";
+const MAX_IMPORTED_MCP_SERVERS: usize = 64;
+const MAX_IMPORTED_MCP_ARGS: usize = 64;
+const MAX_IMPORTED_MCP_ARG_BYTES: usize = 1024;
+
+/// A Waylode-managed MCP server entry persisted in `tools.json` after user import.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedMcpServer {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Validates an imported MCP server executable/command, rejecting empty strings,
+/// leading `-`, whitespace, control characters, shell metacharacters, and `..` traversal.
+pub fn validate_imported_mcp_command(raw: &str) -> Result<String, String> {
+    let redacted = dc_redact::redact_secrets(raw.trim());
+    let cmd = redacted.trim();
+    if cmd.is_empty() || cmd.len() > 512 {
+        return Err("MCP server command must be 1..=512 characters.".into());
+    }
+    if cmd.starts_with('-') {
+        return Err("MCP server command cannot begin with '-'.".into());
+    }
+    if cmd
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || SHELL_INJECTION_METACHARS.contains(&c))
+    {
+        return Err(format!(
+            "MCP server command '{cmd}' contains disallowed whitespace or shell metacharacters."
+        ));
+    }
+    if Path::new(cmd)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "MCP server command '{cmd}' cannot contain '..' path traversal components."
+        ));
+    }
+    Ok(cmd.to_string())
+}
+
+impl ImportedMcpServer {
+    /// Validates every field of an imported MCP server and redacts any embedded secrets.
+    pub fn validated(&self) -> Result<Self, String> {
+        let id = self.id.trim().to_string();
+        if id.is_empty() || id.len() > 128 {
+            return Err("MCP server id must be 1..=128 characters.".into());
+        }
+        if id.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(format!(
+                "MCP server id '{id}' contains disallowed control or bidi characters."
+            ));
+        }
+
+        let name = self.name.trim().to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(format!(
+                "MCP server '{id}' name must be 1..=128 characters."
+            ));
+        }
+        if name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(format!(
+                "MCP server '{id}' name contains disallowed control or bidi characters."
+            ));
+        }
+
+        let command = validate_imported_mcp_command(&self.command)?;
+
+        if self.args.len() > MAX_IMPORTED_MCP_ARGS {
+            return Err(format!(
+                "MCP server '{id}' exceeds {MAX_IMPORTED_MCP_ARGS} arguments."
+            ));
+        }
+        let mut args = Vec::with_capacity(self.args.len());
+        for arg in &self.args {
+            if arg.len() > MAX_IMPORTED_MCP_ARG_BYTES {
+                return Err(format!(
+                    "MCP server '{id}' has an argument exceeding {MAX_IMPORTED_MCP_ARG_BYTES} bytes."
+                ));
+            }
+            if arg.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+                return Err(format!(
+                    "MCP server '{id}' argument contains NUL or newline characters."
+                ));
+            }
+            args.push(dc_redact::redact_secrets(arg));
+        }
+
+        let raw_source = self.source.trim();
+        let source = if raw_source.is_empty() {
+            "imported".to_string()
+        } else {
+            if raw_source.len() > 64
+                || raw_source.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                })
+            {
+                return Err(format!("MCP server '{id}' has an invalid source value."));
+            }
+            raw_source.to_string()
+        };
+
+        Ok(Self {
+            id,
+            name,
+            command,
+            args,
+            source,
+        })
+    }
+}
+
+/// Validates and canonicalizes a slice of imported MCP servers,
+/// enforcing bounded count and unique IDs.
+pub fn validate_imported_mcp_servers(
+    servers: &[ImportedMcpServer],
+) -> Result<Vec<ImportedMcpServer>, String> {
+    if servers.len() > MAX_IMPORTED_MCP_SERVERS {
+        return Err(format!(
+            "At most {MAX_IMPORTED_MCP_SERVERS} imported MCP servers may be configured."
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut validated = Vec::with_capacity(servers.len());
+    for server in servers {
+        let clean = server.validated()?;
+        if !seen.insert(clean.id.clone()) {
+            return Err(format!("Duplicate imported MCP server id '{}'.", clean.id));
+        }
+        validated.push(clean);
+    }
+    Ok(validated)
+}
+
+fn imported_mcp_servers_from_config(cfg: &ToolConfig) -> Vec<ImportedMcpServer> {
+    let Some(raw) = cfg.unknown.get(IMPORTED_MCP_SERVERS_KEY) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_value::<Vec<serde_json::Value>>(raw.clone()) else {
+        log::warn!(target: "tool_config", "ignoring malformed {IMPORTED_MCP_SERVERS_KEY} array in tools.json");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items.into_iter().take(MAX_IMPORTED_MCP_SERVERS) {
+        match serde_json::from_value::<ImportedMcpServer>(item)
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.validated())
+        {
+            Ok(valid) => {
+                if seen.insert(valid.id.clone()) {
+                    out.push(valid);
+                }
+            }
+            Err(err) => {
+                log::warn!(target: "tool_config", "ignoring invalid imported MCP server in tools.json: {err}");
+            }
+        }
+    }
+    out
+}
+
+/// Returns all validated imported MCP servers stored in `tools.json`.
+pub fn imported_mcp_servers() -> Vec<ImportedMcpServer> {
+    load()
+        .map(|cfg| imported_mcp_servers_from_config(&cfg))
+        .unwrap_or_default()
+}
+
+/// Converts persisted `imported_mcp_servers` into ACP `session/new` declarations.
+pub fn imported_acp_mcp_servers() -> Vec<crate::acp::protocol::AcpMcpServer> {
+    imported_mcp_servers()
+        .into_iter()
+        .map(|srv| crate::acp::protocol::AcpMcpServer {
+            name: srv.name,
+            command: srv.command,
+            args: srv.args,
+            env: Vec::new(),
+        })
+        .collect()
+}
+
+/// Validates and persists the full list of imported MCP servers to `tools.json`.
+pub fn set_imported_mcp_servers(
+    servers: Vec<ImportedMcpServer>,
+) -> Result<Vec<ImportedMcpServer>, String> {
+    let validated = validate_imported_mcp_servers(&servers)?;
+    update(|cfg| {
+        if validated.is_empty() {
+            cfg.unknown.remove(IMPORTED_MCP_SERVERS_KEY);
+        } else {
+            let val = serde_json::to_value(&validated)
+                .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
+            cfg.unknown
+                .insert(IMPORTED_MCP_SERVERS_KEY.to_string(), val);
+        }
+        Ok(())
+    })?;
+    Ok(validated)
+}
+
+/// Validates an incoming batch of imported MCP servers and merges them into
+/// `tools.json`, replacing any existing entry with the same `id`.
+pub fn merge_imported_mcp_servers(
+    incoming: Vec<ImportedMcpServer>,
+) -> Result<Vec<ImportedMcpServer>, String> {
+    let validated_incoming = validate_imported_mcp_servers(&incoming)?;
+    let mut merged = imported_mcp_servers();
+    for srv in validated_incoming {
+        if let Some(slot) = merged.iter_mut().find(|existing| existing.id == srv.id) {
+            *slot = srv;
+        } else {
+            merged.push(srv);
+        }
+    }
+    set_imported_mcp_servers(merged)
+}
+
+/// Lists validated Waylode-managed imported MCP servers from `tools.json`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_imported_mcp_servers_list(
+) -> Result<Vec<ImportedMcpServer>, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || Ok(imported_mcp_servers())).await
+}
+
+/// Validates and persists Waylode-managed imported MCP servers to `tools.json`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_imported_mcp_servers_save(
+    servers: Vec<ImportedMcpServer>,
+) -> Result<Vec<ImportedMcpServer>, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || {
+        set_imported_mcp_servers(servers).map_err(crate::ipc_error::CommandError::plain)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8152,6 +8405,75 @@ mod model_setting_tests {
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
+    }
+
+    #[test]
+    fn imported_mcp_servers_validate_redact_and_round_trip() {
+        with_temp_config(|_| {
+            assert!(imported_mcp_servers().is_empty());
+
+            // Rejects empty name
+            let empty_name = ImportedMcpServer {
+                id: "cursor:empty".into(),
+                name: "   ".into(),
+                command: "waylode-mcp".into(),
+                args: vec![],
+                source: "cursor".into(),
+            };
+            assert!(validate_imported_mcp_servers(&[empty_name]).is_err());
+
+            // Rejects shell metacharacters in command
+            let bad_cmd = ImportedMcpServer {
+                id: "cursor:inject".into(),
+                name: "inject".into(),
+                command: "waylode-mcp; rm -rf /".into(),
+                args: vec![],
+                source: "cursor".into(),
+            };
+            assert!(validate_imported_mcp_servers(&[bad_cmd]).is_err());
+
+            // Rejects duplicate server IDs
+            let srv_a = ImportedMcpServer {
+                id: "cursor:waylode".into(),
+                name: "waylode".into(),
+                command: "waylode-mcp".into(),
+                args: vec![
+                    "--token".into(),
+                    "sk-proj-secret1234567890abcdef".into(),
+                ],
+                source: "cursor".into(),
+            };
+            assert!(validate_imported_mcp_servers(&[srv_a.clone(), srv_a.clone()]).is_err());
+
+            // Persists and redacts secrets in args
+            let saved = set_imported_mcp_servers(vec![srv_a]).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert!(!saved[0].args[1].contains("sk-proj-secret1234567890abcdef"));
+
+            // Merges new server while keeping existing
+            let srv_b = ImportedMcpServer {
+                id: "conductor:devmap".into(),
+                name: "devmap".into(),
+                command: "devmap".into(),
+                args: vec!["mcp".into()],
+                source: "conductor".into(),
+            };
+            let merged = merge_imported_mcp_servers(vec![srv_b]).unwrap();
+            assert_eq!(merged.len(), 2);
+
+            // Forwards cleanly to ACP session declarations
+            let acp_servers = imported_acp_mcp_servers();
+            assert_eq!(acp_servers.len(), 2);
+            assert_eq!(acp_servers[0].name, "waylode");
+            assert_eq!(acp_servers[1].name, "devmap");
+            assert_eq!(acp_servers[1].command, "devmap");
+            assert_eq!(acp_servers[1].args, vec!["mcp"]);
+
+            // Clearing removes key cleanly
+            let cleared = set_imported_mcp_servers(vec![]).unwrap();
+            assert!(cleared.is_empty());
+            assert!(imported_mcp_servers().is_empty());
+        });
     }
 }
 

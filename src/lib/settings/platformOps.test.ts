@@ -6,10 +6,13 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyWorkspaceImport,
   exportDiagnosticsBundle,
   listCustomLaunchers,
+  listImportedMcpServers,
   previewWorkspaceImport,
   saveCustomLaunchers,
+  saveImportedMcpServers,
   validateCustomLauncherProfile,
 } from "./platformOps";
 import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "../windowing/popout";
@@ -65,10 +68,43 @@ describe("settings/platformOps & windowing/popout", () => {
     await saveCustomLaunchers([]);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_custom_launchers_save", { profiles: [] });
 
-    await previewWorkspaceImport("cursor", "/tmp/ws.code-workspace");
+    await previewWorkspaceImport("conductor", "/tmp/ws.code-workspace");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_preview", {
-      sourceKind: "cursor",
+      sourceKind: "conductor",
       customPath: "/tmp/ws.code-workspace",
+    });
+
+    await applyWorkspaceImport([
+      { name: "waylode", command: "waylode-mcp", args: ["--stdio"], source: "conductor" },
+    ]);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_apply", {
+      mcpServers: [
+        { name: "waylode", command: "waylode-mcp", args: ["--stdio"], source: "conductor" },
+      ],
+    });
+
+    await listImportedMcpServers();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_imported_mcp_servers_list");
+
+    await saveImportedMcpServers([
+      {
+        id: "conductor:waylode",
+        name: "waylode",
+        command: "waylode-mcp",
+        args: ["--stdio"],
+        source: "conductor",
+      },
+    ]);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_imported_mcp_servers_save", {
+      servers: [
+        {
+          id: "conductor:waylode",
+          name: "waylode",
+          command: "waylode-mcp",
+          args: ["--stdio"],
+          source: "conductor",
+        },
+      ],
     });
 
     await exportDiagnosticsBundle("/repo", null);

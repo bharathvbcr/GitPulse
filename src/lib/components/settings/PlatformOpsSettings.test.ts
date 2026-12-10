@@ -3,6 +3,7 @@ import { render } from "svelte/server";
 import WorkspaceImportModal from "./WorkspaceImportModal.svelte";
 import CustomLaunchersEditor from "./CustomLaunchersEditor.svelte";
 import DiagnosticsBundleCard from "./DiagnosticsBundleCard.svelte";
+import ImportedMcpServersCard from "./ImportedMcpServersCard.svelte";
 
 describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
   it("renders WorkspaceImportModal when open", () => {
@@ -12,7 +13,16 @@ describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
     const { body } = render(WorkspaceImportModal, { props: { isOpen: true } });
     expect(body).toContain('data-testid="workspace-import-modal"');
     expect(body).toContain("Import from Cursor / VS Code / GitKraken");
+    expect(body).toContain('<option value="conductor">Conductor</option>');
     expect(body).toContain('data-testid="workspace-import-scan-btn"');
+    expect(body).toContain('data-testid="workspace-import-apply-btn"');
+    expect(body).toContain("Import selected");
+  });
+
+  it("renders ImportedMcpServersCard for Waylode-managed MCP registry", () => {
+    const { body } = render(ImportedMcpServersCard, { props: { active: false } });
+    expect(body).toContain('data-testid="imported-mcp-servers-card"');
+    expect(body).toContain("Waylode-managed MCP Registry");
   });
 
   it("renders CustomLaunchersEditor for tools.json profiles", () => {

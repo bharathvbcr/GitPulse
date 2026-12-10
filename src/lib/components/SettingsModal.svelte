@@ -158,6 +158,7 @@
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import AuditExportCard from "./settings/AuditExportCard.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import ImportedMcpServersCard from "./settings/ImportedMcpServersCard.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -2344,22 +2345,25 @@
                     filtering={!filter.all}
                   />
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
-                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                      <div>
-                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                        <p class="text-micro text-textMuted">
-                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                        </p>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex flex-col gap-3">
+                      <div class="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                          <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                          <p class="text-micro text-textMuted">
+                            Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Conductor, Claude Code, or Codex.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => (workspaceImporterOpen = true)}
+                          data-testid="open-workspace-importer-btn"
+                        >
+                          Import workspace…
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        onclick={() => (workspaceImporterOpen = true)}
-                        data-testid="open-workspace-importer-btn"
-                      >
-                        Import from Cursor / VS Code / GitKraken…
-                      </button>
+                      <ImportedMcpServersCard active={isOpen && activeSection === "system-privacy"} />
                     </div>
                     <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
                       <DiagnosticsBundleCard />

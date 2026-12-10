@@ -102,7 +102,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
-  { id: "workspace-importer", section: "system-privacy", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
+  { id: "workspace-importer", section: "system-privacy", label: "Import from Cursor, VS Code, GitKraken, or Conductor", keywords: "import workspace cursor vscode code-workspace gitkraken conductor mcp claude codex migrate" },
   { id: "diagnostics-bundle", section: "system-privacy", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "audit-export", section: "system-privacy", label: "Audit log export & direct SIEM sinks", keywords: "audit export json csv ledger redacted sha256 siem soc2 webhook syslog s3 offline" },
   { id: "crash-reports", section: "system-privacy", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
