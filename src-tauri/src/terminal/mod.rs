@@ -2,7 +2,8 @@
 
 use crate::coverage_toolchain::{
     repo_local_program, GCOVR_MODULE, GCOVR_PACKAGES, JS_COVERAGE_PROVIDERS,
-    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, PYTEST_PACKAGES,
+    LOCAL_JS_COVERAGE_RUNNERS, NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG,
+    NATIVE_COVERAGE_LCOV, PYTEST_PACKAGES, PYTHON_COVERAGE_SUBCOMMANDS, PYTHON_RUNNER_TOOLS,
     VENV_DIR_NAMES,
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
@@ -8103,11 +8104,58 @@ fn pip_coverage_install_allowed(args: &[String], interpreter_is_repo_local: bool
 /// arbitrary CMake script), and any build directory other than the managed
 /// one — a configure into the project's own `build/` would silently replace a
 /// developer's build with an instrumented one.
+fn is_safe_rel_subdir(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && !has_parent_or_absolute_path(value)
+}
+
+fn expected_native_build_dir(src: &str) -> Option<String> {
+    if src == "." {
+        Some(NATIVE_COVERAGE_BUILD_DIR.to_string())
+    } else if is_safe_rel_subdir(src) {
+        Some(format!(
+            "{}/{NATIVE_COVERAGE_BUILD_DIR}",
+            src.trim_end_matches('/')
+        ))
+    } else {
+        None
+    }
+}
+
+fn is_managed_native_build_dir(dir: &str) -> bool {
+    dir == NATIVE_COVERAGE_BUILD_DIR
+        || dir
+            .strip_suffix(&format!("/{NATIVE_COVERAGE_BUILD_DIR}"))
+            .is_some_and(is_safe_rel_subdir)
+}
+
+/// Strips one optional leading directory-scoping flag (`--dir <val>` or
+/// `--dir=<val>`) from `rest`. Returns `None` if a recognized flag was given
+/// with an empty, flag-like, or escaping value.
+fn strip_leading_dir_flag<'a>(
+    rest: &'a [&'a str],
+    allowed_flags: &[&str],
+) -> Option<&'a [&'a str]> {
+    let first = rest.first().copied()?;
+    if allowed_flags.contains(&first) {
+        let value = rest.get(1).copied()?;
+        return is_safe_rel_subdir(value).then_some(&rest[2..]);
+    }
+    for flag in allowed_flags {
+        if let Some(value) = first
+            .strip_prefix(flag)
+            .and_then(|tail| tail.strip_prefix('='))
+        {
+            return is_safe_rel_subdir(value).then_some(&rest[1..]);
+        }
+    }
+    Some(rest)
+}
+
 fn cmake_coverage_allowed(args: &[String]) -> bool {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     match rest.first().copied() {
         // `cmake --build <managed dir>` and nothing else.
-        Some("--build") => rest.len() == 2 && rest[1] == NATIVE_COVERAGE_BUILD_DIR,
+        Some("--build") => rest.len() == 2 && is_managed_native_build_dir(rest[1]),
         // The configure step.
         Some("-S") => {
             let allowed_define = |arg: &str| {
@@ -8123,17 +8171,19 @@ fn cmake_coverage_allowed(args: &[String]) -> bool {
                         | Some("-DCMAKE_SHARED_LINKER_FLAGS")
                 )
             };
-            rest.len() >= 4
-                && rest[1] == "."
-                && rest[2] == "-B"
-                && rest[3] == NATIVE_COVERAGE_BUILD_DIR
-                && rest[4..].iter().all(|arg| allowed_define(arg))
+            if rest.len() < 4 || rest[2] != "-B" {
+                return false;
+            }
+            let Some(expected_build) = expected_native_build_dir(rest[1]) else {
+                return false;
+            };
+            rest[3] == expected_build && rest[4..].iter().all(|arg| allowed_define(arg))
         }
         _ => false,
     }
 }
 
-/// `ctest --test-dir build-gitpulse-coverage --output-on-failure`.
+/// `ctest --test-dir [subdir/]build-gitpulse-coverage --output-on-failure`.
 ///
 /// The directory is pinned so this cannot drive an arbitrary test tree, and
 /// the only other accepted token is the diagnostic output flag. `--build-and-test`
@@ -8142,14 +8192,17 @@ fn cmake_coverage_allowed(args: &[String]) -> bool {
 fn ctest_coverage_allowed(args: &[String]) -> bool {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     if rest.first().copied() != Some("--test-dir")
-        || rest.get(1).copied() != Some(NATIVE_COVERAGE_BUILD_DIR)
+        || !rest
+            .get(1)
+            .copied()
+            .is_some_and(is_managed_native_build_dir)
     {
         return false;
     }
     rest[2..].iter().all(|arg| *arg == "--output-on-failure")
 }
 
-/// `gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info`.
+/// `gcovr -r <src> <build-dir> --lcov <build-dir>/lcov.info`.
 ///
 /// gcovr reads gcov data and writes a report; the only write it is allowed
 /// here is the pinned lcov path inside the managed build directory. Every
@@ -8157,12 +8210,18 @@ fn ctest_coverage_allowed(args: &[String]) -> bool {
 /// this cannot be turned into a file writer aimed anywhere else.
 fn gcovr_coverage_allowed(args: &[String]) -> bool {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-    rest.first().copied() == Some("-r")
-        && rest.get(1).copied() == Some(".")
-        && rest.get(2).copied() == Some(NATIVE_COVERAGE_BUILD_DIR)
-        && rest.get(3).copied() == Some("--lcov")
-        && rest.get(4).copied() == Some(NATIVE_COVERAGE_LCOV)
-        && rest.len() == 5
+    if rest.len() != 5 || rest[0] != "-r" || rest[3] != "--lcov" {
+        return false;
+    }
+    let Some(expected_build) = expected_native_build_dir(rest[1]) else {
+        return false;
+    };
+    let expected_lcov = if rest[1] == "." {
+        NATIVE_COVERAGE_LCOV.to_string()
+    } else {
+        format!("{}/{NATIVE_COVERAGE_LCOV}", rest[1].trim_end_matches('/'))
+    };
+    rest[2] == expected_build && rest[4] == expected_lcov
 }
 
 /// Validates a repository-relative Swift package prefix (either empty for the
@@ -8271,28 +8330,25 @@ fn dart_format_coverage_allowed(args: &[String]) -> bool {
     saw_lcov && saw_in && saw_out
 }
 
-/// `npm install --save-dev @vitest/coverage-v8`.
+/// `npm install --save-dev @vitest/coverage-v8` or `pnpm --dir <dir> add -D @vitest/coverage-v8`.
 ///
 /// A project devDependency, not a host mutation — but still a write to
 /// package.json and the lockfile, so it is pinned to the provider set and
 /// requires an explicit dev flag. A bare `npm install <anything>` under a
 /// coverage action would let plan text add any package to the project.
-fn node_coverage_provider_install_allowed(args: &[String]) -> bool {
-    if !matches!(
-        args.get(1).map(String::as_str),
-        Some("install" | "i" | "add")
-    ) {
+fn node_coverage_provider_install_allowed_slice(rest: &[&str]) -> bool {
+    if !matches!(rest.first().copied(), Some("install" | "i" | "add")) {
         return false;
     }
-    let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    let tail = &rest[1..];
     let dev_flag = |arg: &str| matches!(arg, "--save-dev" | "-D" | "--dev");
-    if !rest.iter().copied().any(dev_flag) {
+    if !tail.iter().copied().any(dev_flag) {
         return false;
     }
     // Every token is either the dev flag or a pinned provider: no stray flags
     // (`--registry`, `--force`) and no extra packages ride along.
     let mut packages = 0usize;
-    for arg in &rest {
+    for arg in tail {
         if dev_flag(arg) {
             continue;
         }
@@ -8311,8 +8367,8 @@ fn rustup_llvm_tools_allowed(args: &[String]) -> bool {
         && args.get(3).map(String::as_str) == Some("llvm-tools-preview")
 }
 
-fn npm_run_is_verification(args: &[String]) -> bool {
-    let Some(script) = args.get(2).map(|s| s.to_ascii_lowercase()) else {
+fn npm_run_script_is_verification(script: Option<&str>) -> bool {
+    let Some(script) = script.map(|s| s.to_ascii_lowercase()) else {
         return false;
     };
     [
@@ -8327,17 +8383,21 @@ fn npm_run_is_verification(args: &[String]) -> bool {
     })
 }
 
+fn local_js_runner_slice(tail: &[&str]) -> bool {
+    if !matches!(tail.first().copied(), Some("--no" | "--no-install")) {
+        return false;
+    }
+    let runner = if tail.get(1).copied() == Some("--") {
+        tail.get(2).copied()
+    } else {
+        tail.get(1).copied()
+    };
+    runner.is_some_and(|tool| LOCAL_JS_COVERAGE_RUNNERS.contains(&tool))
+}
+
 fn local_js_runner(args: &[String], flag_index: usize) -> bool {
-    matches!(
-        (
-            args.get(flag_index).map(String::as_str),
-            args.get(flag_index + 1).map(String::as_str)
-        ),
-        (
-            Some("--no" | "--no-install"),
-            Some("vitest" | "jest" | "c8" | "nyc")
-        )
-    )
+    let tail: Vec<&str> = args.iter().skip(flag_index).map(String::as_str).collect();
+    local_js_runner_slice(&tail)
 }
 
 fn build_tool_tasks_allowed(args: &[String], kind: ManviActionKind) -> bool {
@@ -8384,33 +8444,185 @@ fn build_tool_tasks_allowed(args: &[String], kind: ManviActionKind) -> bool {
     saw_task
 }
 
-fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
-    let Some(subcommand) = args.get(1).map(|s| s.to_ascii_lowercase()) else {
+fn node_package_command_allowed(program: &str, args: &[String], kind: ManviActionKind) -> bool {
+    let raw: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let dir_flags: &[&str] = match program {
+        "npm" => &["--prefix"],
+        "pnpm" => &["--dir", "-C"],
+        "yarn" | "bun" => &["--cwd"],
+        _ => &[],
+    };
+    let Some(rest) = strip_leading_dir_flag(&raw, dir_flags) else {
         return false;
+    };
+    let Some(subcommand) = rest.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let exec_allowed = |tail: &[&str]| {
+        if matches!(program, "pnpm" | "yarn") {
+            // pnpm exec and yarn exec only invoke local node_modules/.bin
+            // executables and never download remote packages.
+            local_js_runner_slice(tail)
+                || tail
+                    .first()
+                    .copied()
+                    .is_some_and(|tool| LOCAL_JS_COVERAGE_RUNNERS.contains(&tool))
+        } else {
+            // npm exec may otherwise download a missing package. `--no` makes
+            // this a local-dependency-only execution on supported npm builds.
+            local_js_runner_slice(tail)
+        }
+    };
+    let run_allowed = |script: Option<&str>| {
+        npm_run_script_is_verification(script)
+            || (program == "bun"
+                && matches!(
+                    kind,
+                    ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+                )
+                && script.is_some_and(|tool| LOCAL_JS_COVERAGE_RUNNERS.contains(&tool)))
     };
     match kind {
         ManviActionKind::Health => match subcommand.as_str() {
             "audit" | "outdated" | "update" | "upgrade" | "install" | "ci" | "test" => true,
-            "run" => npm_run_is_verification(args),
+            "run" => npm_run_script_is_verification(rest.get(1).copied()),
             _ => false,
         },
         ManviActionKind::Coverage => match subcommand.as_str() {
             "test" => true,
-            "run" => npm_run_is_verification(args),
-            // npm exec may otherwise download a missing package. `--no` makes
-            // this a local-dependency-only execution on supported npm builds.
-            "exec" => local_js_runner(args, 2),
+            "run" => run_allowed(rest.get(1).copied()),
+            "exec" => exec_allowed(&rest[1..]),
             _ => false,
         },
         // Generation may additionally install the missing coverage provider.
         // Analysis (`Coverage`) never writes to the project.
         ManviActionKind::CoverageGenerator => match subcommand.as_str() {
             "test" => true,
-            "run" => npm_run_is_verification(args),
-            "exec" => local_js_runner(args, 2),
-            "install" | "i" | "add" => node_coverage_provider_install_allowed(args),
+            "run" => run_allowed(rest.get(1).copied()),
+            "exec" => exec_allowed(&rest[1..]),
+            "install" | "i" | "add" => node_coverage_provider_install_allowed_slice(rest),
             _ => false,
         },
+    }
+}
+
+/// Bounded `uv run` and `poetry run` coverage commands.
+///
+/// Permits optional directory/project scoping (`--directory`, `--project`, `-C`)
+/// and restricts the invoked tool to `pytest` or `coverage <export-subcommand>`.
+fn uv_or_poetry_coverage_allowed(program: &str, args: &[String], kind: ManviActionKind) -> bool {
+    if !matches!(
+        kind,
+        ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+    ) {
+        return false;
+    }
+    let raw: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let dir_flags: &[&str] = match program {
+        "uv" => &["--directory", "--project"],
+        "poetry" => &["--directory", "-C"],
+        _ => return false,
+    };
+    let Some(rest) = strip_leading_dir_flag(&raw, dir_flags) else {
+        return false;
+    };
+    if rest.first().copied() != Some("run") {
+        return false;
+    }
+    let after_run = &rest[1..];
+    let Some(after_flags) = (if program == "uv" {
+        strip_leading_dir_flag(after_run, dir_flags)
+    } else {
+        Some(after_run)
+    }) else {
+        return false;
+    };
+    let Some(tool) = after_flags.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !PYTHON_RUNNER_TOOLS.contains(&tool.as_str()) {
+        return false;
+    }
+    match tool.as_str() {
+        "pytest" => true,
+        "coverage" => after_flags
+            .get(1)
+            .map(|s| s.to_ascii_lowercase())
+            .is_some_and(|sub| PYTHON_COVERAGE_SUBCOMMANDS.contains(&sub.as_str())),
+        _ => false,
+    }
+}
+
+fn composer_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    let raw: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let Some(rest) = strip_leading_dir_flag(&raw, &["--working-dir"]) else {
+        return false;
+    };
+    let Some(sub) = rest.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    match kind {
+        ManviActionKind::Health => matches!(
+            sub.as_str(),
+            "audit" | "update" | "require" | "install" | "show" | "test"
+        ),
+        // Materializing dependencies already pinned in composer.lock is
+        // what makes vendor/bin/phpunit exist at all.
+        ManviActionKind::CoverageGenerator => matches!(sub.as_str(), "install" | "test"),
+        ManviActionKind::Coverage => sub.as_str() == "test",
+    }
+}
+
+fn is_safe_gemfile_path(value: &str) -> bool {
+    is_safe_rel_subdir(value) && (value == "Gemfile" || value.ends_with("/Gemfile"))
+}
+
+fn strip_leading_gemfile_flag<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let Some(first) = rest.first().copied() else {
+        return Some(rest);
+    };
+    if first == "--gemfile" {
+        let value = rest.get(1).copied()?;
+        return is_safe_gemfile_path(value).then_some(&rest[2..]);
+    }
+    if let Some(value) = first.strip_prefix("--gemfile=") {
+        return is_safe_gemfile_path(value).then_some(&rest[1..]);
+    }
+    Some(rest)
+}
+
+fn bundle_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    match args.get(1).map(String::as_str) {
+        Some("audit" | "update" | "check") => kind == ManviActionKind::Health,
+        // `bundle install` resolves the Gemfile so `bundle exec` can run
+        // at all; generation needs it, analysis does not.
+        Some("install") => {
+            if !matches!(
+                kind,
+                ManviActionKind::Health | ManviActionKind::CoverageGenerator
+            ) {
+                return false;
+            }
+            let tail: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+            strip_leading_gemfile_flag(&tail).is_some()
+        }
+        Some("exec") => {
+            let tail: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+            let Some(rest) = strip_leading_gemfile_flag(&tail) else {
+                return false;
+            };
+            rest.first().copied().is_some_and(|tool| match kind {
+                ManviActionKind::Health => {
+                    matches!(tool, "rake" | "rspec" | "bundler-audit")
+                }
+                // The Ruby generate command the scanner plans, and only it.
+                // Without this arm the command was planned and then refused at
+                // the gate. `rake` stays health-only: coverage has no reason
+                // to invoke arbitrary project tasks.
+                ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => tool == "rspec",
+            })
+        }
+        _ => false,
     }
 }
 
@@ -8526,7 +8738,9 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     let repo_local = repo_local_program(&spelled);
     let program = repo_local.unwrap_or(spelled.as_str()).to_string();
     let allowed = match program.as_str() {
-        "npm" | "pnpm" | "yarn" | "bun" => node_package_command_allowed(args, kind),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            node_package_command_allowed(program.as_str(), args, kind)
+        }
         "npx" => {
             matches!(
                 kind,
@@ -8538,6 +8752,7 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
         "python" | "python3" | "py" => {
             python_module_allowed(args, kind, repo_local == Some("python"))
         }
+        "uv" | "poetry" => uv_or_poetry_coverage_allowed(program.as_str(), args, kind),
         "pip" | "pip3" => {
             kind == ManviActionKind::Health && command_is_one_of(args, &["check", "list", "audit"])
         }
@@ -8552,42 +8767,12 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
             matches!(
                 kind,
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
-            ) && command_is_one_of(args, &["run", "report", "html", "xml", "json", "lcov"])
+            ) && command_is_one_of(args, PYTHON_COVERAGE_SUBCOMMANDS)
         }
         "go" => go_command_allowed(args, kind),
         "govulncheck" => kind == ManviActionKind::Health,
-        "composer" => match kind {
-            ManviActionKind::Health => command_is_one_of(
-                args,
-                &["audit", "update", "require", "install", "show", "test"],
-            ),
-            // Materializing dependencies already pinned in composer.lock is
-            // what makes vendor/bin/phpunit exist at all.
-            ManviActionKind::CoverageGenerator => command_is_one_of(args, &["install", "test"]),
-            ManviActionKind::Coverage => command_is_one_of(args, &["test"]),
-        },
-        "bundle" | "bundler" => match args.get(1).map(String::as_str) {
-            Some("audit" | "update" | "check") => kind == ManviActionKind::Health,
-            // `bundle install` resolves the Gemfile so `bundle exec` can run
-            // at all; generation needs it, analysis does not.
-            Some("install") => matches!(
-                kind,
-                ManviActionKind::Health | ManviActionKind::CoverageGenerator
-            ),
-            Some("exec") => args.get(2).is_some_and(|tool| match kind {
-                ManviActionKind::Health => {
-                    matches!(tool.as_str(), "rake" | "rspec" | "bundler-audit")
-                }
-                // The Ruby generate command the scanner plans, and only it.
-                // Without this arm the command was planned and then refused at
-                // the gate. `rake` stays health-only: coverage has no reason
-                // to invoke arbitrary project tasks.
-                ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
-                    tool.as_str() == "rspec"
-                }
-            }),
-            _ => false,
-        },
+        "composer" => composer_command_allowed(args, kind),
+        "bundle" | "bundler" => bundle_command_allowed(args, kind),
         "dotnet" => match kind {
             ManviActionKind::Health => {
                 command_is_one_of(args, &["add", "remove", "list", "restore", "test"])
@@ -8658,14 +8843,23 @@ pub(crate) fn validate_manvi_paths(
         "-r",
         "-c",
         "-C",
-        // CMake source/build trees and the ctest build directory. Belt and
-        // braces: the allowlist already pins these to one literal directory,
-        // and this proves that directory resolves inside the repository.
+        "-o",
+        // CMake source/build trees, ctest build directory, and gcovr lcov output.
         "-S",
         "-B",
         "--build",
         "--test-dir",
         "--results-directory",
+        "--lcov",
+        // Directory-scoping flags for JS, Python (uv/poetry), PHP, and Ruby.
+        "--dir",
+        "--cwd",
+        "--prefix",
+        "--working-dir",
+        "--project",
+        "--directory",
+        "--gemfile",
+        "--data-file",
     ];
     const PREFIX_PATH_FLAGS: &[&str] = &[
         "--manifest-path=",
@@ -8685,6 +8879,14 @@ pub(crate) fn validate_manvi_paths(
         "--out=",
         "--packages=",
         "--report-on=",
+        "--dir=",
+        "--cwd=",
+        "--prefix=",
+        "--working-dir=",
+        "--project=",
+        "--directory=",
+        "--gemfile=",
+        "--data-file=",
     ];
 
     let program_raw = args.first().map(String::as_str).unwrap_or_default();
@@ -15837,5 +16039,159 @@ mod tests {
         validate_manvi_paths(&repo, &gradlew_win, ManviActionKind::CoverageGenerator).unwrap();
         validate_manvi_action(&mvnw_win, ManviActionKind::CoverageGenerator).unwrap();
         validate_manvi_paths(&repo, &mvnw_win, ManviActionKind::CoverageGenerator).unwrap();
+    }
+
+    /// AC5: `validate_manvi_paths` must reject every directory-scoping flag
+    /// (`--dir`, `--cwd`, `--prefix`, `--working-dir`, `--project`, `--directory`,
+    /// `--gemfile`) pointing outside the repository via `..`, absolute paths, or
+    /// escaping symlinks.
+    #[test]
+    fn validate_manvi_paths_rejects_escaping_directory_scoping_flags() {
+        let repo = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir_all(repo.path().join("packages/web")).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("escape_link")).unwrap();
+
+        let flags = [
+            "--dir",
+            "--cwd",
+            "--prefix",
+            "--working-dir",
+            "--project",
+            "--directory",
+            "--gemfile",
+        ];
+
+        for flag in flags {
+            // Space-separated traversal and absolute path
+            for bad in ["../outside", "/tmp/outside", "packages/../../outside"] {
+                let argv = vec![
+                    "pnpm".to_string(),
+                    flag.to_string(),
+                    bad.to_string(),
+                    "test".to_string(),
+                ];
+                assert!(
+                    validate_manvi_paths(repo.path(), &argv, ManviActionKind::CoverageGenerator)
+                        .is_err(),
+                    "expected {flag} {bad} to be rejected"
+                );
+                let eq_argv = vec![
+                    "pnpm".to_string(),
+                    format!("{flag}={bad}"),
+                    "test".to_string(),
+                ];
+                assert!(
+                    validate_manvi_paths(repo.path(), &eq_argv, ManviActionKind::CoverageGenerator)
+                        .is_err(),
+                    "expected {flag}={bad} to be rejected"
+                );
+            }
+
+            // Symlink escaping the repository
+            #[cfg(unix)]
+            {
+                let argv = vec![
+                    "pnpm".to_string(),
+                    flag.to_string(),
+                    "escape_link".to_string(),
+                    "test".to_string(),
+                ];
+                assert!(
+                    validate_manvi_paths(repo.path(), &argv, ManviActionKind::CoverageGenerator)
+                        .is_err(),
+                    "expected symlink escape via {flag} to be rejected"
+                );
+                let eq_argv = vec![
+                    "pnpm".to_string(),
+                    format!("{flag}=escape_link"),
+                    "test".to_string(),
+                ];
+                assert!(
+                    validate_manvi_paths(repo.path(), &eq_argv, ManviActionKind::CoverageGenerator)
+                        .is_err(),
+                    "expected symlink escape via {flag}=escape_link to be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_manvi_action_bounds_uv_poetry_and_scoped_commands() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // Allowed uv & poetry coverage commands
+        for ok in [
+            s(&["uv", "run", "pytest", "--cov", "--cov-report=xml"]),
+            s(&[
+                "uv",
+                "run",
+                "--directory",
+                "services/api",
+                "pytest",
+                "--cov",
+            ]),
+            s(&["uv", "run", "coverage", "xml"]),
+            s(&["poetry", "run", "pytest", "--cov", "--cov-report=xml"]),
+            s(&[
+                "poetry",
+                "--directory",
+                "services/api",
+                "run",
+                "coverage",
+                "xml",
+            ]),
+            s(&["pnpm", "--dir", "packages/web", "run", "test:coverage"]),
+            s(&[
+                "pnpm",
+                "--dir",
+                "packages/web",
+                "add",
+                "-D",
+                "@vitest/coverage-v8",
+            ]),
+            s(&[
+                "yarn",
+                "--cwd",
+                "packages/ui",
+                "exec",
+                "c8",
+                "--reporter=lcov",
+                "yarn",
+                "test",
+            ]),
+            s(&["bun", "--cwd", "apps/web", "test", "--coverage"]),
+            s(&["composer", "--working-dir=backend", "test"]),
+            s(&["bundle", "exec", "--gemfile=api/Gemfile", "rspec"]),
+        ] {
+            validate_manvi_action(&ok, ManviActionKind::CoverageGenerator)
+                .unwrap_or_else(|e| panic!("expected {ok:?} to be allowed, got: {e}"));
+        }
+
+        // Refused uv, poetry, and escaping/unbounded commands
+        for bad in [
+            s(&["uv", "run", "python", "-c", "import os"]),
+            s(&["uv", "pip", "install", "requests"]),
+            s(&["poetry", "run", "sh", "-c", "id"]),
+            s(&["poetry", "add", "pytest"]),
+            s(&["pnpm", "--dir", "../outside", "run", "test:coverage"]),
+            s(&[
+                "pnpm",
+                "--dir",
+                "packages/web",
+                "add",
+                "-g",
+                "@vitest/coverage-v8",
+            ]),
+            s(&["bundle", "exec", "--gemfile=api/Gemfile", "rake"]),
+            s(&["cmake", "-S", "services/core", "-B", "services/core/build"]),
+        ] {
+            assert!(
+                validate_manvi_action(&bad, ManviActionKind::CoverageGenerator).is_err(),
+                "expected {bad:?} to be refused"
+            );
+        }
     }
 }
