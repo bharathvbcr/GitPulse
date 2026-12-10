@@ -106,7 +106,6 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -114,6 +113,12 @@ struct Prepared {
     session_id: String,
     process_id: u32,
     phase: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_digest: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_recovery: Option<String>,
 }
 
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -2071,5 +2076,43 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn prepared_deserializes_harness_fields_and_unknown_fields() {
+        let with_recovery: Prepared = serde_json::from_value(json!({
+            "protocol_version": 2,
+            "id": "run-1",
+            "owner_id": "owner-1",
+            "session_id": "session-1",
+            "process_id": 4242,
+            "phase": "awaiting_activation",
+            "harness_digest": "sha256:abc123",
+            "harness_recovery": "cleared stale harness block from previous crashed run",
+            "future_additive_field": {"nested": true}
+        }))
+        .expect("Prepared must accept harness_digest, harness_recovery, and unknown fields");
+        assert_eq!(with_recovery.protocol_version, 2);
+        assert_eq!(with_recovery.id, "run-1");
+        assert_eq!(
+            with_recovery.harness_digest.as_deref(),
+            Some("sha256:abc123")
+        );
+        assert_eq!(
+            with_recovery.harness_recovery.as_deref(),
+            Some("cleared stale harness block from previous crashed run")
+        );
+
+        let minimal: Prepared = serde_json::from_value(json!({
+            "protocol_version": 2,
+            "id": "run-2",
+            "owner_id": "owner-2",
+            "session_id": "session-2",
+            "process_id": 4243,
+            "phase": "awaiting_activation"
+        }))
+        .expect("Prepared must still accept responses without optional harness fields");
+        assert_eq!(minimal.harness_digest, None);
+        assert_eq!(minimal.harness_recovery, None);
     }
 }
