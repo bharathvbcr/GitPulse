@@ -132,6 +132,7 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     host::server::serve(host::server::ServeConfig {
         dir,
         idle_exit: idle_exit.unwrap_or(host::server::DEFAULT_IDLE_EXIT),
+        detached_shell_ttl: host::server::DEFAULT_DETACHED_SHELL_TTL,
         wakeups: None,
     })
 }

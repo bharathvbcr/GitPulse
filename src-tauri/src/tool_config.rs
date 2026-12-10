@@ -1095,9 +1095,15 @@ pub struct HostLoadIdle {
     #[serde(default = "default_idle_after")]
     pub idle_after_s: u64,
     /// Seconds idle before Health offers Park for it. Nothing is parked on
-    /// its own: a park is always a person's click and a system dialog.
+    /// its own unless `auto_park_detached` is explicitly enabled: a manual
+    /// park is always a person's click and a system dialog.
     #[serde(default = "default_park_after")]
     pub park_after_s: u64,
+    /// Opt-in: automatically park detached, resumable, unprotected agent
+    /// sessions that remain idle past `park_after_s`. Disabled by default so
+    /// parking requires explicit user intent unless opted in.
+    #[serde(default)]
+    pub auto_park_detached: bool,
 }
 
 fn default_idle_after() -> u64 {
@@ -1113,6 +1119,7 @@ impl Default for HostLoadIdle {
         Self {
             idle_after_s: default_idle_after(),
             park_after_s: default_park_after(),
+            auto_park_detached: false,
         }
     }
 }
@@ -1157,6 +1164,7 @@ impl HostLoadIdle {
         }
         field(object, "idle_after_s", &mut idle.idle_after_s);
         field(object, "park_after_s", &mut idle.park_after_s);
+        field(object, "auto_park_detached", &mut idle.auto_park_detached);
         // One field at a time, as for the leases: a bad value costs only itself.
         let default = Self::default();
         if !(60..=MAX_LEASE_WAIT_S).contains(&idle.idle_after_s) {
@@ -1188,6 +1196,9 @@ impl HostLoadIdle {
         }
         if self.park_after_s != default.park_after_s {
             object.insert("park_after_s".into(), self.park_after_s.into());
+        }
+        if self.auto_park_detached != default.auto_park_detached {
+            object.insert("auto_park_detached".into(), self.auto_park_detached.into());
         }
         serde_json::Value::Object(object)
     }
@@ -5765,10 +5776,50 @@ mod tests {
                 idle: HostLoadIdle {
                     idle_after_s: 600,
                     park_after_s: 300,
+                    auto_park_detached: false,
                 },
                 ..HostLoadSettings::default()
             })
             .is_err());
+        });
+    }
+
+    #[test]
+    fn auto_park_detached_defaults_false_and_validates_strictly() {
+        with_temp_config(|path| {
+            assert!(!host_load_idle().auto_park_detached);
+            set_host_load_settings(HostLoadSettings {
+                idle: HostLoadIdle {
+                    auto_park_detached: true,
+                    ..HostLoadIdle::default()
+                },
+                ..HostLoadSettings::default()
+            })
+            .unwrap();
+            invalidate_cache();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                stored["host_load_idle"],
+                serde_json::json!({"auto_park_detached": true})
+            );
+            assert!(host_load_idle().auto_park_detached);
+
+            // Non-boolean values fail closed back to false without corrupting valid siblings.
+            for raw in [
+                r#"{"version":1,"host_load_idle":{"idle_after_s":120,"auto_park_detached":"true"}}"#,
+                r#"{"version":1,"host_load_idle":{"idle_after_s":120,"auto_park_detached":1}}"#,
+                r#"{"version":1,"host_load_idle":{"idle_after_s":120,"auto_park_detached":null}}"#,
+            ] {
+                write_raw(path, raw);
+                invalidate_cache();
+                let idle = host_load_idle();
+                assert_eq!(idle.idle_after_s, 120);
+                assert!(
+                    !idle.auto_park_detached,
+                    "non-boolean auto_park_detached must fail closed to false: {raw}"
+                );
+            }
         });
     }
 

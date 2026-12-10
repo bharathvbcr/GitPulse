@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::Protected` so `waylode-ptyd` knows which sessions are
+/// protected from detached idle shell reaping even while no app is connected.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -103,6 +105,12 @@ pub enum Request {
         session: String,
     },
     Background {
+        sessions: Vec<String>,
+    },
+    /// Sessions marked protected in the app's session ledger; persisted in the
+    /// host across disconnects so the detached idle shell reaper never closes
+    /// a protected session.
+    Protected {
         sessions: Vec<String>,
     },
     Limit {
@@ -520,7 +528,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

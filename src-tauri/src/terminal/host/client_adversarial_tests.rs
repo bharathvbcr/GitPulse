@@ -216,7 +216,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
             return;
         };
         let answer: Result<serde_json::Value, String> = match request {
-            Request::Limit { .. } | Request::Stall { .. } => continue,
+            Request::Limit { .. } | Request::Stall { .. } | Request::Protected { .. } => continue,
             Request::Forget { .. } => {
                 shared.forgets.fetch_add(1, Ordering::AcqRel);
                 continue;

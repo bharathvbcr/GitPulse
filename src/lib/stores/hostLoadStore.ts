@@ -679,6 +679,7 @@ export interface HostLoadLeases {
 export interface HostLoadIdle {
   idle_after_s: number;
   park_after_s: number;
+  auto_park_detached: boolean;
 }
 
 export interface HostLoadSettings {
@@ -717,7 +718,7 @@ export const DEFAULT_LEASES: HostLoadLeases = {
 };
 
 /** Mirrors `HostLoadIdle::default` in Rust. */
-export const DEFAULT_IDLE: HostLoadIdle = { idle_after_s: 900, park_after_s: 3600 };
+export const DEFAULT_IDLE: HostLoadIdle = { idle_after_s: 900, park_after_s: 3600, auto_park_detached: false };
 
 /**
  * Mirrors `Thresholds::default` in Rust. Provisional: each default was set

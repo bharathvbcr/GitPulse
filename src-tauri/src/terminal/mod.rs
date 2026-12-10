@@ -669,6 +669,10 @@ struct SessionEntry {
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+    /// [`clock_ms`] when the session became detached, or `0` while attached.
+    /// Used by `waylode-ptyd` to age detached plain shells without resetting
+    /// the timestamp on repeated detaches.
+    detached_since_ms: Arc<AtomicU64>,
 }
 
 struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
@@ -1293,6 +1297,7 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    detached_shell_ttl: host::server::DEFAULT_DETACHED_SHELL_TTL,
                     wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
@@ -4109,14 +4114,22 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
-    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
+    let live: Vec<_> = engine
         .lock_sessions()
         .values()
         .filter(|session| !session.dead.load(Ordering::Acquire))
-        .map(|session| (session.flow.clone(), session.ring.clone()))
+        .map(|session| {
+            (
+                session.flow.clone(),
+                session.ring.clone(),
+                session.detached_since_ms.clone(),
+            )
+        })
         .collect();
-    for (flow, ring) in &live {
+    let now = clock_ms().max(1);
+    for (flow, ring, detached_since_ms) in &live {
         let_go(flow, ring);
+        let _ = detached_since_ms.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
     }
     live.len()
 }
@@ -4158,6 +4171,7 @@ struct Takeover {
     master: SharedMaster,
     spawned: TerminalSpawned,
     size_mark: Arc<ring::SizeMark>,
+    detached_since_ms: Arc<AtomicU64>,
 }
 
 impl Takeover {
@@ -4170,6 +4184,7 @@ impl Takeover {
             master: session.master.clone(),
             spawned: session.spawned.clone(),
             size_mark: session.size_mark.clone(),
+            detached_since_ms: session.detached_since_ms.clone(),
         }
     }
 
@@ -4203,6 +4218,7 @@ impl Takeover {
             if !self.flow.attach() {
                 return Err("This terminal is already shown in a tab.".into());
             }
+            self.detached_since_ms.store(0, Ordering::Release);
             // The new view's channel, before anything is sent to it: the
             // replay and the repaint are what it is shown first.
             self.output.replace(output);
@@ -4278,15 +4294,17 @@ pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
 ) -> Result<bool, String> {
-    let Some((flow, ring)) = engine
+    let Some((flow, ring, detached_since_ms)) = engine
         .lock_sessions()
         .get(session_id)
         .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (s.flow.clone(), s.ring.clone()))
+        .map(|s| (s.flow.clone(), s.ring.clone(), s.detached_since_ms.clone()))
     else {
         return Ok(false);
     };
     let_go(&flow, &ring);
+    let now = clock_ms().max(1);
+    let _ = detached_since_ms.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
     log::info!(target: "terminal", "terminal view went away; session detached and left running");
     Ok(true)
 }
@@ -5618,6 +5636,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
+        detached_since_ms: Arc::new(AtomicU64::new(0)),
     };
 
     {
@@ -7107,6 +7126,74 @@ pub fn set_background_sessions(state: &TerminalSessions, session_ids: &[String])
     }
 }
 
+/// Syncs every live protected terminal session id from the session ledger to
+/// `waylode-ptyd`, so the host's detached idle shell reaper never closes a
+/// protected session even while no app is connected.
+pub fn sync_protected_sessions(state: &TerminalSessions) {
+    #[cfg(unix)]
+    {
+        let ids = state.session_ledger().protected_terminal_ids();
+        let bounded = &ids[..ids.len().min(MAX_BACKGROUND_REPORT)];
+        state.host.set_protected(bounded);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+    }
+}
+
+#[cfg(unix)]
+fn is_detached_plain_shell_entry(entry: &SessionEntry, now_ms: u64, min_age_ms: u64) -> bool {
+    if entry.dead.load(Ordering::Acquire) || entry.closing.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    if !entry.flow.is_detached() {
+        return false;
+    }
+    // Only plain interactive shells: never agent launchers, tracked task runs,
+    // or orchestrated child terminals.
+    if launcher_kind(&entry.spawned.shell).is_some()
+        || entry.tracked_run.is_some()
+        || entry.parent_session_id.is_some()
+        || entry.child_launcher.is_some()
+    {
+        return false;
+    }
+    let detached_since = entry.detached_since_ms.load(Ordering::Acquire);
+    if detached_since == 0 || now_ms.saturating_sub(detached_since) < min_age_ms {
+        return false;
+    }
+    let last_output = entry.last_output_ms.load(Ordering::Relaxed);
+    now_ms.saturating_sub(last_output) >= min_age_ms
+}
+
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_detached_plain_shell_candidates(
+    engine: &Engine,
+    min_age_ms: u64,
+) -> Vec<String> {
+    let now_ms = clock_ms();
+    let guard = engine.lock_sessions();
+    guard
+        .values()
+        .filter(|entry| is_detached_plain_shell_entry(entry, now_ms, min_age_ms))
+        .map(|entry| entry.spawned.id.clone())
+        .collect()
+}
+
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_is_detached_plain_shell_ready(
+    engine: &Engine,
+    session_id: &str,
+    min_age_ms: u64,
+) -> bool {
+    let now_ms = clock_ms();
+    engine
+        .lock_sessions()
+        .get(session_id)
+        .is_some_and(|entry| is_detached_plain_shell_entry(entry, now_ms, min_age_ms))
+}
+
 pub(in crate::terminal) fn engine_set_background_sessions(engine: &Engine, session_ids: &[String]) {
     let hidden: std::collections::HashSet<&str> = session_ids
         .iter()
@@ -7172,7 +7259,9 @@ pub(in crate::terminal) mod engine {
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
+        engine_detached_plain_shell_candidates as detached_plain_shell_candidates,
         engine_hosted_session_snapshot as hosted_session_snapshot,
+        engine_is_detached_plain_shell_ready as is_detached_plain_shell_ready,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
         engine_write_pty_bytes as write_pty_bytes,
     };

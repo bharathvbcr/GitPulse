@@ -1189,6 +1189,7 @@ mod tests {
                 server::serve(server::ServeConfig {
                     dir,
                     idle_exit: Duration::from_secs(2),
+                    detached_shell_ttl: server::DEFAULT_DETACHED_SHELL_TTL,
                     wakeups: None,
                 })
             })

@@ -724,9 +724,14 @@ describe("a view that goes away without Close", () => {
       await f.owner.start();
       f.owner.dispose(); await flush();
       expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.unsubscribe).toHaveBeenCalledTimes(1);
       expect(get(registry)).toHaveLength(1);
       expect(get(registry)[0].status).toContain("Still running");
+      // Late output after detach must never reach the unmounted view's hooks.
+      f.output("late bytes");
+      expect(f.hooks.output).not.toHaveBeenCalled();
       f.exit();
+      expect(f.unsubscribe).toHaveBeenCalledTimes(2);
       expect(get(registry)).toHaveLength(0);
     }
   });

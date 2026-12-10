@@ -511,6 +511,31 @@ impl SessionLedger {
         self.brief(terminal_id).is_some_and(|brief| brief.protected)
     }
 
+    /// Every currently running, unwithdrawn terminal id whose newest ledger row
+    /// is marked protected, for syncing to `waylode-ptyd`.
+    pub fn protected_terminal_ids(&self) -> Vec<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::new();
+        let mut protected = Vec::new();
+        for entry in guard.entries.iter().rev() {
+            let Entry::Valid(row) = entry else { continue };
+            let Some(id) = row.terminal_id.as_deref() else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            if row.protected && !row.withdrawn && row.end_state == SessionEndState::Running {
+                protected.push(id.to_owned());
+            }
+        }
+        protected.sort();
+        protected
+    }
+
     /// Sets or clears the protected flag on the newest row for `terminal_id`.
     /// Returns whether the flag changed (false for an unknown session).
     pub fn set_protected(&self, terminal_id: &str, protected: bool) -> bool {

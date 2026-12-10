@@ -504,3 +504,173 @@ fn a_park_whose_close_failed_keeps_its_mark_and_says_what_the_close_reported() {
     );
     assert_eq!(steps, ["mark", "kill"]);
 }
+
+fn auto_park_candidate() -> AutoParkCandidate {
+    AutoParkCandidate {
+        session: idle_row(),
+        detached: true,
+        ending: false,
+        protected: false,
+        holds_lease: false,
+        lease_unreadable: false,
+        repo: "/work/repo".into(),
+    }
+}
+
+#[test]
+fn auto_park_ready_enforces_every_safety_precondition() {
+    let min_idle_ms = 1_800_000;
+    let ok = auto_park_candidate();
+    assert!(auto_park_ready(&ok, min_idle_ms).is_ok());
+
+    // Under park_after_s threshold.
+    assert!(auto_park_ready(&ok, min_idle_ms + 1).is_err());
+
+    // Attached tab is never auto-parked.
+    let mut attached = ok.clone();
+    attached.detached = false;
+    assert!(auto_park_ready(&attached, min_idle_ms)
+        .unwrap_err()
+        .contains("attached"));
+
+    // Protected session is never auto-parked.
+    let mut protected = ok.clone();
+    protected.protected = true;
+    assert!(auto_park_ready(&protected, min_idle_ms)
+        .unwrap_err()
+        .contains("protected"));
+
+    // Build lease holder or unreadable lease state is never auto-parked.
+    let mut lease_holder = ok.clone();
+    lease_holder.holds_lease = true;
+    assert!(auto_park_ready(&lease_holder, min_idle_ms)
+        .unwrap_err()
+        .contains("build slot"));
+
+    let mut lease_unreadable = ok.clone();
+    lease_unreadable.lease_unreadable = true;
+    assert!(auto_park_ready(&lease_unreadable, min_idle_ms)
+        .unwrap_err()
+        .contains("unreadable"));
+
+    // Ending session is skipped.
+    let mut ending = ok.clone();
+    ending.ending = true;
+    assert!(auto_park_ready(&ending, min_idle_ms).is_err());
+
+    // Observed session (no terminal_session) is never auto-parked.
+    let mut observed = ok.clone();
+    observed.session.terminal_session = None;
+    assert!(auto_park_ready(&observed, min_idle_ms)
+        .unwrap_err()
+        .contains("observed"));
+
+    // park_blocked (e.g. Codex / non-resumable / unlaunched) is never auto-parked.
+    let mut blocked = ok.clone();
+    blocked.session.park_blocked = Some("Codex sessions cannot be resumed".into());
+    assert!(auto_park_ready(&blocked, min_idle_ms)
+        .unwrap_err()
+        .contains("cannot be parked"));
+
+    // Busy or Unknown activity is never auto-parked.
+    let mut busy = ok.clone();
+    busy.session.activity = SessionActivity::Busy {
+        why: "CPU active".into(),
+    };
+    assert!(auto_park_ready(&busy, min_idle_ms)
+        .unwrap_err()
+        .contains("busy"));
+
+    let mut unknown = ok;
+    unknown.session.activity = SessionActivity::Unknown {
+        why: "Codex has no hooks".into(),
+    };
+    assert!(auto_park_ready(&unknown, min_idle_ms)
+        .unwrap_err()
+        .contains("unknown"));
+}
+
+#[test]
+fn auto_park_one_respects_opt_in_and_aborts_on_toctou_reattach_or_protection() {
+    let min_idle_ms = 1_800_000;
+
+    // Disabled (default opt-in off): does not check or act.
+    let checks = Cell::new(0);
+    let acted = Cell::new(0);
+    let disabled = auto_park_one(
+        || false,
+        || {
+            checks.set(checks.get() + 1);
+            Ok(auto_park_candidate())
+        },
+        |_| {
+            acted.set(acted.get() + 1);
+            Ok(())
+        },
+        min_idle_ms,
+    );
+    assert_eq!(disabled, Ok(false));
+    assert_eq!((checks.get(), acted.get()), (0, 0));
+
+    // Re-attached between initial check and pre-close re-verification: aborts.
+    let reads = Cell::new(0);
+    let acted = Cell::new(0);
+    let reattached = auto_park_one(
+        || true,
+        || {
+            reads.set(reads.get() + 1);
+            let mut c = auto_park_candidate();
+            if reads.get() > 1 {
+                c.detached = false;
+            }
+            Ok(c)
+        },
+        |_| {
+            acted.set(acted.get() + 1);
+            Ok(())
+        },
+        min_idle_ms,
+    );
+    assert_eq!(reattached, Ok(false));
+    assert_eq!((reads.get(), acted.get()), (2, 0));
+
+    // Protection toggled between initial check and pre-close re-verification: aborts.
+    let reads = Cell::new(0);
+    let acted = Cell::new(0);
+    let protected_race = auto_park_one(
+        || true,
+        || {
+            reads.set(reads.get() + 1);
+            let mut c = auto_park_candidate();
+            if reads.get() > 1 {
+                c.protected = true;
+            }
+            Ok(c)
+        },
+        |_| {
+            acted.set(acted.get() + 1);
+            Ok(())
+        },
+        min_idle_ms,
+    );
+    assert_eq!(protected_race, Ok(false));
+    assert_eq!((reads.get(), acted.get()), (2, 0));
+
+    // Both checks pass: acts exactly once.
+    let reads = Cell::new(0);
+    let acted = Cell::new(0);
+    let parked = auto_park_one(
+        || true,
+        || {
+            reads.set(reads.get() + 1);
+            Ok(auto_park_candidate())
+        },
+        |_| {
+            acted.set(acted.get() + 1);
+            Ok(())
+        },
+        min_idle_ms,
+    );
+    assert_eq!(parked, Ok(true));
+    assert_eq!((reads.get(), acted.get()), (2, 1));
+}

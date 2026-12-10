@@ -853,6 +853,7 @@ pub async fn cmd_terminal_set_title(
                         .into(),
                 );
             }
+            crate::terminal::sync_protected_sessions(&state);
             if title.is_none() {
                 return Ok(flag_changed);
             }
