@@ -13,7 +13,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
@@ -61,42 +61,23 @@ pub(crate) fn write_private_file_atomic(
     bytes: &[u8],
     label: &str,
 ) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| format!("Invalid path for {label}"))?;
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Could not create directory for {label}: {e}"))?;
+    use crate::atomic_file::{AtomicWriteError, PrivateWriteOptions};
 
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand)
-        .map_err(|e| format!("Could not generate temporary filename for {label}: {e}"))?;
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = dir.join(format!(".{label}.{hex}.tmp"));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not write temporary {label}: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not commit {label}: {e}"));
-    }
-    Ok(())
+    crate::atomic_file::write_private_atomic(path, bytes, PrivateWriteOptions::DURABLE).map_err(
+        |err| match err {
+            AtomicWriteError::MissingParent { .. } => format!("Invalid path for {label}"),
+            AtomicWriteError::CreateDir { source, .. } => {
+                format!("Could not create directory for {label}: {source}")
+            }
+            AtomicWriteError::OpenTemp { source, .. }
+            | AtomicWriteError::WriteOrSync { source, .. } => {
+                format!("Could not write temporary {label}: {source}")
+            }
+            AtomicWriteError::Rename { source, .. } => {
+                format!("Could not commit {label}: {source}")
+            }
+        },
+    )
 }
 
 const ANTHROPIC_SEARCH_REQUEST_USD: f64 = 0.01;

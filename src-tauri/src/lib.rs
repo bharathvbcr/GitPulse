@@ -19,6 +19,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub(crate) mod atomic_file;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;

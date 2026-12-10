@@ -677,49 +677,39 @@ pub fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), RunnerRefu
     if let Ok(existing) = std::fs::symlink_metadata(path) {
         refuse_non_regular_metadata(&existing, "edit")?;
     }
-    let parent = path.parent().ok_or_else(|| {
-        RunnerRefusal::new(
+    if path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
+        return Err(RunnerRefusal::new(
             Code::InvalidConfig,
             "Target file path has no parent directory.",
-        )
-    })?;
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|_| {
-        RunnerRefusal::new(Code::RemoteFailed, "Failed to generate atomic temp nonce.")
-    })?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = parent.join(format!(".waylode-edit.{}.{hex}.tmp", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+        ));
+    }
+    let options = crate::atomic_file::PrivateWriteOptions {
+        create_parent_dir: false,
+        ..crate::atomic_file::PrivateWriteOptions::DURABLE
+    };
+    crate::atomic_file::write_private_atomic(path, data, options).map_err(|err| {
+        use crate::atomic_file::AtomicWriteError;
+        match err {
+            AtomicWriteError::MissingParent { .. } => RunnerRefusal::new(
+                Code::InvalidConfig,
+                "Target file path has no parent directory.",
+            ),
+            AtomicWriteError::CreateDir { source, .. }
+            | AtomicWriteError::OpenTemp { source, .. }
+            | AtomicWriteError::WriteOrSync { source, .. } => RunnerRefusal::new(
+                Code::RemoteFailed,
+                format!("Failed to stage 0600 temp file: {source}"),
+            ),
+            AtomicWriteError::Rename { source, .. } => RunnerRefusal::new(
+                Code::RemoteFailed,
+                format!("Failed to atomically swap edited file: {source}"),
+            ),
         }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(RunnerRefusal::new(
-            Code::RemoteFailed,
-            format!("Failed to stage 0600 temp file: {err}"),
-        ));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(RunnerRefusal::new(
-            Code::RemoteFailed,
-            format!("Failed to atomically swap edited file: {err}"),
-        ));
-    }
-    Ok(())
+    })
 }
 
 fn refuse_non_regular_metadata(meta: &std::fs::Metadata, op: &str) -> Result<(), RunnerRefusal> {
