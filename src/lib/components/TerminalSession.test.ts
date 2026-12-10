@@ -586,6 +586,40 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(pasteBody).toContain("formatDroppedPathsForSession(paths, {");
   });
 
+  it("routes context-menu Paste through native files, clipboard images, and planPaste with focus restoration", () => {
+    const fnIdx = source.indexOf("async function pasteFromContextMenu()");
+    expect(fnIdx).toBeGreaterThan(-1);
+    const fnBody = source.slice(fnIdx, source.indexOf("export async function exportOutput()", fnIdx));
+
+    // Checks native clipboard files before reading web clipboard content.
+    expect(fnBody).toContain('invoke<string[]>("cmd_terminal_clipboard_files")');
+    expect(fnBody).toContain("formatDroppedPathsForSession(paths, {");
+    expect(fnBody.indexOf('invoke<string[]>("cmd_terminal_clipboard_files")')).toBeLessThan(
+      fnBody.indexOf("readClipboardContent()"),
+    );
+
+    // Dispatches images and plain text through the shared helpers rather than insertText directly.
+    expect(fnBody).not.toContain("readClipboardText(");
+    expect(fnBody).toContain("pasteImageFile(read.blob, current)");
+    expect(fnBody).toContain("pastePlainText(read.text, current)");
+
+    // Guards against disposed, exited, or replaced sessions after every await and restores focus.
+    const guardMatches = fnBody.match(/if \(disposed \|\| exited \|\| term !== current\) return;/g) ?? [];
+    expect(guardMatches.length).toBeGreaterThanOrEqual(2);
+    expect(fnBody).toContain("if (active) current.focus();");
+
+    // Shared pastePlainText and pasteImageFile live in component script scope and focus the terminal.
+    const plainIdx = source.indexOf("function pastePlainText(raw: string, current: XTerm)");
+    const imageIdx = source.indexOf("function pasteImageFile(imageBlob: Blob, current: XTerm)");
+    expect(plainIdx).toBeGreaterThan(-1);
+    expect(imageIdx).toBeGreaterThan(-1);
+    expect(plainIdx).toBeLessThan(fnIdx);
+    expect(imageIdx).toBeLessThan(fnIdx);
+    const plainBody = source.slice(plainIdx, imageIdx);
+    expect(plainBody).toContain("current.paste(plan.text);\n      current.focus();");
+    expect(plainBody).toContain("if (disposed || exited || term !== current) return;");
+  });
+
   it("registers bounded OSC 133 gutter decorations with 1-click Ask agent on non-zero exit and clears them on reset/unmount", () => {
     expect(source).toContain("createCommandDecorationRing(");
     expect(source).toContain("created.registerDecoration(");

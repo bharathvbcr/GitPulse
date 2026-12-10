@@ -343,7 +343,7 @@
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
-  import { copyText, createCopyFlash, readClipboardText } from "../desktop/clipboard";
+  import { copyText, createCopyFlash, readClipboardContent } from "../desktop/clipboard";
   import {
     createSelectToCopyController,
     formatSelectionForAgent,
@@ -2605,19 +2605,80 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
+  function pastePlainText(raw: string, current: XTerm) {
+    const plan = planPaste(raw, current.modes.bracketedPasteMode);
+    if (!plan.question) {
+      current.paste(plan.text);
+      current.focus();
+      return;
+    }
+    void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
+      if (disposed || exited || term !== current) return;
+      if (confirmed) current.paste(plan.text);
+      current.focus();
+    });
+  }
+
+  function pasteImageFile(imageBlob: Blob, current: XTerm) {
+    void clipboardImageToPngBase64(imageBlob)
+      .then((pngBase64) =>
+        invoke<string>("cmd_terminal_save_clipboard_image", {
+          tabId,
+          pngBase64,
+        }),
+      )
+      .then((savedPath) => {
+        if (disposed || exited || term !== current) return;
+        const formatted = formatDroppedPathsForSession([savedPath], {
+          launcher,
+          repoPath: workPath,
+        });
+        insertText(formatted, { focus: true });
+      })
+      .catch((err) => {
+        if (disposed) return;
+        warning = `Couldn't paste the clipboard image: ${describeError(err, "terminal")}`;
+        if (active && !exited && term === current) current.focus();
+      });
+  }
+
   async function pasteFromContextMenu() {
     contextMenu = null;
     contextHtmlTarget = null;
     contextSvgTarget = null;
-    const read = await readClipboardText();
+    const current = term;
+    if (disposed || exited || !current) return;
+
+    const paths = await invoke<string[]>("cmd_terminal_clipboard_files").catch(() => [] as string[]);
+    if (disposed || exited || term !== current) return;
+    if (paths.length > 0) {
+      const formatted = formatDroppedPathsForSession(paths, {
+        launcher,
+        repoPath: workPath,
+      });
+      insertText(formatted, { focus: true });
+      return;
+    }
+
+    const read = await readClipboardContent();
+    if (disposed || exited || term !== current) return;
     if (!read.ok) {
       warning =
         read.reason === "unavailable"
           ? "Clipboard paste is unavailable in this environment."
           : "Couldn't read clipboard for paste.";
+      if (active) current.focus();
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (read.kind === "image") {
+      pasteImageFile(read.blob, current);
+      return;
+    }
+    if (read.kind === "text") {
+      pastePlainText(read.text, current);
+      return;
+    }
+    if (active) current.focus();
   }
 
   export async function exportOutput() {
@@ -3061,35 +3122,6 @@
       contextHtmlTarget = hoveredHtml ?? tokenHtml ?? selectedHtml;
       contextSvgTarget = hoveredSvg ?? tokenSvg ?? selectedSvg;
       contextMenu = { x: event.clientX, y: event.clientY };
-    };
-    const pastePlainText = (raw: string, current: XTerm) => {
-      const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
-      void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
-        current.focus();
-      });
-    };
-    const pasteImageFile = (imageFile: File, current: XTerm) => {
-      void clipboardImageToPngBase64(imageFile)
-        .then((pngBase64) =>
-          invoke<string>("cmd_terminal_save_clipboard_image", {
-            tabId,
-            pngBase64,
-          }),
-        )
-        .then((savedPath) => {
-          if (disposed || term !== current) return;
-          const formatted = formatDroppedPathsForSession([savedPath], {
-            launcher,
-            repoPath: workPath,
-          });
-          insertText(formatted, { focus: true });
-        })
-        .catch((err) => {
-          if (!disposed) warning = `Couldn't paste the clipboard image: ${describeError(err, "terminal")}`;
-        });
     };
     /**
      * Every paste goes through `planPaste`: bracketed-paste markers inside the
