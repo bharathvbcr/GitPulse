@@ -829,7 +829,7 @@ impl RepoFileWatcher {
 
     #[cfg(test)]
     pub(crate) fn simulate_overflow(&self) {
-        self.overflow.store(true, Ordering::Release);
+        self.filter.skip().note_overflow();
     }
 
     /// True once if events were dropped because the queue was full since the
@@ -982,7 +982,6 @@ impl RepoFileWatcher {
 
         let (tx, rx) = sync_channel(EVENT_QUEUE_CAPACITY);
         let wake = tx.clone();
-        let overflow = Arc::new(AtomicBool::new(false));
         let (lifetime, retired) = channel::<()>();
 
         let mut internal_roots = vec![git_dir.to_path_buf()];
@@ -993,6 +992,7 @@ impl RepoFileWatcher {
         }
         let root = worktree_root.filter(|root| *root != git_dir);
         let filter = EventFilter::new(root, internal_roots, root_mode);
+        let overflow = filter.skip().overflow_flag();
         let forwarder = Arc::new(Forwarder {
             tx,
             overflow: Arc::clone(&overflow),
