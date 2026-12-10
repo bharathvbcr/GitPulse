@@ -107,8 +107,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Coverage (Vitest + v8)
         run: bun run coverage
@@ -213,7 +227,15 @@ jobs:
       # as in Manvi's own Windows release, and its policy decisions use Go's
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
+      - name: Cache manvi
+        id: manvi-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
       - name: Check out Manvi at MANVI_REV
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -222,16 +244,11 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
         shell: bash
@@ -249,6 +266,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi

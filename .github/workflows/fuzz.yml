@@ -49,6 +49,7 @@ jobs:
           - preview_relay
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '10' || '300' }}
+      CARGO_FUZZ_VERSION: "0.13.2"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -69,8 +70,30 @@ jobs:
         with:
           workspaces: src-tauri/crates/waylode-protocol/fuzz
 
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_FUZZ_VERSION }}
+
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked --version 0.13.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/cargo-fuzz"
+          if [ ! -x "$root/bin/cargo-fuzz" ]; then
+            cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION" --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/cargo-fuzz" --version
+
+      - name: Save cargo-fuzz cache
+        if: ${{ steps.cargo-fuzz-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_FUZZ_VERSION }}
 
       - name: Fuzz ${{ matrix.target }}
         working-directory: src-tauri/crates/waylode-protocol
