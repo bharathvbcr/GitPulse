@@ -23,13 +23,14 @@ describe("product walkthrough lifecycle", () => {
     ]);
   });
 
-  it("starts deferred on first launch and resumes an active saved step", () => {
+  it("starts deferred and closed on first launch, and resumes the saved step when opened", () => {
     const { tour, storage } = fixture();
     tour.initialize();
     expect(get(tour).open).toBe(false);
     expect(get(tour).status).toBe("deferred");
     tour.open();
     expect(get(tour).open).toBe(true);
+    expect(get(tour).status).toBe("active");
     tour.next();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
@@ -110,10 +111,11 @@ describe("product walkthrough lifecycle", () => {
     expect(get(tour).step).toBe(0);
   });
 
-  it("recovers malformed JSON storage with an error", () => {
+  it("recovers malformed JSON storage as deferred and closed with an error", () => {
     const { tour } = fixture("{");
     tour.initialize();
-    expect(get(tour).open).toBe(true);
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).status).toBe("deferred");
     expect(get(tour).step).toBe(0);
     expect(get(tour).error).toContain("couldn't be loaded");
   });
@@ -121,7 +123,10 @@ describe("product walkthrough lifecycle", () => {
   it("reports unavailable storage and allows an explicit session-only exit", () => {
     const tour = createProductTour(() => { throw new Error("denied"); });
     tour.initialize();
+    expect(get(tour).open).toBe(false);
     expect(get(tour).error).toContain("couldn't be loaded");
+    tour.open();
+    expect(get(tour).open).toBe(true);
     expect(tour.dismiss()).toBe(false);
     expect(get(tour).open).toBe(true);
     expect(get(tour).error).toContain("couldn't be saved");

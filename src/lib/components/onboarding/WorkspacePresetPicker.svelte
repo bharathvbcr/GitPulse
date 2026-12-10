@@ -26,7 +26,7 @@
   }
 </script>
 
-<div class="w-full text-left">
+<div class="w-full text-left" data-testid="workspace-preset-picker">
   <div class="text-xs font-medium text-textMuted mb-2.5 px-0.5">Workspace mode</div>
   <div class="grid grid-cols-1 sm:grid-cols-3 gap-3" role="radiogroup" aria-label="Workspace mode">
     {#each orderedPresets as preset (preset.id)}

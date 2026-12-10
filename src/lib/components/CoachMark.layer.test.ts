@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CoachMark from "./CoachMark.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
+import { onboardingCoordinator } from "../tools/onboardingCoordinator";
 import { LAYERS } from "../ui/layers";
 import { productTour } from "../tools/productTour";
 import { closeSetupWizard, onboardingStore } from "../tools/onboardingStore";
@@ -37,6 +38,7 @@ afterEach(() => {
   resetHostPlatformForTests();
   productTour.closeForSession();
   closeSetupWizard();
+  onboardingCoordinator.reset();
 });
 
 describe("coach mark layer", () => {
@@ -67,5 +69,39 @@ describe("coach mark layer", () => {
     onboardingStore.wizard.update((w) => ({ ...w, open: true }));
     const body = renderCoachMark();
     expect(body).not.toContain('role="tooltip"');
+  });
+
+  it("stays hidden when inactive or when the tour or setup wizard holds the onboarding slot", () => {
+    resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: true, native_material: false, liquid_glass: false, high_refresh: false });
+    const inactive = render(CoachMark, {
+      props: {
+        id: "coach-test-inactive",
+        title: "Command Palette",
+        description: "Press ⌘K anytime.",
+        active: false,
+      },
+    }).body;
+    expect(inactive).not.toContain('role="tooltip"');
+
+    onboardingCoordinator.claim("tour");
+    const underTour = render(CoachMark, {
+      props: {
+        id: "coach-test-under-tour",
+        title: "Command Palette",
+        description: "Press ⌘K anytime.",
+      },
+    }).body;
+    expect(underTour).not.toContain('role="tooltip"');
+
+    onboardingCoordinator.release("tour");
+    onboardingCoordinator.claim("setup-wizard");
+    const underWizard = render(CoachMark, {
+      props: {
+        id: "coach-test-under-wizard",
+        title: "Command Palette",
+        description: "Press ⌘K anytime.",
+      },
+    }).body;
+    expect(underWizard).not.toContain('role="tooltip"');
   });
 });

@@ -1887,11 +1887,9 @@
           <Logo size={48} variant="badge" animated />
           <h1 class="text-lg font-semibold tracking-tight text-textPrimary mt-2">Welcome to Waylode</h1>
           <p class="text-sm text-textMuted max-w-md leading-relaxed">
-            Native Git client built for speed. Pick your workspace mode and open a repository.
+            Open a local Git repository or clone one to start working, then pick your workspace mode.
           </p>
         </div>
-
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
 
         <div class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
@@ -1912,19 +1910,8 @@
           </button>
         </div>
 
-        <p class="text-xs text-textMuted">
-          Want a quick overview first?
-          <button
-            type="button"
-            onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
-            class="ml-1 text-textSecondary hover:text-accent underline underline-offset-4 transition-colors cursor-pointer"
-          >
-            Take the guided walkthrough
-          </button>
-        </p>
-
         {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
+          <div class="w-full text-left pt-2">
             <div class="flex items-center gap-1.5 gp-label mb-2">
               <Clock size={12} />
               <span>Recent repositories</span>
@@ -1932,6 +1919,7 @@
             <div class="space-y-1.5">
               {#each $repoStore.recentRepos as repo}
                 <button
+                  type="button"
                   onclick={() => repoStore.openRepo(repo)}
                   class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
                 >
@@ -1942,6 +1930,22 @@
             </div>
           </div>
         {/if}
+
+        <div class="w-full h-px bg-edge/60" role="separator"></div>
+
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+
+        <p class="text-xs text-textMuted">
+          Want a quick overview first?
+          <button
+            type="button"
+            data-testid="welcome-walkthrough-link"
+            onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+            class="ml-1 text-textSecondary hover:text-accent underline underline-offset-4 transition-colors cursor-pointer"
+          >
+            Take the guided walkthrough
+          </button>
+        </p>
       </div>
     </div>
   {:else}
@@ -2035,6 +2039,7 @@
       title="Command palette"
       description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
       shortcut="⌘K"
+      active={Boolean($repoStore.currentPath)}
       class="bottom-10 right-6"
     />
   {/if}

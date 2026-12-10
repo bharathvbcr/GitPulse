@@ -72,10 +72,14 @@
     const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
-      check("first launch stays closed", () => !body());
+      check("first launch stays closed on Welcome", () => !body());
       await click("Walkthrough");
-      for (let i = 0; i < 40 && !body(); i++) await settle();
-      check("walkthrough opens on demand", () => body());
+      const openDeadline = Date.now() + 8000;
+      while (!body() && Date.now() < openDeadline) {
+        await new Promise(r => setTimeout(r, 40));
+      }
+      await settle();
+      check("manual launch opens walkthrough", () => body());
       check("accessible welcome modal", () => body().getAttribute("aria-modal") === "true");
       check("initial heading focus", () => document.activeElement.id === "product-tour-title");
       check("progress visible for 9 steps", () => text().includes("1 of 9"));

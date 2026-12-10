@@ -11,10 +11,11 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ## 9-step interactive walkthrough
 
-The guided walkthrough is opt-in so new users can choose a workspace mode and open a repository
-without modal interruption. You can start, replay, or resume it at any time from:
+New profiles land directly on the unblocked **Welcome to Waylode** screen so you can open or clone
+a repository immediately and choose a workspace mode there. The guided walkthrough is opt-in, so
+nothing interrupts you with a modal. You can start, replay, or resume it at any time from:
 
-- **Take the guided walkthrough** on the welcome screen
+- **Take the guided walkthrough** on the Welcome screen
 - **Help → Guided Walkthrough…** (native menu bar)
 - **Settings → Appearance → Guided walkthrough → Replay Tour**
 

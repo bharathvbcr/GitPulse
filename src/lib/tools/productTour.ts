@@ -61,7 +61,7 @@ export function createProductTour(storage: () => TourStorage) {
         const progress = parseProgress(storage().getItem(STORAGE_KEY));
         publish({ ...progress, open: progress.status === "active" });
       } catch {
-        publish({ open: true, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+        publish({ open: false, status: "deferred", error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
       }
     },
     open() {

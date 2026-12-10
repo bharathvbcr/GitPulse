@@ -32,6 +32,7 @@ import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
+import { onboardingCoordinator } from "./onboardingCoordinator";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
@@ -170,6 +171,7 @@ export async function refreshToolConfig(): Promise<ToolConfigView | null> {
 }
 
 export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {
+  onboardingCoordinator.claim("setup-wizard");
   wizard.set({
     open: true,
     tool,
@@ -187,6 +189,7 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
 
 export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
+  onboardingCoordinator.release("setup-wizard");
 }
 
 export function setWizardStep(step: WizardStep) {

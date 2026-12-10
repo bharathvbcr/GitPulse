@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { Sparkles, X } from "@lucide/svelte";
   import { fade, scale } from "svelte/transition";
@@ -10,6 +11,7 @@
   import { LAYERS } from "../ui/layers";
   import { productTour } from "../tools/productTour";
   import { onboardingStore } from "../tools/onboardingStore";
+  import { onboardingCoordinator } from "../tools/onboardingCoordinator";
 
   const setupWizard = onboardingStore.wizard;
 
@@ -18,12 +20,14 @@
     title,
     description,
     shortcut,
+    active = true,
     class: extraClass = "",
   }: {
     id: string;
     title: string;
     description: string;
     shortcut?: string;
+    active?: boolean;
     class?: string;
   } = $props();
 
@@ -37,12 +41,35 @@
   let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
   let blockedByOverlay = $derived($productTour.open || $setupWizard.open);
 
+  const isServer = typeof window === "undefined";
+  const hasSlot = $derived(
+    $onboardingCoordinator.active === "coach-mark" && $onboardingCoordinator.ownerId === id,
+  );
+  const canShow = $derived(
+    active && !isSeen && (hasSlot || (isServer && $onboardingCoordinator.active === null)),
+  );
+
+  $effect(() => {
+    if (!active || isSeen) {
+      onboardingCoordinator.release("coach-mark", id);
+      return;
+    }
+    if ($onboardingCoordinator.active === null && !blockedByOverlay) {
+      onboardingCoordinator.claim("coach-mark", id);
+    }
+  });
+
+  onDestroy(() => {
+    onboardingCoordinator.release("coach-mark", id);
+  });
+
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
+    onboardingCoordinator.release("coach-mark", id);
   }
 </script>
 
-{#if !isSeen && !blockedByOverlay}
+{#if canShow && !blockedByOverlay}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"

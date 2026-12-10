@@ -216,9 +216,10 @@ describe("connect UI wiring", () => {
     expect(panel).toContain("buildSetupPrompt(plan");
   });
 
-  it("is reachable from Settings and the wizard's done step without a floating first-run card", () => {
+  it("is reachable from Settings, the Agents empty state and the wizard's done step without a floating first-run card", () => {
     expect(read("components/SettingsModal.svelte")).toContain("<AgentConnectPanel");
-    expect(read("../App.svelte")).not.toContain("$showFirstRunCard");
+    expect(read("components/AgentsView.svelte")).toContain('openSetupWizard("devmap", "connect")');
+    expect(read("../App.svelte")).not.toContain("showFirstRunCard");
     const wizard = read("components/onboarding/SetupWizard.svelte");
     expect(wizard).toContain("<AgentConnectPanel");
     expect(wizard).toMatch(/Connect your agent[\s\S]*Done/);
