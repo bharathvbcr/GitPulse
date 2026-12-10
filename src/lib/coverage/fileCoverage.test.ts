@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildHitMap, hitBadgeClass, parseFileCoverage } from "./fileCoverage";
+import { buildHitMap, formatHitCount, hitBadgeClass, parseFileCoverage } from "./fileCoverage";
 
 describe("coverage file helpers", () => {
   it("maps covered lines onto line numbers", () => {
@@ -28,20 +28,44 @@ describe("coverage file helpers", () => {
 
   it("styles unknown lines transparent", () => {
     expect(hitBadgeClass(undefined)).toBe(
-      "w-8 px-1 text-right text-micro tabular-nums shrink-0 text-transparent"
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-transparent"
     );
   });
 
   it("styles hit lines emerald", () => {
     expect(hitBadgeClass(1)).toBe(
-      "w-8 px-1 text-right text-micro tabular-nums shrink-0 text-ok"
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-ok"
     );
   });
 
   it("styles missed lines red", () => {
     expect(hitBadgeClass(0)).toBe(
-      "w-8 px-1 text-right text-micro tabular-nums shrink-0 text-danger"
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-danger"
     );
+  });
+
+  it("formats zero and sub-thousand hit counts verbatim", () => {
+    expect(formatHitCount(0)).toBe("0");
+    expect(formatHitCount(1)).toBe("1");
+    expect(formatHitCount(42)).toBe("42");
+    expect(formatHitCount(999)).toBe("999");
+  });
+
+  it("formats four-digit and larger hit counts compactly", () => {
+    expect(formatHitCount(1_000)).toBe("1k");
+    expect(formatHitCount(1_234)).toBe("1k");
+    expect(formatHitCount(999_999)).toBe("999k");
+    expect(formatHitCount(1_000_000)).toBe("1M");
+    expect(formatHitCount(2_500_000_000)).toBe("2B");
+  });
+
+  it("caps saturated u64::MAX and unsafe integer counts cleanly", () => {
+    expect(formatHitCount(1_000_000_000_000)).toBe("1T+");
+    expect(formatHitCount(Number.MAX_SAFE_INTEGER)).toBe("1T+");
+    expect(formatHitCount(18446744073709551615)).toBe("1T+");
+    expect(formatHitCount(-1)).toBe("0");
+    expect(formatHitCount(Number.NaN)).toBe("0");
+    expect(formatHitCount(Number.POSITIVE_INFINITY)).toBe("0");
   });
 
   it("rejects a null or item-less file-coverage payload", () => {

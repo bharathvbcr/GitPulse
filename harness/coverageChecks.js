@@ -526,6 +526,19 @@ export async function runCoverageChecks(ctx) {
     button("Rescan coverage artifacts").click(); await settle();
     ok("a selection that differs only in case survives a rescan",
       () => paneTitle() === "LIB/RUST.RS" && get(repoStore).selectedFilePath === "LIB/RUST.RS", () => [paneTitle(), get(repoStore).selectedFilePath]);
+    const rustRow = button("lib/rust.rs, 25.0%, 3 missed lines");
+    ok("a case-folded selection marks its sidebar row current and highlighted",
+      () => rustRow?.getAttribute("aria-current") === "true" && rustRow?.classList.contains("bg-accent/15"),
+      () => [rustRow?.getAttribute("aria-current"), rustRow?.className]);
+    const unmeasuredRow = button("src/unknown.ts, unmeasured");
+    const unmeasuredBadge = unmeasuredRow?.querySelector("span.tabular-nums");
+    ok("an unmeasured sidebar row uses neutral muted styling and omits missed-line counts",
+      () => !!unmeasuredRow
+        && unmeasuredBadge?.textContent?.trim() === "—"
+        && unmeasuredBadge?.title === "No coverage data"
+        && unmeasuredBadge?.classList.contains("text-textMuted")
+        && !unmeasuredBadge?.style.color,
+      () => [unmeasuredRow?.getAttribute("aria-label"), unmeasuredBadge?.textContent, unmeasuredBadge?.title, unmeasuredBadge?.className, unmeasuredBadge?.style.color]);
     repoStore.selectFilePath("nope/missing.ts"); await tick();
     button("Rescan coverage artifacts").click(); await settle();
     ok("a selection no longer in the report falls to the first file and is echoed to the session",
@@ -574,18 +587,56 @@ export async function runCoverageChecks(ctx) {
 
     const detail = over => args => ({ path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [{ line_no: 1, hits: 1 }, { line_no: 2, hits: 0 }],
       totals: { lines_found: 10, lines_hit: 7, percentage: 70 }, truncated: false, lines_truncated: false, ...over });
+    const sourceStatus = () => flat([...region().querySelectorAll('span[role="status"]')].find(node => node.classList.contains("tabular-nums")));
     knobs.detailHandler = detail({ truncated: true });
     button("src/full.ts, 100.0%, 0 missed lines").click();
     await until(() => region().textContent.includes("missing gutters here mean unknown, not uncovered"));
     ok("a capped scan's missing gutters are disclosed as unknown, without naming a cause",
       () => region().textContent.includes("The scan did not read every artifact") && !region().textContent.includes("hit a cap"));
-    knobs.detailHandler = detail({ lines_truncated: true });
+    knobs.detailHandler = detail({
+      lines_truncated: true,
+      lines: [
+        { line_no: 1, hits: 12345 },
+        { line_no: 2, hits: 0 },
+        { line_no: 3, hits: 18446744073709551615 },
+      ],
+    });
     button("src/example.ts, 70.0%, 3 missed lines").click();
     await until(() => region().textContent.includes("Gutter view capped for display; totals still reflect the full file."));
+    ok("the inline missed-block status notes when the gutter view is capped",
+      () => sourceStatus().includes("1 missed blocks") && sourceStatus().includes("capped view"), sourceStatus);
+    const badgeOf = lineNo => document.querySelector(`[data-coverage-line="${lineNo}"]`)?.children?.[1] ?? null;
+    ok("large and saturated hit counts render compactly with overflow clipping and full-count titles",
+      () => badgeOf(1)?.textContent?.trim() === "12k"
+        && badgeOf(1)?.title === "12345"
+        && badgeOf(1)?.classList.contains("overflow-hidden")
+        && badgeOf(3)?.textContent?.trim() === "1T+"
+        && badgeOf(3)?.title === String(18446744073709551615)
+        && badgeOf(3)?.classList.contains("overflow-hidden"),
+      () => [badgeOf(1)?.textContent, badgeOf(1)?.title, badgeOf(3)?.textContent, badgeOf(3)?.title]);
+    button("Next missed block").click(); await tick();
+    const activeRow = document.querySelector('[data-coverage-line="2"]');
+    const inactiveRow = document.querySelector('[data-coverage-line="1"]');
+    ok("active missed-block ring classes apply only to rows inside the active block",
+      () => activeRow?.getAttribute("data-missed-active") === "true"
+        && activeRow?.classList.contains("ring-1")
+        && activeRow?.classList.contains("ring-inset")
+        && activeRow?.classList.contains("ring-accent")
+        && !inactiveRow?.hasAttribute("data-missed-active")
+        && !inactiveRow?.classList.contains("ring-1")
+        && !inactiveRow?.classList.contains("ring-inset")
+        && !inactiveRow?.classList.contains("ring-accent"),
+      () => [activeRow?.className, inactiveRow?.className]);
+    knobs.detailHandler = detail({ lines_truncated: true, lines: [{ line_no: 1, hits: 1 }] });
+    button("lib/rust.rs, 25.0%, 3 missed lines").click();
+    await until(() => sourceStatus().includes("No missed lines in available details"));
+    ok("a capped view with no missed lines in the visible slice still appends the truncation caveat",
+      () => sourceStatus().includes("No missed lines in available details · capped view"), sourceStatus);
     knobs.detailHandler = null;
     button("src/full.ts, 100.0%, 0 missed lines").click();
     await until(() => !region().textContent.includes("Gutter view capped"));
-    ok("the capped-view notices go away with the file they qualified", () => !region().textContent.includes("did not read every artifact"));
+    ok("the capped-view notices go away with the file they qualified",
+      () => !region().textContent.includes("did not read every artifact") && !sourceStatus().includes("capped view"), sourceStatus);
 
     const diagBefore = get(diagnostics).length;
     knobs.contentHandler = () => { throw new Error("File not found: lib/rust.rs"); };
