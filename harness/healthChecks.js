@@ -561,10 +561,11 @@ export async function runHealthChecks(ctx) {
  * card's own timer makes, called here so a scenario does not wait four seconds.
  */
 export async function runHostLoadChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, tick, knobs, remount } = ctx;
+  const { check, root, section, has, flat, wait, until, tick, knobs, remount, header, agentBar, HOST_HEALTH_SECTIONS, requestHealthSubtab } = ctx;
   const DROP_TEXT = "dropped while the trace write was blocked or failing, so this history has gaps";
   const previous = () => root.querySelector('[data-testid="host-load-previous-boot"]');
   const card = () => section("host-load");
+  const subtabBtn = id => root.querySelector(`[data-testid="health-subtab-${id}"]`);
   const show = async status => {
     knobs.hostLoad = () => status;
     knobs.hostLoadLeases = () => leaseStatusFixture();
@@ -575,7 +576,34 @@ export async function runHostLoadChecks(ctx) {
   };
   const overflows = node => node.scrollWidth > node.clientWidth + 1;
   try {
+    // Switch from Repository to Host subtab via the segmented control.
+    subtabBtn("host").click();
+    await tick();
     await until(() => !!card());
+    check("Host subtab renders every host catalog section in order", () => {
+      const nodes = HOST_HEALTH_SECTIONS.map(s => section(s.id));
+      if (!nodes.every(Boolean)) return false;
+      const tops = nodes.map(n => n.getBoundingClientRect().top);
+      return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
+    });
+    check("Host subtab hides repository-only header actions and agent bar", () =>
+      !has(header(), "Check GitHub alerts")
+        && !has(header(), "Scan local")
+        && !has(header(), "Copy report")
+        && !has(header(), "Fix with Manvi")
+        && !agentBar());
+    check("Host subtab header does not clip its controls", () =>
+      header().scrollWidth <= header().clientWidth + 1);
+    // Deep-link signal switches a mounted panel from Repository back to Host.
+    subtabBtn("repository").click();
+    await tick();
+    check("switching back to Repository unmounts host-load and restores repository actions", () =>
+      !card() && has(header(), "Scan local"));
+    requestHealthSubtab("host");
+    await tick();
+    await until(() => !!card());
+    check("requestHealthSubtab('host') activates Host on an already-mounted panel", () =>
+      subtabBtn("host")?.getAttribute("aria-pressed") === "true" && !!card());
     // A calm host with no previous boot: nothing about a restart at all.
     await show({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
     check("with no previous boot there is no 'Before the last restart' block", () =>
@@ -784,6 +812,7 @@ export async function runHostLoadChecks(ctx) {
     const { noteForegroundFocus, resetForegroundFocus } = await import("../src/lib/runtime/foreground.ts");
     noteForegroundFocus(true);
     try {
+      requestHealthSubtab("host");
       await remount();
       await until(() => !!card() && started >= 1 && has(card(), "Memory pressure"));
       // Taken after the remount, which starts clean on the store's snapshot. The

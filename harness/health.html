@@ -255,7 +255,8 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
-      const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { HEALTH_SECTIONS, HOST_HEALTH_SECTIONS, REPOSITORY_HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { requestHealthSubtab } = await import("../src/lib/health/subtab.ts");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -345,10 +346,12 @@
             const box = scroller().getBoundingClientRect();
             return section("vulnerabilities").getBoundingClientRect().top - box.top < box.height;
           });
-          check("every catalog section renders", () =>
-            HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
-          check("sections render in catalog order", () => {
-            const tops = HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
+          check("every repository catalog section renders on the Repository subtab", () =>
+            REPOSITORY_HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
+          check("host sections stay hidden on the Repository subtab", () =>
+            HOST_HEALTH_SECTIONS.every(s => !section(s.id)));
+          check("repository sections render in catalog order", () => {
+            const tops = REPOSITORY_HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
               .map(s => section(s.id).getBoundingClientRect().top);
             return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
           });
@@ -703,7 +706,10 @@
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
           const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          await runHostLoadChecks({
+            check, root, section, has, flat, wait, until, tick, knobs, remount, header, agentBar,
+            HOST_HEALTH_SECTIONS, requestHealthSubtab,
+          });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

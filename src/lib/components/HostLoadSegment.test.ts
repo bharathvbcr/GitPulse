@@ -91,6 +91,7 @@ describe("HostLoadSegment", () => {
     const body = render(HostLoadSegment, { props: { detail: "full", open: true } }).body;
     expect(body).toContain('data-testid="host-load-popover"');
     expect(body).toContain('data-testid="host-load-open-health"');
+    expect(body).toContain("Open Host");
     expect(body).toContain("System load");
     expect(body).toContain("<svg");
     expect(body).toContain("38.0%");
@@ -167,6 +168,7 @@ describe("HostLoadSegment", () => {
     expect(source).toContain("out:popoverExit");
     expect(source).toContain('place: "above" as const');
     expect(source).toContain('align: "end" as const');
+    expect(source).toContain('requestHealthSubtab("host")');
     expect(source).toContain('repoStore.setActiveTab("insights", "health")');
     expect(source).toContain("pollHostLoad()");
     expect(source).toContain("openHealthBtnEl?.focus()");

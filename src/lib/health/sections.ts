@@ -19,9 +19,13 @@
  * fails both, so the declared order cannot quietly stop being the real one.
  */
 
+export type HealthSectionScope = "repository" | "host";
+
 export interface HealthSectionSpec {
   /** DOM id of the section, and the jump target of its summary chip. */
   id: string;
+  /** Which Health subtab owns this section. */
+  scope: HealthSectionScope;
   /** Short form, for the jump chip where horizontal room is scarce. */
   label: string;
   /**
@@ -47,7 +51,8 @@ export interface HealthSectionSpec {
 // `ui/previewList.ts`: one number for the whole app, not one per page.
 
 /**
- * Rendered order, findings first.
+ * Rendered order, findings first, partitioned by Health subtab (`repository`
+ * vs `host`).
  *
  * `plan` is the MANVI remediation plan. It sits above the findings because it
  * only exists after the reader asked for it, and it is what they are waiting
@@ -56,30 +61,35 @@ export interface HealthSectionSpec {
 export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   {
     id: "summary",
+    scope: "repository",
     label: "Summary",
     heading: "Summary",
     summary: "The verdict for this scan, and what it couldn't establish.",
   },
   {
     id: "plan",
+    scope: "repository",
     label: "Plan",
     heading: "Manvi remediation plan",
     summary: "The remediation plan generated for this report, and its steps.",
   },
   {
     id: "vulnerabilities",
+    scope: "repository",
     label: "Vulnerabilities",
     heading: "Vulnerabilities",
     summary: "Known advisories against this repository's dependencies.",
   },
   {
     id: "dependabot",
+    scope: "repository",
     label: "Dependabot",
     heading: "GitHub Dependabot",
     summary: "Open Dependabot alerts fetched from GitHub.",
   },
   {
     id: "code-scanning",
+    scope: "repository",
     label: "Code scanning",
     heading: "GitHub Code Scanning",
     summary: "Open GitHub code scanning alerts.",
@@ -89,6 +99,7 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     // this repository like the advisories around it, and as a page it had no
     // way to hand its findings to a coding agent; here it shares Health's.
     id: "secrets",
+    scope: "repository",
     label: "Secrets",
     heading: "Working-tree secrets",
     summary:
@@ -96,52 +107,75 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   },
   {
     id: "issues",
+    scope: "repository",
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
   },
   {
     id: "outdated",
+    scope: "repository",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
   },
   {
     id: "packages",
+    scope: "repository",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
   },
   {
     id: "code-graph",
+    scope: "repository",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
   },
   {
     id: "dead-code",
+    scope: "repository",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
   },
   {
-    id: "terminal-incidents",
-    label: "Terminal incidents",
-    heading: "Terminal incidents",
-    summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
-  },
-  {
     id: "host-load",
+    scope: "host",
     label: "Host load",
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+  },
+  {
+    id: "terminal-incidents",
+    scope: "host",
+    label: "Terminal incidents",
+    heading: "Terminal incidents",
+    summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
+  },
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
   HEALTH_SECTIONS.map((section) => section.id),
 );
+
+/** Sections rendered on the Repository subtab, in catalog order. */
+export const REPOSITORY_HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze(
+  HEALTH_SECTIONS.filter((section) => section.scope === "repository"),
+);
+
+/** Sections rendered on the Host subtab, in catalog order. */
+export const HOST_HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze(
+  HEALTH_SECTIONS.filter((section) => section.scope === "host"),
+);
+
+/** Filter the catalog to a single Health subtab scope. */
+export function healthSectionsForScope(scope: HealthSectionScope): readonly HealthSectionSpec[] {
+  return scope === "host" ? HOST_HEALTH_SECTIONS : REPOSITORY_HEALTH_SECTIONS;
+}
 
 /** DOM id of a section's region, used by both the section and its jump chip. */
 export function healthSectionDomId(id: string): string {
