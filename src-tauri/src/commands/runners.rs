@@ -267,6 +267,13 @@ pub async fn cmd_runner_sessions(
     .await
 }
 
+/// Connection supervisor snapshots and remote posture badges for tracked runners.
+#[tauri::command(async)]
+pub async fn cmd_runner_machine_statuses(
+) -> Result<Vec<crate::runner::transport::supervisor::MachineStatusSnapshot>, IpcError> {
+    off_thread(|| Ok(RunnerService::global().machine_snapshots())).await
+}
+
 /// Stops a session on its runner.
 #[tauri::command(async)]
 pub async fn cmd_runner_stop(session_id: String) -> Result<StopOutcome, IpcError> {
@@ -420,6 +427,7 @@ mod runner_command_tests {
 
         assert!(run(cmd_runner_list()).unwrap().is_empty());
         assert!(run(cmd_runner_sessions(None)).unwrap().is_empty());
+        assert!(run(cmd_runner_machine_statuses()).unwrap().is_empty());
 
         let budget = run(cmd_provision_budget_set(2500)).unwrap();
         assert!(budget.cap_set);

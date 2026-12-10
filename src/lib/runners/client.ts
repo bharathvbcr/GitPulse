@@ -452,10 +452,43 @@ export async function reconnectRunnerSession(params: {
   }
 }
 
+export type MachineConnectionState =
+  | "connecting"
+  | "connected"
+  | "needs_login"
+  | "needs_update"
+  | "unreachable";
+
+export type DisconnectCause =
+  | "network_drop"
+  | "silent_line_timeout"
+  | "auth_denied"
+  | "too_many_auth_failures"
+  | "host_key_rejected"
+  | "protocol_mismatch";
+
+export type RemotePosture = "ungated" | "gated";
+
+export interface MachineStatusSnapshot {
+  machine_id: string;
+  state: MachineConnectionState;
+  posture: RemotePosture;
+  posture_badge: string;
+  consecutive_network_failures: number;
+  consecutive_auth_failures: number;
+  next_retry_after_ms: number | null;
+  last_disconnect_cause: DisconnectCause | null;
+  total_rx_bytes: number;
+}
+
 export function listRunnerSessions(repoPath?: string | null): Promise<RunnerSession[]> {
   return invoke<RunnerSession[]>("cmd_runner_sessions", {
     repoPath: repoPath?.trim() ? repoPath.trim() : null,
   });
+}
+
+export function listRunnerMachineStatuses(): Promise<MachineStatusSnapshot[]> {
+  return invoke<MachineStatusSnapshot[]>("cmd_runner_machine_statuses");
 }
 
 export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
