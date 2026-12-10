@@ -110,7 +110,7 @@
         <label class="flex flex-col gap-1 text-micro text-textSecondary">
           <span>Format</span>
           <select
-            class="gp-input text-micro"
+            class="gp-select text-micro"
             bind:value={format}
             data-testid="audit-format-select"
             aria-label="Audit export format"
@@ -124,7 +124,7 @@
           <span>Start date (optional)</span>
           <input
             type="date"
-            class="gp-input text-micro"
+            class="gp-field text-micro"
             bind:value={startDate}
             data-testid="audit-since-input"
             aria-label="Audit export start date"
@@ -138,7 +138,7 @@
             min="1"
             max="5000"
             step="50"
-            class="gp-input text-micro"
+            class="gp-field text-micro"
             bind:value={limit}
             data-testid="audit-limit-input"
             aria-label="Audit export event limit"

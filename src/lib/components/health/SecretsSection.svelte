@@ -97,6 +97,7 @@
   import HealthTable from "./HealthTable.svelte";
   import EnvFileDrawer from "./EnvFileDrawer.svelte";
   import Skeleton from "../Skeleton.svelte";
+  import Checkbox from "../Checkbox.svelte";
   import {
     applyEnvParityToVerdict,
     applyUpdatedEnvFile,
@@ -538,23 +539,25 @@
         class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
         title="Also scan local Git commit history (HEAD, branches, tags) on Rescan"
       >
-        <input
-          type="checkbox"
-          bind:checked={includeHistory}
+        <Checkbox
+          ariaLabel="History"
+          checked={includeHistory}
           disabled={loading || !$repoStore.currentPath}
-          data-testid="secrets-opt-history"
+          testId="secrets-opt-history"
+          onchange={(next) => (includeHistory = next)}
         />
         <span>History</span>
       </label>
       <label
         class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
-        title="Also scan non-bulk gitignored files (such as .env) on Rescan, skipping node_modules, target, and tmp"
+        title="Also scan non-bulk gitignored files (such as .env) on Rescan, skipping dependency, build, and temporary folders"
       >
-        <input
-          type="checkbox"
-          bind:checked={includeIgnored}
+        <Checkbox
+          ariaLabel="Ignored files"
+          checked={includeIgnored}
           disabled={loading || !$repoStore.currentPath}
-          data-testid="secrets-opt-ignored"
+          testId="secrets-opt-ignored"
+          onchange={(next) => (includeIgnored = next)}
         />
         <span>Ignored files</span>
       </label>
