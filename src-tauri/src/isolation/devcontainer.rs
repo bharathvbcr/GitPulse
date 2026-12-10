@@ -255,6 +255,12 @@ fn has_path_traversal(source: &str) -> bool {
         .any(|segment| segment.trim() == "..")
 }
 
+fn has_git_admin_segment(source: &str) -> bool {
+    source
+        .split(['/', '\\'])
+        .any(|segment| segment.trim() == ".git")
+}
+
 fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
@@ -276,14 +282,15 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                     source = Some(src.trim().to_owned());
                 }
             }
-            source.map(|src| (src, mtype))
+            source.filter(|src| !src.is_empty()).map(|src| (src, mtype))
         }
         MountSpec::Obj(map) => {
             let src = map
                 .get("source")
                 .or_else(|| map.get("src"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_owned())?;
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())?;
             let mtype = map
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -317,6 +324,12 @@ fn classify_mount_source(
             "path traversal ('..') in mount source is hard-blocked",
         ));
     }
+    if has_git_admin_segment(&lower) {
+        return Some((
+            FindingSeverity::Block,
+            "mount exposes .git administrative directory",
+        ));
+    }
     for rel in default_protected_home_rel_paths() {
         let rel_l = rel.to_ascii_lowercase();
         if lower.contains(&format!("/{rel_l}"))
@@ -333,11 +346,20 @@ fn classify_mount_source(
     if lower == "/"
         || lower == "/etc"
         || lower.starts_with("/etc/")
+        || lower == "/private/etc"
+        || lower.starts_with("/private/etc/")
         || lower == "/var/run"
         || lower.starts_with("/var/run/")
+        || lower == "/private/var/run"
+        || lower.starts_with("/private/var/run/")
+        || lower == "/run"
+        || lower.starts_with("/run/")
         || lower == "/proc"
+        || lower.starts_with("/proc/")
         || lower == "/sys"
+        || lower.starts_with("/sys/")
         || lower == "/dev"
+        || lower.starts_with("/dev/")
     {
         return Some((
             FindingSeverity::Block,
@@ -673,6 +695,15 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
                         reason: reason.into(),
                     });
                 }
+            } else {
+                findings.push(DevcontainerFinding {
+                    severity: strict_sev,
+                    field: "workspaceMount".into(),
+                    value: wm.clone(),
+                    reason:
+                        "unparseable workspaceMount without a valid source is blocked in strict mode"
+                            .into(),
+                });
             }
         }
     }
@@ -687,6 +718,20 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
                     reason: reason.into(),
                 });
             }
+        } else {
+            let value = match mount {
+                MountSpec::Str(s) => s.clone(),
+                MountSpec::Obj(map) => {
+                    serde_json::to_string(map).unwrap_or_else(|_| "<unparseable mount>".into())
+                }
+            };
+            findings.push(DevcontainerFinding {
+                severity: strict_sev,
+                field: "mounts".into(),
+                value,
+                reason: "unparseable mount entry without a valid source is blocked in strict mode"
+                    .into(),
+            });
         }
     }
 
@@ -859,6 +904,148 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.severity == FindingSeverity::Block));
+        }
+    }
+
+    #[test]
+    fn hard_blocks_git_admin_and_sensitive_host_mounts_regardless_of_strict() {
+        let hard_blocked_fixtures = [
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git,target=/tmp/git,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/hooks,target=/tmp/hooks,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/config,target=/tmp/config,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/commondir,target=/tmp/commondir,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/modules,target=/tmp/modules,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=C:\\repo\\.git\\hooks,target=/tmp/hooks,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/run,target=/tmp/run,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/run/user/1000/bus,target=/tmp/bus,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/private/etc,target=/tmp/etc,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/private/etc/passwd,target=/tmp/passwd,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/private/var/run,target=/tmp/var-run,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/private/var/run/syslog,target=/tmp/syslog,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/proc/1/environ,target=/tmp/environ,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/sys/fs/cgroup,target=/tmp/cgroup,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/dev/sda,target=/tmp/sda,type=bind"]}"#,
+        ];
+
+        for fixture in hard_blocked_fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            for strict in [true, false] {
+                let audit = evaluate_devcontainer(&spec, strict);
+                assert!(
+                    !audit.admitted,
+                    "fixture should be hard-blocked (strict={strict}): {fixture}"
+                );
+                assert!(
+                    audit
+                        .findings
+                        .iter()
+                        .any(|f| f.severity == FindingSeverity::Block),
+                    "expected Block finding (strict={strict}): {fixture}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_unparseable_mounts_and_workspace_mount() {
+        let unparseable_fixtures = [
+            r#"{"image":"ubuntu:24.04","mounts":[{"type":"bind","target":"/tmp/x"}]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":[{"type":"volume","target":"/data"}]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["type=bind,target=/tmp/x"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":[{"source":"","type":"volume","target":"/data"}]}"#,
+            r#"{"image":"ubuntu:24.04","workspaceMount":"type=bind,target=/workspace"}"#,
+        ];
+
+        for fixture in unparseable_fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+
+            let strict_audit = evaluate_devcontainer(&spec, true);
+            assert!(
+                !strict_audit.admitted,
+                "unparseable mount must be blocked in strict mode: {fixture}"
+            );
+            assert!(strict_audit
+                .findings
+                .iter()
+                .any(|f| f.severity == FindingSeverity::Block));
+
+            let non_strict_audit = evaluate_devcontainer(&spec, false);
+            assert!(
+                non_strict_audit.admitted,
+                "unparseable mount should warn (not hard-block) in non-strict mode: {fixture}"
+            );
+            assert!(
+                non_strict_audit
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Warn),
+                "unparseable mount must not be silently skipped in non-strict mode: {fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn admits_legitimate_workspace_dotfile_and_named_volume_mounts() {
+        let safe_fixture = r#"{
+            "image": "ubuntu:24.04",
+            "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+            "mounts": [
+                "source=${localWorkspaceFolder}/src,target=/workspace/src,type=bind",
+                "source=${localWorkspaceFolder}/.gitignore,target=/workspace/.gitignore,type=bind",
+                "source=${localWorkspaceFolder}/.github/workflows,target=/workspace/.github/workflows,type=bind",
+                "source=cargo-cache,target=/usr/local/cargo,type=volume",
+                {"source": "node-modules-cache", "target": "/workspace/node_modules", "type": "volume"}
+            ]
+        }"#;
+
+        let spec = parse_devcontainer_jsonc(safe_fixture).unwrap();
+        let audit = evaluate_devcontainer(&spec, true);
+        assert!(audit.admitted, "findings: {:?}", audit.findings);
+        assert!(audit.findings.is_empty(), "findings: {:?}", audit.findings);
+    }
+
+    #[test]
+    fn audit_devcontainer_in_repo_rejects_hardened_mount_fixtures() {
+        let cases = [
+            (
+                r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/hooks,target=/tmp/hooks,type=bind"]}"#,
+                true,
+            ),
+            (
+                r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/.git/config,target=/tmp/config,type=bind"]}"#,
+                false,
+            ),
+            (
+                r#"{"image":"ubuntu:24.04","mounts":[{"type":"bind","target":"/tmp/x"}]}"#,
+                true,
+            ),
+            (
+                r#"{"image":"ubuntu:24.04","workspaceMount":"type=bind,target=/workspace"}"#,
+                true,
+            ),
+            (
+                r#"{"image":"ubuntu:24.04","mounts":["source=/run/user/1000/bus,target=/tmp/bus,type=bind","source=/private/etc/passwd,target=/tmp/passwd,type=bind","source=/private/var/run/syslog,target=/tmp/syslog,type=bind"]}"#,
+                false,
+            ),
+        ];
+
+        for (idx, (json, strict)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "waylode-devcontainer-audit-test-{}-{idx}",
+                std::process::id()
+            ));
+            let dc_dir = dir.join(".devcontainer");
+            std::fs::create_dir_all(&dc_dir).unwrap();
+            std::fs::write(dc_dir.join("devcontainer.json"), json).unwrap();
+
+            let audit = audit_devcontainer_in_repo(&dir, strict).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert!(audit.found, "case {idx} should find devcontainer.json");
+            assert!(
+                !audit.admitted,
+                "case {idx} (strict={strict}) should be rejected: {json}"
+            );
         }
     }
 }
