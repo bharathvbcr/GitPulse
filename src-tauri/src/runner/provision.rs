@@ -227,6 +227,8 @@ pub struct CloudVmsConfig {
     #[serde(default)]
     pub monthly_budget_cap_cents: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -255,6 +257,8 @@ pub struct CloudVmsConfigInput {
     pub profile: String,
     pub owner_tag: String,
     pub monthly_budget_cap_cents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,8 @@ pub struct CloudVmsConfigView {
     pub owner_tag: String,
     pub monthly_budget_cap_cents: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -313,6 +319,7 @@ impl Default for CloudVmsConfigView {
             profile: String::new(),
             owner_tag: String::new(),
             monthly_budget_cap_cents: 0,
+            helper_path: None,
             identity_file: None,
             user: None,
             arch: None,
@@ -334,6 +341,7 @@ impl From<CloudVmsConfig> for CloudVmsConfigView {
             profile: cfg.profile.unwrap_or_default(),
             owner_tag: cfg.owner_tag,
             monthly_budget_cap_cents: cfg.monthly_budget_cap_cents,
+            helper_path: cfg.helper_path,
             identity_file: cfg.identity_file,
             user: cfg.user,
             arch: cfg.arch,
@@ -403,11 +411,25 @@ fn looks_like_aws_credential(raw: &str) -> bool {
     false
 }
 
-/// Validates and normalizes BYOK `cloud-vms.json` configuration. Refuses
-/// non-AWS providers, malformed regions, unsafe profiles/owner tags, AWS
-/// secrets/keys, and non-positive monthly budget caps.
-pub fn validate_and_normalize_cloud_vms_config(
+/// Merges an optional incoming string field onto an existing value:
+/// - `None` (field omitted by caller) preserves `existing`.
+/// - `Some("")` (explicitly cleared) becomes `None`.
+/// - `Some(non_empty)` becomes `Some(trimmed)`.
+fn merge_opt_string(incoming: &Option<String>, existing: Option<&String>) -> Option<String> {
+    match incoming.as_deref().map(str::trim) {
+        None => existing.cloned(),
+        Some("") => None,
+        Some(value) => Some(value.to_string()),
+    }
+}
+
+/// Validates and normalizes BYOK `cloud-vms.json` configuration, merging
+/// omitted optional fields onto `existing` so manual or advanced settings stay
+/// intact. Refuses non-AWS providers, malformed regions, unsafe profiles/owner
+/// tags, AWS secrets/keys, invalid helper paths, and non-positive monthly caps.
+pub fn validate_and_normalize_cloud_vms_config_with_existing(
     input: &CloudVmsConfigInput,
+    existing: Option<&CloudVmsConfig>,
 ) -> Result<CloudVmsConfig, String> {
     let provider = input.provider.trim().to_ascii_lowercase();
     if provider != "aws" {
@@ -463,8 +485,16 @@ pub fn validate_and_normalize_cloud_vms_config(
             "Monthly budget cap must be greater than $0.00 and at most $1,000,000.00.".to_string(),
         );
     }
+    let helper_path = merge_opt_string(
+        &input.helper_path,
+        existing.and_then(|e| e.helper_path.as_ref()),
+    );
+    if let Some(ref helper) = helper_path {
+        super::cloud::validate_helper_executable(helper)?;
+    }
     let instance_type = match input.instance_type.as_deref().map(str::trim) {
-        None | Some("") => None,
+        None => existing.and_then(|e| e.instance_type.clone()),
+        Some("") => None,
         Some(raw) => {
             if raw.len() > 32
                 || !raw
@@ -480,7 +510,7 @@ pub fn validate_and_normalize_cloud_vms_config(
         }
     };
     let idle_destroy_after_s = match input.idle_destroy_after_s {
-        None => None,
+        None => existing.and_then(|e| e.idle_destroy_after_s),
         Some(0) => {
             return Err("Idle auto-destroy TTL must be greater than zero seconds.".to_string());
         }
@@ -490,7 +520,7 @@ pub fn validate_and_normalize_cloud_vms_config(
         Some(secs) => Some(secs),
     };
     let max_lifetime_s = match input.max_lifetime_s {
-        None => None,
+        None => existing.and_then(|e| e.max_lifetime_s),
         Some(0) => {
             return Err("Maximum VM lifetime must be greater than zero seconds.".to_string());
         }
@@ -499,6 +529,18 @@ pub fn validate_and_normalize_cloud_vms_config(
         }
         Some(secs) => Some(secs),
     };
+    let security_group_ids: Vec<String> = if input.security_group_ids.is_empty() {
+        existing
+            .map(|e| e.security_group_ids.clone())
+            .unwrap_or_default()
+    } else {
+        input
+            .security_group_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
     let cfg = CloudVmsConfig {
         version: 1,
         provider,
@@ -506,42 +548,32 @@ pub fn validate_and_normalize_cloud_vms_config(
         profile: Some(profile),
         owner_tag,
         monthly_budget_cap_cents: input.monthly_budget_cap_cents,
-        identity_file: input
-            .identity_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        user: input
-            .user
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        arch: input
-            .arch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        subnet_id: input
-            .subnet_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        security_group_ids: input
-            .security_group_ids
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        helper_path,
+        identity_file: merge_opt_string(
+            &input.identity_file,
+            existing.and_then(|e| e.identity_file.as_ref()),
+        ),
+        user: merge_opt_string(&input.user, existing.and_then(|e| e.user.as_ref())),
+        arch: merge_opt_string(&input.arch, existing.and_then(|e| e.arch.as_ref())),
+        subnet_id: merge_opt_string(
+            &input.subnet_id,
+            existing.and_then(|e| e.subnet_id.as_ref()),
+        ),
+        security_group_ids,
         instance_type,
         idle_destroy_after_s,
         max_lifetime_s,
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Validates and normalizes BYOK `cloud-vms.json` configuration without merging
+/// an existing file.
+pub fn validate_and_normalize_cloud_vms_config(
+    input: &CloudVmsConfigInput,
+) -> Result<CloudVmsConfig, String> {
+    validate_and_normalize_cloud_vms_config_with_existing(input, None)
 }
 
 pub fn load_cloud_vms_config_in_dir(
@@ -660,7 +692,8 @@ pub fn save_cloud_vms_config_in_dir(
     dir: &std::path::Path,
     input: &CloudVmsConfigInput,
 ) -> Result<CloudVmsConfig, String> {
-    let cfg = validate_and_normalize_cloud_vms_config(input)?;
+    let existing = load_cloud_vms_config_in_dir(dir).ok().flatten();
+    let cfg = validate_and_normalize_cloud_vms_config_with_existing(input, existing.as_ref())?;
     let path = dir.join(CLOUD_VMS_CONFIG_FILE);
     let bytes = serde_json::to_vec_pretty(&cfg)
         .map_err(|e| format!("Could not serialize {CLOUD_VMS_CONFIG_FILE}: {e}"))?;
@@ -951,5 +984,93 @@ mod tests {
             save_cloud_vms_config_in_dir(dir.path(), &valid).unwrap();
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_cloud_vms_config_merges_omitted_advanced_fields_and_validates_helper_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("gitpulse-cloud");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Seed an existing config containing advanced manual fields and identity_file.
+        let initial = CloudVmsConfig {
+            version: 1,
+            provider: "aws".into(),
+            region: "us-east-1".into(),
+            profile: Some("dev".into()),
+            owner_tag: "solo".into(),
+            monthly_budget_cap_cents: 5000,
+            helper_path: Some(helper.to_str().unwrap().into()),
+            identity_file: Some("/Users/dev/.ssh/id_ed25519".into()),
+            user: Some("ubuntu".into()),
+            arch: Some("x86_64".into()),
+            subnet_id: Some("subnet-0123456789abcdef0".into()),
+            security_group_ids: vec!["sg-0123456789abcdef0".into()],
+            instance_type: Some("t3.large".into()),
+            idle_destroy_after_s: Some(3600),
+            max_lifetime_s: Some(86_400),
+        };
+        let bytes = serde_json::to_vec_pretty(&initial).unwrap();
+        std::fs::write(dir.path().join(CLOUD_VMS_CONFIG_FILE), bytes).unwrap();
+
+        // Saving from the UI drawer omits subnet_id, security_group_ids, user, arch, max_lifetime_s,
+        // and even if identity_file/helper_path are omitted (None), existing values are preserved.
+        let update = CloudVmsConfigInput {
+            provider: "aws".into(),
+            region: "us-west-2".into(),
+            profile: "prod".into(),
+            owner_tag: "team:core".into(),
+            monthly_budget_cap_cents: 10_000,
+            instance_type: Some("t3.xlarge".into()),
+            idle_destroy_after_s: Some(7200),
+            ..Default::default()
+        };
+        let merged = save_cloud_vms_config_in_dir(dir.path(), &update).unwrap();
+        assert_eq!(merged.region, "us-west-2");
+        assert_eq!(merged.profile.as_deref(), Some("prod"));
+        assert_eq!(merged.owner_tag, "team:core");
+        assert_eq!(merged.monthly_budget_cap_cents, 10_000);
+        assert_eq!(merged.instance_type.as_deref(), Some("t3.xlarge"));
+        assert_eq!(merged.idle_destroy_after_s, Some(7200));
+        // Preserved fields:
+        assert_eq!(merged.helper_path.as_deref(), helper.to_str());
+        assert_eq!(
+            merged.identity_file.as_deref(),
+            Some("/Users/dev/.ssh/id_ed25519")
+        );
+        assert_eq!(merged.user.as_deref(), Some("ubuntu"));
+        assert_eq!(merged.arch.as_deref(), Some("x86_64"));
+        assert_eq!(
+            merged.subnet_id.as_deref(),
+            Some("subnet-0123456789abcdef0")
+        );
+        assert_eq!(
+            merged.security_group_ids,
+            vec!["sg-0123456789abcdef0".to_string()]
+        );
+        assert_eq!(merged.max_lifetime_s, Some(86_400));
+
+        // Explicitly passing Some("") clears helper_path without wiping other fields.
+        let mut clear_helper = update.clone();
+        clear_helper.helper_path = Some(String::new());
+        let cleared = save_cloud_vms_config_in_dir(dir.path(), &clear_helper).unwrap();
+        assert_eq!(cleared.helper_path, None);
+        assert_eq!(
+            cleared.subnet_id.as_deref(),
+            Some("subnet-0123456789abcdef0")
+        );
+
+        // Symlinked helper_path is rejected on save.
+        let link = dir.path().join("helper-link");
+        std::os::unix::fs::symlink(&helper, &link).unwrap();
+        let mut symlink_input = update;
+        symlink_input.helper_path = Some(link.to_str().unwrap().into());
+        assert!(save_cloud_vms_config_in_dir(dir.path(), &symlink_input)
+            .unwrap_err()
+            .contains("symlink"));
     }
 }

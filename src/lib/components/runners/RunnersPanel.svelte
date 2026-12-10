@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    CheckCircle2,
+    ChevronDown,
+    ChevronUp,
+    CircleAlert,
     Cloud,
     Compass,
     Cpu,
@@ -11,6 +15,7 @@
     RefreshCw,
     RotateCcw,
     Server,
+    Settings,
     ShieldCheck,
     Square,
     Trash2,
@@ -58,6 +63,7 @@
     teardownProvisionedVm,
     type ApprovalList,
     type ApprovalTier,
+    type CloudPreflightCheck,
     type CloudVmView,
     type CloudVmsConfigInput,
     type CloudVmsConfigView,
@@ -140,13 +146,44 @@
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
   let lastBringBack = $state<SnapshotReview | null>(null);
 
-  // Cloud VMs config & budget form
+  // Cloud VMs config, preflight & setup drawer
+  let cloudSetupOpen = $state(false);
   let budgetCapDollars = $state("50");
+  let cfgHelperPath = $state("");
+  let cfgIdentityFile = $state("");
   let cfgRegion = $state("us-east-1");
   let cfgProfile = $state("");
   let cfgOwnerTag = $state("solo");
   let cfgInstanceType = $state("t3.large");
   let cfgIdleSeconds = $state("3600");
+
+  const DEFAULT_PREFLIGHT_CHECKS: CloudPreflightCheck[] = [
+    {
+      id: "helper",
+      label: "External helper",
+      passed: false,
+      detail: "gitpulse-cloud helper binary not found.",
+      hint: "Open Configure Cloud VMs and set the gitpulse-cloud executable path, or set WAYLODE_CLOUD_PATH.",
+    },
+    {
+      id: "config",
+      label: "AWS config",
+      passed: false,
+      detail: "cloud-vms.json is not configured yet.",
+      hint: "Open Configure Cloud VMs to enter your AWS CLI profile, region, and monthly cap.",
+    },
+    {
+      id: "identity_key",
+      label: "SSH identity key",
+      passed: false,
+      detail: "No SSH identity_file is set in cloud-vms.json.",
+      hint: "Enter an absolute SSH private key path (e.g. /Users/you/.ssh/id_ed25519) with a readable .pub file in Configure Cloud VMs.",
+    },
+  ];
+
+  const cloudPreflightChecks = $derived(budget?.preflight?.checks ?? DEFAULT_PREFLIGHT_CHECKS);
+  const cloudReady = $derived(Boolean(budget?.preflight?.ready));
+  const cloudPassedCount = $derived(cloudPreflightChecks.filter((c) => c.passed).length);
 
   // Provision VM form
   let vmAlias = $state("");
@@ -179,12 +216,15 @@
         startRunnerId = nextRunners[0].id;
       }
       if (nextCfg) {
+        cfgHelperPath = nextCfg.helper_path ?? "";
+        cfgIdentityFile = nextCfg.identity_file ?? "";
         cfgRegion = nextCfg.region || "us-east-1";
         cfgProfile = nextCfg.profile || "";
         cfgOwnerTag = nextCfg.owner_tag || "solo";
         cfgInstanceType = nextCfg.instance_type ?? "t3.large";
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
+        vmRegion = nextCfg.region || "us-east-1";
       }
     } catch (err) {
       error = formatError(err);
@@ -434,7 +474,9 @@
       profile: cfgProfile.trim(),
       owner_tag: cfgOwnerTag.trim() || "solo",
       monthly_budget_cap_cents: capCents,
-      instance_type: cfgInstanceType.trim() || null,
+      helper_path: cfgHelperPath.trim(),
+      identity_file: cfgIdentityFile.trim(),
+      instance_type: cfgInstanceType.trim(),
       idle_destroy_after_s: idle.value,
     };
     busyId = "save-cloud-cfg";
@@ -443,6 +485,10 @@
     try {
       cloudConfig = await saveCloudVmsConfig(input);
       budget = await setProvisionBudget(capCents);
+      cfgHelperPath = cloudConfig.helper_path ?? "";
+      cfgIdentityFile = cloudConfig.identity_file ?? "";
+      cfgInstanceType = cloudConfig.instance_type ?? "";
+      vmRegion = cloudConfig.region || "us-east-1";
       notice = `Saved BYOK AWS cloud-vms.json (${cloudConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
     } catch (err) {
       error = formatError(err);
@@ -794,14 +840,120 @@
       </form>
     </div>
 
-    <!-- Right column: Cloud VMs BYOK AWS + Budget + Sessions -->
+    <!-- Right column: Cloud VMs BYOK AWS + Preflight + Collapsible Setup + Sessions -->
     <div class="flex flex-col gap-3">
-      <h4 class="gp-label flex items-center gap-1.5">
-        <Cloud size={12} />
-        <span>Cloud VMs (BYOK AWS)</span>
-      </h4>
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <h4 class="gp-label flex items-center gap-1.5">
+          <Cloud size={12} />
+          <span>Cloud VMs (BYOK AWS)</span>
+        </h4>
+        <span class="gp-chip" data-tone={cloudReady ? "ok" : "neutral"} data-testid="cloud-preflight-badge">
+          {cloudReady ? "Ready" : `Optional · ${cloudPassedCount}/${cloudPreflightChecks.length} ready`}
+        </span>
+      </div>
 
-      {#if budget}
+      <div class="gp-card p-3 flex flex-col gap-2.5 bg-background/60" data-testid="cloud-preflight-card">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="min-w-0">
+            <div class="text-xs font-medium text-textPrimary">
+              {cloudReady ? "Cloud VM preflight passed" : "Optional Cloud VMs not configured"}
+            </div>
+            <p class="text-micro text-textMuted">
+              {cloudReady
+                ? "External helper, AWS config, and SSH identity key are verified."
+                : "Local Git and BYOK SSH runners work without Cloud VMs. Complete all three checks to unlock VM provisioning."}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            aria-expanded={cloudSetupOpen}
+            onclick={() => (cloudSetupOpen = !cloudSetupOpen)}
+            data-testid="cloud-setup-toggle"
+          >
+            <Settings size={11} />
+            <span>Configure Cloud VMs</span>
+            {#if cloudSetupOpen}
+              <ChevronUp size={11} />
+            {:else}
+              <ChevronDown size={11} />
+            {/if}
+          </button>
+        </div>
+
+        <ul class="flex flex-col gap-1.5" data-testid="cloud-preflight-list" aria-label="Cloud VM preflight checklist">
+          {#each cloudPreflightChecks as check (check.id)}
+            <li class="flex items-start gap-2 text-micro" data-testid={`cloud-preflight-${check.id}`} data-passed={check.passed}>
+              {#if check.passed}
+                <CheckCircle2 size={13} class="text-success shrink-0 mt-0.5" />
+              {:else}
+                <CircleAlert size={13} class="text-textMuted shrink-0 mt-0.5" />
+              {/if}
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-medium text-textPrimary">{check.label}</span>
+                  <span class="gp-chip" data-tone={check.passed ? "ok" : "warn"}>
+                    {check.passed ? "Pass" : "Action needed"}
+                  </span>
+                </div>
+                <div class="text-textMuted break-all">{check.detail}</div>
+                {#if !check.passed && check.hint}
+                  <div class="text-textMuted/90">{check.hint}</div>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+
+      {#if cloudSetupOpen}
+        <form
+          class="gp-card p-3 flex flex-col gap-2 bg-background/60"
+          onsubmit={handleSaveCloudConfig}
+          data-testid="cloud-setup-drawer"
+        >
+          <div class="gp-label">BYOK AWS Setup (<code class="font-mono">cloud-vms.json</code>)</div>
+          <div class="grid grid-cols-1 gap-2">
+            <input
+              type="text"
+              class="gp-field font-mono text-micro"
+              placeholder="External gitpulse-cloud path (optional if WAYLODE_CLOUD_PATH is set)"
+              bind:value={cfgHelperPath}
+              aria-label="External cloud helper path"
+              data-testid="cloud-helper-path-input"
+            />
+            <input
+              type="text"
+              class="gp-field font-mono text-micro"
+              placeholder="SSH private key path (absolute path with matching .pub file)"
+              bind:value={cfgIdentityFile}
+              aria-label="SSH identity file path"
+              data-testid="cloud-identity-file-input"
+            />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
+            <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" data-testid="cloud-region-input" />
+            <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" data-testid="cloud-owner-tag-input" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" data-testid="cloud-instance-type-input" />
+            <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" data-testid="cloud-budget-cap-input" />
+            <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" data-testid="cloud-idle-ttl-input" />
+          </div>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-micro text-textMuted">
+              Merges safely into <code class="font-mono">cloud-vms.json</code> without overwriting advanced fields.
+            </span>
+            <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
+              Save Cloud VM config
+            </button>
+          </div>
+        </form>
+      {/if}
+
+      {#if budget && (cloudReady || budget.cap_set || budget.vms.length > 0)}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
             <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
@@ -821,60 +973,43 @@
         </div>
       {/if}
 
-      <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleSaveCloudConfig}>
-        <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
-          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
-        </div>
-        <div class="flex justify-end">
-          <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
-            Save Cloud VM config
-          </button>
-        </div>
-      </form>
-
-      <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleProvisionVm}>
-        <div class="gp-label">Provision Cloud VM</div>
-        {#if cloudConfig?.instance_type}
-          <p class="text-micro text-textMuted" data-testid="vm-instance-override">
-            The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
-          </p>
-        {/if}
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="VM alias" bind:value={vmAlias} aria-label="VM alias" />
-          <input type="text" class="gp-field" placeholder="VM label" bind:value={vmLabel} aria-label="VM label" />
-          <select class="gp-select" bind:value={vmSize} aria-label="VM size" data-testid="vm-size-select">
-            {#each VM_SIZES as size (size)}
-              <option value={size}>{size}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
-          <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
-        </div>
-        <div class="flex justify-end">
-          <button
-            type="submit"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
-            data-testid="provision-create-btn"
-          >
-            <Cpu size={11} />
-            <span>Provision VM</span>
-          </button>
-        </div>
-      </form>
+      {#if cloudReady}
+        <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleProvisionVm} data-testid="cloud-provision-form">
+          <div class="gp-label">Provision Cloud VM</div>
+          {#if cloudConfig?.instance_type}
+            <p class="text-micro text-textMuted" data-testid="vm-instance-override">
+              The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
+            </p>
+          {/if}
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input type="text" class="gp-field" placeholder="VM alias" bind:value={vmAlias} aria-label="VM alias" />
+            <input type="text" class="gp-field" placeholder="VM label" bind:value={vmLabel} aria-label="VM label" />
+            <select class="gp-select" bind:value={vmSize} aria-label="VM size" data-testid="vm-size-select">
+              {#each VM_SIZES as size (size)}
+                <option value={size}>{size}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
+            <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
+            <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
+          </div>
+          <div class="flex justify-end">
+            <button
+              type="submit"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+              data-testid="provision-create-btn"
+            >
+              <Cpu size={11} />
+              <span>Provision VM</span>
+            </button>
+          </div>
+        </form>
+      {/if}
 
       {#if budget && budget.vms.length > 0}
         <ul class="flex flex-col gap-2">

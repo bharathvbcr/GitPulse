@@ -31,10 +31,14 @@
 //!   the provisioner is [`super::provision::UnconfiguredProvisioner`], which
 //!   fails closed. That is decided on every call, not once at launch.
 
-use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Registration, Teardown};
+use super::provision::{
+    load_cloud_vms_config_in_dir, ProvisionOutcome, ProvisionRequest, Provisioner, Registration,
+    Teardown,
+};
 use super::registry;
 use super::service::plain;
 use super::ssh::{is_recorded_path, validate_alias};
+use super::types::{CloudPreflight, CloudPreflightCheck};
 use crate::engine::process::run_bounded_capped;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -182,6 +186,10 @@ impl CloudConfig {
             {
                 return bad("the identity file must be an absolute path of plain characters");
             }
+        }
+        if let Some(helper_path) = &self.helper_path {
+            validate_helper_path_syntax(helper_path)
+                .map_err(|msg| format!("{CONFIG_FILE}: {msg}"))?;
         }
         if let Some(user) = &self.user {
             let ok = (1..=32).contains(&user.len())
@@ -349,21 +357,266 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The helper binary: the file `GITPULSE_CLOUD_PATH` names when it is set (an
-/// explicit pointer at something that is not an executable file finds nothing,
-/// it does not fall back), else the one beside the running executable.
-pub(crate) fn resolve_helper(env: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
+/// Validates the syntax of a user-supplied `helper_path` in `cloud-vms.json`:
+/// must be an absolute path of safe characters without `..` traversal or shell
+/// metacharacters.
+pub(crate) fn validate_helper_path_syntax(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || !raw.starts_with('/')
+        || !is_recorded_path(raw)
+        || raw.split('/').any(|part| part == "..")
+    {
+        return Err(
+            "Cloud helper path must be an absolute path without shell metacharacters or '..'."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a user-supplied `helper_path` as an absolute, non-symlink regular
+/// executable file without shell metacharacters.
+pub(crate) fn validate_helper_executable(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    validate_helper_path_syntax(trimmed)?;
+    let path = PathBuf::from(trimmed);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        format!(
+            "Cloud helper path '{}' could not be accessed ({}).",
+            plain(trimmed, 120),
+            e.kind()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err("Cloud helper path must not be a symlink.".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("Cloud helper path must be a regular executable file.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err("Cloud helper path must be executable (chmod +x).".to_string());
+        }
+    }
+    Ok(path)
+}
+
+/// The helper binary: the file `WAYLODE_CLOUD_PATH` / `GITPULSE_CLOUD_PATH`
+/// names when set (an explicit pointer at something that is not an executable
+/// file finds nothing, it does not fall back), else the one beside the running
+/// executable, else a validated `helper_path` configured in `cloud-vms.json`.
+pub(crate) fn resolve_helper_with_config(
+    env: Option<OsString>,
+    exe: Option<&Path>,
+    configured_helper_path: Option<&str>,
+) -> Option<PathBuf> {
     if let Some(explicit) = env.filter(|v| !v.is_empty()) {
         let candidate = PathBuf::from(explicit);
         return is_executable_file(&candidate).then_some(candidate);
     }
-    let beside = exe?.parent()?.join(HELPER_NAME);
-    is_executable_file(&beside).then_some(beside)
+    if let Some(beside) = exe.and_then(Path::parent).map(|dir| dir.join(HELPER_NAME)) {
+        if is_executable_file(&beside) {
+            return Some(beside);
+        }
+    }
+    configured_helper_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|path| validate_helper_executable(path).ok())
 }
 
-/// [`resolve_helper`] for this process.
-pub(crate) fn resolve_helper_here() -> Option<PathBuf> {
-    resolve_helper(
+/// [`resolve_helper_with_config`] without a configured `helper_path` fallback.
+#[cfg(test)]
+pub(crate) fn resolve_helper(env: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
+    resolve_helper_with_config(env, exe, None)
+}
+
+/// [`resolve_helper_with_config`] for this process.
+pub(crate) fn resolve_helper_here(configured_helper_path: Option<&str>) -> Option<PathBuf> {
+    resolve_helper_with_config(
+        crate::env_compat::var_os_compat(HELPER_ENV, LEGACY_HELPER_ENV),
+        std::env::current_exe().ok().as_deref(),
+        configured_helper_path,
+    )
+}
+
+/// Evaluates the three Cloud VM preflight checks (helper executable,
+/// `cloud-vms.json` config, and SSH `identity_file` + `.pub` key).
+pub(crate) fn evaluate_preflight_with(
+    config_dir: Option<&Path>,
+    cap_set: bool,
+    env: Option<OsString>,
+    exe: Option<&Path>,
+) -> CloudPreflight {
+    let loaded = match config_dir {
+        Some(dir) => load_cloud_vms_config_in_dir(dir),
+        None => Err("Could not resolve configuration directory for cloud-vms.json.".to_string()),
+    };
+    let cfg = loaded.as_ref().ok().and_then(|opt| opt.as_ref());
+    let configured_helper = cfg.and_then(|c| c.helper_path.as_deref());
+    let env_non_empty = env.as_ref().filter(|v| !v.is_empty()).cloned();
+    let resolved_helper = resolve_helper_with_config(env, exe, configured_helper);
+
+    let helper_check = if let Some(ref path) = resolved_helper {
+        CloudPreflightCheck {
+            id: "helper".to_string(),
+            label: "External helper".to_string(),
+            passed: true,
+            detail: format!("Found executable at {}", path.display()),
+            hint: None,
+        }
+    } else if let Some(explicit) = env_non_empty {
+        CloudPreflightCheck {
+            id: "helper".to_string(),
+            label: "External helper".to_string(),
+            passed: false,
+            detail: format!(
+                "{HELPER_ENV}/{LEGACY_HELPER_ENV} points to '{}', which is not an executable file.",
+                plain(&explicit.to_string_lossy(), 120)
+            ),
+            hint: Some(format!(
+                "Update {HELPER_ENV} to an executable {HELPER_NAME} binary or unset it to use helper_path in cloud-vms.json."
+            )),
+        }
+    } else if let Some(raw_helper) = configured_helper.map(str::trim).filter(|s| !s.is_empty()) {
+        let reason = validate_helper_executable(raw_helper)
+            .err()
+            .unwrap_or_else(|| "Configured helper_path is not executable.".to_string());
+        CloudPreflightCheck {
+            id: "helper".to_string(),
+            label: "External helper".to_string(),
+            passed: false,
+            detail: reason,
+            hint: Some(format!(
+                "Point helper_path in Configure Cloud VMs to a non-symlink executable {HELPER_NAME} binary, or set {HELPER_ENV}."
+            )),
+        }
+    } else {
+        CloudPreflightCheck {
+            id: "helper".to_string(),
+            label: "External helper".to_string(),
+            passed: false,
+            detail: format!("{HELPER_NAME} helper binary not found."),
+            hint: Some(format!(
+                "Open Configure Cloud VMs and set the {HELPER_NAME} executable path, or set {HELPER_ENV}."
+            )),
+        }
+    };
+
+    let config_check = match &loaded {
+        Ok(Some(c)) => {
+            let has_budget = c.monthly_budget_cap_cents > 0 || cap_set;
+            if !has_budget {
+                CloudPreflightCheck {
+                    id: "config".to_string(),
+                    label: "AWS config".to_string(),
+                    passed: false,
+                    detail: format!("{CONFIG_FILE} is missing a positive monthly budget cap."),
+                    hint: Some(
+                        "Open Configure Cloud VMs and set a monthly budget cap above $0.00."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                let profile = c.profile.as_deref().unwrap_or("default");
+                CloudPreflightCheck {
+                    id: "config".to_string(),
+                    label: "AWS config".to_string(),
+                    passed: true,
+                    detail: format!("{} · {} · profile \"{profile}\"", c.provider, c.region),
+                    hint: None,
+                }
+            }
+        }
+        Ok(None) => CloudPreflightCheck {
+            id: "config".to_string(),
+            label: "AWS config".to_string(),
+            passed: false,
+            detail: format!("{CONFIG_FILE} is not configured yet."),
+            hint: Some(
+                "Open Configure Cloud VMs to enter your AWS CLI profile, region, and monthly cap."
+                    .to_string(),
+            ),
+        },
+        Err(msg) => CloudPreflightCheck {
+            id: "config".to_string(),
+            label: "AWS config".to_string(),
+            passed: false,
+            detail: msg.clone(),
+            hint: Some(format!(
+                "Fix or re-save {CONFIG_FILE} in Configure Cloud VMs."
+            )),
+        },
+    };
+
+    let identity_check = match cfg
+        .and_then(|c| c.identity_file.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => CloudPreflightCheck {
+            id: "identity_key".to_string(),
+            label: "SSH identity key".to_string(),
+            passed: false,
+            detail: format!("No SSH identity_file is set in {CONFIG_FILE}."),
+            hint: Some(
+                "Enter an absolute SSH private key path (e.g. /Users/you/.ssh/id_ed25519) with a readable .pub file in Configure Cloud VMs."
+                    .to_string(),
+            ),
+        },
+        Some(identity_file) => {
+            if !Path::new(identity_file).is_file() {
+                CloudPreflightCheck {
+                    id: "identity_key".to_string(),
+                    label: "SSH identity key".to_string(),
+                    passed: false,
+                    detail: format!("SSH identity_file '{identity_file}' does not exist."),
+                    hint: Some(
+                        "Verify the private key path exists and has a matching .pub public key."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                match read_public_key(identity_file) {
+                    Ok(_) => CloudPreflightCheck {
+                        id: "identity_key".to_string(),
+                        label: "SSH identity key".to_string(),
+                        passed: true,
+                        detail: format!("{identity_file} (.pub readable)"),
+                        hint: None,
+                    },
+                    Err(msg) => CloudPreflightCheck {
+                        id: "identity_key".to_string(),
+                        label: "SSH identity key".to_string(),
+                        passed: false,
+                        detail: msg,
+                        hint: Some(
+                            "Ensure a readable .pub public key sits beside your SSH identity_file."
+                                .to_string(),
+                        ),
+                    },
+                }
+            }
+        }
+    };
+
+    let checks = vec![helper_check, config_check, identity_check];
+    let ready = checks.iter().all(|c| c.passed);
+    CloudPreflight {
+        ready,
+        helper_path: resolved_helper.map(|p| p.display().to_string()),
+        checks,
+    }
+}
+
+/// [`evaluate_preflight_with`] for this process.
+pub(crate) fn evaluate_preflight(config_dir: Option<&Path>, cap_set: bool) -> CloudPreflight {
+    evaluate_preflight_with(
+        config_dir,
+        cap_set,
         crate::env_compat::var_os_compat(HELPER_ENV, LEGACY_HELPER_ENV),
         std::env::current_exe().ok().as_deref(),
     )
@@ -632,7 +885,7 @@ impl CloudProvisioner {
     }
 }
 
-fn read_public_key(identity_file: &str) -> Result<String, String> {
+pub(crate) fn read_public_key(identity_file: &str) -> Result<String, String> {
     let path = format!("{identity_file}.pub");
     let file = std::fs::File::open(&path)
         .map_err(|e| format!("The public key {path} could not be opened ({}).", e.kind()))?;

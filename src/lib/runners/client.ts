@@ -160,12 +160,27 @@ export interface CloudVmView {
   ungated: boolean;
 }
 
+export interface CloudPreflightCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+  hint: string | null;
+}
+
+export interface CloudPreflight {
+  ready: boolean;
+  helper_path: string | null;
+  checks: CloudPreflightCheck[];
+}
+
 export interface ProvisionBudgetView {
   cap_set: boolean;
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
   vms: CloudVmView[];
+  preflight: CloudPreflight;
 }
 
 export interface TeardownOutcome {
@@ -191,6 +206,7 @@ export interface CloudVmsConfigInput {
   profile: string;
   owner_tag: string;
   monthly_budget_cap_cents: number;
+  helper_path?: string | null;
   identity_file?: string | null;
   user?: string | null;
   arch?: string | null;
@@ -208,6 +224,7 @@ export interface CloudVmsConfigView {
   profile: string;
   owner_tag: string;
   monthly_budget_cap_cents: number;
+  helper_path?: string;
   identity_file?: string;
   user?: string;
   arch?: string;

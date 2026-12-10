@@ -11,7 +11,7 @@ const source = readFileSync(join(here, "RunnersPanel.svelte"), "utf8");
 const drawerSource = readFileSync(join(here, "HostDiscoveryDrawer.svelte"), "utf8");
 
 describe("RunnersPanel", () => {
-  it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls with Auto-verify as default", () => {
+  it("renders zero-sign-in Primary SSH Runners with Auto-verify as default and a compact Cloud VMs preflight card", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain('data-testid="runners-panel"');
     expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
@@ -28,8 +28,25 @@ describe("RunnersPanel", () => {
     expect(body).toContain('data-testid="runner-discover-btn"');
     expect(body).toContain("Discover hosts");
     expect(body).toContain("no TOFU");
-    expect(body).toContain('data-testid="cloud-profile-input"');
-    expect(body).toContain('data-testid="provision-create-btn"');
+    // Cloud VMs: compact preflight checklist card renders; setup drawer and Provision VM form stay hidden until configured/ready.
+    expect(body).toContain('data-testid="cloud-preflight-card"');
+    expect(body).toContain('data-testid="cloud-preflight-helper"');
+    expect(body).toContain('data-testid="cloud-preflight-config"');
+    expect(body).toContain('data-testid="cloud-preflight-identity_key"');
+    expect(body).toContain('data-testid="cloud-setup-toggle"');
+    expect(body).not.toContain('data-testid="cloud-setup-drawer"');
+    expect(body).not.toContain('data-testid="provision-create-btn"');
+  });
+
+  it("gates the Provision VM form behind preflight readiness and wires helper_path and identity_file in the setup drawer", () => {
+    expect(source).toContain("budget?.preflight?.ready");
+    expect(source).toContain('data-testid="cloud-setup-drawer"');
+    expect(source).toContain('data-testid="cloud-helper-path-input"');
+    expect(source).toContain('data-testid="cloud-identity-file-input"');
+    expect(source).toContain('data-testid="cloud-profile-input"');
+    expect(source).toContain('data-testid="provision-create-btn"');
+    expect(source).toContain("helper_path: cfgHelperPath.trim()");
+    expect(source).toContain("identity_file: cfgIdentityFile.trim()");
   });
 
   it("renders Paste host key and Host CA pin inputs exclusively in their respective modes with zero-TOFU copy", () => {
