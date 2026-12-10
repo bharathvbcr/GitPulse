@@ -492,11 +492,14 @@
       const refs: string[] = [];
       for (const ns of inv.namespaces ?? []) {
         for (const sample of ns.samples ?? []) {
-          if (sample.refname.startsWith("refs/gitpulse/proposals/")) {
-            refs.push(sample.refname);
-          }
+          refs.push(sample.refname);
         }
       }
+      refs.sort((a, b) => {
+        const aProposal = a.startsWith("refs/gitpulse/proposals/") ? 0 : 1;
+        const bProposal = b.startsWith("refs/gitpulse/proposals/") ? 0 : 1;
+        return aProposal - bProposal || a.localeCompare(b);
+      });
       proposalRefs = refs;
       if (!selectedProposalRef && refs.length > 0) {
         selectedProposalRef = refs[0];

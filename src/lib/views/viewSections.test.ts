@@ -15,12 +15,13 @@ import { RETIRED_VIEWS, isViewTab, sanitizeViewSections, type ViewTab } from "..
 import { WIP_DESTINATIONS, WIP_REASON_KINDS } from "../repos/wipSummary";
 
 describe("view sections", () => {
-  it("keeps Graph and Diff in order, with no Reflog or Suspects section", () => {
+  it("keeps Graph, Diff and Agent history in order, with no Reflog or Suspects section", () => {
     // Graph, Diff and Reflog were top-level tabs, then sections. Reflog then
     // folded into Graph as its "HEAD moves" list (views/historyList.ts), and
     // Suspects — the history read backwards, from a symptom to its causes —
     // followed as Graph's third list, so neither is a section any more.
-    expect(sectionsFor("history").map((s) => s.id)).toEqual(["graph", "diff"]);
+    // Agent history joins as the third section for read-only agent audit views.
+    expect(sectionsFor("history").map((s) => s.id)).toEqual(["graph", "diff", "agent-history"]);
   });
 
   it("lands a remembered Suspects section on Graph", () => {

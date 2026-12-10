@@ -1084,6 +1084,35 @@ impl HostClient {
         )
     }
 
+    /// Lists saved v5 terminal transcripts directly from the host's transcript
+    /// directory without spawning a host process or attaching to any live PTY.
+    pub fn list_saved_transcripts(&self) -> Result<crate::terminal::SavedTranscriptList, String> {
+        if let Some(reason) = &self.inner.unavailable {
+            return Ok(crate::terminal::SavedTranscriptList {
+                available: false,
+                reason: Some(reason.clone()),
+                truncated: false,
+                entries: Vec::new(),
+            });
+        }
+        let dir = self.inner.config.dir.join(super::TRANSCRIPTS_DIR);
+        let live: std::collections::HashSet<String> = self
+            .inner
+            .proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let (entries, truncated) = super::transcripts::list_saved_in(&dir, &live)?;
+        Ok(crate::terminal::SavedTranscriptList {
+            available: true,
+            reason: None,
+            truncated,
+            entries,
+        })
+    }
+
     pub fn context(&self, session: &str) -> Result<TerminalContext, String> {
         self.call(
             Request::Context {

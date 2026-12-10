@@ -94,3 +94,37 @@ pub struct TranscriptTail {
     /// that run's.
     pub run_id: Option<String>,
 }
+
+/// Summary of one saved v5 terminal host transcript on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTranscriptEntry {
+    /// The terminal session id (e.g. `term-1234-1`).
+    pub session_id: String,
+    /// The run id recorded beside the transcript, when it was spawned for one.
+    pub run_id: Option<String>,
+    /// Combined byte size of this transcript's files on disk.
+    pub bytes: u64,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub modified_ms: u64,
+    /// Whether a rotated previous segment (`.log.1`) is present on disk.
+    pub has_previous: bool,
+    /// Whether a recording failure note (`.log.err`) is present on disk.
+    pub has_error: bool,
+    /// Whether the session is currently live in this app's terminal host.
+    pub live: bool,
+    /// Whether this entry is an archived earlier run kept after its terminal id was reused.
+    pub archived_run: bool,
+}
+
+/// Read-only listing of saved v5 terminal host transcripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTranscriptList {
+    /// Whether the terminal host transcript store is available on this platform/config.
+    pub available: bool,
+    /// Why the store is unavailable, when `available` is false.
+    pub reason: Option<String>,
+    /// Whether the directory scan hit its entry cap (`MAX_SCANNED`).
+    pub truncated: bool,
+    /// Saved transcripts, sorted newest-modified first.
+    pub entries: Vec<SavedTranscriptEntry>,
+}

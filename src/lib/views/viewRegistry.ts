@@ -182,6 +182,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "The changes in the selected commit — or the working tree, if none is selected.",
         paletteCommand: "Open Diff — changes in the selected commit",
       },
+      {
+        id: "agent-history",
+        label: "Agent history",
+        summary:
+          "Read-only audit of saved v5 terminal logs, paginated action ledger rows, past agent conversations, non-standard Git refs, and MCP tool statistics.",
+        paletteCommand: "Open Agent history — terminal logs, action log, conversations, git refs and MCP stats",
+      },
     ],
   },
   insights: {

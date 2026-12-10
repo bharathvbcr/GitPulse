@@ -1612,6 +1612,122 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     (text.as_bytes()[cut..].to_vec(), true)
 }
 
+/// Lists saved v5 terminal transcripts in `dir` without spawning a host or
+/// attaching to any live PTY.
+///
+/// Mirrors [`Inner::scan_up_to`] rules: ignores symlinks, validates stems with
+/// [`is_stem`], caps scanning at [`MAX_SCANNED`], and reads `<stem>.log.meta`
+/// with `O_NOFOLLOW` to surface each entry's `run_id` (including archived
+/// earlier runs saved under `<session>.<tag>`).
+pub(crate) fn list_saved_in(
+    dir: &Path,
+    live_sessions: &HashSet<String>,
+) -> Result<(Vec<crate::terminal::SavedTranscriptEntry>, bool), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false));
+        }
+        Err(error) => return Err(format!("{}: {error}", dir.display())),
+    };
+
+    #[derive(Default)]
+    struct Listed {
+        bytes: u64,
+        newest: Option<SystemTime>,
+        has_log: bool,
+        has_previous: bool,
+        has_error: bool,
+        has_meta: bool,
+    }
+
+    let mut by_stem: HashMap<String, Listed> = HashMap::new();
+    let mut truncated = false;
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_SCANNED {
+            truncated = true;
+            break;
+        }
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let (stem, kind) = if let Some(stem) = name.strip_suffix(".log.1") {
+            (stem, "prev")
+        } else if let Some(stem) = name.strip_suffix(".log.err") {
+            (stem, "err")
+        } else if let Some(stem) = name.strip_suffix(".log.meta") {
+            (stem, "meta")
+        } else if let Some(stem) = name.strip_suffix(".log") {
+            (stem, "log")
+        } else {
+            continue;
+        };
+        if !is_stem(stem) {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks.
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let item = by_stem.entry(stem.to_owned()).or_default();
+        item.bytes = item.bytes.saturating_add(meta.len());
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if item.newest.is_none_or(|prev| modified > prev) {
+            item.newest = Some(modified);
+        }
+        match kind {
+            "log" => item.has_log = true,
+            "prev" => item.has_previous = true,
+            "err" => item.has_error = true,
+            "meta" => item.has_meta = true,
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_stem.len());
+    for (stem, item) in by_stem {
+        if !item.has_log && !item.has_previous && !item.has_error {
+            continue;
+        }
+        let (session_id, archived_run) = match stem.split_once('.') {
+            Some((session, _tag)) => (session.to_owned(), true),
+            None => (stem.clone(), false),
+        };
+        let run_id = if item.has_meta {
+            let meta_path = dir.join(format!("{stem}.log.meta"));
+            Inner::read_small(&meta_path, RUN_ID_MAX).ok().flatten()
+        } else {
+            None
+        };
+        let modified_ms = item
+            .newest
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let live = !archived_run && live_sessions.contains(&session_id);
+        out.push(crate::terminal::SavedTranscriptEntry {
+            session_id,
+            run_id,
+            bytes: item.bytes,
+            modified_ms,
+            has_previous: item.has_previous,
+            has_error: item.has_error,
+            live,
+            archived_run,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    Ok((out, truncated))
+}
+
 #[cfg(test)]
 #[path = "transcripts_tests.rs"]
 mod tests;

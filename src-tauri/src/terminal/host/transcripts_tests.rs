@@ -1189,3 +1189,45 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
+
+#[test]
+fn list_saved_in_lists_sessions_archived_runs_and_missing_dir() {
+    let dir = private_tempdir();
+    let missing = dir.path().join("does-not-exist");
+    let (empty, truncated) = list_saved_in(&missing, &HashSet::new()).expect("missing dir is ok");
+    assert!(empty.is_empty());
+    assert!(!truncated);
+
+    let store = store(&dir, small());
+    record_for(&store, "term-10-1", Some("run-first"), b"first run");
+    // Reuse the same terminal id for a second run: first run is archived under <id>.<tag>.
+    record_for(&store, "term-10-1", Some("run-second"), b"second run");
+    record_for(&store, "term-10-2", None, b"standalone");
+
+    let live = HashSet::from(["term-10-2".to_string()]);
+    let (entries, truncated) = list_saved_in(dir.path(), &live).expect("list saved");
+    assert!(!truncated);
+    assert_eq!(entries.len(), 3);
+
+    let first = entries
+        .iter()
+        .find(|e| e.run_id.as_deref() == Some("run-first"))
+        .expect("archived first run listed");
+    assert_eq!(first.session_id, "term-10-1");
+    assert!(first.archived_run);
+    assert!(!first.live);
+
+    let second = entries
+        .iter()
+        .find(|e| e.run_id.as_deref() == Some("run-second"))
+        .expect("current second run listed");
+    assert_eq!(second.session_id, "term-10-1");
+    assert!(!second.archived_run);
+
+    let standalone = entries
+        .iter()
+        .find(|e| e.session_id == "term-10-2")
+        .expect("standalone session listed");
+    assert!(standalone.live);
+    assert!(standalone.run_id.is_none());
+}

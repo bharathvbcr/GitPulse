@@ -225,6 +225,18 @@ pub async fn cmd_terminal_transcript(
     .await
 }
 
+/// Read-only listing of saved v5 terminal host transcripts on disk, newest
+/// first. Never spawns a terminal host or attaches to a live PTY.
+#[tauri::command(async)]
+pub async fn cmd_terminal_transcripts_list(
+    state: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<crate::terminal::SavedTranscriptList, String> {
+    crate::terminal::control_async(&state, "terminal_transcripts_list", |state| {
+        crate::terminal::list_saved_transcripts(state)
+    })
+    .await
+}
+
 /// Every live terminal session, including ones started by a page that has
 /// since been reloaded — which the renderer cannot otherwise know exist, and
 /// which still count against the shared session limit.

@@ -69,7 +69,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
 use tauri::AppHandle;
-pub use transcript::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
+pub use transcript::{
+    SavedTranscriptEntry, SavedTranscriptList, TranscriptRead, TranscriptTail,
+    MAX_TRANSCRIPT_TAIL_BYTES,
+};
 
 /// Bounds for one-shot command execution timeout.
 const MIN_RUN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -3859,6 +3862,28 @@ pub fn session_transcript(
             reason:
                 "Terminal transcripts are only recorded on Unix where gitpulse-ptyd hosts sessions."
                     .into(),
+        })
+    }
+}
+
+/// Lists saved v5 terminal transcripts on disk without spawning a host or
+/// attaching to a live PTY.
+pub fn list_saved_transcripts(state: &TerminalSessions) -> Result<SavedTranscriptList, String> {
+    #[cfg(unix)]
+    {
+        state.host.list_saved_transcripts()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Ok(SavedTranscriptList {
+            available: false,
+            reason: Some(
+                "Terminal transcripts are only recorded on Unix where waylode-ptyd hosts sessions."
+                    .into(),
+            ),
+            truncated: false,
+            entries: Vec::new(),
         })
     }
 }

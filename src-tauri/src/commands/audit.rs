@@ -31,13 +31,14 @@ pub async fn cmd_ledger_tail(
     newest: Option<bool>,
     session_ids: Option<Vec<String>>,
     action: Option<String>,
+    before: Option<i64>,
 ) -> Result<Vec<crate::ledger::LedgerEvent>, IpcError> {
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
         let address = crate::ledger::bindings::repository_address(&repo.to_string_lossy())
             .map_err(|e| e.to_string())?;
         let newest = newest.unwrap_or(false);
-        if session_ids.as_ref().is_none_or(Vec::is_empty) && action.is_none() {
+        if session_ids.as_ref().is_none_or(Vec::is_empty) && action.is_none() && before.is_none() {
             let read = if newest {
                 crate::ledger::tail_newest
             } else {
@@ -50,6 +51,7 @@ pub async fn cmd_ledger_tail(
         filtered_tail(
             &address.anchor,
             cursor,
+            before,
             limit,
             newest,
             session_ids.as_deref().unwrap_or_default(),
@@ -67,8 +69,9 @@ const MAX_TAIL_SESSIONS: usize = 4;
 /// The byte budget of each page a filtered tail reads.
 const FILTERED_TAIL_BYTES: usize = 4 << 20;
 
-/// The rows of `session_ids` (or of every session, when empty) after `cursor`,
-/// oldest first, at most `limit`: the newest `limit` of them when `newest`.
+/// The rows of `session_ids` (or of every session, when empty) after `cursor`
+/// (and optionally before `before`), oldest first, at most `limit`: the newest
+/// `limit` of them when `newest`.
 ///
 /// One indexed query per id, merged by row id. A page the byte budget cut is an
 /// error and not a short answer, because a short answer reads as "that is all
@@ -76,6 +79,7 @@ const FILTERED_TAIL_BYTES: usize = 4 << 20;
 fn filtered_tail(
     anchor: &str,
     cursor: i64,
+    before: Option<i64>,
     limit: u32,
     newest: bool,
     session_ids: &[String],
@@ -96,6 +100,7 @@ fn filtered_tail(
     for session in wanted {
         let query = crate::ledger::EventQuery {
             after: cursor,
+            before,
             limit,
             descending: newest,
             action: action.clone(),
