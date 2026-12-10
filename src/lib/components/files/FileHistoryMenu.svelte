@@ -13,7 +13,7 @@
    * `loadFileHistory`, which keeps a failed or unsupported read distinct from
    * a file with no commits, and says when the list is only the newest N.
    */
-  import { RotateCcwClock } from "@lucide/svelte";
+  import { RotateCcwClock, ScanSearch } from "@lucide/svelte";
   import { tick, untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { portal } from "../../dom/portal";
@@ -21,6 +21,7 @@
   import { LAYERS } from "../../ui/layers";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { loadFileHistory, type FileHistory } from "../../files/fileHistory";
+  import { openInvestigation } from "../../investigation/openInvestigation";
   import { formatAge } from "../../storage/format";
   import { repoStore } from "../../stores/repoStore";
 
@@ -104,9 +105,23 @@
     void load();
   }
 
-  function openChange(commitId: string) {
+  function openChange(commitId: string, commitPath?: string) {
     close(false);
-    void repoStore.selectCommitFileDiff(commitId, path);
+    void repoStore.selectCommitFileDiff(commitId, commitPath ?? path);
+  }
+
+  function launchInvestigation() {
+    close(false);
+    openInvestigation(
+      {
+        mode: "file_history",
+        filePath: path,
+        followRenames: true,
+        inspectorTab: "diff",
+        autoRun: true,
+      },
+      repoPath,
+    );
   }
 
   function handleListKeydown(event: KeyboardEvent) {
@@ -153,7 +168,20 @@
       data-testid="file-history-menu"
       onkeydown={handleListKeydown}
     >
-      <p class="gp-label px-1.5 pt-0.5 pb-1 truncate" title={path}>Changes to {name}</p>
+      <div class="flex items-center justify-between gap-2 px-1.5 pt-0.5 pb-1">
+        <p class="gp-label truncate" title={path}>Changes to {name}</p>
+        <button
+          type="button"
+          data-file-history-investigate
+          onclick={launchInvestigation}
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 shrink-0 text-accent"
+          data-variant="ghost"
+          data-size="sm"
+          title="Open rename-following history, line evolution, and filtered blame in the Investigation workbench"
+        >
+          <ScanSearch size={11} /> Investigate
+        </button>
+      </div>
       {#if loading || !history}
         <p class="note" role="status">Reading this file's history…</p>
       {:else if history.status === "error"}
@@ -169,7 +197,7 @@
             type="button"
             class="change"
             data-file-history-commit={c.id}
-            onclick={() => openChange(c.id)}
+            onclick={() => openChange(c.id, c.path)}
             title="Show {c.id.slice(0, 7)}'s change to {name} on the Diff page"
           >
             <span class="meta">

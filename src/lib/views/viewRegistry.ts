@@ -179,6 +179,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "The changes in the selected commit — or the working tree, if none is selected.",
         paletteCommand: "Open Diff — changes in the selected commit",
       },
+      {
+        id: "investigate",
+        label: "Investigate",
+        summary:
+          "Forensic Git workbench: pickaxe (-S/-G), rename-following file history (--follow), line-range evolution (-L), and filtered blame (-w/-M/-C) with a session trail.",
+        paletteCommand: "Open Investigate — pickaxe, file/line history, and filtered blame",
+      },
     ],
   },
   insights: {

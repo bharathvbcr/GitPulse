@@ -14,6 +14,7 @@ import {
   LayoutDashboard,
   MessagesSquare,
   Network,
+  ScanSearch,
   Search,
   TestTube,
 } from "@lucide/svelte";
@@ -52,6 +53,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   history: {
     graph: GitGraph,
     diff: FileDiff,
+    investigate: ScanSearch,
   },
   insights: {
     pulse: Activity,

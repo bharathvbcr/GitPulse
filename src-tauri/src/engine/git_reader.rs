@@ -270,6 +270,10 @@ pub struct BlameLine {
     /// path across a rename. Present exactly when `previous_commit` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_path: Option<String>,
+    /// True when `--ignore-revs-file` caused git to skip the original commit
+    /// and attribute this line to a fallback commit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignored: bool,
 }
 
 /// One line in [`DiffPayload::text`] that matched `dc_redact::find_secret`.
@@ -1786,10 +1790,11 @@ impl GitReader {
         repo_path: &str,
         file_path: &str,
         revision: Option<&str>,
+        options: Option<&crate::engine::investigation::BlameOptions>,
     ) -> Result<Vec<BlameLine>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         if let Some(revision) = revision {
-            return blame_at_revision(&repo, file_path, revision);
+            return blame_at_revision(&repo, file_path, revision, options);
         }
         // Canonical join resolves existing prefixes through symlinks so a
         // symlinked directory cannot redirect the read outside the repository;
@@ -1812,11 +1817,10 @@ impl GitReader {
         // for every line). This Vec-only API cannot label a prefix as
         // incomplete, so hitting the cap must fail visibly instead of
         // returning partial data.
-        let result = git_text_capped(
-            &repo,
-            &["blame", "--porcelain", "--", file_path],
-            budget::MAX_BLAME_BYTES,
-        );
+        let owned_args =
+            crate::engine::investigation::build_blame_args(&repo, file_path, None, options)?;
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let result = git_text_capped(&repo, &arg_refs, budget::MAX_BLAME_BYTES);
         let (stdout, incomplete) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -7569,6 +7573,7 @@ fn blame_at_revision(
     repo: &Path,
     file_path: &str,
     revision: &str,
+    options: Option<&crate::engine::investigation::BlameOptions>,
 ) -> Result<Vec<BlameLine>, CommandError> {
     crate::engine::git_writer::validate_oid_or_revision(revision)?;
     // Lexical containment only: the path is read from a tree object, never
@@ -7582,11 +7587,10 @@ fn blame_at_revision(
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
     // Same literal-path note as the working-tree form: `git blame` takes a
     // path, not a pathspec, and rejects `:(literal)` magic.
-    let (stdout, incomplete) = git_text_capped(
-        repo,
-        &["blame", "--porcelain", oid, "--", file_path],
-        budget::MAX_BLAME_BYTES,
-    )?;
+    let owned_args =
+        crate::engine::investigation::build_blame_args(repo, file_path, Some(oid), options)?;
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let (stdout, incomplete) = git_text_capped(repo, &arg_refs, budget::MAX_BLAME_BYTES)?;
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
@@ -7636,6 +7640,7 @@ fn uncommitted_file_blame(repo: &Path, path: &Path) -> Result<Vec<BlameLine>, Co
             content: content.into(),
             previous_commit: None,
             previous_path: None,
+            ignored: false,
         };
         payload_bytes += blame_wire_bytes(&line)?;
         if payload_bytes > budget::MAX_BLAME_BYTES {
@@ -7725,6 +7730,8 @@ struct BlameGroup {
     /// the group's `filename` block restated (a commit that touched more than
     /// one path restates `previous` and `filename` per group).
     previous: Option<(String, String)>,
+    /// Set when git emitted `ignored` for this group under `--ignore-revs-file`.
+    ignored: bool,
 }
 
 fn malformed_blame(why: &str) -> CommandError {
@@ -7792,6 +7799,7 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 content: content.to_string(),
                 previous_commit,
                 previous_path,
+                ignored: open.ignored,
             });
             open.left -= 1;
         } else if let Some(oid) = blame_header_oid(line, oid_len) {
@@ -7824,6 +7832,7 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                         oid: oid.to_string(),
                         left: lines,
                         previous: commit.previous.clone(),
+                        ignored: false,
                     });
                     block_previous = None;
                 }
@@ -7853,6 +7862,8 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 commit.time = Some(time.parse().unwrap_or(0));
             } else if let Some(rest) = line.strip_prefix("previous ") {
                 block_previous = parse_blame_previous(rest, oid_len);
+            } else if line == "ignored" {
+                open.ignored = true;
             } else if line.starts_with("filename ") {
                 // `previous` precedes `filename` in a block, and a block that
                 // names a path restates it for this group even when absent.
@@ -7862,7 +7873,7 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 }
                 open.previous = block_previous.take();
             }
-            // committer*, summary, boundary, ignored, unblamable: not carried.
+            // committer*, summary, boundary, unblamable: not carried.
         }
     }
     if !cut_short && (awaiting_content || group.is_some_and(|open| open.left > 0)) {
@@ -13276,6 +13287,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     content: content.to_string(),
                     previous_commit,
                     previous_path,
+                    ignored: false,
                 });
             } else if let Some(author) = line.strip_prefix("author ") {
                 current_author = author.to_string();
@@ -13446,7 +13458,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     blame_json(&new),
                     "{file} at {revision:?}: --porcelain differs from --line-porcelain"
                 );
-                let shipped = GitReader::get_file_blame(path, file, revision).unwrap();
+                let shipped = GitReader::get_file_blame(path, file, revision, None).unwrap();
                 assert_eq!(
                     blame_json(&shipped),
                     blame_json(&old),
@@ -13480,19 +13492,19 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             moved.contains("\nfilename old.txt\n") && moved.contains("\nfilename moved.txt\n"),
             "the filename changes inside one file's blame: {moved}"
         );
-        let story = GitReader::get_file_blame(path, "story.txt", None).unwrap();
+        let story = GitReader::get_file_blame(path, "story.txt", None, None).unwrap();
         let authors: HashSet<&str> = story.iter().map(|l| l.author_name.as_str()).collect();
         assert_eq!(authors, HashSet::from(["Ann", "Bob", "Cy"]));
-        let latin = GitReader::get_file_blame(path, "latin.txt", None).unwrap();
+        let latin = GitReader::get_file_blame(path, "latin.txt", None, None).unwrap();
         // Git re-encodes the byte on its way out, so this names the author
         // whole; the lossy decode of a truly invalid name is the same call
         // for both parsers (they read the same `&str`).
         assert!(latin[0].author_name.starts_with("Ren"), "{:?}", latin[0]);
-        let crlf = GitReader::get_file_blame(path, "crlf.txt", None).unwrap();
+        let crlf = GitReader::get_file_blame(path, "crlf.txt", None, None).unwrap();
         assert_eq!(crlf[0].content, "one", "CRLF is stripped as it always was");
-        let nonl = GitReader::get_file_blame(path, "nonl.txt", None).unwrap();
+        let nonl = GitReader::get_file_blame(path, "nonl.txt", None, None).unwrap();
         assert_eq!(nonl[1].content, "last without newline");
-        assert!(GitReader::get_file_blame(path, "empty.txt", None)
+        assert!(GitReader::get_file_blame(path, "empty.txt", None, None)
             .unwrap()
             .is_empty());
     }
@@ -13655,7 +13667,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "the old format is past the cap for this file: {} bytes",
             old.0.len()
         );
-        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect("a 40,000-line one-commit file is under the bound");
         assert_eq!(lines.len(), 40_000);
         assert_eq!(lines[0].line_no, 1);
@@ -13675,7 +13687,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let dir = one_commit_big_file(200_000, 10, "Test User", "big");
         let path = dir.path().to_str().unwrap();
         for revision in [Some("HEAD"), None] {
-            let error = GitReader::get_file_blame(path, "big.txt", revision)
+            let error = GitReader::get_file_blame(path, "big.txt", revision, None)
                 .expect_err("a blame over the IPC budget must not be returned");
             let message = error.message();
             assert!(
@@ -13686,7 +13698,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         // The same payload is accepted below the bound.
         let small = one_commit_big_file(50_000, 10, "Test User", "big");
         let lines =
-            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None).unwrap();
+            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None, None)
+                .unwrap();
         assert_eq!(lines.len(), 50_000);
         assert!(blame_json(&lines).len() < budget::MAX_BLAME_BYTES);
     }
@@ -13698,7 +13711,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     fn blame_over_the_porcelain_cap_is_refused_for_size_never_partial() {
         let dir = one_commit_big_file(120_000, 100, "Test User", "big");
         let path = dir.path().to_str().unwrap();
-        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect_err("a blame over the cap must not be returned");
         let message = error.message();
         assert!(

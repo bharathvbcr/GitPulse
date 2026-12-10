@@ -5,8 +5,9 @@
   import { rowHeight } from "../ui/density";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
-  import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
+  import { Bug, CornerLeftUp, FileCode, ScanSearch, Search, Undo2, X } from "@lucide/svelte";
   import { openSuspectsFor } from "../codeintel/openSuspects";
+  import { openInvestigation } from "../investigation/openInvestigation";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { coverageHitClass } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
@@ -580,6 +581,22 @@
           title="Find suspects for this file: which commit since the last known good could have broken it, ranked by what the call graph reaches"
         >
           <Bug size={12} /> Suspects
+        </button>
+        <button
+          type="button"
+          data-blame-investigate
+          onclick={() =>
+            openInvestigation({
+              mode: "blame",
+              filePath: atRevision?.path ?? filePath,
+              revision: atRevision?.revision ?? null,
+              inspectorTab: "blame",
+              autoRun: true,
+            })}
+          class="shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded-md font-sans text-meta text-textMuted hover:text-textPrimary hover:bg-surfaceHover transition-colors"
+          title="Open this file in the Investigation workbench with filtered blame (-w, -M, -C), rename-following history, and line evolution"
+        >
+          <ScanSearch size={12} /> Investigate
         </button>
       {/if}
       {#if atRevision}

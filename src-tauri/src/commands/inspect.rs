@@ -393,8 +393,91 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    options: Option<crate::engine::investigation::BlameOptions>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    off_thread(move || {
+        GitReader::get_file_blame(
+            &repo_path,
+            &file_path,
+            revision.as_deref(),
+            options.as_ref(),
+        )
+    })
+    .await
+}
+
+/// Rename-following file history (`git log --follow`) with pagination and
+/// space-safe literal pathspec handling. Supports cooperative cancellation via
+/// the shared query-cancel registry.
+#[tauri::command(async)]
+pub async fn cmd_investigate_file_history(
+    repo_path: String,
+    file_path: String,
+    options: Option<crate::engine::investigation::FileHistoryOptions>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::investigation::FileHistoryReport, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::investigation::InvestigationEngine::file_history(
+            &repo_path,
+            &file_path,
+            &options.unwrap_or_default(),
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+/// Line-range evolution history (`git log -L <start>,<end>:<file_path>`).
+/// Supports cooperative cancellation via the shared query-cancel registry.
+#[tauri::command(async)]
+pub async fn cmd_investigate_line_history(
+    repo_path: String,
+    file_path: String,
+    start_line: usize,
+    end_line: usize,
+    options: Option<crate::engine::investigation::LineHistoryOptions>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::investigation::LineHistoryReport, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::investigation::InvestigationEngine::line_history(
+            &repo_path,
+            &file_path,
+            start_line,
+            end_line,
+            &options.unwrap_or_default(),
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+/// Pickaxe (`-S`) or diff-regex (`-G`) search across commit history.
+/// Supports cooperative cancellation via the shared query-cancel registry.
+#[tauri::command(async)]
+pub async fn cmd_investigate_pickaxe(
+    repo_path: String,
+    pattern: String,
+    options: Option<crate::engine::investigation::PickaxeOptions>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::investigation::PickaxeReport, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::investigation::InvestigationEngine::pickaxe(
+            &repo_path,
+            &pattern,
+            &options.unwrap_or_default(),
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
 }
 
 #[tauri::command(async)]
