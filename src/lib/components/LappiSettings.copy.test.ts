@@ -11,24 +11,24 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "LappiSettings.svelte"), "utf8");
+const copy = COPY_CATALOG.settings.commitTypeAssistant;
 
-/** The `description` attribute of the toggle whose `label` is `label`. */
-function descriptionOf(label: string): string {
-  const at = source.indexOf(`label="${label}"`);
-  expect(at, `no toggle labelled "${label}"`).toBeGreaterThan(0);
-  const match = /description="([^"]*)"/.exec(source.slice(at));
-  expect(match, `"${label}" has no description`).not.toBeNull();
-  return match![1];
-}
+describe("the Ask local assistant switch", () => {
+  const description = copy.askDescription;
 
-describe("the Ask Lappi switch", () => {
-  const description = descriptionOf("Ask Lappi on ambiguous commit types");
+  it("wires LappiSettings.svelte to the typed copy catalog", () => {
+    expect(source).toContain("COPY_CATALOG.settings.commitTypeAssistant.askLabel");
+    expect(source).toContain("COPY_CATALOG.settings.commitTypeAssistant.askDescription");
+    expect(source).toContain("COPY_CATALOG.settings.commitTypeAssistant.recordLabel");
+    expect(source).toContain("COPY_CATALOG.settings.commitTypeAssistant.recordDescription");
+  });
 
-  it("says the staged diff is sent to the local Lappi process", () => {
-    expect(description).toContain("staged diff is sent to the local Lappi process");
+  it("says the staged diff is sent to the local commit type assistant process", () => {
+    expect(description).toContain("staged diff is sent to the local commit type assistant process");
   });
 
   it("says where it goes, and that AI commit-message generation is separate", () => {
@@ -55,7 +55,7 @@ describe("the Ask Lappi switch", () => {
 
 describe("the record switch", () => {
   it("still says it keeps no patch or message and uploads nothing", () => {
-    const description = descriptionOf("Record Lappi caller data (local only)");
+    const description = copy.recordDescription;
     expect(description).toContain("never the patch or the message");
     expect(description).toContain("Nothing is uploaded");
   });

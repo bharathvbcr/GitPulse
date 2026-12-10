@@ -21,6 +21,7 @@
     MessagesSquare,
   } from "@lucide/svelte";
   import { maviStore } from "../../mavi/store.svelte";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
@@ -161,7 +162,7 @@
     const confirmed = await askConfirm({
       title: "Discard changes",
       message: agent?.working
-        ? `The Mavi thread "${agent.title}" is editing ${path} right now. Discard all uncommitted changes to it anyway? This cannot be undone, and the agent may write to it again.`
+        ? COPY_CATALOG.agents.discardActiveThreadWarning(agent.title, path)
         : `Discard all uncommitted changes to ${path}? This cannot be undone.`,
       confirmLabel: "Discard changes",
     });
@@ -362,7 +363,7 @@
             type="button"
             class="w-full p-2 rounded-xl border border-edgeSoft bg-surface/50 hover:border-border flex items-center gap-2 text-left"
             onclick={() => openThread(thread.key)}
-            title="Open this conversation in Mavi"
+            title={COPY_CATALOG.agents.openConversationTitle}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.waiting ? 'text-warn' : thread.working ? 'text-accent' : 'text-textMuted'}" />
             <span class="min-w-0 flex-1">
@@ -415,7 +416,7 @@
                       class="gp-chip shrink-0"
                       data-kind="label"
                       data-tone={agent.working ? "accent" : "neutral"}
-                      title="Edited by the Mavi thread “{agent.title}”"
+                      title={COPY_CATALOG.agents.editedByThreadTitle(agent.title)}
                     >
                       <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
                     </span>

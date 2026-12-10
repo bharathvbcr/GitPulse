@@ -10,6 +10,7 @@
   import { childTabs, type ChildCard } from "../../mavi/childTabs.svelte";
   import { sessionByNativeId, terminalSessions } from "../../terminal/sessionRegistry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
 
   let {
     threadKey,
@@ -76,7 +77,7 @@
           <button class="gp-btn" data-variant={card.state === "needs_input" ? "primary" : undefined} onclick={() => open(card)}>
             <SquareTerminal size={12} aria-hidden="true" /> Open tab
           </button>
-          <button class="gp-btn" onclick={() => ask(card)}>Ask Mavi to read it</button>
+          <button class="gp-btn" onclick={() => ask(card)}>{COPY_CATALOG.agents.askAgentsToReadIt}</button>
           {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">{notes[card.sessionId]}</span>{/if}
         </footer>
       </section>

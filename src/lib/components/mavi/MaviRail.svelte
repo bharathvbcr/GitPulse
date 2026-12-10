@@ -15,6 +15,7 @@
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
 
   let {
     onNew,
@@ -119,7 +120,7 @@
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
-        `Removes “${record.title}” from Mavi's list` +
+        COPY_CATALOG.agents.removeThreadFromList(record.title) +
         (live ? " and ends its agent" : "") +
         ". Claude Code keeps the conversation's transcript" +
         (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
@@ -141,7 +142,7 @@
 <nav
   bind:this={navEl}
   class="mavi-rail flex flex-col min-h-0 h-full"
-  aria-label="Mavi threads"
+  aria-label={COPY_CATALOG.agents.threadsLabel}
   onkeydown={handleRailKeydown}
 >
   <div class="mavi-rail-head flex items-center gap-2">

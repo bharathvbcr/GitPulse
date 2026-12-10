@@ -1,5 +1,6 @@
 import type { ViewTab } from "../repos/persist";
 import type { PolicyStatus } from "../stores/harnessStore";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 /**
  * What a section needs from the reader right now, for the header switcher.
@@ -68,7 +69,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "amber",
       count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      reason: COPY_CATALOG.agents.waitingAttentionReason(waiting),
     };
   }
   const failed = context.maviFailed ?? 0;
@@ -76,7 +77,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "rose",
       count: null,
-      reason: failed === 1 ? "A Mavi thread failed" : `${failed} Mavi threads failed`,
+      reason: COPY_CATALOG.agents.failedAttentionReason(failed),
     };
   }
   return null;

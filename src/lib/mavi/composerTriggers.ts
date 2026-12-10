@@ -1,4 +1,5 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export type TriggerKind = "/" | "@" | "&";
 
@@ -79,7 +80,7 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     id: "customize",
     command: "/customize",
     label: "Customize layout",
-    description: "Open Mavi layout and behavior settings",
+    description: COPY_CATALOG.agents.composerSettingsDescription,
     kind: "action",
   },
   {

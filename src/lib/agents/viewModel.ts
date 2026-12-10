@@ -6,6 +6,7 @@ import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type A
 import { displayName, identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKindLabel } from "../work/agentWorktree";
 import type { MaviAgentRow } from "../mavi/agentsRows";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export type AgentGroupMode = "auto" | "repo" | "flat";
 
@@ -96,7 +97,7 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
       row.presence,
       row.attention,
       row.status,
-      "Mavi thread",
+      COPY_CATALOG.agents.threadLabel,
     ]
       .join("\n")
       .toLowerCase();

@@ -1,6 +1,7 @@
 import type { HostOS } from "../platform";
 import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
 import { TOUR_STEPS, type TourStepId } from "./productTour";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export interface TourChapterMeta {
   readonly id: TourStepId;
@@ -80,7 +81,7 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "git-views",
     title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
+    detail: COPY_CATALOG.agents.productTourViewsDetail,
   },
   {
     id: "agents-worktrees",

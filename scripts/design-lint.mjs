@@ -237,6 +237,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectCatalogEntries } from "../src/lib/ui/copy/catalog.ts";
 import { BANNED_UI_TERMS, RETIRED_VERB_TERMS } from "../src/lib/ui/copy/vocabulary.ts";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -1228,6 +1229,29 @@ const GLOBAL_BANNED_TERMS = BANNED_UI_TERMS.map((t) => ({
   pattern: new RegExp(t.pattern.source, t.pattern.flags.includes("g") ? t.pattern.flags : `${t.pattern.flags}g`),
 }));
 
+export const COPY_CATALOG_FILE = "src/lib/ui/copy/catalog.ts";
+
+/**
+ * Validates every entry registered in the centralized typed copy catalog
+ * against `BANNED_UI_TERMS`. Exported so tests can verify catalog validation
+ * directly alongside `design-lint.mjs`.
+ * @param {readonly { key: string, text: string }[]} [entries]
+ * @returns {{ key: string, hit: string, term: string, use: string }[]}
+ */
+export function lintCopyCatalog(entries = collectCatalogEntries()) {
+  /** @type {{ key: string, hit: string, term: string, use: string }[]} */
+  const findings = [];
+  for (const entry of entries) {
+    for (const term of GLOBAL_BANNED_TERMS) {
+      for (const hit of entry.text.matchAll(term.pattern)) {
+        if (isVendorTermUse(term.term, entry.text, hit.index ?? 0, hit[0].length)) continue;
+        findings.push({ key: entry.key, hit: hit[0], term: term.term, use: term.use });
+      }
+    }
+  }
+  return findings;
+}
+
 /**
  * `RETIRED_VERB_TERMS` anchored to the start of a label, so "Retry search" and
  * "Reload" are hits and "Nothing to reload" is not: a verb is retired as the
@@ -1817,6 +1841,11 @@ export const RULES = [
         for (const verb of LEADING_RETIRED_VERBS) {
           const hit = verb.pattern.exec(s.text);
           if (hit) report(s.start + (hit.index ?? 0) + hit[0].length - hit[0].trimStart().length, `"${hit[0].trim()}" (retired verb ${verb.term}) as a label: say "${verb.use}"`, verb.term);
+        }
+      }
+      if (m.file === COPY_CATALOG_FILE) {
+        for (const f of lintCopyCatalog()) {
+          report(0, `catalog[${f.key}] "${f.hit}" (${f.term}): say "${f.use}"`, f.term);
         }
       }
     },

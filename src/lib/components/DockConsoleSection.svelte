@@ -13,6 +13,7 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import {
     AlertCircle,
     ArrowUpRight,
@@ -1020,7 +1021,7 @@
                 onclick={() => onAskMavi(buildMaviDiagnosticPrompt(entry, analysis))}
               >
                 <MessagesSquare size={10} aria-hidden="true" />
-                <span>Ask Mavi</span>
+                <span>{COPY_CATALOG.agents.askAgents}</span>
               </button>
             {/if}
 

@@ -43,6 +43,7 @@
     selectionWire,
   } from "../workbench/taskModel";
   import { harnessStore } from "../stores/harnessStore";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { manviFocusHint } from "../ui/manviFocus";
@@ -719,7 +720,7 @@
   }
 </script>
 
-<section class="manvi-assist" class:quick aria-label="Manvi task assist">
+<section class="manvi-assist" class:quick aria-label={COPY_CATALOG.settings.taskAssist.sectionAriaLabel}>
   {#if !quick}
     <div class="assist-head">
       <Sparkles size={13} class="text-accent shrink-0" />
@@ -816,7 +817,11 @@
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if proposal && liveEnhancement(proposal, now)}
     <p class="meta" role="status">
-      {proposal.state === "running" ? "Manvi is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
+      {proposal.state === "running"
+        ? COPY_CATALOG.settings.taskAssist.drafting
+        : proposal.state === "cancel_requested"
+          ? COPY_CATALOG.settings.taskAssist.waitingForCancellation
+          : COPY_CATALOG.settings.taskAssist.waitingToStart}
       {#if expiredLive} The deadline passed; termination is unconfirmed.{/if}
     </p>
   {/if}

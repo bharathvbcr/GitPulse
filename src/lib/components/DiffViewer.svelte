@@ -14,6 +14,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { rowHeight, scaledRowHeight } from "../ui/density";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
 
   const parseCache = createParseCache();
 
@@ -1231,7 +1232,7 @@
       if (res.sent) {
         toastStore.success(
           target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
+            ? COPY_CATALOG.agents.openedComposerWithReviewComments(reviewComments.length)
             : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
         );
       }
@@ -3166,7 +3167,7 @@
             data-testid="diff-send-review-comments-mavi"
             onclick={() => void sendReviewComments("mavi")}
           >
-            Send to Mavi
+            {COPY_CATALOG.agents.sendToAgents}
           </button>
           <button
             type="button"

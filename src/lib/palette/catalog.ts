@@ -18,6 +18,7 @@ import { hostPlatform } from "../stores/platformStore";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import { PALETTE_MODES, type PaletteItem, type PaletteMode } from "./model";
 import { MANVI_FOCUS_LIST, type ManviFocusId } from "../ui/manviFocus";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 import { openManviFocus } from "../ui/openManviFocus";
 import { openConflicts } from "../ui/workConflicts";
 import { policyActivityVisible } from "../harness/policyActivityVisible";
@@ -297,12 +298,12 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
-    { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
+    { id: "mavi:new", label: COPY_CATALOG.agents.newThreadPalette, category: COPY_CATALOG.navigation.agents.label, icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",
-      label: "Ask about the open file in Mavi",
+      label: COPY_CATALOG.agents.askAboutOpenFilePalette,
       description: state.selectedFilePath ?? undefined,
-      category: "Mavi",
+      category: COPY_CATALOG.navigation.agents.label,
       icon: MessagesSquare,
       keywords: "agent chat explain review",
       disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first."),
@@ -315,9 +316,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       .slice(0, MAX_PALETTE_THREADS)
       .map((record) => ({
         id: `mavi:thread:${record.key}`,
-        label: `Open Mavi thread: ${record.title}`,
+        label: COPY_CATALOG.agents.openThreadAriaLabel(record.title),
         description: targetLabel(record.target),
-        category: "Mavi",
+        category: COPY_CATALOG.navigation.agents.label,
         icon: MessagesSquare,
         badge: STATUS_LABEL[maviStore.status(record)],
         action: () => showMaviThread(record.key),

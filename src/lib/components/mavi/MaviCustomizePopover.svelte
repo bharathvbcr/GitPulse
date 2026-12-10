@@ -20,6 +20,7 @@
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
   import Toggle from "../Toggle.svelte";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
 
   const uid = $props.id();
 
@@ -82,7 +83,7 @@
     bind:this={triggerEl}
     aria-expanded={open}
     aria-haspopup="dialog"
-    aria-label="Customize Mavi"
+    aria-label={COPY_CATALOG.agents.customizeAgents}
     title="Customize layout and behavior"
     data-testid="mavi-customize-btn"
     onclick={() => {
@@ -103,7 +104,7 @@
       class="mavi-customize-panel fixed gp-menu w-80"
       style:z-index={LAYERS.MENU}
       role="dialog"
-      aria-label="Customize Mavi"
+      aria-label={COPY_CATALOG.agents.customizeAgents}
     >
       <div class="p-2.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2">
@@ -115,7 +116,7 @@
             data-size="sm"
             data-testid="mavi-customize-reset"
             onclick={() => maviPrefs.reset()}
-            title="Restore all Mavi layout and display defaults"
+            title={COPY_CATALOG.agents.restoreDefaultsTitle}
           >
             <RotateCcw size={11} aria-hidden="true" />
             <span>Reset defaults</span>

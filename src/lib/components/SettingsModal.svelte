@@ -16,6 +16,7 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import {
     Settings,
     ShieldCheck,
@@ -823,7 +824,7 @@
     { id: "language", label: "Language bar" },
     { id: "cadence", label: "Commit cadence" },
     { id: "host_load", label: "Host load meter" },
-    { id: "manvi", label: "Manvi badge" },
+    { id: "manvi", label: COPY_CATALOG.settings.statusBar.manviBadge },
     { id: "palette", label: "Palette button" },
     { id: "shortcuts", label: "Shortcuts button" },
   ];
@@ -1282,9 +1283,9 @@
                     </div>
                     <div data-setting="harness-badges" hidden={!shown("harness-badges")}>
                       <SettingToggle
-                        label="Manvi status"
-                        description="Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks."
-                        ariaLabel="Show Manvi status"
+                        label={COPY_CATALOG.settings.statusBar.manviStatusLabel}
+                        description={COPY_CATALOG.settings.statusBar.manviStatusDescription}
+                        ariaLabel={COPY_CATALOG.settings.statusBar.manviStatusAriaLabel}
                         checked={$interfaceStore.showHarnessBadges}
                         onchange={(next) => interfaceStore.setShowHarnessBadges(next)}
                       />

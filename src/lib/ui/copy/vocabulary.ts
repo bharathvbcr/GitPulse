@@ -349,6 +349,42 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
     use: "Couldn't",
     note: 'The error voice is the contraction: "Couldn\'t read this file", "The log couldn\'t be read". Wire and protocol strings, text compared against Rust, comments and fixture data that mirrors a backend message keep their words; the lint reads user-string positions only, and a deliberate exception goes in the config allow list with a reason.',
   },
+  {
+    term: "GitPulse",
+    pattern: /(?<![\w./:-])(?:GitPulse|GITPULSE)(?![\w/-])/,
+    use: "Waylode",
+    note: "Retired product name. Import PRODUCT_BRAND from src/lib/ui/copy/catalog.ts instead of hardcoding a brand literal.",
+  },
+  {
+    term: "Mavi",
+    pattern: /(?<![\w./-])Mavi(?![\w/-])/i,
+    use: "Agents",
+    note: "Retired agent-surface name that collided with Manvi. Use plain Agents copy from src/lib/ui/copy/catalog.ts.",
+  },
+  {
+    term: "Lappi",
+    pattern: /(?<![\w./-])Lappi(?![\w/-])/i,
+    use: "Commit type assistant",
+    note: "Internal subsystem codename. Use Commit type assistant copy from src/lib/ui/copy/catalog.ts.",
+  },
+  {
+    term: "Pure-ODB",
+    pattern: /\bpure[- ]odb\b/i,
+    use: "Waylode",
+    note: "Internal Git plumbing jargon. Use Waylode conflict proposals copy from src/lib/ui/copy/catalog.ts.",
+  },
+  {
+    term: "ODB",
+    pattern: /\bodb\b/i,
+    use: "Describe the action in plain terms",
+    note: "Internal Git object database abbreviation. Use plain workflow labels such as Apply resolved files.",
+  },
+  {
+    term: "refs/gitpulse/",
+    pattern: /\brefs\/gitpulse\//i,
+    use: "Describe the saved state in plain terms",
+    note: "Internal Git ref namespace. Keep ref paths in backend IPC payloads and hide them behind plain UI labels.",
+  },
 ];
 
 /**

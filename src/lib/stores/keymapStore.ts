@@ -1,5 +1,6 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
@@ -89,11 +90,11 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", description: "Jump to next agent needing input" },
   { id: "agents.open", label: "Open Agents", scope: "global", description: "Open Agents surface" },
   { id: "fleet.open", label: "Open Fleet", scope: "global", description: "Open Fleet surface" },
-  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: "Hide secondary views and focus Work + Mavi + Dock" },
-  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", description: "Approve active Mavi permission prompt (⌘Enter)" },
-  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", description: "Deny active Mavi permission prompt (⌘⌫)" },
-  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", description: "Jump to next Mavi thread awaiting input (]w)" },
-  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", description: "Jump to previous Mavi thread awaiting input ([w)" },
+  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: COPY_CATALOG.agents.keymap.toggleFocusDescription },
+  { id: "mavi.approve", label: COPY_CATALOG.agents.keymap.approveLabel, scope: "global", description: `${COPY_CATALOG.agents.keymap.approveDescription} (⌘Enter)` },
+  { id: "mavi.deny", label: COPY_CATALOG.agents.keymap.denyLabel, scope: "global", description: `${COPY_CATALOG.agents.keymap.denyDescription} (⌘⌫)` },
+  { id: "mavi.next_waiting", label: COPY_CATALOG.agents.keymap.nextWaitingLabel, scope: "global", description: `${COPY_CATALOG.agents.keymap.nextWaitingDescription} (]w)` },
+  { id: "mavi.prev_waiting", label: COPY_CATALOG.agents.keymap.prevWaitingLabel, scope: "global", description: `${COPY_CATALOG.agents.keymap.prevWaitingDescription} ([w)` },
   { id: "worktree.next_review", label: "Next worktree review", scope: "global", description: "Step to next worktree in review stepper (]l)" },
   { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", description: "Step to previous worktree in review stepper ([l)" },
   { id: "diff.next_file", label: "Next diff file", scope: "diff", description: "Jump to next file in diff rail (]f)" },

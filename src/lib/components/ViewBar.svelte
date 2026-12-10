@@ -27,6 +27,7 @@
   import { focusModeStore } from "../stores/focusModeStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { plural } from "../agents/plane";
@@ -264,7 +265,7 @@
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
         ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+        : COPY_CATALOG.agents.agentFocusEnterTitle(shortcutTextLabel("⌘⇧Z", $hostPlatform.os))}
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />

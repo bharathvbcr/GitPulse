@@ -29,6 +29,7 @@
     type MaviSummaryEngine,
   } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
@@ -215,7 +216,7 @@
   async function openInSplit(key: string | null = null) {
     const id = await maviStore.split(key);
     if (id === null) {
-      toastStore.info(`Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`);
+      toastStore.info(COPY_CATALOG.agents.maxPanesToast(MAX_MAVI_PANES));
       return;
     }
     focusPath = null;
@@ -341,7 +342,7 @@
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <p class="gp-notice gp-notice-error text-meta" role="alert">{COPY_CATALOG.agents.hostUnreachable(initError)}</p>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}

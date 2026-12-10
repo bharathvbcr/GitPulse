@@ -61,6 +61,30 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["The log could not be read", "Could not save", "COULD NOT RUN"],
     miss: ["The log couldn't be read", "Couldn't save", "could nothing", "discourse could notably"],
   },
+  GitPulse: {
+    hit: ["Welcome to GitPulse", "GITPULSE Health", "No GitPulse hook"],
+    miss: ["Waylode", "repo:gitpulse", "gitpulse_complete_task", "refs/gitpulse/ops", "path/GitPulse"],
+  },
+  Mavi: {
+    hit: ["Open Mavi", "Send to Mavi", "Mavi threads"],
+    miss: ["Agents", "mavi/handoff.ts", "mavi-pane", "Manvi"],
+  },
+  Lappi: {
+    hit: ["Ask Lappi on ambiguous commit types", "Lappi"],
+    miss: ["Commit type assistant", "lappi/request.rs", "lappi-settings", "lappiStore"],
+  },
+  "Pure-ODB": {
+    hit: ["Pure-ODB conflict proposals", "pure odb merge"],
+    miss: ["Waylode conflict proposals", "pure-object"],
+  },
+  ODB: {
+    hit: ["Build resolved ODB tree", "Resolved ODB tree"],
+    miss: ["Apply resolved files", "adobe", "nodbin"],
+  },
+  "refs/gitpulse/": {
+    hit: ["refs/gitpulse/proposals/p1", "under refs/gitpulse/turns/", "under refs/gitpulse/ops"],
+    miss: ["saved proposals", "refs/heads/main", "refs/waylode/turns/"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -87,10 +111,15 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "GitPulse",
+        "Lappi",
         "MANVI",
+        "Mavi",
+        "ODB",
         "Options",
         "Oops",
         "Preferences",
+        "Pure-ODB",
         "attempt",
         "code graph",
         "codeintel",
@@ -105,6 +134,7 @@ describe("BANNED_UI_TERMS contract", () => {
         "min rung",
         "posture",
         "project",
+        "refs/gitpulse/",
         "repo",
         "repo map",
         "rung",

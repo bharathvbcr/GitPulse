@@ -4,6 +4,7 @@
  * Linear-style parent-subtask breakdown & task-linked coordination threads.
  */
 import { invoke } from "../ipc/invoke";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 import { isCaseInsensitiveFs } from "../repos/paths";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import type { OpenTabRef } from "../workbench/openMembership";
@@ -318,9 +319,7 @@ export function buildInboxHandoffPrompt(
   } else if (!ask && thread.latest_msg?.body) {
     lines.push(`Latest message: ${thread.latest_msg.body}`);
   }
-  lines.push(
-    `Coordinate progress and post updates on GitPulse inbox thread "${thread.thread_key}".`
-  );
+  lines.push(COPY_CATALOG.agentPrompts.collaborationInbox(thread.thread_key));
 
   const joined = lines.join("\n").replace(/\u0000/g, "").trim();
   const encoder = new TextEncoder();

@@ -1,4 +1,5 @@
 import { askConfirm } from "../stores/modalStore";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 import { uninstallExternalTool, type ExternalTool } from "./externalTools";
 
 export interface UninstallDeps {
@@ -17,10 +18,11 @@ export async function confirmAndUninstall(
   tool: ExternalTool,
   deps: UninstallDeps = { askConfirm, uninstallExternalTool },
 ): Promise<boolean> {
+  const copy = COPY_CATALOG.dialogs.confirmUninstall(tool);
   const confirmed = await deps.askConfirm({
-    title: `Remove ${tool}?`,
-    message: `Removes the GitPulse-owned ${tool} binary if it lives in the app bin directory. A cargo or go install on PATH is left on disk.`,
-    confirmLabel: "Remove",
+    title: copy.title,
+    message: copy.message,
+    confirmLabel: copy.confirmLabel,
     destructive: true,
   });
   if (!confirmed) return false;

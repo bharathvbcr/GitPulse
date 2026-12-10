@@ -33,6 +33,7 @@
   import { currentRepoPath } from "../stores/repoStore";
   import { notificationRoutingStore } from "../notifications/routing";
   import Checkbox from "./Checkbox.svelte";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
 
   let { active = true }: { active?: boolean } = $props();
 
@@ -266,7 +267,7 @@
       </button>
     </div>
     <p class="text-textMuted leading-snug">
-      Routes Mavi alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
+      {COPY_CATALOG.agents.alertsSeverityPrefix} (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
     </p>
     <Checkbox
       label="Allow Blocking Permission/Conflict alerts during Focus / DND and quiet hours"

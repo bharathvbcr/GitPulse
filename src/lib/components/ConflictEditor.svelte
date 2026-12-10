@@ -146,6 +146,7 @@
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import ConflictComparison from "./ConflictComparison.svelte";
 
   const contentRevisions = repoStore.contentRevisions;
@@ -472,6 +473,12 @@
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
+  const PROPOSAL_REF_PREFIX = "refs/gitpulse/proposals/";
+
+  function formatProposalOptionLabel(refName: string): string {
+    return refName.startsWith(PROPOSAL_REF_PREFIX) ? refName.slice(PROPOSAL_REF_PREFIX.length) : refName;
+  }
+
   let proposalRefs = $state<string[]>([]);
   let selectedProposalRef = $state("");
   let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
@@ -492,7 +499,7 @@
       const refs: string[] = [];
       for (const ns of inv.namespaces ?? []) {
         for (const sample of ns.samples ?? []) {
-          if (sample.refname.startsWith("refs/gitpulse/proposals/")) {
+          if (sample.refname.startsWith(PROPOSAL_REF_PREFIX)) {
             refs.push(sample.refname);
           }
         }
@@ -598,34 +605,28 @@
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
   <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+    <summary>{COPY_CATALOG.conflicts.proposals.title}{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
+      <p class="m-0 text-meta text-textMuted">{COPY_CATALOG.conflicts.proposals.helper}</p>
       <div class="flex flex-wrap items-center gap-1.5">
-        {#if proposalRefs.length > 0}
-          <select
-            class="gp-select"
-            data-testid="proposal-ref-select"
-            bind:value={selectedProposalRef}
-          >
-            {#each proposalRefs as refName (refName)}
-              <option value={refName}>{refName}</option>
-            {/each}
-          </select>
-        {/if}
-        <input
-          type="text"
-          class="gp-field min-w-56 flex-1 font-mono text-meta"
-          data-testid="proposal-ref-input"
+        <select
+          class="gp-select min-w-56 flex-1 text-meta"
+          data-testid="proposal-ref-select"
+          aria-label={COPY_CATALOG.conflicts.proposals.selectAriaLabel}
           bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
-        />
+        >
+          <option value="">{COPY_CATALOG.conflicts.proposals.selectPlaceholder}</option>
+          {#each proposalRefs as refName (refName)}
+            <option value={refName}>{formatProposalOptionLabel(refName)}</option>
+          {/each}
+        </select>
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
           data-testid="proposal-refresh-btn"
           onclick={() => void refreshProposalRefs(true)}
-        >Refresh refs</button>
+        >{COPY_CATALOG.conflicts.proposals.refreshList}</button>
         <button
           type="button"
           class="gp-btn"
@@ -634,7 +635,7 @@
           data-testid="proposal-load-btn"
           disabled={!selectedProposalRef.trim() || proposalLoading}
           onclick={() => void inspectProposal()}
-        >{proposalLoading ? "Loading…" : "Load proposal"}</button>
+        >{proposalLoading ? COPY_CATALOG.conflicts.proposals.loading : COPY_CATALOG.conflicts.proposals.loadProposal}</button>
       </div>
       {#if proposalError}
         <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
@@ -642,7 +643,7 @@
       {#if proposalSnapshot}
         <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
           <div class="flex flex-wrap justify-between gap-2 text-meta">
-            <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
+            <span><strong>{formatProposalOptionLabel(proposalSnapshot.proposal_ref)}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
             <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
           </div>
           {#each proposalSnapshot.files as pfile (pfile.file_path)}
@@ -692,13 +693,13 @@
               data-testid="proposal-build-tree-btn"
               disabled={proposalBuilding || proposalSnapshot.files.length === 0}
               onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+            >{proposalBuilding ? COPY_CATALOG.conflicts.proposals.applying : COPY_CATALOG.conflicts.proposals.applyAction}</button>
           </div>
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          {COPY_CATALOG.conflicts.proposals.resolvedSnapshotPrefix} <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
         </div>
       {/if}
     </div>

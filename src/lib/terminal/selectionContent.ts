@@ -11,6 +11,7 @@
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { detectLanguageFromPath } from "../files/syntaxHighlight";
 import { safeBlock, safeText } from "./agentPromptText";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 const encoder = new TextEncoder();
 const byteLength = (text: string) => encoder.encode(text).length;
@@ -84,8 +85,8 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
     const left = lines.length - count;
     const range = `lines ${first + count}-${last}`;
     return count === 0
-      ? `${header}\n[GitPulse: ${left} ${left === 1 ? "line" : "lines"} not included (${range}); the first line alone exceeds the ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`
-      : `${block}\n[GitPulse: ${left} more ${left === 1 ? "line" : "lines"} not included (${range}); ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`;
+      ? `${header}\n${COPY_CATALOG.agentPrompts.selectionOmittedFirstLine(left, range, AGENT_MESSAGE_MAX_BYTES)}`
+      : `${block}\n${COPY_CATALOG.agentPrompts.selectionOmittedMore(left, range, AGENT_MESSAGE_MAX_BYTES)}`;
   };
 
   // Lines past the bound cannot fit, so only a prefix of them is a candidate.
@@ -105,7 +106,7 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
   let text = build(lo);
   if (byteLength(text) > AGENT_MESSAGE_MAX_BYTES) {
     // Only a header too long to fit even alone gets here (a path of thousands of characters).
-    const note = `[GitPulse: ${lines.length} lines not included]`;
+    const note = COPY_CATALOG.agentPrompts.selectionOmittedAll(lines.length);
     text = `${safeText(input.path).slice(0, 512)}\n${note}`;
     return { text, omittedLines: lines.length };
   }

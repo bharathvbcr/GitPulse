@@ -23,6 +23,7 @@
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -395,7 +396,7 @@
       await applyReplacement("");
       if (busyHere) {
         newWorktree = true;
-        toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
+        toastStore.info(COPY_CATALOG.agents.anotherThreadRequiresWorktreeToast);
       } else {
         newWorktree = !newWorktree;
       }
@@ -758,7 +759,7 @@
     e.preventDefault();
     void start();
   }}
-  aria-label="New Mavi thread"
+  aria-label={COPY_CATALOG.agents.newThread}
 >
   <!-- Justified: HTML5 drag-and-drop dropzone on the new-thread composer card; interactive controls sit inside. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1044,7 +1045,7 @@
                     <Checkbox
                       label="Run in a new worktree"
                       description={busyHere
-                        ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
+                        ? COPY_CATALOG.agents.anotherThreadNeedsWorktreeHint
                         : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
                       checked={newWorktree}
                       onchange={(next) => (newWorktree = next)}

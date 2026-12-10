@@ -12,6 +12,7 @@
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
@@ -205,7 +206,7 @@
       if (res.sent) {
         toastStore.success(
           target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
+            ? COPY_CATALOG.agents.openedComposerWithReviewComments(prComments.length)
             : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
         );
       }
@@ -350,7 +351,7 @@
               data-testid="pr-send-review-comments-mavi"
               onclick={() => void sendPrCommentsToAgent("mavi")}
             >
-              Send to Mavi
+              {COPY_CATALOG.agents.sendToAgents}
             </button>
             <button
               type="button"

@@ -9,6 +9,7 @@
   import { manviFocusHint, manviSectionId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
   import { loadOnce } from "../settings/loadOnce";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import BrandMark from "./BrandMark.svelte";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
@@ -306,7 +307,7 @@
           title={manviFocusHint("model")}
           onclick={() => openManviFocus("model")}
         >
-          Choose Manvi model
+          {COPY_CATALOG.settings.manviSteward.chooseModelButton}
         </button>
       </div>
     </div>
@@ -334,8 +335,8 @@
 
   <div class="space-y-1">
     <SettingToggle
-      label="Enable Manvi system steward (global default)"
-      description="On by default once Manvi has a configured cloud model (explicit cloud selection, ~/.anthropic-accounts, or a saved Keychain Claude key) or local model. Runs on the interval below and wakes early when host load enters severe pressure."
+      label={COPY_CATALOG.settings.manviSteward.enableLabel}
+      description={COPY_CATALOG.settings.manviSteward.enableDescription}
       checked={settings.enabled}
       disabled={busy || !readOk}
       onchange={(next) => void saveGlobal({ enabled: next })}

@@ -11,6 +11,7 @@ import { normalizeFamily } from "../ui/appearance/fonts";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
 
@@ -35,7 +36,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "full-agentic",
     name: "Full Agentic",
-    summary: "Every view, surface, Mavi, DevMap, Manvi, and live background worker enabled.",
+    summary: COPY_CATALOG.settings.profiles.fullSuiteSummary,
     disabledFeatures: [],
     prefsPatch: {
       hiddenViews: [],

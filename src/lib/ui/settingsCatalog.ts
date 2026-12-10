@@ -3,6 +3,7 @@ import {
   type SettingsSectionId,
 } from "./settingsSections";
 import type { InterfacePrefs } from "../stores/interfaceStore";
+import { COPY_CATALOG } from "./copy/catalog";
 
 /**
  * A host capability a setting cannot work without.
@@ -609,7 +610,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "lappi",
     section: "agents",
-    label: "Lappi",
+    label: COPY_CATALOG.settings.commitTypeAssistant.heading,
     keywords: "lappi decision model commit type conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
   },
   {

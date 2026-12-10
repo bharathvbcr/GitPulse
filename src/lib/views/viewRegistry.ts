@@ -1,4 +1,5 @@
 import type { ViewTab } from "../repos/persist";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 /**
  * One lens within a view.
@@ -65,10 +66,9 @@ export interface ViewRegistration {
 export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   work: {
     id: "work",
-    label: "Work",
-    summary:
-      "Everything in flight: worktrees, pull requests, CI runs and Manvi verdicts. Branch chains, blocked items and a parked merge sort first.",
-    paletteCommand: "Open Work — tasks, worktrees, PRs, runs and verdicts",
+    label: COPY_CATALOG.navigation.work.label,
+    summary: COPY_CATALOG.navigation.work.summary,
+    paletteCommand: COPY_CATALOG.navigation.work.paletteCommand,
     // Everything in flight, and the surfaces that act on it. GitHub and MANVI
     // were separate views rendering halves of the same answer Work already
     // joins — both issued `cmd_github_context`, four `gh` round trips each,
@@ -109,10 +109,9 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   },
   mavi: {
     id: "mavi",
-    label: "Mavi",
-    summary:
-      "Coding agents as conversations: what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
-    paletteCommand: "Open Mavi — agent conversations and their live changes",
+    label: COPY_CATALOG.navigation.agents.label,
+    summary: COPY_CATALOG.navigation.agents.summary,
+    paletteCommand: COPY_CATALOG.navigation.agents.paletteCommand,
     // One pane, no sections: the thread rail, the conversation and the
     // changes column are one subject (a thread) read three ways.
   },

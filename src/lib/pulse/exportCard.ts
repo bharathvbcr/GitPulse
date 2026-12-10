@@ -1,3 +1,4 @@
+import { PRODUCT_BRAND } from "../ui/copy/catalog";
 /**
  * SVG generator for the exportable repository Pulse summary card.
  *
@@ -430,7 +431,7 @@ export function generatePulseSvgCard(options: ExportCardOptions): string {
     <text x="44" y="74" class="gp-tagline">Repository Pulse ${xmlText(EM_DASH)} measured from this repository's git history and working tree.</text>
     <text x="44" y="93" class="gp-scope">${xmlText(buildScopeLine(options))}</text>
   </g>
-  <text x="${CARD_WIDTH - PAD}" y="48" class="gp-brand" text-anchor="end">GITPULSE</text>
+  <text x="${CARD_WIDTH - PAD}" y="48" class="gp-brand" text-anchor="end">${PRODUCT_BRAND.toUpperCase()}</text>
   <text x="${CARD_WIDTH - PAD}" y="66" class="gp-stamp" text-anchor="end">Generated ${xmlText(stamp)}</text>
   <line x1="${PAD}" y1="${HEADER_RULE_Y}" x2="${CARD_WIDTH - PAD}" y2="${HEADER_RULE_Y}" stroke="${COLOR.border}" stroke-width="1" />
 

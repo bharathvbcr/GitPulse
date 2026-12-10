@@ -5,6 +5,7 @@
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { describeError } from "../ui/copy/describeFailure";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
@@ -784,13 +785,13 @@
     </div>
     {#if maviLive.length > 0}
       <div class="gp-menu-sep" role="separator"></div>
-      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Mavi threads" data-testid="terminal-pill-mavi">
-        <span class="gp-label px-2.5 py-0.5">Mavi</span>
+      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label={COPY_CATALOG.agents.threadsLabel} data-testid="terminal-pill-mavi">
+        <span class="gp-label px-2.5 py-0.5">{COPY_CATALOG.navigation.agents.label}</span>
         {#each maviLive as thread (thread.key)}
           <button
             type="button"
             class="gp-menu-item text-meta"
-            title="Open this conversation in Mavi"
+            title={COPY_CATALOG.agents.openConversationTitle}
             onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />

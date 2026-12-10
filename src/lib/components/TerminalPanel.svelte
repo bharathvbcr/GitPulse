@@ -5,6 +5,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
@@ -2487,14 +2488,17 @@
   async function moveTabToMavi(tabId: string) {
     const result = await continueInMavi(tabId, (move) =>
       askConfirm({
-        title: "Continue in Mavi",
-        message:
-          `Moves this conversation to a Mavi thread in ${move.root}, with its earlier turns. ` +
-          "This tab's session ends first, then Mavi resumes the same conversation " +
-          (move.mode === "bypass"
-            ? "in Bypass: the agent will run everything without asking."
-            : `with the permission mode ${MAVI_MODES.find((m) => m.id === move.mode)?.label ?? move.mode}.`),
-        confirmLabel: move.mode === "bypass" ? "Move and run in Bypass" : "Move to Mavi",
+        title: COPY_CATALOG.dialogs.handoff.continueInAgentsTitle,
+        message: COPY_CATALOG.dialogs.handoff.continueInAgentsMessage(
+          move.root,
+          move.mode === "bypass"
+            ? "in Bypass: the agent will run everything without asking"
+            : `with the permission mode ${MAVI_MODES.find((m) => m.id === move.mode)?.label ?? move.mode}`,
+        ),
+        confirmLabel:
+          move.mode === "bypass"
+            ? COPY_CATALOG.dialogs.handoff.moveAndBypassConfirm
+            : COPY_CATALOG.dialogs.handoff.moveToAgentsConfirm,
         destructive: move.mode === "bypass",
       }),
     );
@@ -6340,20 +6344,20 @@
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <div class="flex flex-col gap-0.5" role="group" aria-label={COPY_CATALOG.navigation.agents.label}>
           <button
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-launcher-new-mavi"
             disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
+            title={COPY_CATALOG.agents.newThreadTitle}
             onclick={() => {
               launcherMenuOpen = false;
               composeMaviThread();
             }}
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
+            <span class="truncate">{COPY_CATALOG.agents.newThread}</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>
@@ -6762,7 +6766,7 @@
               role="menuitem"
               class="gp-menu-item text-textMuted"
               data-testid="terminal-tab-ctx-continue-in-mavi"
-              title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
+              title={COPY_CATALOG.dialogs.handoff.continueInAgentsTooltip}
               onclick={() => {
                 const targetId = ctxTab.id;
                 closeChrome();
@@ -6770,7 +6774,7 @@
               }}
             >
               <MessagesSquare size={13} class="shrink-0" />
-              <span class="truncate">Continue in Mavi</span>
+              <span class="truncate">{COPY_CATALOG.dialogs.handoff.continueInAgentsTitle}</span>
             </button>
           {/if}
           <button

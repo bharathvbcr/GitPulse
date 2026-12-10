@@ -12,6 +12,7 @@
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
   import RepoLogo from "../RepoLogo.svelte";
+  import { COPY_CATALOG } from "../../ui/copy/catalog";
 
   let {
     rows,
@@ -38,26 +39,26 @@
   }
 </script>
 
-<section class="mt-6" aria-label="Mavi threads">
+<section class="mt-6" aria-label={COPY_CATALOG.agents.threadsLabel}>
   <div class="flex items-center gap-2 px-4 pb-2">
     <MessagesSquare size={14} class="text-textMuted shrink-0" aria-hidden="true" />
-    <h2 class="m-0 text-xs font-semibold text-textPrimary">Mavi threads</h2>
+    <h2 class="m-0 text-xs font-semibold text-textPrimary">{COPY_CATALOG.agents.threadsLabel}</h2>
     <span class="gp-chip" data-kind="count" data-tone="neutral">{rows.length}</span>
     <button
       type="button"
       class="gp-btn ml-auto"
       data-size="sm"
-      title="Start a new Mavi thread"
+      title={COPY_CATALOG.agents.newThreadTitle}
       onclick={() => composeMaviThread()}
     >
       <Plus size={11} aria-hidden="true" />
-      <span>New Mavi thread</span>
+      <span>{COPY_CATALOG.agents.newThread}</span>
     </button>
   </div>
   <table
     class="w-full text-left border-collapse {compact ? 'text-meta' : 'text-xs'}"
     data-testid="agents-mavi"
-    aria-label="Mavi threads"
+    aria-label={COPY_CATALOG.agents.threadsLabel}
   >
     <thead class="text-textMuted">
       <tr>
@@ -83,15 +84,15 @@
               {#if row.root}
                 <RepoLogo path={row.root} name={row.where} size={14} />
               {/if}
-              <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
+              <span class="truncate">{COPY_CATALOG.agents.threadLabel}{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-4">
               <button
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                aria-label="Open Mavi thread {row.title}"
-                title="Open this conversation in Mavi"
+                aria-label={COPY_CATALOG.agents.openThreadAriaLabel(row.title)}
+                title={COPY_CATALOG.agents.openConversationTitle}
                 onclick={() => void showMaviThread(row.key)}
               >
                 <ArrowUpRight size={11} aria-hidden="true" /> <span>Open</span>
@@ -101,7 +102,7 @@
                   type="button"
                   class="gp-btn"
                   data-size="sm"
-                  aria-label="End Mavi thread {row.title}"
+                  aria-label={COPY_CATALOG.agents.endThreadAriaLabel(row.title)}
                   title="End this thread's agent; the conversation can be resumed"
                   onclick={() => void end(row)}
                 >
@@ -145,7 +146,7 @@
             </td>
           {/if}
           {#if columnVisible("parallel")}
-            <td class="px-3 {cellPad} align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
+            <td class="px-3 {cellPad} align-top text-textMuted" title={COPY_CATALOG.agents.oneThreadPerWorktreeTitle}>—</td>
           {/if}
           {#if columnVisible("changes")}
             <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">

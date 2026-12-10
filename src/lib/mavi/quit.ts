@@ -10,6 +10,7 @@
  */
 import type { MaviSummary } from "./types";
 import type { ThreadRecord } from "./threads";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 
 export interface MaviAtRisk {
   label: string;
@@ -36,7 +37,7 @@ export function maviQuitRisks(
           ? ` (${queued} queued ${queued === 1 ? "message" : "messages"}, kept as a draft)`
           : "";
       return {
-        label: `Mavi: ${record.title}${note}`,
+        label: COPY_CATALOG.agents.threadLabelWithTitle(record.title, note),
         repoPath:
           record.target.kind === "local"
             ? record.target.root

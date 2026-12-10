@@ -1,9 +1,10 @@
+import { COPY_CATALOG } from "../ui/copy/catalog";
+
 /** The UTF-8 byte ceiling `agentPromptArgs` enforces on an initial agent prompt. */
 export const AGENT_PROMPT_MAX_BYTES = 16000;
 
 /** Disclosure appended when a prompt's context, not its instructions, was clipped. */
-export const AGENT_CONTEXT_CLIP_NOTE =
-  "\n\n[GitPulse context clipped; inspect the repository for the remaining details.]";
+export const AGENT_CONTEXT_CLIP_NOTE = COPY_CATALOG.agentPrompts.contextClipNote;
 
 const BIDI_CONTROLS = [0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
 

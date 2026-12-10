@@ -1,3 +1,4 @@
+import { COPY_CATALOG } from "../ui/copy/catalog";
 /**
  * Folds Claude Code's stream-json lines (and the host's `mavi_*` markers) into
  * a {@link ThreadState}. Mutates the state it is given, so a Svelte `$state`
@@ -646,7 +647,7 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_history_end":
       if ((num(line.turns) ?? 0) > 0) {
-        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
+        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: COPY_CATALOG.dialogs.handoff.historyEndNotice });
       }
       break;
     case "mavi_truncated":

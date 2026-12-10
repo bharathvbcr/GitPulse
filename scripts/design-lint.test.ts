@@ -587,12 +587,25 @@ describe("design-lint rule 14: banned UI terms", () => {
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
       is_fresh: "is_fresh", "snake_case identifier": "some_name", successfully: "successfully", Oops: "Oops",
       "could not": "The log could not be read",
+      GitPulse: "GitPulse Health", Mavi: "Open Mavi", Lappi: "Ask Lappi",
+      "Pure-ODB": "Pure-ODB conflict proposals", ODB: "Resolved ODB tree",
+      "refs/gitpulse/": "refs/gitpulse/proposals/p1",
     };
     for (const t of BANNED_UI_TERMS) {
       expect(samples[t.term], `a sample for ${t.term}`).toBeDefined();
       const messages = rule14(`<p>${samples[t.term]}</p>`).map((v) => v.message);
       expect(messages.some((m) => m.includes(`(${t.term})`)), t.term).toBe(true);
     }
+  });
+
+  it("validates the typed copy catalog against BANNED_UI_TERMS via lintCopyCatalog", async () => {
+    const { lintCopyCatalog } = await import("./design-lint.mjs");
+    expect(lintCopyCatalog()).toEqual([]);
+    const bad = lintCopyCatalog([
+      { key: "test.brand", text: "GitPulse Health" },
+      { key: "test.plumbing", text: "Pure-ODB conflict proposals under refs/gitpulse/proposals/" },
+    ]);
+    expect(bad.map((f) => f.term)).toEqual(["GitPulse", "Pure-ODB", "ODB", "refs/gitpulse/"]);
   });
 });
 

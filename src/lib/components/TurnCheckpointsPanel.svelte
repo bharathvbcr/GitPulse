@@ -2,6 +2,7 @@
   import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
+  import { COPY_CATALOG } from "../ui/copy/catalog";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
@@ -276,8 +277,8 @@
       {:else if filtered.length === 0}
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          <span>{listData?.entries.length ? COPY_CATALOG.history.turnCheckpoints.emptyFiltered : COPY_CATALOG.history.turnCheckpoints.emptyRecorded}</span>
+          <span class="opacity-75">{COPY_CATALOG.history.turnCheckpoints.emptyHint}</span>
         </div>
       {:else}
         {#each filtered as entry (entry.id)}

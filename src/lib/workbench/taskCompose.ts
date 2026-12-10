@@ -1,4 +1,5 @@
 import { priorityLabel } from "./taskPriority";
+import { COPY_CATALOG } from "../ui/copy/catalog";
 import { STATUS_LABELS, type TaskDraft, type TaskStatus } from "./client";
 import { displayTitle } from "./taskDelete";
 import { formatLogsSection } from "./taskLogs";
@@ -757,8 +758,8 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
   const lines = [
     AGENT_COPY_COMPLETION,
     "",
-    "# Unsaved GitPulse task draft",
-    "This has not been saved. Treat these fields as the author's current intent, not a stored revision.",
+    COPY_CATALOG.agentPrompts.unsavedTaskDraftHeading,
+    COPY_CATALOG.agentPrompts.unsavedTaskDraftNote,
     "",
     AGENT_GUIDANCE_SECTION,
     "",
