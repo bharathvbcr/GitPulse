@@ -358,6 +358,14 @@ fn list_in(repo: &Path) -> Result<StashList, CommandError> {
 /// Addressed by object id, so a shifting stack cannot make this show the wrong
 /// entry — it is a read, and a read of the wrong thing is still wrong.
 pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
+    show_with_reveal(repo_path, oid, false)
+}
+
+pub fn show_with_reveal(
+    repo_path: &str,
+    oid: &str,
+    reveal_secrets: bool,
+) -> Result<DiffPayload, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_oid(oid)?;
     // `-u` includes files the stash captured as untracked, which are otherwise
@@ -369,14 +377,19 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
         &["stash", "show", "-p", "-u", oid],
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
+    let raw_text = if incomplete.is_some() {
+        crate::engine::budget::drop_partial_last_line(text)
+    } else {
+        text
+    };
+    let (text, redacted, redaction_count) =
+        crate::engine::git_reader::GitReader::apply_redaction(raw_text, reveal_secrets);
     Ok(DiffPayload {
-        text: if incomplete.is_some() {
-            crate::engine::budget::drop_partial_last_line(text)
-        } else {
-            text
-        },
+        text,
         truncated: incomplete.is_some(),
         truncation_reason: incomplete.map(|reason| reason.describe()),
+        redacted,
+        redaction_count,
     })
 }
 

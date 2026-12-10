@@ -137,8 +137,15 @@ pub async fn cmd_stash_list(
 
 /// Renders the diff a stash entry holds, addressed by object id.
 #[tauri::command(async)]
-pub async fn cmd_stash_show(repo_path: String, oid: String) -> Result<DiffPayload, IpcError> {
-    off_thread(move || crate::engine::stash::show(&repo_path, &oid)).await
+pub async fn cmd_stash_show(
+    repo_path: String,
+    oid: String,
+    reveal_secrets: Option<bool>,
+) -> Result<DiffPayload, IpcError> {
+    off_thread(move || {
+        crate::engine::stash::show_with_reveal(&repo_path, &oid, reveal_secrets.unwrap_or(false))
+    })
+    .await
 }
 
 /// Applies, pops, or drops a stash entry.

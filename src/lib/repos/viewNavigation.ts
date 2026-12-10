@@ -92,7 +92,11 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     openEpoch: deps.getOpenEpoch,
   });
 
-  function selectFileDiff(filePath: string, isStaged: boolean = false): Promise<void> {
+  function selectFileDiff(
+    filePath: string,
+    isStaged: boolean = false,
+    revealSecrets: boolean = false,
+  ): Promise<void> {
     // Every caller (the sidebar's file list, the diff pane itself, the refetch
     // after a mutation, which asks only while History → Diff is shown through
     // the feature clamp) shows the diff in History; with that door closed a
@@ -105,6 +109,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
           filePath,
           isStaged,
           ignoreWhitespace,
+          ...(revealSecrets ? { revealSecrets: true } : {}),
         }),
       filePath,
       commitId: null,
@@ -112,22 +117,35 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       kind: "file",
       history: "unlessNavigated",
       worktree: true,
+      revealSecrets,
     });
   }
 
-  function selectCommitDiff(commitId: string): Promise<void> {
+  function selectCommitDiff(
+    commitId: string,
+    revealSecrets: boolean = false,
+  ): Promise<void> {
     return diffSelection.select({
       read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
+        invoke<DiffPayload>("cmd_get_commit_diff", {
+          repoPath,
+          commitId,
+          ...(revealSecrets ? { revealSecrets: true } : {}),
+        }),
       filePath: null,
       commitId,
       isStaged: false,
       kind: "commit",
       history: "never",
+      revealSecrets,
     });
   }
 
-  function selectCommitFileDiff(commitId: string, filePath: string): Promise<void> {
+  function selectCommitFileDiff(
+    commitId: string,
+    filePath: string,
+    revealSecrets: boolean = false,
+  ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
@@ -135,25 +153,37 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
           repoPath,
           commitId,
           filePath,
+          ...(revealSecrets ? { revealSecrets: true } : {}),
         }),
       filePath,
       commitId,
       isStaged: false,
       kind: "commit",
       history: "always",
+      revealSecrets,
     });
   }
 
-  function selectRangeDiff(from: string, to: string): Promise<void> {
+  function selectRangeDiff(
+    from: string,
+    to: string,
+    revealSecrets: boolean = false,
+  ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
+        invoke<DiffPayload>("cmd_get_range_diff", {
+          repoPath,
+          from,
+          to,
+          ...(revealSecrets ? { revealSecrets: true } : {}),
+        }),
       filePath: `${from}...${to}`,
       commitId: null,
       isStaged: false,
       kind: "range",
       history: "always",
+      revealSecrets,
     });
   }
 
@@ -161,6 +191,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     base: string,
     target: string,
     filePath: string | null,
+    revealSecrets: boolean = false,
   ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
@@ -170,6 +201,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
           from: base,
           to: target,
           filePath,
+          ...(revealSecrets ? { revealSecrets: true } : {}),
         }),
       filePath,
       commitId: target,
@@ -177,6 +209,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       isStaged: false,
       kind: "compare",
       history: "always",
+      revealSecrets,
     });
   }
 
@@ -222,6 +255,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
+      selectedDiffRedacted: false,
+      selectedDiffRedactionCount: 0,
+      selectedDiffSecretsRevealed: false,
       selectedDiffError: null,
       selectedDiffPending: Boolean(file),
       selectedIsStaged: side,
@@ -265,6 +301,45 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       });
       if (selectionKind !== "file" || !filePath) return;
       void selectFileDiff(filePath, isStaged);
+    },
+    setRevealDiffSecrets: (reveal: boolean): Promise<void> => {
+      const session = deps.activeSession();
+      if (!session) return Promise.resolve();
+      const {
+        selectionKind,
+        selectedFilePath,
+        selectedCommitId,
+        selectedCompareBase,
+        selectedIsStaged,
+      } = session;
+      if (selectionKind === "file" && selectedFilePath) {
+        return selectFileDiff(selectedFilePath, selectedIsStaged, reveal);
+      }
+      if (selectionKind === "commit" && selectedCommitId) {
+        if (selectedFilePath) {
+          return selectCommitFileDiff(selectedCommitId, selectedFilePath, reveal);
+        }
+        return selectCommitDiff(selectedCommitId, reveal);
+      }
+      if (selectionKind === "compare" && selectedCompareBase && selectedCommitId) {
+        return selectComparison(
+          selectedCompareBase,
+          selectedCommitId,
+          selectedFilePath,
+          reveal,
+        );
+      }
+      if (selectionKind === "range" && selectedFilePath) {
+        const sep = selectedFilePath.indexOf("...");
+        if (sep > 0) {
+          return selectRangeDiff(
+            selectedFilePath.slice(0, sep),
+            selectedFilePath.slice(sep + 3),
+            reveal,
+          );
+        }
+      }
+      return Promise.resolve();
     },
     selectHistoryCommit: (
       commitId: string,
@@ -360,6 +435,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedDiff: null,
         selectedDiffTruncated: false,
         selectedDiffTruncationReason: null,
+        selectedDiffRedacted: false,
+        selectedDiffRedactionCount: 0,
+        selectedDiffSecretsRevealed: false,
         selectedDiffError: null,
         selectedIsStaged: false,
         selectionKind: "commit",

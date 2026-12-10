@@ -674,14 +674,21 @@
    * stage from.
    */
   let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
+  let diffRedacted = $derived($repoStore.selectedDiffRedacted);
+  let diffRedactionCount = $derived($repoStore.selectedDiffRedactionCount);
+  let secretsRevealed = $derived($repoStore.selectedDiffSecretsRevealed);
+  /** True while the backend scrubbed one or more secrets and the user has not revealed them. */
+  let secretsMasked = $derived(diffRedacted && !secretsRevealed);
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
-  let stagingBlocked = $derived(truncatedSource || whitespaceView);
+  let stagingBlocked = $derived(truncatedSource || whitespaceView || secretsMasked);
   let stagingBlockedReason = $derived(
-    whitespaceView
-      ? "Turn off Ignore whitespace to stage — this view hides whitespace-only changes"
-      : truncatedSource
-        ? "Partial data — the diff is truncated, so staging would silently stage less than this hunk shows"
-        : undefined,
+    secretsMasked
+      ? "Reveal secrets to stage — this diff contains redacted placeholders that must not be staged"
+      : whitespaceView
+        ? "Turn off Ignore whitespace to stage — this view hides whitespace-only changes"
+        : truncatedSource
+          ? "Partial data — the diff is truncated, so staging would silently stage less than this hunk shows"
+          : undefined,
   );
   let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
   let fileContextCache = $state<Map<string, readonly string[]>>(new Map());
@@ -2814,6 +2821,56 @@
         }}
       >
         {wrapping ? "Pause wrap" : "Enable wrap anyway"}
+      </button>
+    </div>
+  {/if}
+
+  {#if secretsMasked}
+    <div
+      class="gp-notice flex shrink-0 flex-wrap items-center justify-between gap-2 font-sans"
+      data-tone="warn"
+      data-diff-redacted-banner
+      role="status"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <span>
+          Potential secrets were redacted before rendering this diff{diffRedactionCount > 0
+            ? ` (${diffRedactionCount} ${diffRedactionCount === 1 ? "match" : "matches"})`
+            : ""}. Hunk and line staging is disabled while secrets are masked.
+        </span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-diff-reveal-secrets
+        onclick={() => void repoStore.setRevealDiffSecrets(true)}
+      >
+        Reveal secrets
+      </button>
+    </div>
+  {:else if secretsRevealed}
+    <div
+      class="gp-notice flex shrink-0 flex-wrap items-center justify-between gap-2 font-sans"
+      data-tone="warn"
+      data-diff-revealed-banner
+      role="status"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <span>
+          Secrets are revealed for this view. Switching files, commits, or diffs will mask them again.
+        </span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-diff-mask-secrets
+        onclick={() => void repoStore.setRevealDiffSecrets(false)}
+      >
+        Mask secrets
       </button>
     </div>
   {/if}

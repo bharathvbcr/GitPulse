@@ -74,13 +74,15 @@ pub async fn cmd_get_file_diff(
     file_path: String,
     is_staged: bool,
     ignore_whitespace: Option<bool>,
+    reveal_secrets: Option<bool>,
 ) -> Result<DiffPayload, IpcError> {
     off_thread(move || {
-        GitReader::get_file_diff(
+        GitReader::get_file_diff_with_reveal(
             &repo_path,
             &file_path,
             is_staged,
             ignore_whitespace.unwrap_or(false),
+            reveal_secrets.unwrap_or(false),
         )
     })
     .await
@@ -104,11 +106,16 @@ pub async fn cmd_get_commit_diff(
     repo_path: String,
     commit_id: String,
     request_id: Option<String>,
+    reveal_secrets: Option<bool>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_commit_diff(&repo_path, &commit_id)
+        GitReader::get_commit_diff_with_reveal(
+            &repo_path,
+            &commit_id,
+            reveal_secrets.unwrap_or(false),
+        )
     })
     .await
 }
@@ -119,11 +126,17 @@ pub async fn cmd_get_commit_file_diff(
     commit_id: String,
     file_path: String,
     request_id: Option<String>,
+    reveal_secrets: Option<bool>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_commit_file_diff(&repo_path, &commit_id, &file_path)
+        GitReader::get_commit_file_diff_with_reveal(
+            &repo_path,
+            &commit_id,
+            &file_path,
+            reveal_secrets.unwrap_or(false),
+        )
     })
     .await
 }
@@ -134,11 +147,17 @@ pub async fn cmd_get_range_diff(
     from: String,
     to: String,
     request_id: Option<String>,
+    reveal_secrets: Option<bool>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff(&repo_path, &from, &to)
+        GitReader::get_range_diff_with_reveal(
+            &repo_path,
+            &from,
+            &to,
+            reveal_secrets.unwrap_or(false),
+        )
     })
     .await
 }
@@ -152,13 +171,17 @@ pub async fn cmd_get_compare_diff(
     to: String,
     file_path: Option<String>,
     request_id: Option<String>,
+    reveal_secrets: Option<bool>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
+        let reveal = reveal_secrets.unwrap_or(false);
         match file_path {
-            Some(path) => GitReader::get_compare_file_diff(&repo_path, &from, &to, &path),
-            None => GitReader::get_compare_diff(&repo_path, &from, &to),
+            Some(path) => {
+                GitReader::get_compare_file_diff_with_reveal(&repo_path, &from, &to, &path, reveal)
+            }
+            None => GitReader::get_compare_diff_with_reveal(&repo_path, &from, &to, reveal),
         }
     })
     .await

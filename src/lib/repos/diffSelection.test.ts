@@ -97,4 +97,40 @@ describe("createDiffSelection", () => {
     await pending;
     expect(g.session().selectedDiff).toBeNull();
   });
+
+  it("tracks redaction metadata, revealSecrets opt-in, and resets revealed state on new selection", async () => {
+    const h = harness(async (_cmd, args) => {
+      if ((args as { revealSecrets?: boolean } | undefined)?.revealSecrets) {
+        return { text: "raw secret diff", truncated: false, truncation_reason: null, redacted: false, redaction_count: 0 };
+      }
+      return { text: "masked [REDACTED] diff", truncated: false, truncation_reason: null, redacted: true, redaction_count: 2 };
+    });
+
+    await h.sel.select(base);
+    expect(h.session().selectedDiff).toBe("masked [REDACTED] diff");
+    expect(h.session().selectedDiffRedacted).toBe(true);
+    expect(h.session().selectedDiffRedactionCount).toBe(2);
+    expect(h.session().selectedDiffSecretsRevealed).toBe(false);
+
+    await h.sel.select({
+      ...base,
+      revealSecrets: true,
+      read: (invoke, repoPath) =>
+        invoke("cmd_get_commit_diff", { repoPath, commitId: "abc", revealSecrets: true }),
+    });
+    expect(h.session().selectedDiff).toBe("raw secret diff");
+    expect(h.session().selectedDiffRedacted).toBe(false);
+    expect(h.session().selectedDiffRedactionCount).toBe(0);
+    expect(h.session().selectedDiffSecretsRevealed).toBe(true);
+
+    // Selecting a different commit resets revealed state back to masked.
+    await h.sel.select({
+      ...base,
+      commitId: "def",
+      read: (invoke, repoPath) => invoke("cmd_get_commit_diff", { repoPath, commitId: "def" }),
+    });
+    expect(h.session().selectedDiff).toBe("masked [REDACTED] diff");
+    expect(h.session().selectedDiffRedacted).toBe(true);
+    expect(h.session().selectedDiffSecretsRevealed).toBe(false);
+  });
 });

@@ -195,6 +195,13 @@ export interface DiffPayload {
    * read in one go" for every cut, which is one of two possible causes.
    */
   truncation_reason: string | null;
+  /**
+   * True when `dc_redact` replaced one or more credential patterns in `text`
+   * before crossing IPC. Optional for backward compatibility with older fixtures.
+   */
+  redacted?: boolean;
+  /** Number of secret spans replaced by `dc_redact` in `text`. */
+  redaction_count?: number;
 }
 
 export interface RepoSession {
@@ -239,6 +246,12 @@ export interface RepoSession {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** True when the backend scrubbed one or more secrets from `selectedDiff`. */
+  selectedDiffRedacted: boolean;
+  /** Number of secret spans scrubbed by the backend in `selectedDiff`. */
+  selectedDiffRedactionCount: number;
+  /** True when the user explicitly revealed secrets for the current diff view. */
+  selectedDiffSecretsRevealed: boolean;
   /**
    * True while a newly selected diff is still being fetched.
    *
@@ -391,6 +404,12 @@ export interface RepoState {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** True when the backend scrubbed one or more secrets from `selectedDiff`. */
+  selectedDiffRedacted: boolean;
+  /** Number of secret spans scrubbed by the backend in `selectedDiff`. */
+  selectedDiffRedactionCount: number;
+  /** True when the user explicitly revealed secrets for the current diff view. */
+  selectedDiffSecretsRevealed: boolean;
   /**
    * True while a newly selected diff is still being fetched.
    *

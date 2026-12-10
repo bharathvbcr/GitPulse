@@ -55,6 +55,7 @@ fn turn(diff: &str) -> impl Fn(usize) -> Result<Turn, String> + '_ {
             system: "system".into(),
             user: format!("user\n{}", budgeted.text),
             diff: budgeted,
+            redactions: 0,
         })
     }
 }

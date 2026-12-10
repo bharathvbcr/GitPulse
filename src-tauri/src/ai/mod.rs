@@ -693,6 +693,33 @@ struct Turn {
     system: String,
     user: String,
     diff: prompt::BudgetedDiff,
+    /// Number of secret spans already redacted from inputs or during scrubbing.
+    redactions: usize,
+}
+
+/// Scrubs both `system` and `user` turns with `dc_redact::redact_secrets_report`
+/// before any model or harness dispatch sees them. Idempotent: a turn that was
+/// already scrubbed adds 0 additional spans.
+fn scrub_turn(turn: &mut Turn) {
+    let sys = dc_redact::redact_secrets_report(&turn.system);
+    let usr = dc_redact::redact_secrets_report(&turn.user);
+    turn.system = sys.text;
+    turn.user = usr.text;
+    turn.redactions = turn
+        .redactions
+        .saturating_add(sys.spans)
+        .saturating_add(usr.spans);
+}
+
+/// The warning for secrets redacted before leaving the machine, or `None` when
+/// no secrets were detected. Never echoes raw secret values.
+fn redaction_warning(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "Redacted {count} potential {} from the prompt before sending it to the model.",
+            if count == 1 { "secret" } else { "secrets" }
+        )
+    })
 }
 
 /// Runs one feature end to end on the route the caller chose.
@@ -714,9 +741,14 @@ fn run_with(
     build: impl Fn(usize) -> Result<Turn, String>,
     sweep: impl FnOnce() -> Vec<discovery::DiscoveredEndpoint>,
 ) -> Result<AiGeneration, CommandError> {
+    let scrubbed_build = |budget: usize| -> Result<Turn, String> {
+        let mut turn = build(budget)?;
+        scrub_turn(&mut turn);
+        Ok(turn)
+    };
     match route {
-        Route::Local(selection) => run_local(feature, repo_path, selection, build, sweep),
-        Route::Manvi(cloud) => run_manvi(feature, &cloud, build),
+        Route::Local(selection) => run_local(feature, repo_path, selection, scrubbed_build, sweep),
+        Route::Manvi(cloud) => run_manvi(feature, &cloud, scrubbed_build),
     }
 }
 
@@ -836,7 +868,9 @@ fn run_manvi(
         );
     }
 
-    // 3. The call itself.
+    // 3. Scrub defensively (idempotent if already scrubbed by `run_with`),
+    //    then execute the call itself.
+    scrub_turn(&mut turn);
     let reply = assist_call(
         cloud,
         serde_json::json!({
@@ -860,12 +894,13 @@ fn run_manvi(
         warnings.push(REPLY_ENDED_IN_REASONING.into());
     }
     // Manvi returns a result only for `end_turn` and `max_tokens`; every other
-    // stop reason arrives as an error. Its `redactions` field is always 0 (no
-    // prompt-redaction owner exists there), so nothing here claims redaction.
+    // stop reason arrives as an error. Waylode owns prompt redaction via
+    // `dc_redact` before calling Manvi and surfaces any redactions below.
     let truncated = reply.truncated || reply.stop_reason == "max_tokens";
     if truncated {
         warnings.push(TRUNCATED_REPLY_WARNING.into());
     }
+    warnings.extend(redaction_warning(turn.redactions));
     warnings.extend(diff_truncation_warning(&turn.diff));
 
     Ok(AiGeneration {
@@ -1006,8 +1041,10 @@ fn run_local(
         }
     }
 
-    // 4. The request itself. The host owns this call: the harness's chat plane
-    //    is advisory and never makes it.
+    // 4. Scrub defensively before dispatch (idempotent if already scrubbed by
+    //    `run_with`), then send the request itself. The host owns this call:
+    //    the harness's chat plane is advisory and never makes it.
+    scrub_turn(&mut turn);
     let completion = complete(&selection, &turn, max_output)?;
 
     if completion.prompt_tokens > 0 {
@@ -1059,6 +1096,7 @@ fn run_local(
     if truncated {
         warnings.push(TRUNCATED_REPLY_WARNING.into());
     }
+    warnings.extend(redaction_warning(turn.redactions));
     warnings.extend(diff_truncation_warning(&turn.diff));
 
     Ok(AiGeneration {
@@ -1533,10 +1571,12 @@ fn finish_with_model(
     };
     let outcome = run(Feature::CommitMessage, repo_path, route, |budget| {
         let budgeted = prompt::budget_diff(diff, budget);
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
         Ok(Turn {
             system: prompt::commit_message_system(style),
-            user: prompt::commit_message_user(branch, &draft.brief, &budgeted.text),
+            user: prompt::commit_message_user(branch, &draft.brief, &scrubbed.text),
             diff: budgeted,
+            redactions: scrubbed.spans,
         })
     });
     match outcome {
@@ -1672,6 +1712,7 @@ pub fn explain_commit(
     // content. The generation's own warnings carry the fact instead.
     let diff = GitReader::get_commit_diff(repo_path, commit_id)?;
     let diff_truncation_reason = diff.truncation_reason.clone();
+    let diff_redactions = diff.redaction_count;
     let diff = diff.text;
     let subject = details.summary.clone();
     let author = format!("{} <{}>", details.author_name, details.author_email);
@@ -1680,10 +1721,12 @@ pub fn explain_commit(
 
     let mut generation = run(Feature::ExplainCommit, repo_path, route.into(), |budget| {
         let budgeted = prompt::budget_diff(&diff, budget);
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
         Ok(Turn {
             system: prompt::explain_system(),
-            user: prompt::explain_user(&subject, &author, &date, &body, &budgeted.text),
+            user: prompt::explain_user(&subject, &author, &date, &body, &scrubbed.text),
             diff: budgeted,
+            redactions: diff_redactions.saturating_add(scrubbed.spans),
         })
     })?;
     generation.text = prompt::strip_think_tags(&generation.text);
@@ -1719,13 +1762,15 @@ pub fn suggest_branch_name(
     }
     let mut generation = run(Feature::BranchName, repo_path, route.into(), |budget| {
         let budgeted = prompt::budget_diff(&diff, budget.min(24_000));
+        let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
         Ok(Turn {
             system: prompt::branch_name_system(),
             user: format!(
                 "Changes in progress:\n```diff\n{}\n```\n\nSuggest one branch name.",
-                budgeted.text
+                scrubbed.text
             ),
             diff: budgeted,
+            redactions: scrubbed.spans,
         })
     })?;
     generation.text = prompt::clean_branch_name(&generation.text);
@@ -1760,6 +1805,7 @@ pub fn fix_health(
                 system,
                 user: prompt::health_fix_user(&budgeted.text),
                 diff: budgeted,
+                redactions: 0,
             })
         })
     })
@@ -1792,6 +1838,7 @@ pub fn coverage_report(
                     system,
                     user: prompt::coverage_report_user(&budgeted.text),
                     diff: budgeted,
+                    redactions: 0,
                 })
             },
         )
@@ -1857,6 +1904,7 @@ pub fn summarize_session(
             system: prompt::session_summary_system(),
             user: prompt::session_summary_user(&budgeted.text),
             diff: budgeted,
+            redactions: 0,
         })
     })?;
     generation.text = prompt::strip_think_tags(&generation.text)
@@ -2923,5 +2971,226 @@ mod tests {
                 .count(),
             121
         );
+    }
+
+    fn capture_manvi_route(reply_text: &str, captured: Arc<Mutex<Vec<Value>>>) -> ManviRoute {
+        let reply_text = reply_text.to_string();
+        ManviRoute {
+            model: "claude-sonnet".into(),
+            provider: "anthropic",
+            destination: "Claude API via Manvi".into(),
+            complete: Arc::new(move |params: Value| {
+                let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
+                if !dry_run {
+                    captured.lock().unwrap().push(params);
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "anthropic",
+                    "model": "claude-sonnet",
+                    "context_window": 32_000,
+                    "max_output_tokens": 512,
+                    "text": reply_text,
+                    "reasoning": "",
+                    "stop_reason": "end_turn",
+                    "truncated": false,
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                }))
+            }),
+        }
+    }
+
+    fn init_ai_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test Dev"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("app.ts"), "export const v = 1;\n").unwrap();
+        run_git(&["add", "app.ts"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        crate::test_support::trust_repo(dir.path());
+        dir
+    }
+
+    #[test]
+    fn run_manvi_scrubs_system_and_user_secrets_and_warns() {
+        let secret_sys = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+        let secret_usr = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let route = Route::Manvi(capture_manvi_route("clean reply", captured.clone()));
+
+        let gen = run_with(
+            Feature::ExplainCommit,
+            "/tmp/fake-repo",
+            route,
+            |_| {
+                Ok(Turn {
+                    system: format!("System note with {secret_sys}"),
+                    user: format!("User diff with {secret_usr}"),
+                    diff: prompt::BudgetedDiff {
+                        text: String::new(),
+                        truncated: false,
+                        used_bytes: 0,
+                        total_bytes: 0,
+                        omitted_files: 0,
+                    },
+                    redactions: 0,
+                })
+            },
+            Vec::new,
+        )
+        .expect("run_manvi should succeed");
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let serialized = serde_json::to_string(&sent[0]).unwrap();
+        assert!(!serialized.contains(&secret_sys));
+        assert!(!serialized.contains(&secret_usr));
+        assert!(!dc_redact::contains_secret(&serialized));
+        assert!(gen
+            .warnings
+            .iter()
+            .any(|w| w.contains("Redacted 2 potential secrets")));
+        for w in &gen.warnings {
+            assert!(!w.contains(&secret_sys));
+            assert!(!w.contains(&secret_usr));
+        }
+    }
+
+    #[test]
+    fn finish_with_model_scrubs_staged_diff_secrets_and_warns() {
+        let secret = format!("{}{}", "ghp_", "abcdef1234567890abcdef1234567890abcd");
+        let diff = format!(
+            "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n export const a = 1;\n+export const token = \"{secret}\";\n"
+        );
+        let draft = commit_brief::draft_change(
+            &diff,
+            Some(&["src/auth.ts".to_string()]),
+            None,
+            &[],
+            "feat/auth",
+            false,
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let route = Route::Manvi(capture_manvi_route(
+            "feat(auth): add token config",
+            captured.clone(),
+        ));
+
+        let gen = finish_with_model(
+            "/tmp/fake-repo",
+            route,
+            &draft,
+            "conventional",
+            "feat/auth",
+            &diff,
+            Instant::now(),
+        );
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let serialized = serde_json::to_string(&sent[0]).unwrap();
+        assert!(!serialized.contains(&secret));
+        assert!(!dc_redact::contains_secret(&serialized));
+        assert!(gen
+            .warnings
+            .iter()
+            .any(|w| w.contains("Redacted 1 potential secret")));
+        for w in &gen.warnings {
+            assert!(!w.contains(&secret));
+        }
+    }
+
+    #[test]
+    fn explain_commit_scrubs_commit_diff_secrets_and_warns() {
+        let dir = init_ai_test_repo();
+        let secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            dir.path().join("app.ts"),
+            format!("export const v = 2;\nexport const awsKey = \"{secret}\";\n"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .args(["commit", "-qam", "add aws config"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let route = Route::Manvi(capture_manvi_route(
+            "Adds AWS configuration.",
+            captured.clone(),
+        ));
+        let gen = explain_commit(dir.path().to_str().unwrap(), &oid, route)
+            .expect("explain_commit should succeed");
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let serialized = serde_json::to_string(&sent[0]).unwrap();
+        assert!(!serialized.contains(&secret));
+        assert!(!dc_redact::contains_secret(&serialized));
+        assert!(gen
+            .warnings
+            .iter()
+            .any(|w| w.contains("Redacted 1 potential secret")));
+        for w in &gen.warnings {
+            assert!(!w.contains(&secret));
+        }
+    }
+
+    #[test]
+    fn suggest_branch_name_scrubs_working_diff_secrets_and_warns() {
+        let dir = init_ai_test_repo();
+        let secret = format!("{}{}", "ghp_", "9876543210abcdef9876543210abcdef9876");
+        std::fs::write(
+            dir.path().join("app.ts"),
+            format!("export const v = 2;\nexport const token = \"{secret}\";\n"),
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let route = Route::Manvi(capture_manvi_route("feat/add-auth-token", captured.clone()));
+        let gen = suggest_branch_name(dir.path().to_str().unwrap(), route)
+            .expect("suggest_branch_name should succeed");
+
+        assert_eq!(gen.text, "feat/add-auth-token");
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let serialized = serde_json::to_string(&sent[0]).unwrap();
+        assert!(!serialized.contains(&secret));
+        assert!(!dc_redact::contains_secret(&serialized));
+        assert!(gen
+            .warnings
+            .iter()
+            .any(|w| w.contains("Redacted 1 potential secret")));
+        for w in &gen.warnings {
+            assert!(!w.contains(&secret));
+        }
     }
 }

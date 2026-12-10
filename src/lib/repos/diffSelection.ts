@@ -50,6 +50,8 @@ export interface DiffSelectionSpec {
   history: "always" | "unlessNavigated" | "never";
   /** A worktree read honours the session's whitespace preference and records it with its answer. */
   worktree?: boolean;
+  /** Whether the user explicitly asked to reveal secrets for this single diff view. */
+  revealSecrets?: boolean;
 }
 
 /**
@@ -113,6 +115,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
+      selectedDiffRedacted: false,
+      selectedDiffRedactionCount: 0,
+      selectedDiffSecretsRevealed: false,
       selectedDiffError: formatError(err),
       selectedDiffPending: false,
     }));
@@ -175,6 +180,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
           selectedDiff: diff.text,
           selectedDiffTruncated: diff.truncated,
           selectedDiffTruncationReason: diff.truncation_reason ?? null,
+          selectedDiffRedacted: diff.redacted === true,
+          selectedDiffRedactionCount: diff.redaction_count ?? 0,
+          selectedDiffSecretsRevealed: Boolean(spec.revealSecrets),
           selectedDiffPending: false,
           selectedDiffError: null,
           ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),
