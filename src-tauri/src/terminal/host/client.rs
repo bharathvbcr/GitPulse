@@ -2299,6 +2299,10 @@ impl Inner {
         self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
     }
 
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
     fn reconnect_with_slow_interval(
         self: &Arc<Self>,
         delays: &[Duration],
@@ -2306,7 +2310,7 @@ impl Inner {
         slow_interval: Duration,
     ) {
         for (attempt, delay) in delays.iter().enumerate() {
-            if self.current().is_some() {
+            if self.is_vouched_live() {
                 return;
             }
             let wait = if retry {
@@ -2317,7 +2321,7 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
-            if self.current().is_some() {
+            if self.is_vouched_live() {
                 return;
             }
             match self.connect(retry) {
@@ -2327,7 +2331,7 @@ impl Inner {
                 }
             }
         }
-        if !retry || self.leaving.load(Ordering::Acquire) || self.current().is_some() {
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
             return;
         }
         self.note_trouble(RECONNECT_TROUBLE.to_owned());
@@ -2336,7 +2340,7 @@ impl Inner {
             if self.leaving.load(Ordering::Acquire) {
                 return;
             }
-            if self.current().is_some() {
+            if self.is_vouched_live() {
                 self.clear_trouble(RECONNECT_TROUBLE);
                 return;
             }
@@ -2344,7 +2348,7 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
-            if self.current().is_some() {
+            if self.is_vouched_live() {
                 self.clear_trouble(RECONNECT_TROUBLE);
                 return;
             }

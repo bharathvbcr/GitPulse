@@ -1152,6 +1152,11 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
     assert!(client
         .attach_tracked("run-tracked-1", 24, 80, sink())
         .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        1,
+        "first attach_tracked must send Request::AttachTracked"
+    );
     assert!(
         !lock(&client.inner.proxies)["term-tracked"].viewed,
         "proxy.viewed must be restored to false after Err from AttachTracked"
@@ -1161,6 +1166,11 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
     assert!(client
         .attach_tracked("run-tracked-1", 24, 80, sink())
         .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        2,
+        "second attach_tracked must send Request::AttachTracked"
+    );
     assert!(
         !lock(&client.inner.proxies)["term-tracked"].viewed,
         "proxy.viewed must be restored to false after Ok(None) from AttachTracked"
@@ -1180,6 +1190,11 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
     assert!(client
         .attach_tracked("run-tracked-1", 24, 80, sink())
         .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        3,
+        "third attach_tracked must send Request::AttachTracked"
+    );
     assert!(
         lock(&client.inner.proxies)["term-tracked"].viewed,
         "proxy.viewed must preserve true when an already-viewed attach_tracked fails"
