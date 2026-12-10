@@ -20,6 +20,7 @@ import { PALETTE_MODES, type PaletteItem, type PaletteMode } from "./model";
 import { MANVI_FOCUS_LIST, type ManviFocusId } from "../ui/manviFocus";
 import { openManviFocus } from "../ui/openManviFocus";
 import { openConflicts } from "../ui/workConflicts";
+import { bisectMark, bisectReplay, bisectReset, openBisect } from "../bisect/bisectStore";
 import { policyActivityVisible } from "../harness/policyActivityVisible";
 import { maviStore } from "../mavi/store.svelte";
 import { composeMaviThread, showMaviThread } from "../mavi/navigate";
@@ -243,6 +244,11 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       keywords: "History Graph suspects regression file symptom broke explorer", category: "Views", icon: icons.history,
       disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first"),
       action: () => openSuspectsFor(state.selectedFilePath),
+    }, {
+      id: "history:bisect", label: "Open Bisect — find the commit that introduced a regression",
+      description: "History → Graph → Bisect · Start a manual or automated git bisect run with a live test log and undoable verdict history.",
+      keywords: "History Graph bisect regression run good bad skip replay undo log", category: "Views", icon: icons.history, disabledReason: unavailable,
+      action: () => openBisect(),
     }] : []),
     // Resolve and Policy were sections of Work, and the palette was one of
     // their doors. Their content moved to the surfaces that own its subject,
@@ -379,6 +385,12 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
+    { id: "bisect_start", label: "Start bisect…", description: "Open History → Graph → Bisect to configure bad/good refs or run git bisect run", keywords: "git bisect start regression run", category: "Git actions", icon: Compass, disabledReason: worktree, action: () => openBisect() },
+    { id: "bisect_good", label: "Bisect: mark current commit good", description: "Record the current commit as good and step to the next candidate", keywords: "git bisect good verdict", category: "Git actions", icon: GitCommit, disabledReason: unavailable ?? (state.operation.operation?.kind === "Bisect" ? undefined : "Start a bisect session first."), action: async () => { checkOrigin(); if (!state.currentPath) return { ok: false }; return bisectMark(state.currentPath, "good"); } },
+    { id: "bisect_bad", label: "Bisect: mark current commit bad", description: "Record the current commit as bad and step to the next candidate", keywords: "git bisect bad verdict", category: "Git actions", icon: GitCommit, disabledReason: unavailable ?? (state.operation.operation?.kind === "Bisect" ? undefined : "Start a bisect session first."), action: async () => { checkOrigin(); if (!state.currentPath) return { ok: false }; return bisectMark(state.currentPath, "bad"); } },
+    { id: "bisect_skip", label: "Bisect: skip current commit", description: "Skip an untestable commit and move to another bisect candidate", keywords: "git bisect skip verdict", category: "Git actions", icon: GitCommit, disabledReason: unavailable ?? (state.operation.operation?.kind === "Bisect" ? undefined : "Start a bisect session first."), action: async () => { checkOrigin(); if (!state.currentPath) return { ok: false }; return bisectMark(state.currentPath, "skip"); } },
+    { id: "bisect_undo", label: "Bisect: undo last step", description: "Replay BISECT_LOG up to the previous verdict", keywords: "git bisect undo replay", category: "Git actions", icon: RefreshCw, disabledReason: unavailable ?? (state.operation.operation?.kind === "Bisect" && state.operation.operation.bisect?.can_undo ? undefined : "No bisect step is available to undo."), action: async () => { checkOrigin(); if (!state.currentPath) return { ok: false }; return bisectReplay(state.currentPath, { undoLast: true }); } },
+    { id: "bisect_reset", label: "Bisect: end bisect (reset)", description: "End the active bisect session and return to your starting checkout", keywords: "git bisect reset end abort", category: "Git actions", icon: X, disabledReason: unavailable ?? (state.operation.operation?.kind === "Bisect" ? undefined : "No bisect session is in progress."), action: async () => { checkOrigin(); if (!state.currentPath) return { ok: false }; return bisectReset(state.currentPath); } },
     ...views,
     ...explorerToggles,
     ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),

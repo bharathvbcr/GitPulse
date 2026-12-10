@@ -199,8 +199,11 @@ describe("nextStep", () => {
     expect(text).toContain("terminal");
   });
 
-  it("gives bisect its own instruction, since resolving files is not it", () => {
-    expect(nextStep(op({ kind: "Bisect", available: ["abort"] }))).toContain("good or bad");
+  it("gives bisect its own in-app workspace instruction with no terminal fallback copy", () => {
+    const text = nextStep(op({ kind: "Bisect", available: ["abort"] }));
+    expect(text).toContain("History → Graph → Bisect");
+    expect(text).toContain("good, bad, or skip");
+    expect(text.toLowerCase()).not.toContain("terminal");
   });
 
   it("never names a git internal for any state", () => {

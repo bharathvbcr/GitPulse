@@ -30,6 +30,33 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Action recorded in `BISECT_LOG`. */
+export type BisectLogAction = "start" | "good" | "bad" | "skip";
+
+/** One structured entry parsed from `.git/BISECT_LOG`. */
+export interface BisectLogEntry {
+  index: number;
+  action: BisectLogAction;
+  oid: string | null;
+  subject: string | null;
+  raw: string;
+}
+
+/** Structured bisect progress, range refs, and `BISECT_LOG` history. */
+export interface BisectState {
+  start_ref: string | null;
+  current_oid: string | null;
+  current_subject: string | null;
+  bad_ref: string | null;
+  good_refs: string[];
+  skip_refs: string[];
+  remaining_commits: number | null;
+  estimated_steps_left: number | null;
+  first_bad_oid: string | null;
+  log_entries: BisectLogEntry[];
+  can_undo: boolean;
+}
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -41,6 +68,7 @@ export interface RepoOperation {
   conflicted_total: number;
   available: OperationAction[];
   warnings?: string[];
+  bisect?: BisectState;
 }
 
 /**
@@ -140,7 +168,7 @@ function branchPreposition(kind: OperationKind): string {
  */
 export function nextStep(op: RepoOperation): string {
   if (op.kind === "Bisect") {
-    return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
+    return `Open ${describeDestination("history", "graph")} → Bisect to mark commits good, bad, or skip, run automated tests, undo a step, or end the bisect.`;
   }
   const n = op.conflicted_total;
   if (n > 0) {
@@ -299,8 +327,43 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.conflicted_total === right.conflicted_total &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
-    stringListsEqual(left.warnings ?? [], right.warnings ?? [])
+    stringListsEqual(left.warnings ?? [], right.warnings ?? []) &&
+    bisectStatesEqual(left.bisect ?? null, right.bisect ?? null)
   );
+}
+
+function bisectStatesEqual(a: BisectState | null, b: BisectState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.start_ref !== b.start_ref ||
+    a.current_oid !== b.current_oid ||
+    a.current_subject !== b.current_subject ||
+    a.bad_ref !== b.bad_ref ||
+    a.remaining_commits !== b.remaining_commits ||
+    a.estimated_steps_left !== b.estimated_steps_left ||
+    a.first_bad_oid !== b.first_bad_oid ||
+    a.can_undo !== b.can_undo ||
+    !stringListsEqual(a.good_refs, b.good_refs) ||
+    !stringListsEqual(a.skip_refs, b.skip_refs) ||
+    a.log_entries.length !== b.log_entries.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.log_entries.length; i += 1) {
+    const l = a.log_entries[i];
+    const r = b.log_entries[i];
+    if (
+      l.index !== r.index ||
+      l.action !== r.action ||
+      l.oid !== r.oid ||
+      l.subject !== r.subject ||
+      l.raw !== r.raw
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function stringListsEqual(a: readonly string[], b: readonly string[]): boolean {

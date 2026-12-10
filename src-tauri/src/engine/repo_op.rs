@@ -117,6 +117,42 @@ impl OperationAction {
     }
 }
 
+/// Action recorded in `BISECT_LOG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BisectLogAction {
+    Start,
+    Good,
+    Bad,
+    Skip,
+}
+
+/// One structured entry parsed from `.git/BISECT_LOG`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BisectLogEntry {
+    pub index: usize,
+    pub action: BisectLogAction,
+    pub oid: Option<String>,
+    pub subject: Option<String>,
+    pub raw: String,
+}
+
+/// Structured bisect session state derived from Git's bisect control files and refs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BisectState {
+    pub start_ref: Option<String>,
+    pub current_oid: Option<String>,
+    pub current_subject: Option<String>,
+    pub bad_ref: Option<String>,
+    pub good_refs: Vec<String>,
+    pub skip_refs: Vec<String>,
+    pub remaining_commits: Option<usize>,
+    pub estimated_steps_left: Option<usize>,
+    pub first_bad_oid: Option<String>,
+    pub log_entries: Vec<BisectLogEntry>,
+    pub can_undo: bool,
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -144,6 +180,10 @@ pub struct RepoOperation {
     /// never allowed to read as an honest empty one.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Structured bisect progress, range refs, and `BISECT_LOG` history when
+    /// `kind == OperationKind::Bisect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bisect: Option<BisectState>,
 }
 
 impl RepoOperation {
@@ -191,6 +231,7 @@ const IDX_SQUASH_MSG: usize = 3;
 const IDX_CHERRY_PICK_HEAD: usize = 4;
 const IDX_REVERT_HEAD: usize = 5;
 const IDX_SEQUENCER: usize = 6;
+const IDX_BISECT_LOG: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -204,9 +245,16 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         return Ok(None);
     };
 
-    let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
-    let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
-    let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
+    let bisect = if kind == OperationKind::Bisect {
+        Some(inspect_bisect(repo, &paths[IDX_BISECT_LOG], &mut warnings))
+    } else {
+        None
+    };
+
+    let (current_step, total_steps) =
+        progress(kind, &paths, marker, bisect.as_ref(), &mut warnings);
+    let head_ref = head_ref_for(repo, kind, &paths, bisect.as_ref(), &mut warnings);
+    let incoming_ref = incoming_ref_for(repo, kind, &paths, bisect.as_ref(), &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
     let available = available_actions(kind, conflicted_total);
 
@@ -220,6 +268,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_total,
         available,
         warnings,
+        bisect,
     }))
 }
 
@@ -490,11 +539,240 @@ fn count_todo_steps(raw: &str) -> usize {
         .count()
 }
 
+/// Parses structured entries and optional first-bad-commit OID from `BISECT_LOG`.
+pub(crate) fn parse_bisect_log(raw: &str) -> (Vec<BisectLogEntry>, Option<String>) {
+    let mut entries = Vec::new();
+    let mut first_bad_oid: Option<String> = None;
+    let mut pending_comment: Option<(BisectLogAction, String, String)> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim();
+            if let Some(after) = rest
+                .strip_prefix("first bad commit:")
+                .or_else(|| rest.strip_prefix("first 'bad' commit:"))
+                .or_else(|| rest.strip_prefix("first new commit:"))
+                .or_else(|| rest.strip_prefix("first 'new' commit:"))
+            {
+                if let Some((oid, _)) = parse_bracketed_oid_and_subject(after.trim()) {
+                    first_bad_oid = Some(oid);
+                }
+                continue;
+            }
+            for (prefix, action) in [
+                ("bad:", BisectLogAction::Bad),
+                ("new:", BisectLogAction::Bad),
+                ("good:", BisectLogAction::Good),
+                ("old:", BisectLogAction::Good),
+                ("skip:", BisectLogAction::Skip),
+            ] {
+                if let Some(after) = rest.strip_prefix(prefix) {
+                    if let Some((oid, subject)) = parse_bracketed_oid_and_subject(after.trim()) {
+                        pending_comment = Some((action, oid, subject));
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let Some(after) = trimmed.strip_prefix("git bisect ") else {
+            pending_comment = None;
+            continue;
+        };
+        let mut parts = after.split_whitespace();
+        let Some(verb) = parts.next() else {
+            pending_comment = None;
+            continue;
+        };
+        let action = match verb {
+            "start" => BisectLogAction::Start,
+            "good" | "old" => BisectLogAction::Good,
+            "bad" | "new" => BisectLogAction::Bad,
+            "skip" => BisectLogAction::Skip,
+            _ => {
+                pending_comment = None;
+                continue;
+            }
+        };
+        let arg_oid = parts
+            .find(|tok| !tok.starts_with('-'))
+            .map(|tok| tok.trim_matches('\'').trim_matches('"').to_string())
+            .filter(|tok| !tok.is_empty());
+
+        let (oid, subject) = match pending_comment.take() {
+            Some((comment_action, comment_oid, comment_subject)) if comment_action == action => (
+                arg_oid.or(Some(comment_oid)),
+                (!comment_subject.is_empty()).then_some(comment_subject),
+            ),
+            _ => (arg_oid, None),
+        };
+
+        entries.push(BisectLogEntry {
+            index: entries.len(),
+            action,
+            oid,
+            subject,
+            raw: trimmed.to_string(),
+        });
+    }
+
+    (entries, first_bad_oid)
+}
+
+fn parse_bracketed_oid_and_subject(input: &str) -> Option<(String, String)> {
+    let rest = input.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let oid = rest[..end].trim();
+    if oid.is_empty() || oid.len() > 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let subject = rest[end + 1..].trim().to_string();
+    Some((oid.to_string(), subject))
+}
+
+fn short_oid(oid: &str) -> String {
+    oid.trim().chars().take(7).collect()
+}
+
+fn estimated_bisect_steps(remaining_commits: usize) -> usize {
+    if remaining_commits <= 1 {
+        0
+    } else {
+        (usize::BITS - (remaining_commits - 1).leading_zeros()) as usize
+    }
+}
+
+/// Inspects Git's bisect control files and `refs/bisect/*` to build [`BisectState`].
+fn inspect_bisect(repo: &Path, bisect_log_path: &Path, warnings: &mut Vec<String>) -> BisectState {
+    let raw_log = read_control(bisect_log_path, warnings).unwrap_or_default();
+    let (log_entries, first_bad_oid) = parse_bisect_log(&raw_log);
+
+    let start_ref = bisect_log_path
+        .parent()
+        .map(|dir| dir.join("BISECT_START"))
+        .and_then(|path| read_control(&path, warnings))
+        .map(|raw| short_ref(&raw))
+        .filter(|s| !s.is_empty());
+
+    let mut bad_ref: Option<String> = None;
+    let mut good_refs: Vec<String> = Vec::new();
+    let mut skip_refs: Vec<String> = Vec::new();
+    match git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/bisect",
+        ],
+    ) {
+        Ok(raw) => {
+            for line in raw.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(refname) = parts.next() else {
+                    continue;
+                };
+                let Some(oid) = parts.next() else {
+                    continue;
+                };
+                if refname == "refs/bisect/bad" || refname == "refs/bisect/new" {
+                    bad_ref = Some(oid.to_string());
+                } else if refname.starts_with("refs/bisect/good-")
+                    || refname.starts_with("refs/bisect/old-")
+                {
+                    good_refs.push(oid.to_string());
+                } else if refname.starts_with("refs/bisect/skip-") {
+                    skip_refs.push(oid.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "cannot read bisect refs: {err}",
+                err = err.message()
+            ));
+        }
+    }
+
+    let (remaining_commits, estimated_steps_left) = if first_bad_oid.is_some() {
+        (Some(0), Some(0))
+    } else if let (Some(bad), false) = (bad_ref.as_deref(), good_refs.is_empty()) {
+        let mut args: Vec<&str> = Vec::with_capacity(4 + good_refs.len());
+        args.push("rev-list");
+        args.push("--count");
+        args.push(bad);
+        args.push("--not");
+        for good in &good_refs {
+            args.push(good.as_str());
+        }
+        match git_text(repo, &args) {
+            Ok(out) => match out.trim().parse::<usize>() {
+                Ok(count) => {
+                    let steps = estimated_bisect_steps(count);
+                    (Some(count.saturating_sub(1)), Some(steps))
+                }
+                Err(_) => (None, None),
+            },
+            Err(err) => {
+                warnings.push(format!(
+                    "cannot count remaining bisect commits: {err}",
+                    err = err.message()
+                ));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let (current_oid, current_subject) =
+        match git_text(repo, &["log", "-1", "--format=%H%x00%s", "HEAD"]) {
+            Ok(raw) => {
+                let trimmed = raw.trim_end_matches(['\r', '\n']);
+                if let Some((oid, subj)) = trimmed.split_once('\0') {
+                    (
+                        (!oid.is_empty()).then(|| oid.to_string()),
+                        (!subj.is_empty()).then(|| subj.to_string()),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            Err(_) => (None, None),
+        };
+
+    let can_undo = log_entries.iter().any(|entry| {
+        matches!(
+            entry.action,
+            BisectLogAction::Good | BisectLogAction::Bad | BisectLogAction::Skip
+        )
+    });
+
+    BisectState {
+        start_ref,
+        current_oid,
+        current_subject,
+        bad_ref,
+        good_refs,
+        skip_refs,
+        remaining_commits,
+        estimated_steps_left,
+        first_bad_oid,
+        log_entries,
+        can_undo,
+    }
+}
+
 /// Derives `(current, total)` for the operation.
 fn progress(
     kind: OperationKind,
     paths: &[PathBuf],
     marker: &Path,
+    bisect: Option<&BisectState>,
     warnings: &mut Vec<String>,
 ) -> (Option<usize>, Option<usize>) {
     match kind {
@@ -532,7 +810,27 @@ fn progress(
             }
             (Some(done + 1), Some(total))
         }
-        OperationKind::Merge | OperationKind::SquashMerge | OperationKind::Bisect => (None, None),
+        OperationKind::Bisect => {
+            let Some(state) = bisect else {
+                return (None, None);
+            };
+            let Some(steps_left) = state.estimated_steps_left else {
+                return (None, None);
+            };
+            let verdicts = state
+                .log_entries
+                .iter()
+                .filter(|entry| entry.action != BisectLogAction::Start)
+                .count();
+            if state.first_bad_oid.is_some() || steps_left == 0 {
+                let done = verdicts.max(1);
+                return (Some(done), Some(done));
+            }
+            let current = verdicts + 1;
+            let total = (verdicts + steps_left).max(current);
+            (Some(current), Some(total))
+        }
+        OperationKind::Merge | OperationKind::SquashMerge => (None, None),
     }
 }
 
@@ -558,8 +856,16 @@ fn head_ref_for(
     repo: &Path,
     kind: OperationKind,
     paths: &[PathBuf],
+    bisect: Option<&BisectState>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
+    if kind == OperationKind::Bisect {
+        if let Some(start) = bisect.and_then(|b| b.start_ref.as_deref()) {
+            if !start.is_empty() && start != "detached HEAD" {
+                return Some(start.to_string());
+            }
+        }
+    }
     // A rebase detaches HEAD, so the checked-out "branch" during one is the
     // rebase's own `head-name` record, not what `symbolic-ref` reports.
     let marker_head_name = match kind {
@@ -600,6 +906,7 @@ fn incoming_ref_for(
     repo: &Path,
     kind: OperationKind,
     paths: &[PathBuf],
+    bisect: Option<&BisectState>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     match kind {
@@ -640,7 +947,15 @@ fn incoming_ref_for(
                     .and_then(|oid| describe_oid(repo, oid))
             })
         }
-        OperationKind::Bisect => None,
+        OperationKind::Bisect => {
+            let state = bisect?;
+            match (state.good_refs.first(), state.bad_ref.as_deref()) {
+                (Some(good), Some(bad)) => Some(format!("{}..{}", short_oid(good), short_oid(bad))),
+                (None, Some(bad)) => describe_oid(repo, bad),
+                (Some(good), None) => describe_oid(repo, good),
+                (None, None) => None,
+            }
+        }
     }
 }
 
@@ -872,6 +1187,75 @@ mod tests {
         assert_eq!(PROBE_ORDER[IDX_CHERRY_PICK_HEAD], "CHERRY_PICK_HEAD");
         assert_eq!(PROBE_ORDER[IDX_REVERT_HEAD], "REVERT_HEAD");
         assert_eq!(PROBE_ORDER[IDX_SEQUENCER], "sequencer");
+        assert_eq!(PROBE_ORDER[IDX_BISECT_LOG], "BISECT_LOG");
+    }
+
+    #[test]
+    fn bisect_reports_progress_range_refs_and_structured_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&["config", "user.email", "t@gitpulse.local"]);
+        git(&["config", "user.name", "Tester"]);
+        for i in 1..=6 {
+            std::fs::write(repo.join("seq.txt"), format!("{i}\n")).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-qm", &format!("commit {i}")]);
+        }
+        crate::test_support::trust_repo(repo);
+
+        let first_oid = git_text(repo, &["rev-list", "--max-parents=0", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let head_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git(&["bisect", "start", &head_oid, &first_oid]);
+        let parked = detect(repo)
+            .unwrap()
+            .expect("active bisect should be detected");
+        assert_eq!(parked.kind, OperationKind::Bisect);
+        assert_eq!(parked.head_ref.as_deref(), Some("main"));
+        assert!(parked.current_step.is_some());
+        assert!(parked.total_steps.is_some());
+        assert!(parked.current_step.unwrap() <= parked.total_steps.unwrap());
+        let expected_range = format!("{}..{}", short_oid(&first_oid), short_oid(&head_oid));
+        assert_eq!(
+            parked.incoming_ref.as_deref(),
+            Some(expected_range.as_str())
+        );
+
+        let bisect = parked.bisect.as_ref().expect("bisect state present");
+        assert_eq!(bisect.start_ref.as_deref(), Some("main"));
+        assert_eq!(bisect.bad_ref.as_deref(), Some(head_oid.as_str()));
+        assert_eq!(bisect.good_refs, vec![first_oid.clone()]);
+        assert!(!bisect.can_undo);
+        assert!(
+            bisect
+                .log_entries
+                .iter()
+                .any(|e| e.action == BisectLogAction::Start),
+            "expected start entry in BISECT_LOG"
+        );
+
+        git(&["bisect", "good"]);
+        let after_good = detect(repo).unwrap().expect("bisect still active");
+        let bisect_after = after_good.bisect.as_ref().expect("bisect state present");
+        assert!(bisect_after.can_undo);
+        assert!(
+            bisect_after
+                .log_entries
+                .iter()
+                .any(|e| e.action == BisectLogAction::Good),
+            "expected good entry in BISECT_LOG"
+        );
+
+        git(&["bisect", "reset"]);
+        assert!(detect(repo).unwrap().is_none());
     }
 
     #[test]

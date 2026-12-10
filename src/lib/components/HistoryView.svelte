@@ -48,14 +48,18 @@
     loadReflog,
     /** The Suspects list's loader, same contract: stable identity or LazyView remounts. */
     loadSuspects,
+    /** The Bisect workspace's loader, same contract: stable identity or LazyView remounts. */
+    loadBisect,
   }: {
     loadReflog: ViewLoader;
     loadSuspects: ViewLoader;
+    loadBisect: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
+  const showsBisect = $derived(section === "graph" && list === "bisect");
 
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
@@ -71,6 +75,7 @@
   providePageSearchScope("history:diff");
   $effect(() => {
     if (asksSuspects) return;
+    if (showsBisect) return;
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
@@ -90,6 +95,7 @@
   $effect(() =>
     registerStandingFilter("history", () => {
       if (asksSuspects) return null;
+      if (showsBisect) return null;
       const { searchQuery, selectedBranch } = $filterStore;
       if (!searchQuery && !selectedBranch) return null;
       const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
@@ -133,6 +139,10 @@
           <!-- The list that reads the history backwards: from a symptom to
                the commits that could have caused it. Lazy like the reflog. -->
           <LazyView load={loadSuspects} name="regression suspects" />
+        {:else if list === "bisect"}
+          <!-- Dedicated two-column bisect workspace above CommitDetails.
+               Lazy like the reflog and suspects lists. -->
+          <LazyView load={loadBisect} name="bisect workspace" />
         {:else}
           <GraphNotices notices={$graphStore.notices} />
           <CommitTable />

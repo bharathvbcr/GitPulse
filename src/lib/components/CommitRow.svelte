@@ -29,6 +29,7 @@
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { openBisect } from "../bisect/bisectStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -504,6 +505,14 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => { closeMenu(); openBisect({ badRef: row.id }); }}
+    >
+      <Compass size={12} class="text-textMuted" />
+      <span>Start bisect here</span>
     </button>
     <button
       role="menuitem"
