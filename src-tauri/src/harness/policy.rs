@@ -349,9 +349,10 @@ pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> Po
 /// refuse: a declared command that force-pushes is still refused, because those
 /// rungs run before the allowlist and carry Severity Hard.
 ///
-/// `enforce_allowlist` is deliberately left false. Turning it on would make
-/// "not in the list" a refusal, and this host's list is a statement of intent
-/// rather than a complete inventory of what a repository may legitimately run.
+/// `enforce_allowlist` is deliberately set to `false` when a task scope is
+/// attached. Turning it on would make "not in the list" a refusal, and this
+/// host's list is a statement of intent rather than a complete inventory of
+/// what a repository may legitimately run.
 pub fn check_command_allowing(
     root: &str,
     command: &str,
@@ -378,6 +379,7 @@ pub(crate) fn check_command_on(
     let mut params = serde_json::json!({ "command": command, "root": root });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
+        params["enforce_allowlist"] = serde_json::Value::Bool(false);
     }
     if !allowed.is_empty() {
         params["allowed_commands"] =

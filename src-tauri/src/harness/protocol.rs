@@ -65,6 +65,19 @@ pub struct HelloResult {
     pub ops: Vec<String>,
     #[serde(default)]
     pub posture: String,
+    /// Whether repository hard rules are active in the running harness.
+    /// `None` means a build that predates this field and did not report it.
+    #[serde(default)]
+    pub hard_rules: Option<bool>,
+    /// Where the effective `hard_rules` setting came from (e.g. "default", "env", "flag").
+    #[serde(default)]
+    pub hard_rules_origin: Option<String>,
+    /// Whether `policy.scope.allow_neighbors` is enabled in the running harness.
+    #[serde(default)]
+    pub allow_neighbors: Option<bool>,
+    /// Whether `policy.scope.allow_same_dir` is enabled in the running harness.
+    #[serde(default)]
+    pub allow_same_dir: Option<bool>,
     /// Coding agents the running harness has a *managed* adapter for.
     ///
     /// `None` means this build did not say — every Manvi that predates the
@@ -294,6 +307,25 @@ mod managed_adapter_tests {
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);
+    }
+
+    #[test]
+    fn hello_decodes_policy_flags_and_preserves_absence_for_older_builds() {
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.hard_rules, None);
+        assert_eq!(legacy.hard_rules_origin, None);
+        assert_eq!(legacy.allow_neighbors, None);
+        assert_eq!(legacy.allow_same_dir, None);
+
+        let weakened: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"devcouncil","hard_rules":false,"hard_rules_origin":"env","allow_neighbors":true,"allow_same_dir":false}"#,
+        )
+        .unwrap();
+        assert_eq!(weakened.hard_rules, Some(false));
+        assert_eq!(weakened.hard_rules_origin.as_deref(), Some("env"));
+        assert_eq!(weakened.allow_neighbors, Some(true));
+        assert_eq!(weakened.allow_same_dir, Some(false));
     }
 }
 
