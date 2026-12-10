@@ -45,7 +45,7 @@ pub struct BlameOptions {
     /// Detect lines moved or copied within the same file (`-M`).
     #[serde(default)]
     pub detect_moved: bool,
-    /// Detect lines moved or copied from other files (`-C`).
+    /// Detect lines moved or copied from other files (`-C -C`).
     #[serde(default)]
     pub detect_copied: bool,
     /// Repository-relative path to a git blame ignore-revs file
@@ -74,6 +74,9 @@ pub fn build_blame_args(
             args.push("-M".to_string());
         }
         if opts.detect_copied {
+            // Two `-C` flags also look for copies in files left unmodified by
+            // the commit that created the file, not only files it modified.
+            args.push("-C".to_string());
             args.push("-C".to_string());
         }
         if let Some(raw_revs) = opts.ignore_revs_file.as_deref() {
@@ -93,6 +96,18 @@ pub fn build_blame_args(
                     .into());
                 }
                 args.push(format!("--ignore-revs-file={}", resolved.to_string_lossy()));
+                // Porcelain emits `ignored` / `unblamable` only when these are
+                // set, so the UI can mark lines attributed past an ignored rev.
+                args.splice(
+                    0..0,
+                    [
+                        "-c",
+                        "blame.markIgnoredLines=true",
+                        "-c",
+                        "blame.markUnblamableLines=true",
+                    ]
+                    .map(String::from),
+                );
             }
         }
     }

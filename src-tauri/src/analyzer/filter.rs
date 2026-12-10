@@ -669,4 +669,27 @@ mod tests {
         assert!(spec.first_parent);
         assert_eq!(spec.merges, Some(MergeFilter::Only));
     }
+
+    #[test]
+    fn test_parse_quoted_path_with_spaces() {
+        let filter = CommitFilter::parse(r#"path:"dir/my file.ts" author:"Jane Doe" fix:"#);
+        assert_eq!(filter.path.as_deref(), Some("dir/my file.ts"));
+        assert_eq!(filter.author.as_deref(), Some("jane doe"));
+        assert_eq!(filter.commit_type.as_deref(), Some("fix"));
+        assert!(filter.text.is_empty());
+    }
+
+    #[test]
+    fn test_parse_quoted_path_with_escaped_quote_and_free_text() {
+        let filter = CommitFilter::parse(r#"path:"docs/a \"quoted\" file.md" oauth"#);
+        assert_eq!(filter.path.as_deref(), Some(r#"docs/a "quoted" file.md"#));
+        assert_eq!(filter.text, "oauth");
+    }
+
+    #[test]
+    fn test_parse_unclosed_quote_consumes_rest_of_token() {
+        let filter = CommitFilter::parse(r#"path:"dir/my file.ts"#);
+        assert_eq!(filter.path.as_deref(), Some("dir/my file.ts"));
+        assert!(filter.text.is_empty());
+    }
 }

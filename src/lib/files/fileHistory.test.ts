@@ -115,4 +115,25 @@ describe("file history", () => {
     const failed = await loadFileHistory(fakeInvoke(null, true), "/r", "a.ts", 5);
     expect(failed.status).toBe("error");
   });
+
+  it("supports skip pagination past the initial page", async () => {
+    const invoke = fakeInvoke({ entries: [entry(40)], has_more: false, truncated: false, truncated_reason: null });
+    await loadFileHistory(invoke, "/r", "a.ts", 20, 40);
+    expect(invoke).toHaveBeenCalledWith(
+      "cmd_investigate_file_history",
+      expect.objectContaining({
+        options: expect.objectContaining({ skip: 40, max_commits: 20 }),
+      }),
+    );
+  });
+
+  it("surfaces a truncated walk with its reason", async () => {
+    const history = await loadFileHistory(
+      fakeInvoke({ entries: [entry(0)], has_more: true, truncated: true, truncated_reason: "deadline" }),
+      "/r",
+      "a.ts",
+      5,
+    );
+    expect(history).toMatchObject({ status: "loaded", truncated: true, truncationReason: "deadline" });
+  });
 });

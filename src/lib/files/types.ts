@@ -20,6 +20,8 @@ export interface BlameLine {
   previous_commit?: string;
   /** The file's path in `previous_commit` (differs across a rename). */
   previous_path?: string;
+  /** Origin filename when copied or renamed from another path (`-C` / rename). */
+  origin_path?: string;
   /** True when `--ignore-revs-file` skipped the original commit for this line. */
   ignored?: boolean;
 }

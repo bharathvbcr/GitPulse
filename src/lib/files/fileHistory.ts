@@ -27,7 +27,13 @@ export interface FileHistoryCommit {
 }
 
 export type FileHistory =
-  | { status: "loaded"; commits: FileHistoryCommit[]; hasMore: boolean }
+  | {
+      status: "loaded";
+      commits: FileHistoryCommit[];
+      hasMore: boolean;
+      truncated?: boolean;
+      truncationReason?: string;
+    }
   | { status: "unsupported"; reason: string }
   | { status: "error"; message: string };
 
@@ -42,17 +48,20 @@ export const EMPTY_PATH_REASON = "Select a file to inspect its history.";
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 /**
- * Reads up to `limit` of the newest commits that changed `path` (following
- * renames). `hasMore` says the backend found older commits past the limit.
+ * Reads one page (`skip`, `limit`) of the commits that changed `path`,
+ * following renames. `hasMore` says older commits exist past this page so
+ * callers can paginate with a Load more control.
  */
 export async function loadFileHistory(
   invoke: Invoke,
   repoPath: string,
   path: string,
   limit: number,
+  skip = 0,
 ): Promise<FileHistory> {
   if (!path) return { status: "unsupported", reason: EMPTY_PATH_REASON };
   const cap = Math.max(1, Math.min(MAX_FILE_HISTORY, Math.trunc(limit) || 1));
+  const offset = Math.max(0, Math.trunc(skip) || 0);
   try {
     const report = await invoke<FileHistoryReport>("cmd_investigate_file_history", {
       repoPath,
@@ -60,7 +69,7 @@ export async function loadFileHistory(
       options: {
         revision: FILE_HISTORY_REVISION,
         max_commits: cap,
-        skip: 0,
+        skip: offset,
         follow: true,
       },
       cancelToken: null,
@@ -78,6 +87,9 @@ export async function loadFileHistory(
         status: entry.status,
       })),
       hasMore: entries.length > cap || report?.has_more === true,
+      ...(report?.truncated
+        ? { truncated: true, truncationReason: report.truncated_reason ?? undefined }
+        : {}),
     };
   } catch (error) {
     return { status: "error", message: formatError(error) };

@@ -770,10 +770,10 @@ const type = async value => { const area = textarea(); area.value = value; area.
     toggle().click(); await tick();
     await until(() => items().length > 0, "the history menu lists commits");
     check("History asks for the open file's own commits from HEAD, bounded", () =>
-      graphReads.at(-1)?.query === `path:${file}` && graphReads.at(-1)?.revision === "HEAD" && graphReads.at(-1)?.maxCommits === 20);
+      graphReads.at(-1)?.filePath === file && graphReads.at(-1)?.options?.revision === "HEAD" && graphReads.at(-1)?.options?.max_commits === 20);
     check("and lists them newest first, with subject and author", () =>
       items().length === 2 && items()[0].textContent.includes("second change to app") && items()[0].textContent.includes("Ada"));
-    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("most recent changes"));
+    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("Load more"));
     items()[1].click(); await tick();
     await until(() => get(repoStore).selectedCommitId === fileCommits[1].id, "the chosen change is selected");
     await until(() => fileDiffReads.length > 0, "the change's diff is read");
