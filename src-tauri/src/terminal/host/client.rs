@@ -29,7 +29,9 @@ use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{
+    mpsc, Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 use std::time::{Duration, Instant};
 
 /// What a call that lost its connection is told.
@@ -135,24 +137,110 @@ type Waiter = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
 /// earlier app.
 pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> + Send + Sync>;
 
-/// One open connection to the host.
+/// Per-session delivery worker so a slow `OutputSink` / `Channel::send` in one
+/// tab never stalls output delivery or control calls for other tabs.
+struct SessionDeliverer {
+    tx: mpsc::Sender<(HostFrame, Vec<u8>)>,
+    queued: Arc<AtomicU64>,
+    delivered: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    thread_id: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
+}
+
+impl SessionDeliverer {
+    fn spawn(
+        inner: Weak<Inner>,
+        conn: Arc<Connection>,
+        label: &'static str,
+    ) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel::<(HostFrame, Vec<u8>)>();
+        let queued = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let thread_id = Arc::new(std::sync::OnceLock::new());
+        let (delivered_w, thread_id_w) = (delivered.clone(), thread_id.clone());
+        crate::supervisor::spawn_one_of_many(label, "terminal host delivery", move || {
+            let _ = thread_id_w.set(std::thread::current().id());
+            for (frame, payload) in rx {
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    inner.deliver(&conn, frame, &payload);
+                })) {
+                    crate::supervisor::note_stopped(
+                        "terminal host delivery frame panic",
+                        panic.as_ref(),
+                    );
+                }
+                let (count, cvar) = &*delivered_w;
+                *lock(count) += 1;
+                conn.delivered.fetch_add(1, Ordering::AcqRel);
+                cvar.notify_all();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            tx,
+            queued,
+            delivered,
+            thread_id,
+        })
+    }
+
+    fn enqueue(&self, frame: HostFrame, payload: Vec<u8>) -> bool {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.tx.send((frame, payload)).is_ok()
+    }
+
+    fn wait_caught_up(&self, conn: &Connection, within: Duration) -> Result<(), String> {
+        if self.thread_id.get() == Some(&std::thread::current().id()) {
+            return Ok(());
+        }
+        let target = self.queued.load(Ordering::Acquire);
+        let deadline = Instant::now() + within;
+        let (count, cvar) = &*self.delivered;
+        let mut delivered = lock(count);
+        while *delivered < target && !conn.is_closed() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(
+                    "The terminal host answered, but what it sent first was not delivered in time."
+                        .into(),
+                );
+            }
+            delivered = cvar
+                .wait_timeout(delivered, left.min(SWEEP_EVERY))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
+    }
+
+    fn wake_waiters(&self) {
+        self.delivered.1.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct DeliveryHub {
+    sessions: HashMap<String, Arc<SessionDeliverer>>,
+    general: Option<Arc<SessionDeliverer>>,
+}
+
+/// One open paired connection to the host: a control stream (requests + replies)
+/// and a dedicated host → app output/event stream.
 struct Connection {
     writer: Mutex<UnixStream>,
     control: UnixStream,
+    output: Mutex<Option<UnixStream>>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, (Instant, Waiter)>>,
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
-    /// Frames the reader has queued for delivery, and how many the delivery
-    /// thread has finished. A reply is resolved on the reader, so a call
-    /// whose answer must not overtake what the host sent before it (an
-    /// attach, whose replay comes first) waits for delivery to catch up.
-    queued: AtomicU64,
-    delivered: Mutex<u64>,
-    caught_up: std::sync::Condvar,
-    /// The delivery thread, which never waits on itself.
-    delivery: std::sync::OnceLock<std::thread::ThreadId>,
+    /// Per-session delivery workers and the lightweight general event worker.
+    delivery: Mutex<DeliveryHub>,
+    /// Total frames delivered across all session and general workers.
+    delivered: AtomicU64,
     /// What the deadline sweeper sleeps on, with `pending`'s lock.
     sweep_wake: std::sync::Condvar,
     /// When the sweeper next wakes of its own accord, in milliseconds after
@@ -168,25 +256,125 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Connection {
     /// A connection over `stream`, with nothing pending and no sweeper yet.
     fn over(stream: &UnixStream) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
             control: stream.try_clone().map_err(|e| e.to_string())?,
+            output: Mutex::new(None),
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
-            queued: AtomicU64::new(0),
-            delivered: Mutex::new(0),
-            caught_up: std::sync::Condvar::new(),
-            delivery: std::sync::OnceLock::new(),
+            delivery: Mutex::default(),
+            delivered: AtomicU64::new(0),
             sweep_wake: std::sync::Condvar::new(),
             sweep_at_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             sweeps: AtomicU64::new(0),
         }))
+    }
+
+    fn attach_output(&self, output: UnixStream) -> Result<(), String> {
+        *lock(&self.output) = Some(output);
+        if self.is_closed() {
+            if let Some(stream) = lock(&self.output).take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            return Err(LOST.into());
+        }
+        Ok(())
+    }
+
+    fn deliver_for_session(
+        self: &Arc<Self>,
+        inner: &Weak<Inner>,
+        session: &str,
+        frame: HostFrame,
+        payload: Vec<u8>,
+        retire_after: bool,
+    ) -> Result<(), String> {
+        let deliverer = {
+            let mut hub = lock(&self.delivery);
+            if retire_after {
+                hub.sessions.remove(session)
+            } else if let Some(existing) = hub.sessions.get(session) {
+                Some(existing.clone())
+            } else {
+                let created = Arc::new(SessionDeliverer::spawn(
+                    inner.clone(),
+                    self.clone(),
+                    "terminal-host-delivery",
+                )?);
+                hub.sessions.insert(session.to_owned(), created.clone());
+                Some(created)
+            }
+        };
+        match deliverer {
+            Some(deliverer) => {
+                if !deliverer.enqueue(frame, payload) {
+                    return Err("session delivery worker stopped".into());
+                }
+                Ok(())
+            }
+            None => {
+                // `retire_after` (Exit) with no active session worker: deliver
+                // directly on the exit worker path without creating a queue.
+                if let Some(inner) = inner.upgrade() {
+                    inner.deliver(self, frame, &payload);
+                }
+                self.delivered.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+    }
+
+    fn deliver_general(
+        self: &Arc<Self>,
+        inner: &Weak<Inner>,
+        frame: HostFrame,
+        payload: Vec<u8>,
+    ) -> Result<(), String> {
+        let deliverer = {
+            let mut hub = lock(&self.delivery);
+            if let Some(existing) = &hub.general {
+                existing.clone()
+            } else {
+                let created = Arc::new(SessionDeliverer::spawn(
+                    inner.clone(),
+                    self.clone(),
+                    "terminal-host-events",
+                )?);
+                hub.general = Some(created.clone());
+                created
+            }
+        };
+        if !deliverer.enqueue(frame, payload) {
+            return Err("general delivery worker stopped".into());
+        }
+        Ok(())
+    }
+
+    fn clear_delivery(&self) {
+        let (sessions, general) = {
+            let mut hub = lock(&self.delivery);
+            (std::mem::take(&mut hub.sessions), hub.general.take())
+        };
+        for deliverer in sessions.into_values() {
+            deliverer.wake_waiters();
+        }
+        if let Some(deliverer) = general {
+            deliverer.wake_waiters();
+        }
     }
 
     fn ms_after_epoch(&self, at: Instant) -> u64 {
@@ -244,37 +432,21 @@ impl Connection {
             .unwrap_or_else(|_| Err(LOST.into()))
     }
 
-    /// [`Connection::call`], answered only once everything the host sent
-    /// before its reply has been delivered.
+    /// [`Connection::call`], answered only once everything already queued for
+    /// `session` has been delivered, without waiting on any other session.
     fn call_in_order(
         &self,
+        session: &str,
         request: Request,
         payload: &[u8],
         within: Duration,
     ) -> Result<serde_json::Value, String> {
         let answer = self.call(request, payload, within)?;
-        if self.delivery.get() != Some(&std::thread::current().id()) {
-            let target = self.queued.load(Ordering::Acquire);
-            let deadline = Instant::now() + within;
-            let mut delivered = lock(&self.delivered);
-            while *delivered < target && !self.is_closed() {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err("The terminal host answered, but what it sent first was not delivered in time.".into());
-                }
-                delivered = self
-                    .caught_up
-                    .wait_timeout(delivered, left.min(SWEEP_EVERY))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
+        let deliverer = lock(&self.delivery).sessions.get(session).cloned();
+        if let Some(deliverer) = deliverer {
+            deliverer.wait_caught_up(self, within)?;
         }
         Ok(answer)
-    }
-
-    fn mark_delivered(&self) {
-        *lock(&self.delivered) += 1;
-        self.caught_up.notify_all();
     }
 
     fn resolve(&self, id: u64, result: Result<serde_json::Value, String>) {
@@ -337,6 +509,10 @@ impl Connection {
             return;
         }
         let _ = self.control.shutdown(std::net::Shutdown::Both);
+        if let Some(output) = lock(&self.output).take() {
+            let _ = output.shutdown(std::net::Shutdown::Both);
+        }
+        self.clear_delivery();
         let pending: Vec<Waiter> = lock(&self.pending).drain().map(|(_, (_, w))| w).collect();
         // After the lock above: a sweeper that read `closed` as false still
         // held it, so it is waiting by now and hears this.
@@ -365,7 +541,7 @@ struct Proxy {
     /// Sending its output to the view is failing (logged once per run).
     failing: Arc<AtomicBool>,
     /// The host's end marker has been passed to the view.
-    end_sent: bool,
+    end_sent: AtomicBool,
     /// This session's keystrokes and resizes, in order, one at a time — the
     /// app's own lanes, as in-process: a full queue is refused at once, and a
     /// call dropped before its turn is skipped rather than sent.
@@ -390,7 +566,7 @@ impl Proxy {
             starting,
             deferred_exit: None,
             failing: Arc::default(),
-            end_sent: false,
+            end_sent: AtomicBool::new(false),
             input,
             geometry,
         }
@@ -509,7 +685,7 @@ struct Inner {
     retrying: AtomicBool,
     conn: Mutex<Option<Arc<Connection>>>,
     connecting: Mutex<()>,
-    proxies: Mutex<HashMap<String, Proxy>>,
+    proxies: RwLock<HashMap<String, Proxy>>,
     events: Mutex<Option<Arc<dyn SessionEvents>>>,
     adopter: Mutex<Option<Adopter>>,
     /// Sessions whose exit this app has recorded, newest last.
@@ -590,7 +766,7 @@ impl HostClient {
                 retrying: AtomicBool::new(false),
                 conn: Mutex::default(),
                 connecting: Mutex::default(),
-                proxies: Mutex::default(),
+                proxies: RwLock::default(),
                 events: Mutex::default(),
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
@@ -631,7 +807,7 @@ impl HostClient {
                 retrying: AtomicBool::new(false),
                 conn: Mutex::default(),
                 connecting: Mutex::default(),
-                proxies: Mutex::default(),
+                proxies: RwLock::default(),
                 events: Mutex::default(),
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
@@ -669,7 +845,7 @@ impl HostClient {
                 retrying: AtomicBool::new(false),
                 conn: Mutex::default(),
                 connecting: Mutex::default(),
-                proxies: Mutex::default(),
+                proxies: RwLock::default(),
                 events: Mutex::default(),
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
@@ -864,7 +1040,7 @@ impl HostClient {
         }
         // Before the request: output, and even the exit of a program that
         // ends at once, can arrive before the reply.
-        lock(&self.inner.proxies).insert(
+        write_lock(&self.inner.proxies).insert(
             session.clone(),
             Proxy::new(output, observer.clone(), request.run_id.clone(), true, true),
         );
@@ -882,7 +1058,7 @@ impl HostClient {
             Ok(reply) => reply,
             Err(error) => {
                 lock(&self.inner.vouched).starting.remove(&session);
-                let proxy = lock(&self.inner.proxies).remove(&session);
+                let proxy = write_lock(&self.inner.proxies).remove(&session);
                 if let Some(observer) = &observer {
                     observer.spawn_failed(&session, &error);
                 }
@@ -917,7 +1093,7 @@ impl HostClient {
         }
         // Started: an exit that overtook the reply is recorded now.
         let deferred = {
-            let mut proxies = lock(&self.inner.proxies);
+            let mut proxies = write_lock(&self.inner.proxies);
             proxies.get_mut(&session).and_then(|proxy| {
                 proxy.starting = false;
                 proxy.deferred_exit.take()
@@ -1027,7 +1203,7 @@ impl HostClient {
 
     /// The lane that carries `session`'s keystrokes.
     pub(crate) fn input_lane(&self, session: &str) -> Result<Executor, String> {
-        lock(&self.inner.proxies)
+        read_lock(&self.inner.proxies)
             .get(session)
             .map(|p| p.input.clone())
             .ok_or_else(|| format!("Terminal session '{session}' not found"))
@@ -1035,7 +1211,7 @@ impl HostClient {
 
     /// The lane that carries `session`'s resizes.
     pub(crate) fn geometry_lane(&self, session: &str) -> Result<Executor, String> {
-        lock(&self.inner.proxies)
+        read_lock(&self.inner.proxies)
             .get(session)
             .map(|p| p.geometry.clone())
             .ok_or_else(|| format!("Terminal session '{session}' not found"))
@@ -1043,7 +1219,7 @@ impl HostClient {
 
     /// Threads alive on this app's lanes for the sessions it knows.
     pub fn lane_threads(&self) -> usize {
-        lock(&self.inner.proxies)
+        read_lock(&self.inner.proxies)
             .values()
             .map(|p| p.input.workers() + p.geometry.workers())
             .sum()
@@ -1119,7 +1295,7 @@ impl HostClient {
     /// Whether a view in this app is currently attached to `session` (so live
     /// `HostFrame::Output` bytes are already streaming into `orchestration`).
     pub fn is_attached(&self, session: &str) -> bool {
-        lock(&self.inner.proxies)
+        read_lock(&self.inner.proxies)
             .get(session)
             .is_some_and(|proxy| proxy.viewed)
     }
@@ -1164,7 +1340,7 @@ impl HostClient {
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
-        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+        if let Some(proxy) = write_lock(&self.inner.proxies).get_mut(session) {
             proxy.viewed = false;
         }
         self.call(
@@ -1176,7 +1352,7 @@ impl HostClient {
     }
 
     pub fn detach_all(&self) -> Result<usize, String> {
-        for proxy in lock(&self.inner.proxies).values_mut() {
+        for proxy in write_lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
         }
         if !self.inner.is_live_or_socket_present() {
@@ -1196,7 +1372,7 @@ impl HostClient {
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
         let slot = {
-            let mut proxies = lock(&self.inner.proxies);
+            let mut proxies = write_lock(&self.inner.proxies);
             let proxy = proxies
                 .get_mut(session)
                 .ok_or_else(|| format!("Terminal session '{session}' has ended"))?;
@@ -1213,6 +1389,7 @@ impl HostClient {
             .reset_parser_for_attach_replay(session, rows, cols);
         let attached = conn
             .call_in_order(
+                session,
                 Request::Attach {
                     session: session.to_owned(),
                     rows,
@@ -1224,7 +1401,7 @@ impl HostClient {
             .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
         if attached.is_err() {
             slot.replace(previous);
-            if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+            if let Some(proxy) = write_lock(&self.inner.proxies).get_mut(session) {
                 proxy.viewed = false;
             }
             self.inner
@@ -1243,7 +1420,7 @@ impl HostClient {
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
         let (session, slot) = {
-            let mut proxies = lock(&self.inner.proxies);
+            let mut proxies = write_lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
@@ -1257,6 +1434,7 @@ impl HostClient {
             .reset_parser_for_attach_replay(&session, rows, cols);
         let attached = conn
             .call_in_order(
+                &session,
                 Request::AttachTracked {
                     run_id: run_id.to_owned(),
                     rows,
@@ -1311,7 +1489,7 @@ impl HostClient {
         {
             Ok(())
         } else {
-            let left = lock(&self.inner.proxies).len();
+            let left = read_lock(&self.inner.proxies).len();
             Err(format!(
                 "{left} terminal processes have not finished cleanup"
             ))
@@ -1324,7 +1502,7 @@ impl HostClient {
         if !self.inner.adopted.load(Ordering::Acquire) {
             return true;
         }
-        lock(&self.inner.proxies)
+        read_lock(&self.inner.proxies)
             .values()
             .any(|p| p.run_id.as_deref() == Some(run_id))
     }
@@ -1428,7 +1606,7 @@ impl HostClient {
 
     /// Sessions this app holds a proxy for.
     pub fn known_sessions(&self) -> usize {
-        lock(&self.inner.proxies).len()
+        read_lock(&self.inner.proxies).len()
     }
 }
 
@@ -1480,7 +1658,7 @@ impl Inner {
     fn wait_until(&self, within: Duration, done: impl Fn(&HashMap<String, Proxy>) -> bool) -> bool {
         let deadline = Instant::now() + within;
         loop {
-            if done(&lock(&self.proxies)) {
+            if done(&read_lock(&self.proxies)) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -1652,14 +1830,14 @@ impl Inner {
         self: &Arc<Self>,
         stream: UnixStream,
     ) -> Result<(Arc<Connection>, Hello), String> {
-        let result = match self.hello_on(stream) {
+        let socket = self.config.dir.join(super::socket_name(PROTOCOL));
+        let result = match self.hello_on(&socket, stream) {
             Err(HelloFailure::Retiring) => {
-                let socket = self.config.dir.join(super::socket_name(PROTOCOL));
                 wait_for_socket_gone(&socket);
                 self.start_host()
                     .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
                 let fresh = self.wait_for_socket(&socket)?;
-                self.hello_on(fresh)
+                self.hello_on(&socket, fresh)
             }
             other => other,
         };
@@ -1670,9 +1848,12 @@ impl Inner {
         })
     }
 
-    /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
+    /// One attempt at [`Self::open_with_hello`]: establishes the control stream
+    /// via `Hello` and binds the paired output stream on `socket` using the
+    /// host-issued connection token. No trouble is recorded here.
     fn hello_on(
         self: &Arc<Self>,
+        socket: &std::path::Path,
         stream: UnixStream,
     ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
@@ -1683,8 +1864,8 @@ impl Inner {
             let (inner, conn) = (Arc::downgrade(self), conn.clone());
             crate::supervisor::spawn_one_of_many(
                 "terminal-host-reader",
-                "terminal host reader",
-                move || read_loop(inner, conn, BufReader::new(stream)),
+                "terminal host control reader",
+                move || control_read_loop(inner, conn, BufReader::new(stream)),
             )
         };
         if let Err(error) = reader {
@@ -1736,6 +1917,77 @@ impl Inner {
             );
             return Err(HelloFailure::Trouble(trouble));
         }
+        let Some(token) = hello.output_token.clone() else {
+            conn.close();
+            return Err(HelloFailure::Trouble(
+                "The terminal host did not issue an output stream token.".into(),
+            ));
+        };
+        let mut output_stream = UnixStream::connect(socket).map_err(|error| {
+            conn.close();
+            HelloFailure::Trouble(format!(
+                "The terminal host output stream could not connect: {error}"
+            ))
+        })?;
+        let bind_result = (|| -> Result<(), String> {
+            output_stream
+                .set_read_timeout(Some(CALL_DEADLINE))
+                .map_err(|e| e.to_string())?;
+            output_stream
+                .set_write_timeout(Some(CALL_DEADLINE))
+                .map_err(|e| e.to_string())?;
+            proto::write_frame(
+                &mut output_stream,
+                &Envelope {
+                    id: 1,
+                    request: Request::BindOutput { token },
+                },
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            let (header, _) = proto::read_frame(&mut output_stream)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "the host closed the output stream during bind".to_owned())?;
+            match proto::decode::<HostFrame>(&header).map_err(|e| e.to_string())? {
+                HostFrame::Reply {
+                    id: 1, error: None, ..
+                } => {}
+                HostFrame::Reply {
+                    error: Some(error), ..
+                } => return Err(error),
+                other => {
+                    return Err(format!(
+                        "unexpected frame while binding output stream: {other:?}"
+                    ))
+                }
+            }
+            output_stream
+                .set_read_timeout(None)
+                .map_err(|e| e.to_string())?;
+            let shutdown = output_stream.try_clone().map_err(|e| e.to_string())?;
+            conn.attach_output(shutdown)
+        })();
+        if let Err(error) = bind_result {
+            let _ = output_stream.shutdown(std::net::Shutdown::Both);
+            conn.close();
+            return Err(HelloFailure::Trouble(format!(
+                "The terminal host refused the output stream: {error}"
+            )));
+        }
+        let output_reader = {
+            let (inner, conn) = (Arc::downgrade(self), conn.clone());
+            crate::supervisor::spawn_one_of_many(
+                "terminal-host-output-reader",
+                "terminal host output reader",
+                move || output_read_loop(inner, conn, BufReader::new(output_stream)),
+            )
+        };
+        if let Err(error) = output_reader {
+            conn.close();
+            return Err(HelloFailure::Trouble(format!(
+                "The terminal host output reader could not start: {error}"
+            )));
+        }
         conn.host_pid.store(hello.pid, Ordering::Release);
         if hello.build != crate::updates::CURRENT_VERSION {
             log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
@@ -1753,7 +2005,7 @@ impl Inner {
                 .map_err(|e| e.to_string())?;
         let exited = self.publish_listing(conn, &listed)?;
         let reattach: Vec<String> = {
-            let mut proxies = lock(&self.proxies);
+            let mut proxies = write_lock(&self.proxies);
             let mut reattach = Vec::new();
             for listing in &listed {
                 match proxies.get_mut(&listing.id) {
@@ -1845,7 +2097,7 @@ impl Inner {
         // `record_exit` claims the id (`claim_exit`) before it runs, so were
         // both to run, the bookkeeping and the announcement still happen once,
         // and the later one touches neither the proxy nor the host.
-        let unaccounted: Vec<String> = lock(&self.proxies)
+        let unaccounted: Vec<String> = read_lock(&self.proxies)
             .iter()
             .filter(|(id, p)| !p.starting && !listed.iter().any(|l| &l.id == *id))
             .map(|(id, _)| id.clone())
@@ -1860,7 +2112,9 @@ impl Inner {
                 .collect()
         };
         for id in gone {
-            let run_id = lock(&self.proxies).get(&id).and_then(|p| p.run_id.clone());
+            let run_id = read_lock(&self.proxies)
+                .get(&id)
+                .and_then(|p| p.run_id.clone());
             self.record_exit(WireEnded {
                 payload: crate::terminal::TerminalExitPayload {
                     id,
@@ -1950,7 +2204,7 @@ impl Inner {
                 return;
             }
         };
-        if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+        if let Some(proxy) = write_lock(&self.proxies).get_mut(session) {
             proxy.viewed = true;
         }
         if let Some(events) = self.events() {
@@ -1971,7 +2225,7 @@ impl Inner {
             CALL_DEADLINE,
         ) {
             log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+            if let Some(proxy) = write_lock(&self.proxies).get_mut(session) {
                 proxy.viewed = false;
             }
         }
@@ -2031,7 +2285,7 @@ impl Inner {
         let id = ended.payload.id.clone();
         self.note_ended(&id);
         {
-            let mut proxies = lock(&self.proxies);
+            let mut proxies = write_lock(&self.proxies);
             if let Some(proxy) = proxies.get_mut(&id).filter(|p| p.starting) {
                 proxy.deferred_exit = Some(ended);
                 return;
@@ -2040,11 +2294,13 @@ impl Inner {
         // Taken before the claim, so the winner has them whatever a loser does
         // to the proxy afterwards.
         let (observer, slot) = {
-            let proxies = lock(&self.proxies);
+            let proxies = read_lock(&self.proxies);
             let proxy = proxies.get(&id);
             (
                 proxy.and_then(|p| p.observer.clone()),
-                proxy.filter(|p| !p.end_sent).map(|p| p.output.clone()),
+                proxy
+                    .filter(|p| !p.end_sent.load(Ordering::Acquire))
+                    .map(|p| p.output.clone()),
             )
         };
         let (mine, _recording) = match self.claim_exit(&id) {
@@ -2068,7 +2324,7 @@ impl Inner {
                     crate::supervisor::note_stopped("terminal observer panic", panic.as_ref());
                 }
             }
-            lock(&self.proxies).remove(&id);
+            write_lock(&self.proxies).remove(&id);
             self.orchestration.mark_ended(&id, ended.payload.exit_code);
             // The host sent its own end marker if the session's view was
             // live; a session ended while the connection was down never did.
@@ -2092,7 +2348,7 @@ impl Inner {
                 }
             }
         } else {
-            lock(&self.proxies).remove(&id);
+            write_lock(&self.proxies).remove(&id);
         }
         // `_recording` is dropped after this: the exit counts as recorded only once
         // the host has been told to forget it.
@@ -2105,14 +2361,16 @@ impl Inner {
 
     fn output(&self, conn: &Connection, session: &str, bytes: &[u8]) {
         self.orchestration.observe_output_from_host(session, bytes);
-        let target = lock(&self.proxies)
+        // Clone the session sink handle under a short read lock and drop it
+        // before calling `sink.bytes`, so `input_lane`, `geometry_lane`, and
+        // other sessions' output deliveries never contend on `proxies`.
+        let target = read_lock(&self.proxies)
             .get(session)
-            .map(|p| (p.output.clone(), p.failing.clone()));
+            .map(|p| (p.output.current(), p.failing.clone()));
         // Whether a view here that answers the program's queries was shown it.
         let mut answering = false;
         let delivered = match &target {
-            Some((slot, failing)) => {
-                let sink = slot.current();
+            Some((sink, failing)) => {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     sink.bytes(session, bytes)
                 })) {
@@ -2225,12 +2483,12 @@ impl Inner {
     }
 
     fn end(&self, session: &str) {
-        let slot = lock(&self.proxies).get_mut(session).map(|p| {
-            p.end_sent = true;
-            p.output.clone()
+        let sink = read_lock(&self.proxies).get(session).map(|p| {
+            p.end_sent.store(true, Ordering::Release);
+            p.output.current()
         });
-        if let Some(slot) = slot {
-            if let Err(error) = slot.current().end(session) {
+        if let Some(sink) = sink {
+            if let Err(error) = sink.end(session) {
                 log::warn!(target: "terminal", "could not mark the end of a terminal's output: {error}");
             }
         }
@@ -2671,61 +2929,21 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
         .ok_or_else(|| "the host's answer carried nothing".into())
 }
 
-/// Reads the host's frames. Replies are resolved here and nothing else is
-/// done here: everything a session sends — output, its end, a loss, a notice,
-/// its exit — goes, in order, to the connection's delivery thread. A listener
-/// that answers output with a call to the host (an acknowledgement, a write)
-/// then waits on a reply this thread is free to read; done here, it would wait
-/// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
-    let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
-    let delivering = {
-        let (inner, conn) = (inner.clone(), conn.clone());
-        crate::supervisor::spawn_one_of_many(
-            "terminal-host-delivery",
-            "terminal host delivery",
-            move || {
-                let _ = conn.delivery.set(std::thread::current().id());
-                for (frame, payload) in deliveries {
-                    let Some(inner) = inner.upgrade() else {
-                        break;
-                    };
-                    if let Err(panic) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            inner.deliver(&conn, frame, &payload);
-                        }))
-                    {
-                        crate::supervisor::note_stopped(
-                            "terminal host delivery frame panic",
-                            panic.as_ref(),
-                        );
-                    }
-                    conn.mark_delivered();
-                }
-            },
-        )
-    };
-    if let Err(error) = delivering {
-        log::error!(target: "terminal", "the terminal host connection could not deliver output: {error}");
-        if let Some(inner) = inner.upgrade() {
-            inner.lost(&conn);
-        } else {
-            conn.close();
-        }
-        return;
-    }
+/// Reads control replies on the dedicated control stream. Replies are resolved
+/// immediately without waiting behind bulk output delivery.
+fn control_read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
     loop {
         let frame = match proto::read_frame(&mut reader) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
                 if !conn.is_closed() {
-                    log::warn!(target: "terminal", "the terminal host connection failed: {error}");
+                    log::warn!(target: "terminal", "the terminal host control connection failed: {error}");
                 }
                 break;
             }
         };
-        let (header, payload) = frame;
+        let (header, _) = frame;
         match proto::decode::<HostFrame>(&header) {
             Ok(HostFrame::Reply { id, ok, error }) => conn.resolve(
                 id,
@@ -2734,20 +2952,98 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
                     None => Ok(ok.unwrap_or(serde_json::Value::Null)),
                 },
             ),
-            Ok(frame) => {
-                conn.queued.fetch_add(1, Ordering::AcqRel);
-                if deliver.send((frame, payload)).is_err() {
-                    break;
-                }
+            Ok(other) => {
+                log::warn!(target: "terminal", "unexpected non-reply frame on control stream ({other:?}); disconnecting");
+                break;
             }
             Err(error) => {
-                log::warn!(target: "terminal", "the terminal host sent a frame this app cannot read; disconnecting: {error}");
+                log::warn!(target: "terminal", "the terminal host sent an unreadable control frame; disconnecting: {error}");
                 break;
             }
         }
     }
-    // What was read is still delivered; the delivery thread ends after it.
-    drop(deliver);
+    if let Some(inner) = inner.upgrade() {
+        inner.lost(&conn);
+    } else {
+        conn.close();
+    }
+}
+
+/// Reads streaming output and session events on the dedicated output stream and
+/// dispatches them to per-session delivery queues so a slow `OutputSink` in one
+/// tab never delays other tabs.
+fn output_read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
+    loop {
+        let frame = match proto::read_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                if !conn.is_closed() {
+                    log::warn!(target: "terminal", "the terminal host output stream failed: {error}");
+                }
+                break;
+            }
+        };
+        let (header, payload) = frame;
+        let decoded = match proto::decode::<HostFrame>(&header) {
+            Ok(frame) => frame,
+            Err(error) => {
+                log::warn!(target: "terminal", "the terminal host sent an unreadable output frame; disconnecting: {error}");
+                break;
+            }
+        };
+        let routed = match decoded {
+            HostFrame::Output { session } => {
+                let target = session.clone();
+                conn.deliver_for_session(
+                    &inner,
+                    &target,
+                    HostFrame::Output { session },
+                    payload,
+                    false,
+                )
+            }
+            HostFrame::End { session } => {
+                let target = session.clone();
+                conn.deliver_for_session(
+                    &inner,
+                    &target,
+                    HostFrame::End { session },
+                    payload,
+                    false,
+                )
+            }
+            HostFrame::Loss { loss } => {
+                let target = loss.id.clone();
+                conn.deliver_for_session(&inner, &target, HostFrame::Loss { loss }, payload, false)
+            }
+            HostFrame::Exit { ended } => {
+                let target = ended.payload.id.clone();
+                // Mark ended immediately so `holds_session` drops it without
+                // waiting behind any slow output sink on this session.
+                if let Some(inner_ref) = inner.upgrade() {
+                    inner_ref.note_ended(&target);
+                }
+                conn.deliver_for_session(&inner, &target, HostFrame::Exit { ended }, payload, true)
+            }
+            HostFrame::Notice { notice } => {
+                conn.deliver_general(&inner, HostFrame::Notice { notice }, payload)
+            }
+            HostFrame::ScanDrops { dropped } => {
+                conn.deliver_general(&inner, HostFrame::ScanDrops { dropped }, payload)
+            }
+            HostFrame::Reply { id, .. } => {
+                log::warn!(target: "terminal", "unexpected reply {id} on output stream; disconnecting");
+                break;
+            }
+        };
+        if let Err(error) = routed {
+            log::error!(target: "terminal", "the terminal host connection could not deliver output: {error}");
+            break;
+        }
+    }
+    // Drop all per-session senders so every worker drains what was read and exits.
+    conn.clear_delivery();
     if let Some(inner) = inner.upgrade() {
         inner.lost(&conn);
     } else {
@@ -2868,3 +3164,7 @@ mod sweep_tests {
         assert!(conn.sweeps.load(Ordering::Relaxed) <= 3);
     }
 }
+
+#[cfg(test)]
+#[path = "dual_socket_tests.rs"]
+mod dual_socket_tests;

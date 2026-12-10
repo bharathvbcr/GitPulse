@@ -84,7 +84,7 @@ fn adv_w3a_a_deferred_exit_still_in_hand_is_not_pre_empted_by_the_adoption() {
     let host = the_client(&app);
     let log = Arc::new(ExitLog::default());
     host.set_events(log.clone());
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-gap".into(),
         Proxy::new(nowhere(), None, None, false, false),
     );
@@ -227,7 +227,7 @@ fn two_concurrent_record_exits_for_one_session_run_finished_once() {
     let log = Arc::new(ExitLog::default());
     host.set_events(log.clone());
     let observer = SlowFinish::new();
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-twice".into(),
         Proxy::new(nowhere(), Some(observer.clone()), None, false, false),
     );
@@ -256,7 +256,7 @@ fn two_concurrent_record_exits_for_one_session_run_finished_once() {
         1,
         "one session, one exit announcement: {exits:?}"
     );
-    assert!(!lock(&host.inner.proxies).contains_key("term-9-twice"));
+    assert!(!read_lock(&host.inner.proxies).contains_key("term-9-twice"));
 }
 
 /// Rework round 2: a second report that arrives while the first is still
@@ -279,7 +279,7 @@ fn a_second_report_during_the_recording_leaves_the_proxy_and_the_host_alone() {
     host.set_events(log.clone());
     app.sessions.connect_host().unwrap();
     let observer = SlowFinish::new();
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-early".into(),
         Proxy::new(nowhere(), Some(observer.clone()), None, false, false),
     );
@@ -297,7 +297,7 @@ fn a_second_report_during_the_recording_leaves_the_proxy_and_the_host_alone() {
     std::thread::sleep(Duration::from_millis(200));
 
     assert!(
-        lock(&host.inner.proxies).contains_key("term-9-early"),
+        read_lock(&host.inner.proxies).contains_key("term-9-early"),
         "the session was removed before its exit was recorded"
     );
     assert_eq!(
@@ -313,7 +313,7 @@ fn a_second_report_during_the_recording_leaves_the_proxy_and_the_host_alone() {
     });
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fake.shared.forgets.load(Ordering::Acquire), 1);
-    assert!(!lock(&host.inner.proxies).contains_key("term-9-early"));
+    assert!(!read_lock(&host.inner.proxies).contains_key("term-9-early"));
     assert_eq!(log.exits.lock().unwrap().len(), 1);
 }
 
@@ -333,7 +333,7 @@ fn an_exit_in_flight_survives_the_wrap_of_ended_and_is_recorded_once() {
     let log = Arc::new(ExitLog::default());
     host.set_events(log.clone());
     let observer = SlowFinish::new();
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-wrap".into(),
         Proxy::new(nowhere(), Some(observer.clone()), None, false, false),
     );
@@ -440,7 +440,7 @@ fn a_panic_in_record_exit_outside_finished_still_ends_the_claim() {
     app.sessions.connect_host().unwrap();
     let observer = SlowFinish::new();
     observer.open.store(true, Ordering::Release);
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-boom".into(),
         Proxy::new(nowhere(), Some(observer.clone()), None, false, false),
     );
@@ -459,7 +459,7 @@ fn a_panic_in_record_exit_outside_finished_still_ends_the_claim() {
         "the id was not recorded as ended"
     );
     assert_eq!(observer.started.load(Ordering::Acquire), 1);
-    assert!(!lock(&host.inner.proxies).contains_key("term-9-boom"));
+    assert!(!read_lock(&host.inner.proxies).contains_key("term-9-boom"));
     assert_eq!(
         fake.shared.forgets.load(Ordering::Acquire),
         0,
@@ -497,7 +497,7 @@ fn a_second_report_after_the_recording_only_clears_the_hosts_copy() {
     until("the first forget", Duration::from_secs(5), || {
         fake.shared.forgets.load(Ordering::Acquire) >= 1
     });
-    lock(&host.inner.proxies).insert(
+    write_lock(&host.inner.proxies).insert(
         "term-9-late".into(),
         Proxy::new(nowhere(), None, None, false, false),
     );
@@ -507,6 +507,6 @@ fn a_second_report_after_the_recording_only_clears_the_hosts_copy() {
     until("the second forget", Duration::from_secs(5), || {
         fake.shared.forgets.load(Ordering::Acquire) >= 2
     });
-    assert!(!lock(&host.inner.proxies).contains_key("term-9-late"));
+    assert!(!read_lock(&host.inner.proxies).contains_key("term-9-late"));
     assert_eq!(log.exits.lock().unwrap().len(), 1, "announced once");
 }

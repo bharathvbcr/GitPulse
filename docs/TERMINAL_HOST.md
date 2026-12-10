@@ -4,7 +4,7 @@ Card: *Terminal sessions survive a Waylode app exit or crash: move PTY
 ownership into a separate PTY host process* (`ft-1c36bec1d71ba700f65fbfbb12015e71`,
 lane L6 of the 2026-10-12 terminal crash-resilience audit, wave 11 of the
 audit-2026-10-13 plan). Originally written against `main` at `8026dd7e` and
-updated for `waylode-ptyd` / protocol 5 (`5fcea3dbc`).
+updated for `waylode-ptyd` / protocol 7 (dual-socket control/output split).
 
 ## The problem
 
@@ -50,20 +50,45 @@ itself dying. Only moving the masters out of the app can.
 
 ## Protocol
 
-A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+A private unix-domain `SOCK_STREAM` listener (`ptyd-v7.sock`, `0600`, currently
+`PROTOCOL = 7` in `src-tauri/src/terminal/host/proto.rs`) that pairs two
+streams per connected app:
+
+* **Control stream:** carries all app → host RPCs (`hello`, `write`, `resize`,
+  `ack`, `spawn`, `attach`, `detach`, `list`, etc.) and all host → app
+  `HostFrame::Reply` frames. Post-handshake replies are queued onto a bounded
+  control reply writer thread (`terminal-host-control-writer`) so the host's
+  control reader loop never blocks on socket writes.
+* **Output stream:** bound immediately after `hello` using a host-issued,
+  single-use random `output_token` (`Request::BindOutput { token }`). Carries
+  all host → app streaming frames (`output`, `end`, `loss`, `notice`,
+  `scan_drops`, `exit`) exclusively. Because output never shares a socket
+  buffer or writer mutex with control replies, heavy PTY output cannot cause
+  head-of-line blocking for keystrokes, resizes, or acks. Dropping either
+  stream closes the paired stream and detaches all sessions cleanly without
+  killing running PTYs.
+* **App-side delivery isolation:** `HostClient` runs separate control and
+  output reader threads (`terminal-host-reader` and
+  `terminal-host-output-reader`), dispatches per-session output/end/exit frames
+  to per-session delivery queues (`terminal-host-delivery`) instead of a single
+  global delivery thread, and holds `proxies` behind an `RwLock` (cloning the
+  session's `OutputSlot` handle before invoking `sink.bytes`), so a slow
+  webview `Channel::send` on one tab cannot stall output delivery or input-lane
+  acquisition on another tab.
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
-  exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  and the prompt fields on `Telemetry`; `6` extended isolation metadata; **`7`**
+  split control and output traffic onto paired streams on `ptyd-v7.sock` via
+  `Hello::output_token` + `Request::BindOutput`. `ListeningPorts` also scopes
+  agent CLI exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
+  so dev servers started through an agent's shell remain visible. Running
+  protocol-4/5/6 hosts left across an upgrade (`compat_v4.rs`, `compat_v6.rs`)
+  remain inspectable, transcript-readable, and stoppable via `legacy`
+  discovery, and are retired when idle.
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian
@@ -73,14 +98,16 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   A frame out of these bounds, or a header that does not decode, ends the
   connection. (`terminal/host/proto.rs`)
 * App → host requests carry an `id` and get exactly one reply
-  `{"kind":"reply","id":…,"ok":…}` or `{"kind":"reply","id":…,"error":"…"}`.
-  `ack` is answered too, inline in the host's read loop, so an acknowledgement
+  `{"kind":"reply","id":…,"ok":…}` or `{"kind":"reply","id":…,"error":"…"}`
+  on the control stream.
+  `ack` is processed in the host's control reader loop and its reply is
+  enqueued on the bounded control reply writer, so an acknowledgement
   the window refuses (a late one, for a window a detach already forgave) is
-  refused to the view exactly as in-process. The cost is the "second
-  flow-control layer" the card warned of: an acknowledgement is a round trip
-  (`cmd_terminal_ack` runs it on the control pool, not on an async-runtime
-  worker). Requests: `hello`, `retire`,
-  `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`, `attach`,
+  refused to the view exactly as in-process without blocking the reader loop.
+  The cost is the "second flow-control layer" the card warned of: an
+  acknowledgement is a round trip (`cmd_terminal_ack` runs it on the control
+  pool, not on an async-runtime worker). Requests: `hello`, `bind_output`,
+  `retire`, `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`, `attach`,
   `attach_tracked`, `kill`, `stop_all`, `list`, `context`, `listening_ports`,
   `background`, `limit`, `stall`, `receipts`, `forget`, `transcript` (protocol 3),
   `telemetry`, `set_agent_meta`, `orchestration_snapshot` (protocol 4+),
@@ -97,8 +124,9 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   `scan_drops`, and `exit` (the authoritative exit payload).
 * `hello` and `retire`, and the reply to each, are the only frames whose
   layout is frozen across versions: `{"id":…,"op":"hello","protocol":N,"build":"…"}`
-  answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}`, and
-  `{"id":…,"op":"retire"}` answered with `{"retired":…,"sessions":…}`.
+  answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}` (with an
+  optional additive `output_token` field in protocol 7 when the handshake
+  succeeds), and `{"id":…,"op":"retire"}` answered with `{"retired":…,"sessions":…}`.
   Everything else may change with `PROTOCOL` (`hello_and_retire_keep_their_frozen_shapes`).
 * The app's calls are bounded: a deadline per call (10 s; 30 s for a spawn,
   15 s for a close, 30 s to stop everything), failed by a sweeper when it

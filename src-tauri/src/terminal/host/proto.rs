@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 splits control RPCs/replies and bulk output/events onto paired Unix
+/// streams on `ptyd-v7.sock` via `Hello.output_token` and `Request::BindOutput`.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -50,6 +52,12 @@ pub enum Request {
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Protocol 7: binds a second Unix stream on `ptyd-v7.sock` as the
+    /// dedicated host → app output/event stream for the active control
+    /// connection that received `token` in its [`Hello`] reply.
+    BindOutput {
+        token: String,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -201,13 +209,20 @@ pub enum HostFrame {
     },
 }
 
-/// Answer to [`Request::Hello`]. Frozen.
+/// Answer to [`Request::Hello`]. The first four fields are frozen across
+/// protocol versions; `output_token` is omitted when absent so older peers and
+/// protocol-mismatch probes see the exact frozen shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
     pub build: String,
     pub pid: u32,
     pub sessions: usize,
+    /// Single-use connection token issued by a protocol-7 host on a matching
+    /// control-stream `Hello`, presented back in [`Request::BindOutput`] on
+    /// the paired output stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_token: Option<String>,
 }
 
 /// Answer to [`Request::Retire`]. Frozen.
@@ -498,6 +513,7 @@ mod tests {
                     build: "b".into(),
                     pid: 4,
                     sessions: 2,
+                    output_token: None,
                 })
                 .unwrap(),
             ),
@@ -515,12 +531,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn protocol_seven_hello_token_and_bind_output_round_trip() {
+        let hello = Hello {
+            protocol: 7,
+            build: "1.2.3".into(),
+            pid: 42,
+            sessions: 1,
+            output_token: Some("0123456789abcdef".into()),
+        };
+        let wire = serde_json::to_value(&hello).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "protocol": 7,
+                "build": "1.2.3",
+                "pid": 42,
+                "sessions": 1,
+                "output_token": "0123456789abcdef"
+            })
+        );
+        assert_eq!(serde_json::from_value::<Hello>(wire).unwrap(), hello);
+
+        let bind = Envelope {
+            id: 1,
+            request: Request::BindOutput {
+                token: "0123456789abcdef".into(),
+            },
+        };
+        let bind_wire = serde_json::to_value(&bind).unwrap();
+        assert_eq!(
+            bind_wire,
+            serde_json::json!({"id": 1, "op": "bind_output", "token": "0123456789abcdef"})
+        );
+        assert_eq!(serde_json::from_value::<Envelope>(bind_wire).unwrap(), bind);
+    }
+
     /// The transcript read is new in protocol 3, so a host and an app of
     /// different protocols never exchange it: the socket they would meet on is
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

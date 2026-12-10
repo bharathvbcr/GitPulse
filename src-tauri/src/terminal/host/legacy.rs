@@ -22,17 +22,19 @@
 //! answer.
 
 use super::compat_v4 as v4;
+use super::compat_v6 as v6;
 use serde::Serialize;
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The protocols this build can speak to as a previous host. Every entry has a
-/// dialect module (`compat_v4`); protocol 5 shares the exact stage-1 frame
-/// subset (`Hello`, `List`, `Kill`, `Transcript`, `Retire`) with v4. Protocol 5
-/// is also what a pre-rename `gitpulse-ptyd` found in `legacy_dir()` speaks.
-pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5];
+/// The protocols this build can speak to as a previous host. Protocol 4 and
+/// protocol 6 each have a frozen dialect module (`compat_v4`, `compat_v6`);
+/// protocol 5 shares the exact stage-1 frame subset (`Hello`, `List`, `Kill`,
+/// `Transcript`, `Retire`) with v4 and v6. Protocol 5 is also what a
+/// pre-rename `gitpulse-ptyd` found in `legacy_dir()` speaks.
+pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5, v6::PROTOCOL];
 
 /// How long `Hello` and a read (`List`, `Transcript`) may take; `Kill` gets
 /// half as long again, because the host waits for the process to go.

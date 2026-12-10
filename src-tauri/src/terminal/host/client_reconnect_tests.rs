@@ -66,7 +66,8 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
                                     "protocol": PROTOCOL,
                                     "build": crate::updates::CURRENT_VERSION,
                                     "pid": std::process::id(),
-                                    "sessions": 1
+                                    "sessions": 1,
+                                    "output_token": "tok-reconnect"
                                 }),
                                 Request::List => serde_json::json!([{
                                     "id": "term-wake",

@@ -22,12 +22,12 @@ use crate::terminal::{
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a write to the app may block before the app is taken to be gone.
@@ -50,6 +50,10 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Bounded queue depth for control-socket replies drained by the dedicated
+/// `terminal-host-control-writer` thread so `serve_connection` never blocks on
+/// control socket writes.
+const CONTROL_REPLY_QUEUE_CAP: usize = 4096;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -114,57 +118,240 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+fn generate_output_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("failed to generate connection token: {error}"))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn token_matches(expected: &str, presented: &str) -> bool {
+    if expected.len() != presented.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(presented.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn reply_frame(id: u64, result: Result<serde_json::Value, String>) -> HostFrame {
+    match result {
+        Ok(ok) => HostFrame::Reply {
+            id,
+            ok: Some(ok),
+            error: None,
+        },
+        Err(error) => HostFrame::Reply {
+            id,
+            ok: None,
+            error: Some(error),
+        },
+    }
+}
+
+fn reply_sync(stream: &mut UnixStream, id: u64, result: Result<serde_json::Value, String>) -> bool {
+    let frame = reply_frame(id, result);
+    match proto::write_frame(stream, &frame, &[]) {
+        Ok(()) => true,
+        Err(error) => {
+            log::debug!(target: "terminal_host", "a handshake reply was not delivered: {error}");
+            false
+        }
+    }
+}
+
+/// The one app connection: a control stream (requests + replies) paired with a
+/// dedicated host → app output/event stream bound via `Request::BindOutput`.
 struct Conn {
-    writer: Mutex<UnixStream>,
-    /// Kept to shut the connection down from any thread, which ends its read
-    /// loop as well.
+    /// Bounded queue of control `HostFrame::Reply` messages drained by the
+    /// supervised `terminal-host-control-writer` thread so `serve_connection`
+    /// never blocks on socket writes.
+    control_reply_tx: Mutex<Option<mpsc::SyncSender<HostFrame>>>,
+    /// Dedicated output/event socket writer, never shared with control replies.
+    output_writer: Mutex<Option<UnixStream>>,
+    /// Kept to shut the control stream down from any thread, which ends its
+    /// read loop as well.
     control: UnixStream,
+    /// Kept to shut the paired output stream down from any thread when tearing
+    /// down the connection.
+    output_control: Mutex<Option<UnixStream>>,
+    /// Single-use token minted on `Hello` and consumed by `Request::BindOutput`.
+    output_token: Mutex<Option<String>>,
     closed: AtomicBool,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(stream: &UnixStream, output_token: Option<String>) -> std::io::Result<Self> {
         Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
+            control_reply_tx: Mutex::new(None),
+            output_writer: Mutex::new(None),
             control: stream.try_clone()?,
+            output_control: Mutex::new(None),
+            output_token: Mutex::new(output_token),
             closed: AtomicBool::new(false),
         })
     }
 
-    fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+    fn start_control_writer(self: &Arc<Self>, mut writer: UnixStream) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel::<HostFrame>(CONTROL_REPLY_QUEUE_CAP);
+        {
+            let mut slot = self
+                .control_reply_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.is_closed() {
+                return Err("the app's connection is closed".into());
+            }
+            *slot = Some(tx);
+        }
+        let conn = self.clone();
+        crate::supervisor::spawn_one_of_many(
+            "terminal-host-control-writer",
+            "terminal host control writer",
+            move || {
+                for frame in rx {
+                    if conn.is_closed() {
+                        break;
+                    }
+                    if let Err(error) = proto::write_frame(&mut writer, &frame, &[]) {
+                        if !conn.is_closed() {
+                            log::debug!(
+                                target: "terminal_host",
+                                "a control reply was not delivered: {error}"
+                            );
+                        }
+                        conn.close();
+                        break;
+                    }
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("the control reply writer could not start: {error}"))
+    }
+
+    fn bind_output(&self, token: &str, stream: &UnixStream) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("the app's connection is closed".into());
+        }
+        {
+            let mut expected_slot = self
+                .output_token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(expected) = expected_slot.as_deref() else {
+                return Err("the output stream is already bound".into());
+            };
+            if !token_matches(expected, token) {
+                return Err("invalid output stream token".into());
+            }
+            *expected_slot = None;
+        }
+        let writer = stream
+            .try_clone()
+            .map_err(|error| format!("could not clone output stream: {error}"))?;
+        let shutdown = stream
+            .try_clone()
+            .map_err(|error| format!("could not clone output stream: {error}"))?;
+        *self
+            .output_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(writer);
+        *self
+            .output_control
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(shutdown);
+        if self.is_closed() {
+            let _ = self
+                .output_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(out) = self
+                .output_control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let _ = out.shutdown(std::net::Shutdown::Both);
+            }
+            return Err("the app's connection is closed".into());
+        }
+        Ok(())
+    }
+
+    fn send_output(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the app's connection is closed".into());
         }
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        proto::write_frame(&mut *writer, header, payload).map_err(|error| {
-            drop(writer);
+        let mut writer_guard = self
+            .output_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(writer) = writer_guard.as_mut() else {
+            return Err("the app's output stream is not bound".into());
+        };
+        proto::write_frame(writer, header, payload).map_err(|error| {
+            drop(writer_guard);
             self.close();
-            format!("the app's connection failed: {error}")
+            format!("the app's output stream failed: {error}")
         })
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
-        let frame = match result {
-            Ok(ok) => HostFrame::Reply {
-                id,
-                ok: Some(ok),
-                error: None,
-            },
-            Err(error) => HostFrame::Reply {
-                id,
-                ok: None,
-                error: Some(error),
-            },
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let frame = reply_frame(id, result);
+        let tx = self
+            .control_reply_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(tx) = tx else {
+            return;
         };
-        if let Err(error) = self.send(&frame, &[]) {
-            log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
+        match tx.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                log::warn!(
+                    target: "terminal_host",
+                    "the app's control reply queue is full; closing connection"
+                );
+                self.close();
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.close();
+            }
         }
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            self.control_reply_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            self.output_token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             let _ = self.control.shutdown(std::net::Shutdown::Both);
+            if let Some(output) = self
+                .output_control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let _ = output.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -247,7 +434,7 @@ impl Link {
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
         self.current()
             .ok_or_else(|| "no Waylode app is connected".to_string())?
-            .send(header, payload)
+            .send_output(header, payload)
     }
 
     /// Waits out a connection that is already disconnecting or whose peer has
@@ -548,6 +735,7 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::BindOutput { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,7 +751,7 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::BindOutput { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
@@ -706,48 +894,99 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+enum IntroduceOutcome {
+    Control(Arc<Conn>),
+    Output(Arc<Conn>),
+    Reject,
+}
+
 /// Serves one connection until it ends.
 fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
     if let Err(error) = prepare(&stream) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
-    let conn = match Conn::new(&stream) {
-        Ok(conn) => Arc::new(conn),
+    let mut handshake_writer = match stream.try_clone() {
+        Ok(writer) => writer,
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
             return;
         }
     };
     let mut reader = BufReader::new(stream);
-    let introduced = introduce(&host, &conn, &mut reader);
+    let outcome = introduce(&host, &mut handshake_writer, &mut reader);
     drop(introducing);
-    if !introduced {
-        conn.close();
-        return;
-    }
-    struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
-    impl Drop for ActiveConn<'_> {
-        fn drop(&mut self) {
-            self.0.disconnected(self.1);
+    match outcome {
+        IntroduceOutcome::Reject => {
+            let _ = handshake_writer.shutdown(std::net::Shutdown::Both);
+        }
+        IntroduceOutcome::Output(conn) => {
+            drop(handshake_writer);
+            watch_output_stream(&conn, &mut reader);
+        }
+        IntroduceOutcome::Control(conn) => {
+            drop(handshake_writer);
+            struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
+            impl Drop for ActiveConn<'_> {
+                fn drop(&mut self) {
+                    self.0.disconnected(self.1);
+                }
+            }
+            let _active = ActiveConn(&host, &conn);
+            loop {
+                let frame = match proto::read_frame(&mut reader) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        if !conn.is_closed() {
+                            log::warn!(target: "terminal_host", "the app's connection ended: {error}");
+                        }
+                        break;
+                    }
+                };
+                match proto::decode::<Envelope>(&frame.0) {
+                    Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
+                    Err(error) => {
+                        // A frame this host cannot read means the two do not speak the
+                        // same protocol after all; carrying on would guess.
+                        log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
+                        break;
+                    }
+                }
+            }
         }
     }
-    let _active = ActiveConn(&host, &conn);
+}
+
+/// Watches the paired output stream for EOF or unexpected client data.
+/// If the client drops the output stream, tears down the paired `Conn` (which
+/// shuts down the control stream as well and triggers `disconnected` ->
+/// `detach_all`).
+fn watch_output_stream(conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) {
+    let mut buf = [0u8; 64];
     loop {
-        let frame = match proto::read_frame(&mut reader) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => {
-                log::warn!(target: "terminal_host", "the app's connection ended: {error}");
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                conn.close();
                 break;
             }
-        };
-        match proto::decode::<Envelope>(&frame.0) {
-            Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
+            Ok(_) => {
+                log::warn!(
+                    target: "terminal_host",
+                    "unexpected bytes arrived on the output stream; closing paired connection"
+                );
+                conn.close();
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
-                // A frame this host cannot read means the two do not speak the
-                // same protocol after all; carrying on would guess.
-                log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
+                if !conn.is_closed() {
+                    log::warn!(
+                        target: "terminal_host",
+                        "the app's output stream ended: {error}"
+                    );
+                }
+                conn.close();
                 break;
             }
         }
@@ -758,8 +997,13 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 /// app tells it from a refusal of the app itself, and starts another host.
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
-/// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+/// The first frame: `hello` (become the connected app's control stream),
+/// `bind_output` (attach the paired output stream), or `retire`.
+fn introduce(
+    host: &Arc<Host>,
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+) -> IntroduceOutcome {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -767,36 +1011,85 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         .and_then(|(header, _)| proto::decode::<Envelope>(&header).ok());
     let _ = reader.get_ref().set_read_timeout(None);
     let Some(Envelope { id, request }) = first else {
-        return false;
+        return IntroduceOutcome::Reject;
     };
     match request {
         Request::Hello { protocol, build } => {
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
-                conn.reply(id, Err(RETIRING.into()));
-                return false;
+                reply_sync(writer, id, Err(RETIRING.into()));
+                return IntroduceOutcome::Reject;
             }
             if state.disconnecting || state.current.is_some() {
                 drop(state);
-                conn.reply(
+                reply_sync(
+                    writer,
                     id,
                     Err("Another Waylode window is connected to this terminal host.".into()),
                 );
-                return false;
+                return IntroduceOutcome::Reject;
             }
-            conn.reply(
+            if protocol != PROTOCOL {
+                drop(state);
+                reply_sync(
+                    writer,
+                    id,
+                    json(Hello {
+                        protocol: PROTOCOL,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                        pid: std::process::id(),
+                        sessions: host.session_count(),
+                        output_token: None,
+                    }),
+                );
+                log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+                return IntroduceOutcome::Reject;
+            }
+            let token = match generate_output_token() {
+                Ok(token) => token,
+                Err(error) => {
+                    drop(state);
+                    reply_sync(writer, id, Err(error));
+                    return IntroduceOutcome::Reject;
+                }
+            };
+            let conn = match Conn::new(reader.get_ref(), Some(token.clone())) {
+                Ok(conn) => Arc::new(conn),
+                Err(error) => {
+                    drop(state);
+                    reply_sync(writer, id, Err(error.to_string()));
+                    return IntroduceOutcome::Reject;
+                }
+            };
+            let control_writer = match reader.get_ref().try_clone() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    drop(state);
+                    reply_sync(writer, id, Err(error.to_string()));
+                    return IntroduceOutcome::Reject;
+                }
+            };
+            if let Err(error) = conn.start_control_writer(control_writer) {
+                drop(state);
+                conn.close();
+                reply_sync(writer, id, Err(error));
+                return IntroduceOutcome::Reject;
+            }
+            if !reply_sync(
+                writer,
                 id,
                 json(Hello {
                     protocol: PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    output_token: Some(token),
                 }),
-            );
-            if protocol != PROTOCOL {
-                log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
+            ) {
+                drop(state);
+                conn.close();
+                return IntroduceOutcome::Reject;
             }
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
@@ -805,7 +1098,26 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
             drop(state);
-            true
+            IntroduceOutcome::Control(conn)
+        }
+        Request::BindOutput { token } => {
+            let Some(conn) = host.link.current() else {
+                reply_sync(
+                    writer,
+                    id,
+                    Err("No active control connection to bind output stream to.".into()),
+                );
+                return IntroduceOutcome::Reject;
+            };
+            if let Err(error) = conn.bind_output(&token, reader.get_ref()) {
+                reply_sync(writer, id, Err(error));
+                return IntroduceOutcome::Reject;
+            }
+            if !reply_sync(writer, id, json(())) {
+                conn.close();
+                return IntroduceOutcome::Reject;
+            }
+            IntroduceOutcome::Output(conn)
         }
         Request::Retire => {
             // Decided under the link lock, which a hello also takes before it
@@ -822,12 +1134,12 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             if retired {
                 host.wake.notify();
             }
-            conn.reply(id, json(Retired { retired, sessions }));
-            false
+            reply_sync(writer, id, json(Retired { retired, sessions }));
+            IntroduceOutcome::Reject
         }
         _ => {
-            conn.reply(id, Err("the first request must be hello".into()));
-            false
+            reply_sync(writer, id, Err("the first request must be hello".into()));
+            IntroduceOutcome::Reject
         }
     }
 }
