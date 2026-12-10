@@ -16,6 +16,7 @@
     ListChecks,
     Keyboard,
     Search,
+    RefreshCw,
   } from "@lucide/svelte";
   import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
@@ -59,6 +60,7 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import InstallProgressBar from "./InstallProgressBar.svelte";
 
   let {
     tour = productTour,
@@ -132,6 +134,7 @@
   const wizardState = onboardingStore.wizard;
   const installingTool = onboardingStore.installing;
   const installProgress = onboardingStore.progressLine;
+  const installProgressDetail = onboardingStore.progress;
   const stackState = onboardingStore.stackInstall;
 
   const analysisComponents = $derived(
@@ -649,15 +652,13 @@
               </div>
             </div>
             {#if $installingTool !== null}
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs text-textPrimary">
-                  {$stackState.currentLabel ?? `Installing ${$installingTool}…`}
-                </span>
-                <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
-              </div>
-              {#if $installProgress}
-                <p class="font-mono text-meta text-textMuted truncate">{$installProgress}</p>
-              {/if}
+              <InstallProgressBar
+                tool={$installingTool}
+                label={$stackState.currentLabel}
+                progress={$installProgressDetail}
+                fallbackLine={$installProgress}
+                onCancel={() => void cancelInstall()}
+              />
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
                 <Check size={15} /> DevCouncil and Manvi are installed and ready.
@@ -676,7 +677,18 @@
               </div>
             {/if}
             {#if $stackState.failed}
-              <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+              <div class="space-y-1.5" data-testid="tour-retry-banner">
+                <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+                <button
+                  type="button"
+                  class="gp-btn gp-btn-primary inline-flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
+                >
+                  <RefreshCw size={12} />
+                  Try download again
+                </button>
+              </div>
             {/if}
           </div>
           <div class="space-y-2">
