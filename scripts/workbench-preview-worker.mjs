@@ -93,7 +93,7 @@ export async function previewWorker(binary, storeBinary, root, database) {
     model.closeAllConnections(); await new Promise(resolve => model.close(resolve));
   }
   try {
-    const hello = await call("hello", { protocol: 1 });
+    const hello = await call("hello", { protocol: 2 });
     if (!hello || typeof hello !== "object" || !("ops" in hello) || !Array.isArray(hello.ops) || !hello.ops.includes("work.enhancements.generate")) {
       throw new Error("Preview Manvi binary does not support generation");
     }

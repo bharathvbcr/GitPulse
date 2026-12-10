@@ -2570,9 +2570,9 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
         // waived, and they are left silent on purpose.
         //
         // Measured, rather than reasoned about: against `manvi serve` at
-        // posture=host, every command outside the global allowlist comes back
-        // `Demoted` on `command.not_allowed`, waived by
-        // `serve.posture=host: allowlist not enforced (enforce_allowlist=false)`.
+        // posture=host, an unscoped command outside the read-only list comes
+        // back `Demoted` on `command.no_lease`, waived by
+        // `serve.posture=host: no task model in the embedding host`.
         // That is the standing configuration of this posture, not a fact about
         // the command — `git status` allows cleanly, `npm test` and `rm -rf /`
         // both demote — so it fires on nearly every Bash call a session makes.
@@ -8965,7 +8965,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@REQUESTS@"
   case "$line" in
@@ -8984,7 +8984,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   reply "$line" '{"action":"allow","rule":"scope.planned","severity":"soft","reason":"inside the plan","target":"src/planned.rs","task_id":"TASK-HOOK","demoted":"","degraded":[]}'
 done
@@ -10899,7 +10899,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   case "$line" in
     *'"path":"src/planned.rs"'*) reply "$line" '{"action":"allow","rule":"scope.planned","severity":"soft","reason":"inside the plan","target":"src/planned.rs","task_id":"TASK-HOOK","demoted":"","degraded":[]}' ;;
@@ -13354,7 +13354,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   case "$line" in
     *'--force'*) reply "$line" '{"action":"deny","rule":"command.force_push","severity":"hard","reason":"Force pushes are not allowed.","target":"git push --force","task_id":"host-scope","demoted":"","degraded":[]}' ;;

@@ -275,8 +275,13 @@ describe("what GitPulse sends is declared by the contract", () => {
 
   it("HelloResult reads only fields Go sends", () => {
     const fields = structFields(protocolRs, "HelloResult");
-    expect(fields).toEqual(expect.arrayContaining(["protocol", "ops", "posture"]));
+    expect(fields).toEqual(expect.arrayContaining(["protocol", "ops", "posture", "policy"]));
     expect(undeclared(fields, "HelloResult")).toEqual([]);
+    const policyFields = structFields(protocolRs, "ServePolicy");
+    expect(policyFields).toEqual(
+      expect.arrayContaining(["posture", "hard_rules", "hard_rules_origin", "allow_neighbors", "allow_same_dir"]),
+    );
+    expect(undeclared(policyFields, "ServePolicy")).toEqual([]);
   });
 
   it("HelloResult reads the per-op deadlines Manvi advertises, and only fields Go sends", () => {
@@ -493,7 +498,7 @@ describe("every op the harness sends is a named, contract-checked constant", () 
     // What it reads back of serve.status ...
     const hostedRs = read("src-tauri", "src", "harness", "hosted.rs");
     const status = structFields(hostedRs, "ServeStatus");
-    expect(status).toEqual(expect.arrayContaining(["protocol", "owner_id", "process_id", "controller", "jobs"]));
+    expect(status).toEqual(expect.arrayContaining(["protocol", "owner_id", "process_id", "controller", "jobs", "policy"]));
     expect(undeclared(status, "ServeStatusResult")).toEqual([]);
     const job = structFields(hostedRs, "ServeJob");
     expect(job).toEqual(expect.arrayContaining(["id", "phase"]));

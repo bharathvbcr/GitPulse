@@ -4489,7 +4489,7 @@ reply() {
 }
 
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 
 if [ "$n" = "1" ]; then
   printf '%s\n' "$n" > "$dir/stalled_ordinal"
@@ -4955,7 +4955,7 @@ done
         assert!(!withholds_claude_key(Some(false), Some(&named)));
 
         let hello: HelloResult = serde_json::from_value(serde_json::json!({
-            "protocol": 1,
+            "protocol": 2,
             "withholds_provider_credentials": true,
             "withheld_provider_env": [CLAUDE_KEY_ENV],
         }))
@@ -4964,7 +4964,7 @@ done
             hello.withholds_provider_credentials,
             hello.withheld_provider_env.as_deref()
         ));
-        let old: HelloResult = serde_json::from_value(serde_json::json!({"protocol": 1})).unwrap();
+        let old: HelloResult = serde_json::from_value(serde_json::json!({"protocol": 2})).unwrap();
         assert!(!withholds_claude_key(
             old.withholds_provider_credentials,
             old.withheld_provider_env.as_deref()
@@ -5655,7 +5655,7 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
     *) result='{"ok":true,"provider":"local","model":"fixture-model","model_source":"none","providers":["local"]}' ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"
@@ -5764,9 +5764,9 @@ handle() {
   case "$1" in
     *'"op":"hello"'*)
       if [ -f "$DIR/advertise" ]; then
-        reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host","op_limits":{"work.runs.managed.activate":{"lane":"managed","deadline_ms":1}}}'
+        reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host","op_limits":{"work.runs.managed.activate":{"lane":"managed","deadline_ms":1}}}'
       else
-        reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host"}'
+        reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.activate","work.runs.managed.stop"],"posture":"host"}'
       fi ;;
     *'managed.prepare'*)
       printf '%s\n' "$$" > "$DIR/live-$run"
@@ -6252,10 +6252,10 @@ while IFS= read -r line; do handle "$line" & done
     #[test]
     fn hello_without_op_limits_decodes_as_not_said() {
         let hello: HelloResult =
-            serde_json::from_value(serde_json::json!({"protocol": 1, "ops": ["hello"]})).unwrap();
+            serde_json::from_value(serde_json::json!({"protocol": 2, "ops": ["hello"]})).unwrap();
         assert!(hello.op_limits.is_none());
         let hello: HelloResult = serde_json::from_value(serde_json::json!({
-            "protocol": 1,
+            "protocol": 2,
             "op_limits": {"work.verify.task": {"lane": "work", "deadline_ms": 60000}}
         }))
         .unwrap();
@@ -7181,7 +7181,7 @@ mod scratch_lifecycle_tests {
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello"],"posture":"host"}}\n' "$id" ;;
+    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":2,"ops":["hello"],"posture":"host"}}\n' "$id" ;;
     *) printf '{"id":"%s","ok":true,"result":{}}\n' "$id" ;;
   esac
 done

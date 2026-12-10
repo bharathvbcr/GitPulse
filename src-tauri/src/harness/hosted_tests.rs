@@ -16,6 +16,7 @@ fn status(owner: &str, pid: u32, protocol: i64) -> ServeStatus {
         process_id: pid,
         controller: true,
         jobs: Vec::new(),
+        policy: None,
     }
 }
 
@@ -92,17 +93,17 @@ fn a_fingerprint_tells_selections_apart_and_carries_no_credential() {
 
 #[test]
 fn a_status_must_name_a_manvi_whose_process_is_the_one_answering() {
-    let ok = status("manvi-42-9-ab", 42, 1);
+    let ok = status("manvi-42-9-ab", 42, PROTOCOL_VERSION);
     assert_eq!(ok.verify_identity(), Ok((42, 9)));
-    assert!(status("manvi-42-9-ab", 42, 2)
+    assert!(status("manvi-42-9-ab", 42, 1)
         .verify_identity()
         .unwrap_err()
-        .contains("protocol 2"));
-    assert!(status("someone", 42, 1)
+        .contains("protocol 1"));
+    assert!(status("someone", 42, PROTOCOL_VERSION)
         .verify_identity()
         .unwrap_err()
         .contains("not a Manvi owner id"));
-    assert!(status("manvi-42-9-ab", 43, 1)
+    assert!(status("manvi-42-9-ab", 43, PROTOCOL_VERSION)
         .verify_identity()
         .unwrap_err()
         .contains("reports process 43"));
@@ -110,7 +111,7 @@ fn a_status_must_name_a_manvi_whose_process_is_the_one_answering() {
 
 #[test]
 fn a_job_list_at_the_cap_may_have_been_cut() {
-    let mut status = status("manvi-1-1-ab", 1, 1);
+    let mut status = status("manvi-1-1-ab", 1, PROTOCOL_VERSION);
     status.jobs = (0..MAX_LISTED_JOBS - 1)
         .map(|n| ServeJob {
             id: n.to_string(),

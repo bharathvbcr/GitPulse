@@ -49,7 +49,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::protocol::PROTOCOL_VERSION;
+use super::protocol::{ServePolicy, PROTOCOL_VERSION};
 use super::sidecar::ModelSelection;
 
 /// The server's directory, inside GitPulse's config directory.
@@ -368,6 +368,9 @@ pub(crate) struct ServeStatus {
     pub controller: bool,
     #[serde(default)]
     pub jobs: Vec<ServeJob>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub policy: Option<ServePolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

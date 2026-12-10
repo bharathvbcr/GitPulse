@@ -27,7 +27,7 @@ echo started >> '{}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello"],"posture":"host"}}}}\n' "$id" ;;
+    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":2,"ops":["hello"],"posture":"host"}}}}\n' "$id" ;;
     *) printf '{{"id":"%s","ok":true,"result":{{}}}}\n' "$id" ;;
   esac
 done

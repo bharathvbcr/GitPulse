@@ -343,15 +343,12 @@ pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> Po
 
 /// Evaluates a command while declaring an allowlist for it.
 ///
-/// The allowlist is how a caller says "these are the commands I intend to run",
-/// which is what lets the harness answer with a clean allow rather than a
-/// demoted `command.not_allowed`. It never widens anything the hard rules
-/// refuse: a declared command that force-pushes is still refused, because those
-/// rungs run before the allowlist and carry Severity Hard.
-///
-/// `enforce_allowlist` is deliberately left false. Turning it on would make
-/// "not in the list" a refusal, and this host's list is a statement of intent
-/// rather than a complete inventory of what a repository may legitimately run.
+/// Under protocol v2, a declared `scope` enforces its `allowed_commands` (plus
+/// any top-level `allowed` patterns merged as global allows) strictly with no
+/// posture demotion. Omit `scope` when command allowlist enforcement is not
+/// desired (unscoped checks under host posture still enforce hard rules and
+/// demote soft rules). Hard rules always run before any allowlist or posture
+/// demotion.
 pub fn check_command_allowing(
     root: &str,
     command: &str,
