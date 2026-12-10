@@ -12,11 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
 use crate::engine::content_search::{
     clip_match_text, ContentMatch, ContentSearchOptions, ContentSearchReport, SEARCH_TIMEOUT,
 };
+use crate::engine::dcgrep_wire::{HealthResponse, SearchReply, SearchRequest, SCHEMA_VERSION};
 use crate::engine::git_cli::sandbox_join;
 use crate::engine::process::{self, Incomplete, KeepDeadlinePrefix, OutputStream, ProcessObserver};
 use crate::ipc_error::CommandError;
@@ -94,92 +93,6 @@ impl Drop for TestDcgrepBinding {
         });
         invalidate_cache();
     }
-}
-
-#[derive(Deserialize)]
-struct HealthCapabilities {
-    #[serde(default)]
-    fixed_strings: bool,
-    #[serde(default)]
-    include_hidden: bool,
-    #[serde(default)]
-    preserve_whitespace: bool,
-    #[serde(default)]
-    include_oversized: bool,
-    #[serde(default)]
-    include_symlinks: bool,
-    #[serde(default)]
-    precompose_unicode: bool,
-    #[serde(default)]
-    include_devcouncil: bool,
-    #[serde(default)]
-    ignore_dot_ignore: bool,
-    #[serde(default)]
-    include_git_tracked: bool,
-}
-
-#[derive(Deserialize)]
-struct HealthReply {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    searcher: String,
-    #[serde(default)]
-    schema_version: u32,
-    capabilities: Option<HealthCapabilities>,
-}
-
-#[derive(Serialize)]
-struct SearchRequest<'a> {
-    pattern: &'a str,
-    root: String,
-    max_results: usize,
-    include_ignored: bool,
-    include_hidden: bool,
-    fixed_strings: bool,
-    case_insensitive: bool,
-    preserve_whitespace: bool,
-    precompose_unicode: bool,
-    include_devcouncil: bool,
-    ignore_dot_ignore: bool,
-    include_git_tracked: bool,
-    max_file_bytes: u64,
-    max_line_bytes: usize,
-}
-
-#[derive(Default, Deserialize)]
-struct SkippedCounts {
-    #[serde(default)]
-    too_large: usize,
-    #[serde(default)]
-    unreadable: usize,
-    #[serde(default)]
-    unrepresentable_name: usize,
-}
-
-#[derive(Deserialize)]
-struct SearchHit {
-    path: String,
-    line_number: u64,
-    line: String,
-    #[serde(default)]
-    line_truncated: bool,
-}
-
-#[derive(Deserialize)]
-struct SearchReply {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    count: usize,
-    #[serde(default)]
-    matches: Vec<SearchHit>,
-    #[serde(default)]
-    truncated: bool,
-    #[serde(default)]
-    skipped: SkippedCounts,
 }
 
 struct CancelObserver<'a> {
@@ -349,25 +262,56 @@ fn is_load_deferral(err: &CommandError) -> bool {
     process::is_deferred_under_load(msg) || process::is_slot_wait_timeout(msg)
 }
 
-fn health_supports_explorer(stdout: &[u8]) -> bool {
-    let Ok(reply) = serde_json::from_slice::<HealthReply>(stdout) else {
+fn health_base_compatible(reply: &HealthResponse) -> bool {
+    reply.ok && reply.searcher == "dc-grep" && reply.schema_version == SCHEMA_VERSION
+}
+
+/// Checks whether a `dcgrep health` payload advertises every capability
+/// required by Waylode's working-tree `search` command.
+fn health_supports_search(stdout: &[u8]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<HealthResponse>(stdout) else {
         return false;
     };
+    if !health_base_compatible(&reply) {
+        return false;
+    }
     let Some(caps) = reply.capabilities else {
         return false;
     };
-    reply.ok
-        && reply.searcher == "dc-grep"
-        && reply.schema_version == 1
-        && caps.fixed_strings
+    caps.fixed_strings
         && caps.include_hidden
         && caps.preserve_whitespace
+        && caps.precompose_unicode
+        && caps.include_devcouncil
+        && caps.ignore_dot_ignore
+        && caps.include_git_tracked
+}
+
+/// Checks whether a `dcgrep health` payload advertises every capability
+/// required by `dcgrep files` listings.
+#[allow(dead_code)]
+fn health_supports_files(stdout: &[u8]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<HealthResponse>(stdout) else {
+        return false;
+    };
+    if !health_base_compatible(&reply) {
+        return false;
+    }
+    let Some(caps) = reply.capabilities else {
+        return false;
+    };
+    caps.include_hidden
         && caps.include_oversized
         && caps.include_symlinks
         && caps.precompose_unicode
         && caps.include_devcouncil
         && caps.ignore_dot_ignore
-        && caps.include_git_tracked
+}
+
+/// File Explorer uses `dcgrep` only for `search` (`files` uses `git ls-files`),
+/// so explorer compatibility gates solely on `search` capabilities.
+fn health_supports_explorer(stdout: &[u8]) -> bool {
+    health_supports_search(stdout)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -686,8 +630,9 @@ fn search_working_tree_inner(
     }
 
     let request = SearchRequest {
-        pattern,
+        pattern: pattern.to_string(),
         root: process::plain_path_text(&repo.to_string_lossy()),
+        path: String::new(),
         max_results: limit,
         include_ignored: false,
         include_hidden: true,
@@ -757,6 +702,9 @@ fn search_working_tree_inner(
         return Err(format!("Search failed: {detail}").into());
     }
     if !run.success || reply.count != reply.matches.len() {
+        return Ok(None);
+    }
+    if reply.schema_version != 0 && reply.schema_version != SCHEMA_VERSION {
         return Ok(None);
     }
     if reply.skipped.too_large > 0
@@ -932,10 +880,51 @@ mod tests {
 
     const FULL_HEALTH: &str = r#"{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true,"include_hidden":true,"preserve_whitespace":true,"include_oversized":true,"include_symlinks":true,"precompose_unicode":true,"include_devcouncil":true,"ignore_dot_ignore":true,"include_git_tracked":true}}"#;
 
+    /// Resolves a usable `dcgrep` binary for live tests. In CI (or when
+    /// `WAYLODE_REQUIRE_DCGREP` is set), a missing binary fails the test loudly
+    /// instead of silently returning early.
+    fn require_live_dcgrep() -> Option<String> {
+        if let Some(bin) = resolve_usable_binary().ok().flatten() {
+            return Some(bin);
+        }
+        if std::env::var_os("CI").is_some() || std::env::var_os("WAYLODE_REQUIRE_DCGREP").is_some()
+        {
+            panic!(
+                "live dcgrep test requires an installed compatible `dcgrep` binary in CI \
+                 (set WAYLODE_DCGREP_BIN or install dcgrep on PATH)"
+            );
+        }
+        None
+    }
+
+    #[test]
+    fn health_capability_checks_are_per_command_and_wire_preserves_metadata() {
+        let search_only_health = r#"{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true,"include_hidden":true,"preserve_whitespace":true,"include_oversized":false,"include_symlinks":false,"precompose_unicode":true,"include_devcouncil":true,"ignore_dot_ignore":true,"include_git_tracked":true}}"#;
+        assert!(health_supports_search(search_only_health.as_bytes()));
+        assert!(health_supports_explorer(search_only_health.as_bytes()));
+        assert!(!health_supports_files(search_only_health.as_bytes()));
+        assert!(health_supports_files(FULL_HEALTH.as_bytes()));
+
+        let reply_json = r#"{"ok":true,"schema_version":1,"pattern":"needle","count":0,"matches":[],"truncated":false,"limit":null,"files_searched":7,"files_pruned":2,"index":{"status":"active","reason":null,"files_indexed":7,"files_filtered":3,"files_stale":1},"skipped":{"too_large":1,"binary":4,"unreadable":2,"unrepresentable_name":0},"ignore_rules_applied":true}"#;
+        let reply: SearchReply = serde_json::from_str(reply_json).expect("decode SearchReply");
+        assert_eq!(reply.schema_version, SCHEMA_VERSION);
+        assert_eq!(reply.pattern, "needle");
+        assert_eq!(reply.files_searched, 7);
+        assert_eq!(reply.files_pruned, 2);
+        assert!(reply.ignore_rules_applied);
+        assert_eq!(reply.skipped.binary, 4);
+        assert_eq!(reply.skipped.too_large, 1);
+        assert_eq!(reply.skipped.unreadable, 2);
+        assert_eq!(reply.index.status, "active");
+        assert_eq!(reply.index.files_indexed, 7);
+        assert_eq!(reply.index.files_filtered, 3);
+        assert_eq!(reply.index.files_stale, 1);
+    }
+
     #[test]
     fn installed_dcgrep_handles_search_with_zero_git_grep_and_list_uses_git_ls_files() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_live_dcgrep().is_none() {
             return;
         }
         let dir = init_repo();
@@ -995,7 +984,7 @@ mod tests {
     #[test]
     fn dcgrep_and_git_fallback_match_across_edge_cases_and_linked_worktree() {
         let _serial = env_serial();
-        let host_bin = resolve_usable_binary().ok().flatten();
+        let host_bin = require_live_dcgrep();
 
         // 1. Primary repo exercising listing + content search edge cases.
         let dir = init_repo();
@@ -1418,7 +1407,7 @@ mod tests {
     #[test]
     fn revision_custom_config_and_split_index_fall_back_to_git() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_live_dcgrep().is_none() {
             return;
         }
         let dir = init_repo();
@@ -1493,7 +1482,7 @@ mod tests {
     #[test]
     fn cancellation_truncation_exact_limit_and_invalid_regex_behavior() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_live_dcgrep().is_none() {
             return;
         }
         let dir = init_repo();
@@ -1553,7 +1542,7 @@ mod tests {
     #[test]
     fn wide_line_column_falls_back_instead_of_fabricating_one_and_crlf_end_anchor_matches() {
         let _serial = env_serial();
-        let Some(host_bin) = resolve_usable_binary().ok().flatten() else {
+        let Some(host_bin) = require_live_dcgrep() else {
             return;
         };
         let _dc = TestDcgrepBinding::bind_test_binary(Path::new(&host_bin));
@@ -1627,7 +1616,7 @@ mod tests {
     #[test]
     fn max_matches_ceiling_with_long_lines_does_not_hit_output_cap() {
         let _serial = env_serial();
-        let Some(host_bin) = resolve_usable_binary().ok().flatten() else {
+        let Some(host_bin) = require_live_dcgrep() else {
             return;
         };
         let _dc = TestDcgrepBinding::bind_test_binary(Path::new(&host_bin));
@@ -1980,7 +1969,7 @@ mod tests {
         assert!(!pattern_has_unescaped_end_anchor(r"needle\\z"));
 
         let _serial = env_serial();
-        let Some(_) = resolve_usable_binary().ok().flatten() else {
+        let Some(_) = require_live_dcgrep() else {
             return;
         };
         let dir = init_repo();
@@ -2030,7 +2019,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let _serial = env_serial();
-        let Some(_) = resolve_usable_binary().ok().flatten() else {
+        let Some(_) = require_live_dcgrep() else {
             return;
         };
         let dir = init_repo();

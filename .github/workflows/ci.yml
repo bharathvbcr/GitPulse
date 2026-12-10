@@ -24,6 +24,9 @@ env:
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
   DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  # The DevCouncil commit `dcgrep` is built from for the live File Explorer
+  # content-search tests in src-tauri/src/engine/dcgrep.rs.
+  DCGREP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -124,6 +127,10 @@ jobs:
       - name: Brand Assets Parity Check
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
+
+      - name: dcgrep Wire Types Freshness
+        if: ${{ !cancelled() }}
+        run: bun run check:dcgrep-wire
 
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
@@ -454,6 +461,33 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
+      # Live dcgrep tests in src-tauri/src/engine/dcgrep.rs require a pinned
+      # `dcgrep` binary in CI rather than silently skipping.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          exe=dcgrep
+          if [ "$RUNNER_OS" = Windows ]; then exe=dcgrep.exe; fi
+          if [ ! -x "$root/bin/$exe" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DCGREP_REV" dc-grep --bin dcgrep --locked --root "$root"
+          fi
+          if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
+          "$root/bin/$exe" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
+
       # Two tests drive a real `manvi` under its default gate, built from
       # Manvi at MANVI_REV with CGO_ENABLED=0 and cached on that SHA.
       - name: Check out Manvi at MANVI_REV
@@ -716,6 +750,30 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep.exe" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DCGREP_REV" dc-grep --bin dcgrep --locked --root "$root"
+          fi
+          bin_dir="$(cygpath -w "$root/bin")"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep.exe" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
 
       - name: Check out Manvi at MANVI_REV
         if: ${{ !cancelled() }}
@@ -1053,6 +1111,29 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DCGREP_REV" dc-grep --bin dcgrep --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DCGREP_REV }}
 
       # Two tests drive a real `manvi` under its default gate, which no runner
       # has: mcp::tests::worktree_create_default_lane_is_writable_under_default_manvi_gate
