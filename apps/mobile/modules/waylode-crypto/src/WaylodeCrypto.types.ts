@@ -164,6 +164,8 @@ export interface BiometricStepUpResult {
 
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  pinAccountIdentityKey(identityPubEd25519B64: string): Promise<void>;
+  pinHostEd25519PubKey(hostDeviceId: string, hostEd25519PubB64: string): Promise<void>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(
@@ -195,6 +197,19 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+}
+
+/** Canonical standard base64 of exactly 32 bytes (Ed25519 / X25519 public key). */
+const CANONICAL_32_BYTE_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+/**
+ * Validates that a public key passed to native Keychain/Keystore pinning is canonical
+ * 32-byte base64 (never empty, malformed, or oversized).
+ */
+export function assertValid32BytePublicKeyB64(value: string, label: string): void {
+  if (typeof value !== "string" || !CANONICAL_32_BYTE_B64_RE.test(value)) {
+    throw new Error(`Invalid ${label}: expected canonical base64 of exactly 32 bytes.`);
+  }
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [

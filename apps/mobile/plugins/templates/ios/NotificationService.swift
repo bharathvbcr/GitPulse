@@ -132,12 +132,37 @@ final class NotificationService: UNNotificationServiceExtension {
         #endif
     }
 
+    private func resolveKeychainAccessGroup() throws -> String {
+        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+           !prefix.isEmpty,
+           !prefix.contains("$(") {
+            return "\(prefix)\(Self.appGroup)"
+        }
+        let probeQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: "gitpulse.access_group_probe",
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(probeQuery as CFDictionary, &result)
+        if status == errSecSuccess,
+           let attrs = result as? [String: Any],
+           let accessGroup = attrs[kSecAttrAccessGroup as String] as? String,
+           let dotIdx = accessGroup.firstIndex(of: ".") {
+            let teamPrefix = String(accessGroup[...dotIdx])
+            return "\(teamPrefix)\(Self.appGroup)"
+        }
+        throw NseError.missingIdentityKey
+    }
+
     private func loadSharedKeychainItem(account: String) throws -> Data {
+        let accessGroup = try resolveKeychainAccessGroup()
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.appGroup,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]

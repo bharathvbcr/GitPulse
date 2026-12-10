@@ -314,6 +314,18 @@ pub fn tunnel_responder_new(
     )
 }
 
+/// Derives the 32-byte Ed25519 public key from a 32-byte Ed25519 seed.
+pub fn derive_ed25519_public(secret: &[u8]) -> Result<Vec<u8>> {
+    let seed = slice_to_array32(secret, "ed25519_seed")?;
+    Ok(crypto::ed25519_public_from_secret(&seed).to_vec())
+}
+
+/// Derives the 32-byte X25519 public key from a 32-byte X25519 secret scalar.
+pub fn derive_x25519_public(secret: &[u8]) -> Result<Vec<u8>> {
+    let scalar = slice_to_array32(secret, "x25519_secret")?;
+    Ok(crypto::x25519_public_from_secret(&scalar).to_vec())
+}
+
 /// Encrypts a plaintext payload on an established Noise `IK` [`TunnelSession`].
 pub fn tunnel_encrypt(session: &mut TunnelSession, plaintext: &[u8]) -> Result<Vec<u8>> {
     session.encrypt(plaintext)
@@ -330,4 +342,501 @@ fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {
     slice
         .try_into()
         .map_err(|_| ProtocolError::InvalidInput(format!("{field} must be exactly 32 bytes")))
+}
+
+// ---------------------------------------------------------------------------
+// UniFFI Proc-Macro Scaffolding & Shared Opaque Tunnel Handle Registry
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+#[cfg(feature = "native-ffi")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+/// Process-global registry of in-flight Noise `IK` handshakes created by native
+/// Swift/Kotlin (`native::tunnel_initiator_new` / `native::tunnel_responder_new`).
+static HANDSHAKE_REGISTRY: LazyLock<Mutex<HashMap<String, NoiseHandshake>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Process-global registry of established Noise `IK` transport sessions keyed by
+/// opaque `session_id` handles shared between native Swift/Kotlin and the JSI
+/// TurboModule layer (`jsi::tunnel_encrypt`, `jsi::tunnel_decrypt`, `jsi::tunnel_close`).
+static TUNNEL_REGISTRY: LazyLock<Mutex<HashMap<String, TunnelSession>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "native-ffi")]
+static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "native-ffi")]
+fn next_opaque_session_id() -> Result<String> {
+    let seq = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|e| ProtocolError::Rng(e.to_string()))?;
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("wl-tun-{seq}-{hex}"))
+}
+
+#[cfg(feature = "native-ffi")]
+fn parse_decision_kind(decision: &str) -> Result<ApprovalDecisionKind> {
+    match decision {
+        "allow_once" => Ok(ApprovalDecisionKind::AllowOnce),
+        "deny" => Ok(ApprovalDecisionKind::Deny),
+        "deny_and_interrupt" => Ok(ApprovalDecisionKind::DenyAndInterrupt),
+        other => Err(ProtocolError::InvalidInput(format!(
+            "invalid approval decision '{other}' (expected allow_once, deny, or deny_and_interrupt)"
+        ))),
+    }
+}
+
+#[cfg(feature = "native-ffi")]
+fn decision_kind_as_str(kind: ApprovalDecisionKind) -> &'static str {
+    match kind {
+        ApprovalDecisionKind::AllowOnce => "allow_once",
+        ApprovalDecisionKind::Deny => "deny",
+        ApprovalDecisionKind::DenyAndInterrupt => "deny_and_interrupt",
+    }
+}
+
+/// UniFFI-compatible error type mapped from [`ProtocolError`].
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiProtocolError {
+    /// Cryptographic, canonicalization, certificate, or tunnel protocol failure.
+    #[error("{message}")]
+    Protocol {
+        /// Human-readable error detail.
+        message: String,
+    },
+}
+
+impl From<ProtocolError> for FfiProtocolError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol {
+            message: err.to_string(),
+        }
+    }
+}
+
+/// UniFFI-compatible relay authentication header bundle returned by [`native::sign_relay_request`].
+#[cfg(feature = "native-ffi")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRelayAuthHeaders {
+    /// Device identifier (`X-GitPulse-Device`).
+    pub device: String,
+    /// Unix milliseconds as decimal string (`X-GitPulse-Timestamp`).
+    pub timestamp: String,
+    /// Standard base64-encoded 64-byte Ed25519 signature (`X-GitPulse-Signature`).
+    pub signature: String,
+}
+
+/// UniFFI-compatible result returned by [`native::tunnel_initiator_new`].
+#[cfg(feature = "native-ffi")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTunnelInitResult {
+    /// Opaque handle registered in the shared in-process registry for JSI/native use.
+    pub session_id: String,
+    /// Noise `IK` message 1 bytes (`-> e, es, s, ss`) to transmit to the host responder.
+    pub handshake_init: Vec<u8>,
+}
+
+/// JSI-safe UniFFI surface (Opus M2/M4).
+///
+/// Exported to React Native's C++/JSI TurboModule via `uniffi-bindgen-react-native`
+/// when built with `--no-default-features --features jsi-ffi`.
+///
+/// Security invariant: ZERO functions in this module accept or return raw private
+/// keys, seeds, or Keychain/Keystore secrets. Tunnel encryption/decryption operates
+/// strictly on opaque `session_id` handles created and authenticated by native code.
+#[cfg(feature = "jsi-ffi")]
+pub mod jsi {
+    use super::*;
+
+    /// UniFFI/JSI export of [`super::hash_canonical`].
+    #[uniffi::export(name = "hash_canonical")]
+    pub fn hash_canonical(
+        tool_name: String,
+        tool_input_json: String,
+        cwd: String,
+    ) -> std::result::Result<String, FfiProtocolError> {
+        super::hash_canonical(&tool_name, &tool_input_json, &cwd).map_err(Into::into)
+    }
+
+    /// UniFFI/JSI export of [`super::render_canonical_tool_input`].
+    #[uniffi::export(name = "render_canonical_tool_input")]
+    pub fn render_canonical_tool_input(
+        tool_name: String,
+        tool_input_json: String,
+        cwd: String,
+    ) -> std::result::Result<String, FfiProtocolError> {
+        super::render_canonical_tool_input(&tool_name, &tool_input_json, &cwd).map_err(Into::into)
+    }
+
+    /// UniFFI/JSI export of [`super::hash_steering_text`].
+    #[uniffi::export(name = "hash_steering_text")]
+    pub fn hash_steering_text(text: String) -> String {
+        super::hash_steering_text(&text)
+    }
+
+    /// Encrypts `plaintext` on the established Noise `IK` tunnel identified by opaque `session_id`.
+    #[uniffi::export(name = "tunnel_encrypt")]
+    pub fn tunnel_encrypt(
+        session_id: String,
+        plaintext: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        let mut sessions = TUNNEL_REGISTRY
+            .lock()
+            .map_err(|_| FfiProtocolError::Protocol {
+                message: "tunnel registry mutex poisoned".to_string(),
+            })?;
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| FfiProtocolError::Protocol {
+                message: format!("Noise IK tunnel session not found: {session_id}"),
+            })?;
+        session.encrypt(&plaintext).map_err(Into::into)
+    }
+
+    /// Decrypts `ciphertext` on the established Noise `IK` tunnel identified by opaque `session_id`.
+    #[uniffi::export(name = "tunnel_decrypt")]
+    pub fn tunnel_decrypt(
+        session_id: String,
+        ciphertext: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        let mut sessions = TUNNEL_REGISTRY
+            .lock()
+            .map_err(|_| FfiProtocolError::Protocol {
+                message: "tunnel registry mutex poisoned".to_string(),
+            })?;
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| FfiProtocolError::Protocol {
+                message: format!("Noise IK tunnel session not found: {session_id}"),
+            })?;
+        let plain = session.decrypt(&ciphertext)?;
+        Ok(plain.to_vec())
+    }
+
+    /// Closes and zeroizes any pending handshake or active tunnel session for `session_id`.
+    #[uniffi::export(name = "tunnel_close")]
+    pub fn tunnel_close(session_id: String) {
+        if let Ok(mut pending) = HANDSHAKE_REGISTRY.lock() {
+            pending.remove(&session_id);
+        }
+        if let Ok(mut sessions) = TUNNEL_REGISTRY.lock() {
+            sessions.remove(&session_id);
+        }
+    }
+}
+
+/// Native-only UniFFI surface bound strictly in Swift (`WaylodeProtocol.xcframework`)
+/// and Kotlin (`libwaylode_protocol.so`) — NEVER generated for JSI/JS.
+#[cfg(feature = "native-ffi")]
+pub mod native {
+    use super::*;
+
+    /// UniFFI/native export of [`super::build_approval_signing_bytes`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "build_approval_signing_bytes")]
+    pub fn build_approval_signing_bytes(
+        host_id: String,
+        ticket_id: String,
+        input_sha256: String,
+        decision: String,
+        nonce: String,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        let kind = parse_decision_kind(&decision)?;
+        super::build_approval_signing_bytes(
+            &host_id,
+            &ticket_id,
+            &input_sha256,
+            kind,
+            &nonce,
+            issued_at,
+            expires_at,
+        )
+        .map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::build_steering_signing_bytes`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "build_steering_signing_bytes")]
+    pub fn build_steering_signing_bytes(
+        host_id: String,
+        session_key: String,
+        request_id: String,
+        expect_route: String,
+        text_sha256: String,
+        nonce: String,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        super::build_steering_signing_bytes(
+            &host_id,
+            &session_key,
+            &request_id,
+            &expect_route,
+            &text_sha256,
+            &nonce,
+            issued_at,
+            expires_at,
+        )
+        .map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::verify_approval_decision`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "verify_approval_decision")]
+    pub fn verify_approval_decision(
+        decision_json: String,
+        cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        expected_host_id: String,
+        expected_ticket_id: String,
+        expected_input_sha256: String,
+        revocations_json: String,
+        min_revocation_version: u64,
+        now_sec: i64,
+    ) -> std::result::Result<String, FfiProtocolError> {
+        let kind = super::verify_approval_decision(
+            &decision_json,
+            &cert_json,
+            &identity_pub_ed25519,
+            &expected_host_id,
+            &expected_ticket_id,
+            &expected_input_sha256,
+            &revocations_json,
+            min_revocation_version,
+            now_sec,
+        )?;
+        Ok(decision_kind_as_str(kind).to_string())
+    }
+
+    /// UniFFI/native export of [`super::verify_steering_confirm`].
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "verify_steering_confirm")]
+    pub fn verify_steering_confirm(
+        signed_json: String,
+        text: String,
+        cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        expected_host_id: String,
+        expected_session_key: String,
+        expected_request_id: String,
+        expected_route: String,
+        revocations_json: String,
+        min_revocation_version: u64,
+        now_sec: i64,
+    ) -> std::result::Result<(), FfiProtocolError> {
+        super::verify_steering_confirm(
+            &signed_json,
+            &text,
+            &cert_json,
+            &identity_pub_ed25519,
+            &expected_host_id,
+            &expected_session_key,
+            &expected_request_id,
+            &expected_route,
+            &revocations_json,
+            min_revocation_version,
+            now_sec,
+        )
+        .map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::seal_preview`].
+    #[uniffi::export(name = "seal_preview")]
+    pub fn seal_preview(
+        sender_device_id: String,
+        sender_ed25519_seed: Vec<u8>,
+        recipient_x25519_pub: Vec<u8>,
+        plaintext: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        super::seal_preview(
+            &sender_device_id,
+            &sender_ed25519_seed,
+            &recipient_x25519_pub,
+            &plaintext,
+        )
+        .map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::open_preview`].
+    #[uniffi::export(name = "open_preview")]
+    pub fn open_preview(
+        sealed_bytes: Vec<u8>,
+        recipient_x25519_secret: Vec<u8>,
+        sender_ed25519_pub: Vec<u8>,
+        expected_sender_device_id: String,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        super::open_preview(
+            &sealed_bytes,
+            &recipient_x25519_secret,
+            &sender_ed25519_pub,
+            &expected_sender_device_id,
+        )
+        .map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::sign_relay_request`].
+    #[uniffi::export(name = "sign_relay_request")]
+    pub fn sign_relay_request(
+        device_id: String,
+        ed25519_seed: Vec<u8>,
+        method: String,
+        request_uri: String,
+        timestamp_ms: i64,
+        body: Vec<u8>,
+    ) -> std::result::Result<FfiRelayAuthHeaders, FfiProtocolError> {
+        let headers = super::sign_relay_request(
+            &device_id,
+            &ed25519_seed,
+            &method,
+            &request_uri,
+            timestamp_ms,
+            &body,
+        )?;
+        Ok(FfiRelayAuthHeaders {
+            device: headers.device_id,
+            timestamp: headers.timestamp_ms.to_string(),
+            signature: headers.signature_b64,
+        })
+    }
+
+    /// UniFFI/native export of [`super::derive_ed25519_public`].
+    #[uniffi::export(name = "derive_ed25519_public")]
+    pub fn derive_ed25519_public(
+        secret: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        super::derive_ed25519_public(&secret).map_err(Into::into)
+    }
+
+    /// UniFFI/native export of [`super::derive_x25519_public`].
+    #[uniffi::export(name = "derive_x25519_public")]
+    pub fn derive_x25519_public(secret: Vec<u8>) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        super::derive_x25519_public(&secret).map_err(Into::into)
+    }
+
+    /// Starts a Noise `IK` initiator handshake, writes msg1, and stores the pending
+    /// handshake in the shared handle registry under an opaque `session_id`.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "tunnel_initiator_new")]
+    pub fn tunnel_initiator_new(
+        local_x25519_secret: Vec<u8>,
+        remote_cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        revocations_json: Option<String>,
+        min_revocation_version: u64,
+        now_sec: i64,
+        stream_id: String,
+        host_epoch: u64,
+    ) -> std::result::Result<FfiTunnelInitResult, FfiProtocolError> {
+        let rev_opt = revocations_json
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty());
+        let mut handshake = super::tunnel_initiator_new(
+            &local_x25519_secret,
+            &remote_cert_json,
+            &identity_pub_ed25519,
+            rev_opt,
+            min_revocation_version,
+            now_sec,
+            &stream_id,
+            host_epoch,
+        )?;
+        let handshake_init = handshake.write_message(&[])?;
+        let session_id = next_opaque_session_id()?;
+        let mut pending = HANDSHAKE_REGISTRY
+            .lock()
+            .map_err(|_| FfiProtocolError::Protocol {
+                message: "handshake registry mutex poisoned".to_string(),
+            })?;
+        pending.insert(session_id.clone(), handshake);
+        Ok(FfiTunnelInitResult {
+            session_id,
+            handshake_init,
+        })
+    }
+
+    /// Completes a pending Noise `IK` initiator handshake with responder `msg2`,
+    /// promotes it to an active [`TunnelSession`] in the shared handle registry
+    /// (accessible to both native code and JSI `tunnel_encrypt`/`tunnel_decrypt`),
+    /// and returns the 32-byte handshake hash.
+    #[uniffi::export(name = "tunnel_handshake_complete")]
+    pub fn tunnel_handshake_complete(
+        session_id: String,
+        msg2: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, FfiProtocolError> {
+        let mut handshake = {
+            let mut pending =
+                HANDSHAKE_REGISTRY
+                    .lock()
+                    .map_err(|_| FfiProtocolError::Protocol {
+                        message: "handshake registry mutex poisoned".to_string(),
+                    })?;
+            pending
+                .remove(&session_id)
+                .ok_or_else(|| FfiProtocolError::Protocol {
+                    message: format!("Noise IK pending handshake not found: {session_id}"),
+                })?
+        };
+        let _ = handshake.read_message(&msg2)?;
+        let session = handshake.into_transport()?;
+        let handshake_hash = session.handshake_hash().to_vec();
+        let mut sessions = TUNNEL_REGISTRY
+            .lock()
+            .map_err(|_| FfiProtocolError::Protocol {
+                message: "tunnel registry mutex poisoned".to_string(),
+            })?;
+        sessions.insert(session_id, session);
+        Ok(handshake_hash)
+    }
+
+    /// Starts a Noise `IK` responder handshake, reads `msg1`, writes `msg2`, and
+    /// registers the established [`TunnelSession`] in the shared handle registry.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export(name = "tunnel_responder_accept")]
+    pub fn tunnel_responder_accept(
+        local_x25519_secret: Vec<u8>,
+        expected_initiator_cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        revocations_json: Option<String>,
+        min_revocation_version: u64,
+        now_sec: i64,
+        stream_id: String,
+        host_epoch: u64,
+        msg1: Vec<u8>,
+    ) -> std::result::Result<FfiTunnelInitResult, FfiProtocolError> {
+        let rev_opt = revocations_json
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty());
+        let mut handshake = super::tunnel_responder_new(
+            &local_x25519_secret,
+            &expected_initiator_cert_json,
+            &identity_pub_ed25519,
+            rev_opt,
+            min_revocation_version,
+            now_sec,
+            &stream_id,
+            host_epoch,
+        )?;
+        let _ = handshake.read_message(&msg1)?;
+        let msg2 = handshake.write_message(&[])?;
+        let session = handshake.into_transport()?;
+        let session_id = next_opaque_session_id()?;
+        let mut sessions = TUNNEL_REGISTRY
+            .lock()
+            .map_err(|_| FfiProtocolError::Protocol {
+                message: "tunnel registry mutex poisoned".to_string(),
+            })?;
+        sessions.insert(session_id.clone(), session);
+        Ok(FfiTunnelInitResult {
+            session_id,
+            handshake_init: msg2,
+        })
+    }
 }

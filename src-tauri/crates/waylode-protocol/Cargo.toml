@@ -11,6 +11,22 @@ name = "waylode_protocol"
 path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
+[features]
+# Default enables both the JSI-safe subset and the native-only key-bearing subset so
+# the shipped mobile library (XCFramework / .so) exports all native symbols plus the
+# shared opaque tunnel handle registry. Build with `--no-default-features --features jsi-ffi`
+# when generating JSI TurboModule bindings via `uniffi-bindgen-react-native` so key-bearing
+# functions are physically excluded from the JSI metadata and TypeScript surface.
+default = ["jsi-ffi", "native-ffi"]
+jsi-ffi = []
+native-ffi = []
+uniffi-cli = ["uniffi/cli"]
+
 [dependencies]
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
@@ -25,5 +41,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom", "std"] }
 thiserror = "2"
+uniffi = "0.29"
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }

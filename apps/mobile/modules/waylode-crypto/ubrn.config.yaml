@@ -1,0 +1,28 @@
+# uniffi-bindgen-react-native (UBRN) configuration for Waylode Mobile JSI TurboModule.
+#
+# Security boundary (Opus M2 / M4):
+# - Builds `src-tauri/crates/waylode-protocol` with `--no-default-features --features jsi-ffi`
+#   so ONLY stateless canonicalization/hashing and opaque-handle tunnel_encrypt/tunnel_decrypt/tunnel_close
+#   are generated into C++ JSI TurboModule bindings and TypeScript.
+# - Key-bearing operations (`sign_relay_request`, `open_preview`, `seal_preview`,
+#   `tunnel_initiator_new`, `tunnel_responder_accept`, `verify_approval_decision`,
+#   `verify_steering_confirm`, `derive_ed25519_public`, `derive_x25519_public`) are
+#   physically excluded from the JSI metadata and remain strictly in native Swift/Kotlin.
+# - The iOS Notification Service Extension (NSE) NEVER links this C++/JSI layer; it links
+#   only the standalone `WaylodeProtocol.xcframework`.
+
+rust:
+  directory: ../../../../src-tauri/crates/waylode-protocol
+  manifestPath: ../../../../src-tauri/crates/waylode-protocol/Cargo.toml
+  cargoExtras:
+    - --no-default-features
+    - --features
+    - jsi-ffi
+
+bindings:
+  cpp: ./cpp/generated
+  ts: ./src/generated
+
+turboModule:
+  name: WaylodeProtocolJsi
+  newArchOnly: true

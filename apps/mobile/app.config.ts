@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
@@ -22,12 +24,40 @@ export interface WaylodeMobileConfig extends ExpoConfig {
   updates: WaylodeUpdatesConfig;
 }
 
+export interface ValidateMobileAppConfigOptions {
+  /** Base directory for resolving relative `codeSigningCertificate` paths (defaults to `apps/mobile`). */
+  projectRoot?: string;
+  /** When true, fails closed unless `codeSigningCertificate` exists on disk and contains a PEM certificate. */
+  requireCertOnDisk?: boolean;
+  /** True when local dev OTA override is active (forbidden in release/production builds). */
+  devOtaOverride?: boolean;
+  /** True when evaluating a release/production build. */
+  isReleaseBuild?: boolean;
+}
+
+function isReleaseBuildEnv(): boolean {
+  const easProfile = (process.env.EAS_BUILD_PROFILE ?? "").toLowerCase();
+  return (
+    process.env.NODE_ENV === "production" ||
+    easProfile === "production" ||
+    easProfile === "preview" ||
+    process.env.WAYLODE_REQUIRE_OTA_CERT === "1"
+  );
+}
+
+function isDevOtaOverrideEnv(): boolean {
+  const raw = envCompat("WAYLODE_OTA_DEV_OVERRIDE", "GITPULSE_OTA_DEV_OVERRIDE");
+  return raw === "1" || raw?.toLowerCase() === "true";
+}
+
 export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): WaylodeMobileConfig {
   const base = context.config ?? {};
   const updatesUrl =
     envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ?? "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
   const codeSigningCert =
     envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ?? WAYLODE_CODE_SIGNING_CERT_PATH;
+  const isReleaseBuild = isReleaseBuildEnv();
+  const devOtaOverride = isDevOtaOverrideEnv();
 
   const config: WaylodeMobileConfig = {
     ...base,
@@ -50,7 +80,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     // Security-critical approval sheet & P-256 hardware signing remain strictly native/Rust.
     updates: {
       url: updatesUrl,
-      enabled: true,
+      enabled: !devOtaOverride,
       fallbackToCacheTimeout: 0,
       codeSigningCertificate: codeSigningCert,
       codeSigningMetadata: {
@@ -67,6 +97,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
         "keychain-access-groups": [`$(AppIdentifierPrefix)${WAYLODE_IOS_APP_GROUP}`],
       },
       infoPlist: {
+        AppIdentifierPrefix: "$(AppIdentifierPrefix)",
         NSFaceIDUsageDescription:
           "Waylode uses Face ID to authorize hardware-signed P-256 tool approval decisions and step-up terminal input.",
         NSCameraUsageDescription:
@@ -124,19 +155,34 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     extra: {
       appGroup: WAYLODE_IOS_APP_GROUP,
       otaSecurityScope: "non-security-ui-only",
+      otaDevOverride: devOtaOverride,
     },
   };
 
-  validateMobileAppConfig(config);
+  validateMobileAppConfig(config, {
+    projectRoot: context.projectRoot ?? __dirname,
+    requireCertOnDisk: isReleaseBuild,
+    devOtaOverride,
+    isReleaseBuild,
+  });
   return config;
 }
 
 /**
  * Fails closed if mandatory Opus M3/M5 security invariants are missing from app.config.ts.
  */
-export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): void {
+export function validateMobileAppConfig(
+  config: Partial<WaylodeMobileConfig>,
+  options: ValidateMobileAppConfigOptions = {},
+): void {
   if (config.newArchEnabled !== true) {
     throw new Error("SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.");
+  }
+
+  if (options.devOtaOverride && options.isReleaseBuild) {
+    throw new Error(
+      "SECURITY VIOLATION (Opus M3): WAYLODE_OTA_DEV_OVERRIDE is strictly forbidden in release/production builds.",
+    );
   }
 
   const updates = config.updates;
@@ -161,6 +207,24 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
     throw new Error(
       "SECURITY VIOLATION (Opus M3): expo-updates codeSigningMetadata must specify keyid and alg 'rsa-v1_5-sha256'.",
     );
+  }
+
+  if (options.requireCertOnDisk) {
+    const projectRoot = options.projectRoot ?? __dirname;
+    const resolvedCert = path.isAbsolute(updates.codeSigningCertificate)
+      ? updates.codeSigningCertificate
+      : path.resolve(projectRoot, updates.codeSigningCertificate);
+    if (!fs.existsSync(resolvedCert)) {
+      throw new Error(
+        `SECURITY VIOLATION (Opus M3): Release OTA codeSigningCertificate missing on disk at "${resolvedCert}". Provision public cert via certificates/README.md or set WAYLODE_CODE_SIGNING_CERT.`,
+      );
+    }
+    const pem = fs.readFileSync(resolvedCert, "utf8");
+    if (!pem.includes("-----BEGIN CERTIFICATE-----")) {
+      throw new Error(
+        `SECURITY VIOLATION (Opus M3): OTA codeSigningCertificate at "${resolvedCert}" is not a valid PEM X.509 certificate.`,
+      );
+    }
   }
 
   const iosGroups = (

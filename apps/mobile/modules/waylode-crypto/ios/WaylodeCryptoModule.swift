@@ -33,6 +33,36 @@ public final class WaylodeCryptoModule: Module {
             return try self.ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("pinAccountIdentityKey") { (identityPubEd25519B64: String) throws in
+            guard let pubBytes = Data(base64Encoded: identityPubEd25519B64), pubBytes.count == 32 else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid account IdentityKey Ed25519 pubkey: expected 32-byte base64",
+                ])
+            }
+            try self.storeSharedKeychainItem(
+                account: Self.pinnedAccountIdentityPubAccount,
+                data: pubBytes
+            )
+        }
+
+        AsyncFunction("pinHostEd25519PubKey") { (hostDeviceId: String, hostEd25519PubB64: String) throws in
+            let trimmedId = hostDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty, trimmedId.count <= 64 else {
+                throw NSError(domain: "WaylodeCrypto", code: 1010, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid hostDeviceId for Ed25519 pubkey pinning",
+                ])
+            }
+            guard let pubBytes = Data(base64Encoded: hostEd25519PubB64), pubBytes.count == 32 else {
+                throw NSError(domain: "WaylodeCrypto", code: 1011, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid host Ed25519 pubkey: expected 32-byte base64",
+                ])
+            }
+            try self.storeSharedKeychainItem(
+                account: "gitpulse.host.\(trimmedId).ed25519_pub",
+                data: pubBytes
+            )
+        }
+
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in
             return try WaylodeRustBridge.shared.hashCanonical(
                 toolName: toolName,
@@ -411,28 +441,82 @@ public final class WaylodeCryptoModule: Module {
         }
         defer { rawPrivate.resetBytes(in: 0..<rawPrivate.count) }
 
+        try storeSharedKeychainItem(account: account, data: rawPrivate)
+        return rawPublic
+    }
+
+    /// Resolves `$(AppIdentifierPrefix)group.com.gitpulse.mobile` from Info.plist so the main app
+    /// and the iOS Notification Service Extension share the exact same Keychain access group.
+    private func resolveKeychainAccessGroup() throws -> String {
+        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+           !prefix.isEmpty,
+           !prefix.contains("$(") {
+            return "\(prefix)\(Self.appGroup)"
+        }
+        // Fallback: query the app's default Keychain access group prefix from Security framework.
+        let probeAccount = "gitpulse.access_group_probe"
+        let probeQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: probeAccount,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        var status = SecItemCopyMatching(probeQuery as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            let addProbe: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: probeAccount,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: Data([0x01]),
+                kSecReturnAttributes as String: true,
+            ]
+            status = SecItemAdd(addProbe as CFDictionary, &result)
+        }
+        if status == errSecSuccess,
+           let attrs = result as? [String: Any],
+           let accessGroup = attrs[kSecAttrAccessGroup as String] as? String,
+           let dotIdx = accessGroup.firstIndex(of: ".") {
+            let teamPrefix = String(accessGroup[...dotIdx])
+            return "\(teamPrefix)\(Self.appGroup)"
+        }
+        throw NSError(domain: "WaylodeCrypto", code: 2010, userInfo: [
+            NSLocalizedDescriptionKey: "Unable to resolve $(AppIdentifierPrefix) for Keychain access group \(Self.appGroup)",
+        ])
+    }
+
+    private func storeSharedKeychainItem(account: String, data: Data) throws {
+        let accessGroup = try resolveKeychainAccessGroup()
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: accessGroup,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.appGroup,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: rawPrivate,
+            kSecValueData as String: data,
         ]
-        SecItemDelete(addQuery as CFDictionary)
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw NSError(domain: "WaylodeCrypto", code: Int(status))
         }
-        return rawPublic
     }
 
     private func loadSharedKeychainSecret(account: String) throws -> Data {
+        let accessGroup = try resolveKeychainAccessGroup()
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.appGroup,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -453,19 +537,7 @@ public final class WaylodeCryptoModule: Module {
             return str
         }
         let generated = "ios-\(UUID().uuidString.lowercased())"
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.appGroup,
-            kSecAttrAccount as String: Self.deviceIdAccount,
-            kSecAttrAccessGroup as String: Self.appGroup,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: Data(generated.utf8),
-        ]
-        SecItemDelete(addQuery as CFDictionary)
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: "WaylodeCrypto", code: Int(status))
-        }
+        try storeSharedKeychainItem(account: Self.deviceIdAccount, data: Data(generated.utf8))
         return generated
     }
 }

@@ -1,5 +1,6 @@
 import {
   assertNoRawKeyMaterial,
+  assertValid32BytePublicKeyB64,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
@@ -17,6 +18,11 @@ import {
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
 } from "./WaylodeCrypto.types";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  resolveWaylodeJsiModule,
+} from "./WaylodeJsiBridge";
 
 let injectedBindingForTests: NativeWaylodeCryptoBinding | null = null;
 
@@ -61,7 +67,32 @@ export const WaylodeCrypto = {
     return result;
   },
 
+  /**
+   * Pins the 32-byte Account `IdentityKey` Ed25519 public key into iOS App Group Keychain
+   * or Android Keystore-wrapped storage (Opus #15 trust boundary).
+   */
+  async pinAccountIdentityKey(identityPubEd25519B64: string): Promise<void> {
+    assertValid32BytePublicKeyB64(identityPubEd25519B64, "identityPubEd25519B64");
+    await resolveNativeBinding().pinAccountIdentityKey(identityPubEd25519B64);
+  },
+
+  /**
+   * Pins a paired desktop host's 32-byte Ed25519 public key so iOS NSE and Android FCM
+   * can authenticate and decrypt `<= 2 KiB` wake push previews offline.
+   */
+  async pinHostEd25519PubKey(hostDeviceId: string, hostEd25519PubB64: string): Promise<void> {
+    if (typeof hostDeviceId !== "string" || hostDeviceId.trim().length === 0 || hostDeviceId.length > 64) {
+      throw new Error("Invalid hostDeviceId: must be a non-empty string up to 64 characters.");
+    }
+    assertValid32BytePublicKeyB64(hostEd25519PubB64, "hostEd25519PubB64");
+    await resolveNativeBinding().pinHostEd25519PubKey(hostDeviceId.trim(), hostEd25519PubB64);
+  },
+
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      return jsi.hashCanonical(toolName, toolInputJson, cwd);
+    }
     return resolveNativeBinding().hashCanonical(toolName, toolInputJson, cwd);
   },
 
@@ -70,6 +101,10 @@ export const WaylodeCrypto = {
     toolInputJson: string,
     cwd: string,
   ): Promise<string> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      return jsi.renderCanonicalToolInput(toolName, toolInputJson, cwd);
+    }
     return resolveNativeBinding().renderCanonicalToolInput(toolName, toolInputJson, cwd);
   },
 
@@ -131,14 +166,54 @@ export const WaylodeCrypto = {
   },
 
   async tunnelEncrypt(sessionId: string, plaintextB64: string): Promise<string> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      const ct = jsi.tunnelEncrypt(sessionId, base64ToBytes(plaintextB64));
+      return bytesToBase64(ct);
+    }
     return resolveNativeBinding().tunnelEncrypt(sessionId, plaintextB64);
   },
 
   async tunnelDecrypt(sessionId: string, ciphertextB64: string): Promise<string> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      const pt = jsi.tunnelDecrypt(sessionId, base64ToBytes(ciphertextB64));
+      return bytesToBase64(pt);
+    }
     return resolveNativeBinding().tunnelDecrypt(sessionId, ciphertextB64);
   },
 
+  /**
+   * Zero-Base64 JSI fast path for high-throughput PTY and control-plane tunnel frames.
+   * Uses the opaque `sessionId` created by native `tunnelInitiatorNew` / `tunnelHandshakeComplete`.
+   */
+  async tunnelEncryptBytes(sessionId: string, plaintext: Uint8Array): Promise<Uint8Array> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      return jsi.tunnelEncrypt(sessionId, plaintext);
+    }
+    const ctB64 = await resolveNativeBinding().tunnelEncrypt(sessionId, bytesToBase64(plaintext));
+    return base64ToBytes(ctB64);
+  },
+
+  /**
+   * Zero-Base64 JSI fast path for decrypting tunnel frames using an opaque `sessionId`.
+   */
+  async tunnelDecryptBytes(sessionId: string, ciphertext: Uint8Array): Promise<Uint8Array> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      return jsi.tunnelDecrypt(sessionId, ciphertext);
+    }
+    const ptB64 = await resolveNativeBinding().tunnelDecrypt(sessionId, bytesToBase64(ciphertext));
+    return base64ToBytes(ptB64);
+  },
+
   async tunnelClose(sessionId: string): Promise<void> {
+    const jsi = resolveWaylodeJsiModule();
+    if (jsi) {
+      jsi.tunnelClose(sessionId);
+      return;
+    }
     return resolveNativeBinding().tunnelClose(sessionId);
   },
 

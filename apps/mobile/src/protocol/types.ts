@@ -255,6 +255,10 @@ export interface PairingQrPayload {
   readonly pairing_token: string;
   readonly safety_code: string;
   readonly expires_at_ms: number;
+  /** Optional 32-byte Account IdentityKey Ed25519 public key (base64) pinned on pairing confirmation. */
+  readonly account_identity_pub_ed25519_b64?: string;
+  /** Optional 32-byte Host Ed25519 public key (base64) pinned for offline NSE/FCM preview decryption. */
+  readonly host_ed25519_pub_b64?: string;
 }
 
 /** Matches `OuterFrame` (`GPTF` v1, board #18). */
@@ -526,6 +530,20 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   }
   if (!X25519_PUB_B64_RE.test(obj.host_x25519_pub_b64 as string)) {
     throw invalid("host_x25519_pub_b64", "must be base64 of exactly 32 bytes");
+  }
+  if (
+    obj.account_identity_pub_ed25519_b64 !== undefined &&
+    (typeof obj.account_identity_pub_ed25519_b64 !== "string" ||
+      !X25519_PUB_B64_RE.test(obj.account_identity_pub_ed25519_b64))
+  ) {
+    throw invalid("account_identity_pub_ed25519_b64", "must be base64 of exactly 32 bytes");
+  }
+  if (
+    obj.host_ed25519_pub_b64 !== undefined &&
+    (typeof obj.host_ed25519_pub_b64 !== "string" ||
+      !X25519_PUB_B64_RE.test(obj.host_ed25519_pub_b64))
+  ) {
+    throw invalid("host_ed25519_pub_b64", "must be base64 of exactly 32 bytes");
   }
   if (!PAIRING_TOKEN_RE.test(obj.pairing_token as string)) {
     throw invalid("pairing_token", "must be base64url, 22 to 128 characters");
