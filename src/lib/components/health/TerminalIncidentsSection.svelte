@@ -6,7 +6,7 @@
   import EmptyState from "../EmptyState.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
-  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { describeFailureText } from "../../ui/copy/describeFailure";
   import {
     describeEndState,
     describeSender,
@@ -44,11 +44,6 @@
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
-
-  function failureLine(verb: string, object: string, cause: unknown): string {
-    const failure = describeFailure({ verb, object }, cause);
-    return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
-  }
 
   async function handleReopen(offer: SessionLedgerOffer) {
     reopeningRowId = offer.row_id;
@@ -90,7 +85,7 @@
     try {
       await dismissSessionLedgerRow(rowId);
     } catch (cause) {
-      ledgerRowErrors = { ...ledgerRowErrors, [rowId]: failureLine("dismiss", "session offer", cause) };
+      ledgerRowErrors = { ...ledgerRowErrors, [rowId]: describeFailureText({ verb: "dismiss", object: "session offer" }, cause) };
     }
   }
 
@@ -103,14 +98,14 @@
     })
       .then((stop) => listeners.track(stop))
       .catch((cause) => {
-        loadError = failureLine("watch", "terminal incidents", cause);
+        loadError = describeFailureText({ verb: "watch", object: "terminal incidents" }, cause);
       });
     loadTerminalIncidents()
       .then((rows) => {
         incidents = rows.reduce((merged, row) => mergeIncident(merged, row), incidents);
       })
       .catch((cause) => {
-        loadError = failureLine("read", "terminal incidents", cause);
+        loadError = describeFailureText({ verb: "read", object: "terminal incidents" }, cause);
       })
       .finally(() => {
         loaded = true;

@@ -147,7 +147,7 @@ describe("the exports route through saveExport", () => {
       expect(source).toContain('outcome.status === "saved"');
       expect(source).toContain('outcome.status === "requested"');
       expect(source).not.toContain('outcome.status === "cancelled"');
-      expect(source).toMatch(/describeFailure\(\{ verb: "save", object: "the (theme|card)" \}, error\)/);
+      expect(source).toMatch(/describeFailure(?:Text)?\(\{ verb: "save", object: "the (theme|card)" \}, error\)/);
     }
   });
 });

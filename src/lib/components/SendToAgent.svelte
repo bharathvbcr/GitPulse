@@ -13,7 +13,7 @@
   import { onDestroy, untrack } from "svelte";
   import { Send, CheckCircle2, AlertCircle, LoaderCircle } from "@lucide/svelte";
   import { getTaskRun, newID, previewAgentMessage, sendAgentMessage, WorkbenchError, type AgentSendPreview, type AttentionSignal } from "../workbench/client";
-  import { describeError, describeFailure } from "../ui/copy/describeFailure";
+  import { describeError, describeFailureText } from "../ui/copy/describeFailure";
   import { AGENT_NOTE_MAX_CHARS, composeAgentMessage, confirmLabel, describeResume, describeSend, messageProblem, routeTitle, unknownOutcome } from "../workbench/sendToAgent";
   import { resumeTaskConversation } from "../workbench/taskTerminal";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -59,11 +59,6 @@
   /** Fresh per message, reused by a retry of the same press: a retry never sends twice. */
   let requestId = $state(newID());
   let generation = 0;
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   let timer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
@@ -100,7 +95,7 @@
     } catch (cause) {
       if (disposed || ticket !== generation) return;
       // A route that could not be asked for is not a route. Nothing is offered.
-      preview = null; previewedText = null; previewError = failure("check", "where this would go", cause);
+      preview = null; previewedText = null; previewError = describeFailureText({ verb: "check", object: "where this would go" }, cause);
     } finally {
       if (!disposed && ticket === generation) checking = false;
     }
@@ -175,7 +170,7 @@
         outcome = { tone: "error", text: describeError(cause, "send-to-agent") };
         void ask(sentText, id);
       } else {
-        outcome = { tone: "error", text: `${failure("confirm", "the send", cause)} Press Confirm again to try the same message. It is not sent twice.` };
+        outcome = { tone: "error", text: `${describeFailureText({ verb: "confirm", object: "the send" }, cause)} Press Confirm again to try the same message. It is not sent twice.` };
         // A managed follow-up gives up after MANAGED_CONTINUE_TIMEOUT (65 s) but
         // Manvi may have written it by then, so "not confirmed" is not "not sent":
         // editing the note must warn that the new text is sent in addition.

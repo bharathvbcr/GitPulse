@@ -53,7 +53,7 @@
     sensorStateLabel,
     traceRow,
   } from "../../health/hostLoad";
-  import { describeFailure, type FailureAction, type FailureCopy } from "../../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText, type FailureCopy } from "../../ui/copy/describeFailure";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { hostPlatform } from "../../stores/platformStore";
   import { fileManagerName } from "../../ui/platformCopy";
@@ -95,12 +95,6 @@
     { label: "Memory" },
     { label: "Action", hideLabel: true, width: "w-32" },
   ]);
-
-  /** A failed action as one sentence for an outcome line: headline, then reason. */
-  function failureText(action: FailureAction, cause: unknown): string {
-    const failure = describeFailure(action, cause);
-    return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
-  }
 
   let error = $state<FailureCopy | null>(null);
   /** Which process tables the reader expanded; each opens on LIST_PREVIEW_ROWS rows. */
@@ -212,7 +206,7 @@
     try {
       admitOutcome = await admitAnyway();
     } catch (cause) {
-      admitOutcome = failureText({ verb: "admit", object: "new runs" }, cause);
+      admitOutcome = describeFailureText({ verb: "admit", object: "new runs" }, cause);
     } finally {
       admitting = false;
     }
@@ -228,7 +222,7 @@
     try {
       outcome = await terminateOrphan(orphan.pid, orphan.start_us);
     } catch (cause) {
-      outcome = failureText({ verb: "terminate", object: "that process" }, cause);
+      outcome = describeFailureText({ verb: "terminate", object: "that process" }, cause);
     } finally {
       terminating = false;
       confirming = null;

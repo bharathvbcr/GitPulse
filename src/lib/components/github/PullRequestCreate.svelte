@@ -7,7 +7,7 @@
    * branch must already be on GitHub, and when it is not, gh's refusal is
    * what the reader sees. Sending goes through `confirmAndRunPrAction`.
    */
-  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { describeFailureText } from "../../ui/copy/describeFailure";
   import { verdictLabel } from "../../stores/harnessStore";
   import { confirmAndRunPrAction } from "../../github/prActions";
 
@@ -52,8 +52,7 @@
       if (!result) return;
       onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
     } catch (err) {
-      const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
-      error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+      error = describeFailureText({ verb: "open", object: "the pull request" }, err);
     } finally {
       busy = false;
     }

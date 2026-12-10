@@ -20,7 +20,7 @@
   import IdentityPrompt from "./IdentityPrompt.svelte";
   import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
   import MarkdownBody from "./MarkdownBody.svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
@@ -202,8 +202,7 @@
       commitDraft.set(result.text);
     } catch (err: unknown) {
       if (!tabScope.isCurrent(epoch)) return;
-      const failure = describeFailure({ verb: "write", object: "a commit message" }, err);
-      aiError = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      aiError = describeFailureText({ verb: "write", object: "a commit message" }, err);
     } finally {
       if (tabScope.isCurrent(epoch)) isGenerating = false;
     }

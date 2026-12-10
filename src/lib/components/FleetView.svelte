@@ -125,7 +125,7 @@
     runIndexSweep,
     summarizeIndexSweep,
   } from "../fleet/indexSweep";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText } from "../ui/copy/describeFailure";
   import { LAYERS } from "../ui/layers";
   import { nextRovingIndex, type RovingKey } from "../dom/rovingFocus";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -137,12 +137,6 @@
   import FleetSparkline from "./FleetSparkline.svelte";
   import FleetTotals, { type FleetTotal } from "./FleetTotals.svelte";
   import VirtualList from "./VirtualList.svelte";
-
-  /** "Couldn't <verb> <object>. <Reason>", the one template for an error toast. */
-  function failureLine(verb: string, object: string, err: unknown): string {
-    const failure = describeFailure({ verb, object }, err);
-    return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
-  }
 
   let filter = $state<FleetFilter>("all");
   let query = $state("");
@@ -498,7 +492,7 @@
       const failure = firstIndexFailure(report);
       toastStore.warning(failure ? `${line} — ${failure.label}: ${failure.reason}` : line);
     } catch (err: unknown) {
-      toastStore.warning(failureLine("index", "the fleet", err));
+      toastStore.warning(describeFailureText({ verb: "index", object: "the fleet" }, err));
     } finally {
       indexing = false;
       indexProgress = null;
@@ -532,10 +526,10 @@
       } else if (result.status === "skipped") {
         toastStore.warning(`Skipped ${row.label} — ${result.reason ?? "it is not in a fetchable state."}`);
       } else {
-        toastStore.warning(failureLine("fetch", row.label, result.error ?? "The remote did not answer."));
+        toastStore.warning(describeFailureText({ verb: "fetch", object: row.label }, result.error ?? "The remote did not answer."));
       }
     } catch (err: unknown) {
-      toastStore.warning(failureLine("fetch", row.label, err));
+      toastStore.warning(describeFailureText({ verb: "fetch", object: row.label }, err));
     } finally {
       syncing = null;
       syncProgress = null;

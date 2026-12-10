@@ -3,7 +3,7 @@
   import Checkbox from "./Checkbox.svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { getRepository } from "../workbench/client";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { priorityLabel } from "../workbench/taskOrganize";
   import { beginWave, currentWave, resumeActiveWave } from "../workbench/waveHost";
   import { DEFAULT_WAVES, DEFAULT_WAVE_SIZE, MAX_WAVES, MAX_WAVE_SIZE, clampWaveSize, clampWaves, type MemberPhase, type WaveRecord, type WaveRunner } from "../workbench/waveLaunch";
@@ -34,12 +34,6 @@
   let names = $state<Record<string, string>>({});
   let stopPoll: (() => void) | null = null;
   let disposed = false;
-
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   const running = $derived(record?.state === "running");
   /** The wave on screen belongs to another repository than the board being looked at. */
@@ -84,7 +78,7 @@
       if (disposed) return;
       partial = !found.complete;
       if (found.runner) watch(found.runner);
-    } catch (cause) { if (!disposed) error = failure("resume", "a wave left running", cause); }
+    } catch (cause) { if (!disposed) error = describeFailureText({ verb: "resume", object: "a wave left running" }, cause); }
   });
   onDestroy(() => { disposed = true; stopPoll?.(); });
 
@@ -92,7 +86,7 @@
     if (!repositoryId || busy || running) return;
     busy = true; error = "";
     try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(maxPriority === "all" ? {} : { maxPriority }) })); }
-    catch (cause) { if (!disposed) error = failure("start", "the wave", cause); }
+    catch (cause) { if (!disposed) error = describeFailureText({ verb: "start", object: "the wave" }, cause); }
     finally { if (!disposed) busy = false; }
   }
   async function stop() {
@@ -103,7 +97,7 @@
     const watching = runner;
     const stopFollow = createAdaptiveTimer(() => { if (!disposed && runner === watching) record = watching.record(); }, 250);
     try { await settling; if (!disposed && runner) record = runner.record(); }
-    catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
+    catch (cause) { if (!disposed) error = describeFailureText({ verb: "stop", object: "the wave" }, cause); }
     finally { stopFollow(); if (!disposed) { busy = false; stopping = false; } }
   }
 </script>

@@ -98,7 +98,7 @@
     type PrFacet,
   } from "../github/remoteFilter";
   import { formatError } from "../ui/formatError";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
@@ -535,15 +535,9 @@
     }
   }
 
-  /** "Couldn't <verb> <object>. <Reason>" for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   /** A failed refresh over data already on screen: keep the data, say what failed and how old it is. */
   function reportRefreshFailure(message: string) {
-    actionError = `${failure("refresh", "the remote", message)} — showing ${fetchedAgo ? `data fetched ${fetchedAgo}` : "the last data read"}`;
+    actionError = `${describeFailureText({ verb: "refresh", object: "the remote" }, message)} — showing ${fetchedAgo ? `data fetched ${fetchedAgo}` : "the last data read"}`;
   }
 
   async function loadWorkflowsFor(repo: string) {
@@ -759,7 +753,7 @@
       if ($repoStore.currentPath !== repo) return;
       actionNotice = withVerdict(describePrWorktree(result.output), result.policy);
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) actionError = failure("open", "the pull request in a worktree", err);
+      if ($repoStore.currentPath === repo) actionError = describeFailureText({ verb: "open", object: "the pull request in a worktree" }, err);
     } finally {
       openingWorktree.delete(number);
     }
@@ -784,7 +778,7 @@
       actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(failure("check out", `pull request #${number}`, err));
+        repoStore.setError(describeFailureText({ verb: "check out", object: `pull request #${number}` }, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -819,7 +813,7 @@
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
       actionNotice = message;
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) repoStore.setError(failure("refresh", "the checkout", err));
+      if ($repoStore.currentPath === repo) repoStore.setError(describeFailureText({ verb: "refresh", object: "the checkout" }, err));
     }
   }
 
@@ -849,7 +843,7 @@
       );
       await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
     } catch (err: unknown) {
-      actionError = failure("dispatch", workflow.name || "the workflow", err);
+      actionError = describeFailureText({ verb: "dispatch", object: workflow.name || "the workflow" }, err);
     } finally {
       triggering = false;
     }
@@ -870,7 +864,7 @@
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("re-run", "the workflow run", err);
+      actionError = describeFailureText({ verb: "re-run", object: "the workflow run" }, err);
     } finally {
       busyRunAction = null;
     }
@@ -894,7 +888,7 @@
       );
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("cancel", "the workflow run", err);
+      actionError = describeFailureText({ verb: "cancel", object: "the workflow run" }, err);
     } finally {
       busyRunAction = null;
     }
@@ -918,7 +912,7 @@
       ciReport = report;
     } catch (err: unknown) {
       if (!guard.isLive()) return;
-      ciError = failure("start", "CI:local", err);
+      ciError = describeFailureText({ verb: "start", object: "CI:local" }, err);
     } finally {
       if (guard.isLive()) ciRunning = false;
     }

@@ -47,7 +47,7 @@
   import type { OpenTabRef } from "../workbench/openMembership";
   import { getTaskReadiness, type TaskReadiness } from "../workbench/readiness";
   import { requestTaskOpen } from "../workbench/taskOpen";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
 
   let {
@@ -122,12 +122,6 @@
   let threadReplyText = $state<Record<string, string>>({});
   let askTargetAgent = $state<KickoffProvider>("claude");
   let askQuestionText = $state("");
-
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   const done = $derived(checklist.filter((item) => item.done).length);
   const hasParent = $derived(links.some((link) => link.kind === "parent"));
@@ -283,7 +277,7 @@
         await refreshLinkedThreads(repositoryPath.trim(), task.id);
       }
     } catch (cause) {
-      collabError = failure("create", "the subtasks", cause);
+      collabError = describeFailureText({ verb: "create", object: "the subtasks" }, cause);
     } finally {
       breakdownBusy = false;
     }
@@ -306,7 +300,7 @@
         await refreshLinkedThreads(repositoryPath.trim(), task.id);
       }
     } catch (cause) {
-      collabError = failure("split", "the acceptance criteria", cause);
+      collabError = describeFailureText({ verb: "split", object: "the acceptance criteria" }, cause);
     } finally {
       breakdownBusy = false;
     }
@@ -329,7 +323,7 @@
       });
       collabNotice = `Started ${provider} (${subtaskKickoffMode === "managed" ? "warm managed" : "worktree terminal"}) run ${run.id}.`;
     } catch (cause) {
-      collabError = failure("start", "the agent run", cause);
+      collabError = describeFailureText({ verb: "start", object: "the agent run" }, cause);
     } finally {
       breakdownBusy = false;
     }
@@ -352,7 +346,7 @@
       await refreshLinkedThreads(repositoryPath.trim(), taskId);
       collabNotice = `Replied on ${thread.thread_key}.`;
     } catch (cause) {
-      collabError = failure("send", "the reply", cause);
+      collabError = describeFailureText({ verb: "send", object: "the reply" }, cause);
     } finally {
       breakdownBusy = false;
     }
@@ -376,7 +370,7 @@
       await refreshLinkedThreads(repositoryPath.trim(), task.id);
       collabNotice = `Posted handoff ask to ${askTargetAgent}.`;
     } catch (cause) {
-      collabError = failure("post", "the handoff ask", cause);
+      collabError = describeFailureText({ verb: "post", object: "the handoff ask" }, cause);
     } finally {
       breakdownBusy = false;
     }
@@ -431,7 +425,7 @@
       const page = await listTasks({ kind: "global" }, null, text, undefined, 8);
       results = page.items.filter((card) => card.id !== taskId);
     } catch (cause) {
-      error = failure("search", "tasks", cause);
+      error = describeFailureText({ verb: "search", object: "tasks" }, cause);
     } finally {
       searching = false;
     }

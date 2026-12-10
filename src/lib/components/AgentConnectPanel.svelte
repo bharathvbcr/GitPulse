@@ -10,7 +10,7 @@
    * as text for the user's own agent.
    */
   import { AlertTriangle, Check, Clipboard, RefreshCw } from "@lucide/svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import { hostPlatformNow } from "../stores/platformStore";
   import { copyText } from "../desktop/clipboard";
@@ -37,11 +37,6 @@
   let commandsNote = $state<{ id: string; text: string } | null>(null);
   let loaded = $state(false);
 
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   async function refresh() {
     if (loading) return;
     loading = true;
@@ -50,7 +45,7 @@
       error = null;
     } catch (cause) {
       plan = null;
-      error = failure("check", "the agent connection", cause);
+      error = describeFailureText({ verb: "check", object: "the agent connection" }, cause);
     } finally {
       loading = false;
       loaded = true;
@@ -73,7 +68,7 @@
       plan = outcome.plan;
       error = null;
     } catch (cause) {
-      error = failure("connect", "your agent", cause);
+      error = describeFailureText({ verb: "connect", object: "your agent" }, cause);
     } finally {
       applying = false;
     }

@@ -22,7 +22,7 @@
   import { ChevronDown, ChevronRight, RotateCw, SquareTerminal } from "@lucide/svelte";
   import AttemptReview from "./AttemptReview.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import AgentDecisions from "./AgentDecisions.svelte";
   import RunActivity from "./RunActivity.svelte";
   import SendToAgent from "./SendToAgent.svelte";
@@ -184,11 +184,6 @@
   let now = $state(Date.now());
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
   const ACTION_FAILURES: Record<string, readonly [verb: string, object: string]> = {
     "Opening terminal": ["open", "the terminal"],
@@ -331,7 +326,7 @@
       historyError = "";
       readOnce = true;
       if (working) void readPending(working.runs, ticket);
-    } catch (cause) { if (!disposed && ticket === generation) historyError = failure("read", "the runs", cause); }
+    } catch (cause) { if (!disposed && ticket === generation) historyError = describeFailureText({ verb: "read", object: "the runs" }, cause); }
     finally { loading = false; schedule(); }
   }
   /**
@@ -430,7 +425,7 @@
     try { await work(); }
     catch (cause) {
       const [verb, object] = ACTION_FAILURES[how.label] ?? ["finish", "the action"];
-      say(run.id, "error", failure(verb, object, cause));
+      say(run.id, "error", describeFailureText({ verb, object }, cause));
     }
     finally {
       if (!disposed) {

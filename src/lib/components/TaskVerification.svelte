@@ -9,7 +9,7 @@
   import { explainError } from "../workbench/client";
   import { getVerification, runVerification, type Verification } from "../workbench/verification";
   import { askConfirm } from "../stores/modalStore";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import {
     postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled,
   } from "../workbench/verifyStatus";
@@ -32,24 +32,19 @@
   let activeTask = "";
   let activeRepo = "";
 
-  /** "Couldn't <verb> <object>. <Reason>." for the error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   async function refresh(targetTask = taskId) {
     try {
       const next = await getVerification(targetTask);
       if (targetTask === taskId) { verification = next; error = ""; }
     } catch (e) {
-      if (targetTask === taskId) error = failure("read", "the verification", e);
+      if (targetTask === taskId) error = describeFailureText({ verb: "read", object: "the verification" }, e);
     }
   }
   async function verify() {
     if (busy) return;
     busy = true; error = "";
     try { await runVerification(taskId); }
-    catch (e) { error = failure("start", "the verification", e); }
+    catch (e) { error = describeFailureText({ verb: "start", object: "the verification" }, e); }
     finally { busy = false; }
     await refresh();
   }
@@ -68,7 +63,7 @@
       if (!next && target === repositoryPath) withComment = false;
       if (target === repositoryPath) await readOptIn(target);
     } catch (e) {
-      if (target === repositoryPath) error = failure("change", "the GitHub status setting", e);
+      if (target === repositoryPath) error = describeFailureText({ verb: "change", object: "the GitHub status setting" }, e);
     } finally {
       savingOptIn = false;
     }
@@ -86,7 +81,7 @@
       const result = await postVerifyResult(targetRepo, targetTask, { comment });
       if (targetRepo === repositoryPath && targetTask === taskId) posted = postedSummary(result);
     } catch (e) {
-      if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);
+      if (targetRepo === repositoryPath && targetTask === taskId) error = describeFailureText({ verb: "post", object: "the verify result" }, e);
     } finally { posting = false; }
   }
   $effect(() => {

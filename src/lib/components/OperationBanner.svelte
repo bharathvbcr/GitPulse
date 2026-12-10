@@ -18,7 +18,7 @@
 <script lang="ts">
   import { get } from "svelte/store";
   import { keyedList } from "../ui/eachKeys";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { invoke } from "../ipc/invoke";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
@@ -110,8 +110,7 @@
     try {
       const outcome = await run(action);
       if (!outcome.ok) {
-        const copy = describeFailure({ verb: "finish", object: "the operation" }, outcome.error);
-        failure = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        failure = describeFailureText({ verb: "finish", object: "the operation" }, outcome.error);
         toastStore.error(failure);
       }
     } finally {
@@ -130,8 +129,7 @@
     try {
       const outcome = await runBisect(verdict);
       if (!outcome.ok) {
-        const copy = describeFailure({ verb: "step", object: `bisect (${verdict})` }, outcome.error);
-        failure = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        failure = describeFailureText({ verb: "step", object: `bisect (${verdict})` }, outcome.error);
         toastStore.error(failure);
       } else if (outcome.output) {
         bisectMessage = outcome.output;

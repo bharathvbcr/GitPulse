@@ -25,7 +25,7 @@
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, type DismissReason, type PopoverOptions, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import SettingSegment from "./SettingSegment.svelte";
   import { repoScope } from "../repos/repoScope.svelte";
   import {
@@ -72,12 +72,6 @@
   const uid = $props.id();
   const panelId = `agent-commit-panel-${uid}`;
   const noteId = `agent-commit-note-${uid}`;
-
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   /** How long the success confirmation stays before the panel closes itself. */
   const SUCCESS_CLOSE_MS = 1800;
@@ -153,7 +147,7 @@
         error: null,
       };
     } catch (err: unknown) {
-      return { text: "", error: failure("build", "the prompt", err) };
+      return { text: "", error: describeFailureText({ verb: "build", object: "the prompt" }, err) };
     }
   });
 
@@ -312,10 +306,10 @@
         notice = res.notice ?? "Agent session opened in the terminal.";
         if (open) closeTimer = setTimeout(() => close(), SUCCESS_CLOSE_MS);
       } else {
-        error = failure("open", "the agent session", res.error ?? "No reason was reported");
+        error = describeFailureText({ verb: "open", object: "the agent session" }, res.error ?? "No reason was reported");
       }
     } catch (err: unknown) {
-      if (!stale()) error = failure("open", "the agent session", err);
+      if (!stale()) error = describeFailureText({ verb: "open", object: "the agent session" }, err);
     } finally {
       if (!stale()) launching = false;
     }

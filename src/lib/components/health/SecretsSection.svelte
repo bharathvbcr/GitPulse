@@ -61,7 +61,7 @@
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import HealthTable from "./HealthTable.svelte";
   import Skeleton from "../Skeleton.svelte";
-  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText } from "../../ui/copy/describeFailure";
   import type { SectionCount } from "../../health/counts";
   import type { HealthTone } from "../../health/summary";
   import {
@@ -323,8 +323,7 @@
     try {
       await revealInFileManager(repo, path);
     } catch (err) {
-      const failure = describeFailure({ verb: "reveal", object: path }, err);
-      toastStore.error(failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline);
+      toastStore.error(describeFailureText({ verb: "reveal", object: path }, err));
     }
   }
 

@@ -65,7 +65,7 @@
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { createBoardAgents } from "../workbench/boardAgents";
   import { getTaskRun } from "../workbench/client";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Toggle from "./Toggle.svelte";
   import { LAYERS } from "../ui/layers";
@@ -113,12 +113,6 @@
     searchMaviRows,
     type AgentRepoGroup,
   } from "../agents/viewModel";
-
-  /** "Couldn't <verb> <object>. <Reason>." for a toast or an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const board = createBoardAgents();
@@ -493,7 +487,7 @@
       const run = await runOf(row.taskRunId);
       if ((await showTaskTerminal(run)) === "queued") toastStore.info(queuedTerminalNote(run.cwd));
     } catch (cause) {
-      toastStore.error(failure("show", "the terminal", cause));
+      toastStore.error(describeFailureText({ verb: "show", object: "the terminal" }, cause));
     }
   }
 
@@ -502,7 +496,7 @@
     try {
       await openTaskForRun(row.taskRunId);
     } catch (cause) {
-      toastStore.error(failure("open", "this run's task", cause));
+      toastStore.error(describeFailureText({ verb: "open", object: "this run's task" }, cause));
     }
   }
 
@@ -510,7 +504,7 @@
     try {
       requestTaskOpen(taskId);
     } catch (cause) {
-      toastStore.error(failure("open", "this ask's task", cause));
+      toastStore.error(describeFailureText({ verb: "open", object: "this ask's task" }, cause));
     }
   }
 
@@ -546,7 +540,7 @@
       repoStore.setTerminalOpen(true);
       await launched;
     } catch (cause) {
-      toastStore.error(failure("start", launcher === "shell" ? "the terminal" : agentKindLabel(launcher), cause));
+      toastStore.error(describeFailureText({ verb: "start", object: launcher === "shell" ? "the terminal" : agentKindLabel(launcher) }, cause));
     } finally {
       starting = null;
     }
@@ -558,7 +552,7 @@
       await repoStore.previewUncommitted(row.checkoutPath);
       interfaceStore.setGlobalSurface("repository");
     } catch (cause) {
-      toastStore.error(failure("open", "the changes", cause));
+      toastStore.error(describeFailureText({ verb: "open", object: "the changes" }, cause));
     }
   }
 

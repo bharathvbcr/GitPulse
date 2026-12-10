@@ -113,7 +113,7 @@ describe("IssueTaskActions task integration", () => {
 
   it("keeps an unread catalog distinct from an empty one and offers a retry", () => {
     expect(source).toContain("let repoTasks = $state<TaskCard[] | null>(null);");
-    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s);
+    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = describeFailureText\(\{ verb: "read", object: "the task list" \}, err\);/s);
     expect(source).not.toMatch(/repoTasks = \[\];/);
     expect(source).toContain("repoTasks === null");
     expect(source).toContain("TASK_CATALOG_UNREAD_MESSAGE");

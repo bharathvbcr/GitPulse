@@ -2,7 +2,7 @@
   import { generatePulseSvgCard, type ExportCardOptions } from "../../pulse/exportCard";
   import { copyText } from "../../desktop/clipboard";
   import { saveExport } from "../../desktop/saveFile";
-  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { describeFailureText } from "../../ui/copy/describeFailure";
   import Dialog from "../Dialog.svelte";
   import { Copy, Download, Check, TriangleAlert } from "@lucide/svelte";
 
@@ -79,8 +79,7 @@
         saveNote = { tone: "ok", text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.` };
     } catch (error) {
       if (run !== saveRun) return;
-      const copy = describeFailure({ verb: "save", object: "the card" }, error);
-      saveNote = { tone: "danger", text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline };
+      saveNote = { tone: "danger", text: describeFailureText({ verb: "save", object: "the card" }, error) };
     }
   }
 </script>
