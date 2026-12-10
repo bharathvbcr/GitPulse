@@ -1,8 +1,7 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
-import { formatError } from "../ui/formatError";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -86,16 +85,13 @@ export async function saveTurnCheckpointSettings(
   });
 }
 
-const DIRTY_WORKTREE_RESTORE_RE =
-  /working tree (?:has uncommitted changes|became dirty)|pass force=true to overwrite/i;
-
 /**
  * Returns true when `cmd_restore_turn_checkpoint` refused because the working
  * tree has uncommitted local changes and requires an explicit `force: true`
  * confirmation from the user.
  */
 export function isDirtyWorktreeRestoreError(err: unknown): boolean {
-  return DIRTY_WORKTREE_RESTORE_RE.test(formatError(err));
+  return ipcErrorKind(err) === "dirty_worktree";
 }
 
 export async function listTurnCheckpoints(

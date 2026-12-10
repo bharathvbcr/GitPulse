@@ -14,6 +14,7 @@
     turnCheckpointSettingsStore,
   } from "../stores/turnCheckpointSettingsStore";
   import { formatError } from "../ui/formatError";
+  import { turnCheckpointCaptureUnsupportedSummary } from "../ui/platformCopy";
   import SettingToggle from "./SettingToggle.svelte";
 
   let {
@@ -66,7 +67,7 @@
     <code>refs/gitpulse/turns/</code> at turn boundaries so you can inspect diffs and roll back from
     the Diff rail.
     {#if view.loaded && !view.captureSupported}
-      Automatic hook capture requires macOS; existing checkpoints can still be inspected and restored.
+      {turnCheckpointCaptureUnsupportedSummary()}
     {/if}
   </p>
   {#if localError || view.error}

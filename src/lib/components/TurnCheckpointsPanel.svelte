@@ -3,6 +3,10 @@
   import { onDestroy, onMount } from "svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
+  import {
+    turnCheckpointCaptureUnsupportedDetail,
+    turnCheckpointCaptureUnsupportedSummary,
+  } from "../ui/platformCopy";
   import { shortHash } from "../format";
   import Toggle from "./Toggle.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
@@ -436,7 +440,7 @@
       </div>
       {#if !captureState.captureSupported}
         <div class="shrink-0 px-2 pb-1.5 text-micro text-textMuted bg-surface/40">
-          Automatic hook capture requires macOS; existing checkpoints can still be inspected and restored.
+          {turnCheckpointCaptureUnsupportedSummary()}
         </div>
       {/if}
     {/if}
@@ -501,8 +505,7 @@
             </button>
           {:else}
             <p class="text-textMuted leading-relaxed">
-              Automatic hook capture requires macOS. Any checkpoints already recorded in this
-              repository can still be inspected and restored here.
+              {turnCheckpointCaptureUnsupportedDetail()}
             </p>
           {/if}
         </div>

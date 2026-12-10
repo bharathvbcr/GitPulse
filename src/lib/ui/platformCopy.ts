@@ -423,3 +423,13 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 export function nonMacPermissionsSummary(os: HostOS): string {
   return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
 }
+
+/** Short notice shown when automatic Turn Checkpoint hook capture is unavailable on this host. */
+export function turnCheckpointCaptureUnsupportedSummary(): string {
+  return "Automatic hook capture requires macOS; existing checkpoints can still be inspected and restored.";
+}
+
+/** Setup-card notice shown in the Turns rail when automatic hook capture is unavailable on this host. */
+export function turnCheckpointCaptureUnsupportedDetail(): string {
+  return "Automatic hook capture requires macOS. Any checkpoints already recorded in this repository can still be inspected and restored here.";
+}
