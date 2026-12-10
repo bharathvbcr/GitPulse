@@ -5458,7 +5458,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // An agent CLI's builds go through the build-lease wrapper: its PATH
     // starts with the app's `lease-bin` links. A plain shell tab is a person's
     // own and is not gated.
-    if launcher_kind(&resolved).is_some() {
+    if let Some(provider) = launcher_kind(&resolved) {
         let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
         // The lease-bin links are shell wrappers (`hooks::lease_wrapper`,
         // Unix only), so elsewhere nothing is injected.
@@ -5488,6 +5488,36 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             match value {
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),
+            }
+        }
+        // Fallback `guard-bin` PATH shim for non-hooked hosts (`grok`, and `agy`
+        // when the PreToolUse canary is disabled). Hooked hosts (`claude`, `codex`,
+        // `cursor`, canary-verified `agy`) get `WAYLODE_GUARD_CHECKED=1` instead so
+        // commands are never double-evaluated. User shell rc files are never touched.
+        #[cfg(unix)]
+        {
+            let agy_canary_enabled = if provider == "agy" {
+                crate::workbench::agy_plugin::runtime_capabilities(None, false)
+                    .pre_tool_use_canary
+                    .enabled
+            } else {
+                false
+            };
+            let inject_guard =
+                crate::hooks::guard_shim::should_inject_guard_bin(provider, agy_canary_enabled);
+            let host_has_hooks =
+                crate::hooks::guard_shim::host_uses_native_hooks(provider, agy_canary_enabled);
+            let current_path = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+            for (name, value) in crate::hooks::guard_shim::launch_env(
+                config.as_deref(),
+                current_path.as_deref(),
+                inject_guard,
+                host_has_hooks,
+            ) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
             }
         }
     }

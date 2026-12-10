@@ -76,7 +76,27 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 4, "{commands:?}");
+    let peer_inbox_commands: Vec<(String, String)> = commands
+        .iter()
+        .filter(|(event, _)| matches!(event.as_str(), "sessionStart" | "postToolUse"))
+        .cloned()
+        .collect();
+    assert_eq!(peer_inbox_commands.len(), 2, "{peer_inbox_commands:?}");
+    let mut pre_tool_commands: Vec<String> = commands
+        .iter()
+        .filter(|(event, _)| event == "preToolUse")
+        .map(|(_, cmd)| cmd.clone())
+        .collect();
+    pre_tool_commands.sort();
+    assert_eq!(
+        pre_tool_commands,
+        vec![
+            "waylode-hook collision-guard".to_string(),
+            "waylode-hook command-gate".to_string(),
+        ]
+    );
+
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,7 +110,7 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
-    for (event, command) in commands {
+    for (event, command) in peer_inbox_commands {
         let words: Vec<&str> = command.split_whitespace().collect();
         assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
         assert!(
@@ -130,5 +150,35 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             0,
             "{event}: the delivered message is claimed"
         );
+    }
+}
+
+#[test]
+fn cursor_pre_tool_use_renders_deny_and_ask_without_ever_emitting_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = HookInput::from_value(&cursor_payload("preToolUse", dir.path()));
+    assert_eq!(input.host, HostKind::Cursor);
+    assert_eq!(input.command, "npm test");
+
+    for (dec, expected) in [
+        (PermissionDecision::Deny, "deny"),
+        (PermissionDecision::Ask, "ask"),
+    ] {
+        let out = HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, dec, "policy reason".into())),
+            system_message: None,
+        };
+        let rendered = out
+            .render_for_host_kind(input.host, "preToolUse")
+            .expect("decision must render for Cursor");
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["permission"], expected);
+        assert_ne!(parsed["permission"], "allow");
+        assert!(parsed["user_message"]
+            .as_str()
+            .is_some_and(|m| m.contains("policy reason")));
+        assert!(parsed["agent_message"]
+            .as_str()
+            .is_some_and(|m| m.contains("policy reason")));
     }
 }

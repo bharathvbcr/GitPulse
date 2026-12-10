@@ -14,9 +14,14 @@ import {
   canConnect,
   connectConfirmText,
   connectSummary,
+  formatHostProtections,
   getAgentConnectPlan,
+  guardCoverageSummary,
+  guardTierLabel,
+  hostMcpLabel,
   type ConnectAction,
   type ConnectPlan,
+  type HostGuardCoverage,
 } from "./agentConnect";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
@@ -37,13 +42,76 @@ function action(over: Partial<ConnectAction>): ConnectAction {
   };
 }
 
+const DEFAULT_GUARD_MATRIX: HostGuardCoverage[] = [
+  {
+    host: "claude",
+    label: "Claude Code",
+    detected: true,
+    mcp_status: "connected",
+    guard_tier: "full_hook",
+    command_gate: true,
+    signal_guard: true,
+    collision_check: true,
+    note: "",
+    detected_version: null,
+  },
+  {
+    host: "codex",
+    label: "Codex",
+    detected: true,
+    mcp_status: "connected",
+    guard_tier: "full_hook",
+    command_gate: true,
+    signal_guard: true,
+    collision_check: true,
+    note: "",
+    detected_version: null,
+  },
+  {
+    host: "cursor",
+    label: "Cursor",
+    detected: true,
+    mcp_status: "connected",
+    guard_tier: "full_hook",
+    command_gate: true,
+    signal_guard: true,
+    collision_check: true,
+    note: "",
+    detected_version: null,
+  },
+  {
+    host: "antigravity",
+    label: "Antigravity (IDE 2.32.1)",
+    detected: true,
+    mcp_status: "connected",
+    guard_tier: "command_shim",
+    command_gate: true,
+    signal_guard: true,
+    collision_check: false,
+    note: "hook unlocks > 2.32.1",
+    detected_version: "2.32.1",
+  },
+  {
+    host: "grok",
+    label: "Grok CLI",
+    detected: true,
+    mcp_status: "not_applicable",
+    guard_tier: "command_shim",
+    command_gate: true,
+    signal_guard: true,
+    collision_check: false,
+    note: "PATH guard-bin",
+    detected_version: null,
+  },
+];
+
 function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
   return {
     available: true,
     reason: "",
     mcp_path: MCP,
     hook_path: HOOK,
-    agents_found: ["claude", "codex", "antigravity", "cursor"],
+    agents_found: ["claude", "codex", "antigravity", "cursor", "grok"],
     agent_commands: [
       {
         agent: "claude",
@@ -71,6 +139,8 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
       },
     ],
     actions: [action({})],
+    guard_bin_active: true,
+    guard_matrix: DEFAULT_GUARD_MATRIX,
     ...over,
   };
 }
@@ -228,5 +298,47 @@ describe("connect UI wiring", () => {
     const lib = readFileSync(join(here, "../../../src-tauri/src/lib.rs"), "utf8");
     expect(lib).toContain("cmd_agent_connect_plan,");
     expect(lib).toContain("cmd_agent_connect_apply,");
+  });
+
+  it("renders the 5-host Guard Coverage Matrix and Setup & Binary Links in AgentConnectPanel", () => {
+    const panel = read("components/AgentConnectPanel.svelte");
+    expect(panel).toContain("Guard Coverage Matrix");
+    expect(panel).toContain("Setup &amp; Binary Links");
+    expect(panel).toContain("guard-bin PATH shim active for non-hooked PTYs");
+    expect(panel).toContain("guardCoverageSummary(plan)");
+  });
+});
+
+describe("guard coverage matrix helpers", () => {
+  it("summarizes full-hook, command-shim, and ungated host counts accurately", () => {
+    expect(guardCoverageSummary(plan())).toBe(
+      "All 5 agent hosts protected (3 Full hook, 2 Command shim fallback).",
+    );
+    const degraded = plan({
+      guard_bin_active: false,
+      guard_matrix: DEFAULT_GUARD_MATRIX.map((row) =>
+        row.host === "grok" ? { ...row, guard_tier: "ungated", command_gate: false, signal_guard: false } : row,
+      ),
+    });
+    expect(guardCoverageSummary(degraded)).toBe(
+      "4 of 5 agent hosts protected (3 Full hook, 1 Command shim, 1 Ungated).",
+    );
+  });
+
+  it("formats guard tiers, MCP statuses, and active protections copy", () => {
+    expect(guardTierLabel("full_hook")).toBe("Full hook");
+    expect(guardTierLabel("command_shim")).toBe("Command shim");
+    expect(guardTierLabel("ungated")).toBe("Ungated");
+    expect(hostMcpLabel("connected")).toBe("Connected");
+    expect(hostMcpLabel("not_applicable")).toBe("Not applicable");
+    expect(formatHostProtections(DEFAULT_GUARD_MATRIX[0])).toBe(
+      "Command gate · Signal Guard · Collision check",
+    );
+    expect(formatHostProtections(DEFAULT_GUARD_MATRIX[3])).toBe(
+      "Command gate · Signal Guard (hook unlocks > 2.32.1)",
+    );
+    expect(formatHostProtections(DEFAULT_GUARD_MATRIX[4])).toBe(
+      "Command gate · Signal Guard (PATH guard-bin)",
+    );
   });
 });

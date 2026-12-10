@@ -93,6 +93,7 @@ pub const PRE_TOOL_USE_UNLOCK_GATE: &str =
 /// Honest runtime labels surfaced to Desktop and Mobile for Antigravity
 /// sessions (Opus A2).
 pub const AGY_GATING_LABEL_UNGATED: &str = "ungated";
+pub const AGY_GATING_LABEL_COMMAND_SHIM: &str = "command_shim";
 pub const AGY_IDLE_WAKE_LABEL_QUEUED: &str = "Queued (next turn)";
 
 /// Result of evaluating the version-gated `PreToolUse` canary for Antigravity.
@@ -470,6 +471,23 @@ fn rewrite_agy_hooks_for(
     wrapper_hook_path: &Path,
     windows: bool,
 ) -> Result<String, String> {
+    rewrite_agy_hooks_with_canary(raw_hooks_json, wrapper_hook_path, windows, false)
+}
+
+/// Rewrites `plugins/waylode/hooks.json` for Antigravity, optionally injecting
+/// native `PreToolUse` (`collision-guard` + `command-gate`) entries ONLY when
+/// `canary_enabled` is `true` (i.e. installed Antigravity IDE `> 2.32.1` AND
+/// live passthrough canary confirmed `{}` does not deny).
+///
+/// When `canary_enabled` is `false` (IDE `<= 2.32.1`, `agy` CLI `1.x`, or
+/// unverified), `PreToolUse` is strictly omitted and Waylode relies on the
+/// `guard-bin` `PATH` shim fallback instead.
+pub(crate) fn rewrite_agy_hooks_with_canary(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    canary_enabled: bool,
+) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
     let quoted_hook = if windows {
@@ -485,6 +503,36 @@ fn rewrite_agy_hooks_for(
         .ok_or_else(|| {
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
+
+    if canary_enabled {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": "^(write_file|edit_file|multi_edit|Edit|MultiEdit|Write|NotebookEdit)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy collision-guard",
+                            "timeout": 10
+                        }
+                    ]
+                },
+                {
+                    "matcher": "^(run_command|run_shell_command|Bash|Shell)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy command-gate",
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    } else {
+        root.remove("PreToolUse");
+    }
 
     for (_event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
@@ -735,6 +783,21 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_canary(home_root, agy_home, enabled, mcp_bin, hook_bin, false)
+}
+
+/// [`sync_under_home_with`] parameterized over `pre_tool_use_canary_enabled`.
+///
+/// `PreToolUse` hooks are written ONLY when `pre_tool_use_canary_enabled` is
+/// `true` (Antigravity IDE `> 2.32.1` + passed passthrough canary).
+pub(crate) fn sync_under_home_with_canary(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    pre_tool_use_canary_enabled: bool,
+) -> Result<(), String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -824,7 +887,12 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
+    let rewritten_hooks = rewrite_agy_hooks_with_canary(
+        HOOKS_JSON,
+        &wrapper_hook,
+        cfg!(windows),
+        pre_tool_use_canary_enabled,
+    )?;
     write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
@@ -1670,5 +1738,68 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn canary_gated_pre_tool_use_injects_only_for_verified_ide_above_2_32_1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        // IDE <= 2.32.1 or CLI 1.x must keep PreToolUse disabled even if probe passed.
+        let blocked_2321 = evaluate_pre_tool_use_canary(Some("2.32.1"), true);
+        assert!(!blocked_2321.enabled);
+        let blocked_cli = evaluate_pre_tool_use_canary(Some("agy 1.5.17"), true);
+        assert!(!blocked_cli.enabled);
+        let unprobed_233 = evaluate_pre_tool_use_canary(Some("2.33.0"), false);
+        assert!(!unprobed_233.enabled);
+
+        sync_under_home_with_canary(
+            Some(&home),
+            None,
+            true,
+            Some(&mcp),
+            Some(&hook),
+            blocked_2321.enabled,
+        )
+        .unwrap();
+        let hooks_path = home.join(".gemini/config/plugins/waylode/hooks.json");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(
+            parsed["waylode"].get("PreToolUse").is_none(),
+            "PreToolUse must be omitted for Antigravity IDE <= 2.32.1"
+        );
+
+        // Verified IDE > 2.32.1 with passing passthrough probe unlocks PreToolUse.
+        let unlocked = evaluate_pre_tool_use_canary(Some("2.33.0"), true);
+        assert!(unlocked.enabled);
+        sync_under_home_with_canary(
+            Some(&home),
+            None,
+            true,
+            Some(&mcp),
+            Some(&hook),
+            unlocked.enabled,
+        )
+        .unwrap();
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let pre = parsed["waylode"]["PreToolUse"]
+            .as_array()
+            .expect("PreToolUse must be present when canary is enabled");
+        assert_eq!(pre.len(), 2);
+        let cmds: Vec<&str> = pre
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("--host=agy collision-guard")));
+        assert!(cmds.iter().any(|c| c.contains("--host=agy command-gate")));
     }
 }

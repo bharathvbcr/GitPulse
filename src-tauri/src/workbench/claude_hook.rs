@@ -191,13 +191,15 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// What `provider`'s launch does about the hook. Claude Code and Codex both
+/// accept launch-time hook injection (`--settings` for Claude Code, `-c`
+/// overrides for Codex). Antigravity (`agy`) uses its managed plugin bundle /
+/// `guard-bin` fallback, and Grok uses the `guard-bin` PATH shim.
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !matches!(provider, "claude" | "codex") {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,10 +210,33 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode command gate: {reason}"
         );
     }
     decision
+}
+
+/// Launch-time `-c` flags that wire Waylode's `PreToolUse` hooks
+/// (`collision-guard` and `command-gate`) onto a Codex session.
+///
+/// Codex reads the same `PreToolUse` schema as Claude Code
+/// (`plugins/waylode/hooks/hooks.json`). Passing `-c features.codex_hooks=true`
+/// and `-c hooks.PreToolUse=<json>` guarantees that Codex sessions launched by
+/// Waylode enforce edit-collision and command-gate checks even when the user
+/// has not installed the Codex plugin in their profile.
+pub(crate) fn codex_hook_flags(binary: &Path) -> Result<Vec<String>, String> {
+    let hooks = settings_hooks_for(binary, cfg!(windows))?;
+    let pre_tool_use = hooks
+        .get("PreToolUse")
+        .ok_or("the plugin hook manifest has no PreToolUse hooks")?;
+    let encoded = serde_json::to_string(pre_tool_use)
+        .map_err(|e| format!("could not encode Codex PreToolUse hooks: {e}"))?;
+    Ok(vec![
+        "-c".to_owned(),
+        "features.codex_hooks=true".to_owned(),
+        "-c".to_owned(),
+        format!("hooks.PreToolUse={encoded}"),
+    ])
 }
 
 /// POSIX single-quoting, so a path with spaces or quotes stays one word of
@@ -1090,5 +1115,50 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn codex_launch_is_injected_and_produces_pre_tool_use_config_flags() {
+        let dir = temp("codex-launch");
+        let binary = dir.join("waylode-hook");
+        write(&dir, "waylode-hook", "#!/bin/sh\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let decision = {
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove("GITPULSE_HOOK_PATH")
+                .set("WAYLODE_HOOK_PATH", &binary);
+            for_launch("codex")
+        };
+        assert_eq!(decision, HookInjection::Inject(binary.clone()));
+
+        let flags = codex_hook_flags(&binary).unwrap();
+        assert_eq!(flags.len(), 4);
+        assert_eq!(flags[0], "-c");
+        assert_eq!(flags[1], "features.codex_hooks=true");
+        assert_eq!(flags[2], "-c");
+        let payload = flags[3]
+            .strip_prefix("hooks.PreToolUse=")
+            .expect("hooks.PreToolUse override");
+        let parsed: Value = serde_json::from_str(payload).unwrap();
+        let groups = parsed.as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        let mut subs: Vec<String> = groups
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap())
+            .map(|h| invocation(h).rsplit(' ').next().unwrap().to_owned())
+            .collect();
+        subs.sort();
+        assert_eq!(subs, ["collision-guard", "command-gate"]);
+    }
+
+    #[test]
+    fn grok_and_agy_stay_not_applicable_for_launch_time_claude_hook_injection() {
+        assert_eq!(for_launch("grok"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
     }
 }

@@ -636,6 +636,8 @@ pub(crate) fn launch_flags(
     if let (Some(binary), "claude") = (options.hook, provider) {
         let hooks = claude_hook::settings_hooks(binary)?;
         merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+    } else if let (Some(binary), "codex") = (options.hook, provider) {
+        flags.extend(claude_hook::codex_hook_flags(binary)?);
     }
     Ok(flags)
 }
