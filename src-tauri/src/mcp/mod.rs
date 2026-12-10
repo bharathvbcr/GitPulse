@@ -129,8 +129,9 @@ pub const EXPOSE_LEGACY_ENV: &str = "WAYLODE_MCP_EXPOSE_LEGACY";
 /// Legacy spelling for [`EXPOSE_LEGACY_ENV`].
 pub const LEGACY_EXPOSE_LEGACY_ENV: &str = "GITPULSE_MCP_EXPOSE_LEGACY";
 
-/// Opt-in environment flag to suppress the 11 embedded `devmap_*` tools when
-/// standalone `devmap mcp` is loaded alongside `waylode-mcp`.
+/// Opt-in environment flag to suppress the 12 embedded `devmap_*` tools (and
+/// the 5 overlapping legacy `waylode_codeintel_*` aliases) when standalone
+/// `devmap mcp` is loaded alongside `waylode-mcp`.
 pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
@@ -663,14 +664,6 @@ tool_args! {
     /// repository.
     struct BudgetArgs {
         repo_path: String = repo_spec(),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
-    struct SearchArgs {
-        repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or prefix"),
         budget: Option<u32> = budget_spec(),
     }
 }
@@ -2406,31 +2399,6 @@ tool_args! {
 }
 
 tool_args! {
-    struct CodeintelImpactArgs {
-        repo_path: String = repo_spec(),
-        target: String = path_spec("Symbol or file path"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
-    struct CodeintelDependenciesArgs {
-        repo_path: String = repo_spec(),
-        file_path: String = path_spec("Repo-relative file whose dependencies to read"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
-    struct CodeintelTraceArgs {
-        repo_path: String = repo_spec(),
-        from: String = path_spec("Symbol to trace from"),
-        to: String = path_spec("Symbol to trace to"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
     struct SuspectsArgs {
         repo_path: String = repo_spec(),
         symptom: String = path_spec("Symbol that is misbehaving — a qualified node id, or a bare name"),
@@ -2896,6 +2864,18 @@ pub fn tools() -> Vec<Value> {
                 alias["name"] = json!(format!("{TOOL_ALIAS_PREFIX}{rest}"));
                 let desc = alias["description"].as_str().unwrap_or("");
                 alias["description"] = json!(format!("[DEPRECATED alias for {name}] {desc}"));
+                expanded.push(alias);
+            }
+        }
+    }
+    if !hide_devmap {
+        for &(legacy_name, devmap_name) in &LEGACY_CODEINTEL_DEVMAP_ALIASES {
+            if let Some(entry) = base.iter().find(|e| e["name"] == devmap_name) {
+                let mut alias = entry.clone();
+                alias["name"] = json!(legacy_name);
+                let desc = alias["description"].as_str().unwrap_or("");
+                alias["description"] =
+                    json!(format!("[DEPRECATED alias for {devmap_name}] {desc}"));
                 expanded.push(alias);
             }
         }
@@ -4985,46 +4965,6 @@ fn build_tools() -> Vec<Value> {
             false,
         ),
         tool(
-            "waylode_codeintel_search",
-            "Symbol search",
-            "Search symbols across indexed code files via in-process devmap",
-            SearchArgs::properties(),
-            &SearchArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_impact",
-            "Impact / blast radius",
-            "Compute downstream blast radius / affected callers for a symbol or file",
-            CodeintelImpactArgs::properties(),
-            &CodeintelImpactArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_dependencies",
-            "File dependencies",
-            "What a file depends on — the mirror of impact. Answers outgoing edges from the devmap code graph",
-            CodeintelDependenciesArgs::properties(),
-            &CodeintelDependenciesArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_trace",
-            "Trace between symbols",
-            "Shortest edge path between two symbols in the devmap code graph",
-            CodeintelTraceArgs::properties(),
-            &CodeintelTraceArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_dead_symbols",
-            "Dead symbols",
-            "Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
             "waylode_codeintel_suspects",
             "Regression suspects",
             "Which commits since `since` could have caused a symptom. Blames only the lines belonging to symbols the symptom depends on, so the answer is the dependency cone rather than the file's recent history. The window ends at the commit the index was built at, never HEAD. An empty list with available=true means nothing in the window touched the cone; refusals are reported in walk_incomplete and make the list a lower bound.",
@@ -5200,7 +5140,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (81 canonical tools by default: 69 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5672,13 +5612,63 @@ pub const TOOL_PREFIX: &str = "waylode_";
 /// read/write classification and gates as the canonical `waylode_*` tool.
 pub const TOOL_ALIAS_PREFIX: &str = "gitpulse_";
 
-/// `name` as the catalog lists it: `gitpulse_<x>` reads as `waylode_<x>`.
-/// Every other name, including `devmap_*`, is returned unchanged.
+/// Overlapping `waylode_codeintel_*` tools retired to legacy aliases of their
+/// canonical `devmap_*` replacements. Hidden from default `tools/list` (shown
+/// only when `WAYLODE_MCP_EXPOSE_LEGACY=1` and `WAYLODE_MCP_NO_DEVMAP` is not
+/// set), while direct `tools/call` requests continue routing through
+/// [`devmap_parity`].
+pub(crate) const LEGACY_CODEINTEL_DEVMAP_ALIASES: [(&str, &str); 5] = [
+    ("waylode_codeintel_search", "devmap_search"),
+    ("waylode_codeintel_impact", "devmap_impact"),
+    ("waylode_codeintel_dependencies", "devmap_dependencies"),
+    ("waylode_codeintel_trace", "devmap_trace"),
+    ("waylode_codeintel_dead_symbols", "devmap_dead_symbols"),
+];
+
+/// `name` as the catalog lists it: `gitpulse_<x>` reads as `waylode_<x>`, and
+/// the five retired `waylode_codeintel_*` names map to their canonical
+/// `devmap_*` replacements. Every other name is returned unchanged.
 pub fn canonical_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
-    match name.strip_prefix(TOOL_ALIAS_PREFIX) {
+    let normalized = match name.strip_prefix(TOOL_ALIAS_PREFIX) {
         Some(rest) if !rest.is_empty() => std::borrow::Cow::Owned(format!("{TOOL_PREFIX}{rest}")),
         _ => std::borrow::Cow::Borrowed(name),
+    };
+    if let Some(&(_, devmap_name)) = LEGACY_CODEINTEL_DEVMAP_ALIASES
+        .iter()
+        .find(|&&(legacy, _)| legacy == normalized.as_ref())
+    {
+        return std::borrow::Cow::Borrowed(devmap_name);
     }
+    normalized
+}
+
+/// Translate legacy parameter names on retired `waylode_codeintel_*` calls
+/// before schema validation against the canonical `devmap_*` schema.
+///
+/// Specifically, `waylode_codeintel_dependencies` (and its `gitpulse_` alias)
+/// historically accepted `file_path` where `devmap_dependencies` expects
+/// `target`. Only translated when `target` is absent so sending both is still
+/// refused as an unknown/conflicting property; direct `devmap_dependencies`
+/// calls are untouched.
+fn with_legacy_codeintel_args<'a>(
+    requested: &str,
+    arguments: &'a Value,
+) -> std::borrow::Cow<'a, Value> {
+    if matches!(
+        requested,
+        "waylode_codeintel_dependencies" | "gitpulse_codeintel_dependencies"
+    ) {
+        if let Some(obj) = arguments.as_object() {
+            if obj.contains_key("file_path") && !obj.contains_key("target") {
+                let mut mapped = obj.clone();
+                if let Some(file_path) = mapped.remove("file_path") {
+                    mapped.insert("target".to_string(), file_path);
+                }
+                return std::borrow::Cow::Owned(Value::Object(mapped));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(arguments)
 }
 
 /// The tools whose `status` argument names a board column. An agent written
@@ -5715,6 +5705,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         return Err(refusal);
     }
     let arguments = &*with_current_board_status(name, arguments);
+    let arguments = &*with_legacy_codeintel_args(requested, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the
     // schema cannot (a number that is not exactly an integer). Neither step
@@ -7261,46 +7252,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
-        }
-        "waylode_codeintel_search" => {
-            let a: SearchArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::search(
-                &a.repo_path,
-                &a.query,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_impact" => {
-            let a: CodeintelImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact(
-                &a.repo_path,
-                &a.target,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_dependencies" => {
-            let a: CodeintelDependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies(
-                &a.repo_path,
-                &a.file_path,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_trace" => {
-            let a: CodeintelTraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between(
-                &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_dead_symbols" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
-            )))
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
@@ -10652,22 +10603,6 @@ mod tests {
         (
             "waylode_list_tasks",
             "no list in any payload this test reaches",
-        ),
-        (
-            "waylode_codeintel_impact",
-            "the one-generation fixture has no callers",
-        ),
-        (
-            "waylode_codeintel_dependencies",
-            "the one-generation fixture has no edges",
-        ),
-        (
-            "waylode_codeintel_trace",
-            "the one-generation fixture has no path",
-        ),
-        (
-            "waylode_codeintel_dead_symbols",
-            "the one-generation fixture reports none",
         ),
         (
             "devmap_dependencies",
@@ -15672,11 +15607,6 @@ mod tests {
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
-            ("waylode_codeintel_search", SearchArgs),
-            ("waylode_codeintel_impact", CodeintelImpactArgs),
-            ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
-            ("waylode_codeintel_trace", CodeintelTraceArgs),
-            ("waylode_codeintel_dead_symbols", BudgetArgs),
             ("waylode_codeintel_suspects", SuspectsArgs),
             ("waylode_codeintel_blast", CodeintelBlastArgs),
             ("waylode_provenance", ProvenanceArgs),
@@ -15826,11 +15756,6 @@ mod tests {
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
-                ("waylode_codeintel_search", SearchArgs),
-                ("waylode_codeintel_impact", CodeintelImpactArgs),
-                ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
-                ("waylode_codeintel_trace", CodeintelTraceArgs),
-                ("waylode_codeintel_dead_symbols", BudgetArgs),
                 ("waylode_codeintel_suspects", SuspectsArgs),
                 ("waylode_codeintel_blast", CodeintelBlastArgs),
                 ("waylode_provenance", ProvenanceArgs),
