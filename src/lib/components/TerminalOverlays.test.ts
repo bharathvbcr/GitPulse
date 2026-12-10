@@ -15,7 +15,7 @@ const panel = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
  * thing on the real components; these keep the structure from drifting back.
  */
 describe("TerminalSession: transient rows do not take height from the grid", () => {
-  const template = session.slice(session.indexOf('<div class="h-full w-full flex flex-col min-h-0 min-w-0">'));
+  const template = session.slice(session.indexOf('<div bind:this={sessionRoot} class="h-full w-full flex flex-col min-h-0 min-w-0">'));
   const overlayStart = template.indexOf("data-terminal-overlays");
   const gridWrapper = template.indexOf('<div class="flex-1 min-h-0 relative p-2">');
   const gridStart = template.indexOf("bind:this={container}");

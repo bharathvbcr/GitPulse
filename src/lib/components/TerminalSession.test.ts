@@ -527,11 +527,13 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // the registry, while `active` and the prompt do not change.
     const start = source.indexOf("export function reveal(");
     const body = source.slice(start, source.indexOf("\n  }", start));
-    const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
+    const ask = body.indexOf("if (awaitingAcknowledgement)");
     expect(ask).toBeGreaterThan(-1);
+    expect(body).toContain('activeEl.closest("[data-terminal-acknowledge]") !== null');
+    expect(body).toContain("if (!insideAck) declineButton?.focus({ preventScroll: true });");
     expect(ask).toBeLessThan(body.indexOf("findInput?.focus()"));
     expect(ask).toBeLessThan(body.indexOf("term?.focus()"));
-    expect(body).toContain("else if (findOpen)");
+    expect(body).toContain("if (findOpen) findInput?.focus();");
   });
 
   it("keeps each effect's comment on the effect it describes", () => {
@@ -954,5 +956,46 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+describe("TerminalSession reveal focus guard", () => {
+  const revealStart = source.indexOf("export function reveal(");
+  const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
+
+  it("binds sessionRoot on the outer wrapper enclosing container, overlays, and AgentComposer", () => {
+    const rootIdx = source.indexOf('<div bind:this={sessionRoot} class="h-full w-full flex flex-col min-h-0 min-w-0">');
+    expect(rootIdx).toBeGreaterThan(-1);
+    const containerIdx = source.indexOf("bind:this={container}", rootIdx);
+    const overlaysIdx = source.indexOf("data-terminal-overlays", rootIdx);
+    const composerIdx = source.indexOf("<AgentComposer", rootIdx);
+    expect(containerIdx).toBeGreaterThan(rootIdx);
+    expect(overlaysIdx).toBeGreaterThan(containerIdx);
+    expect(composerIdx).toBeGreaterThan(overlaysIdx);
+  });
+
+  it("always runs GPU sync and layout refits before checking preserveFocus or shouldPreserveFocusOnReveal", () => {
+    expect(revealBody).toContain('export function reveal(cause: ResizeCause = "reveal", options?: { preserveFocus?: boolean })');
+    const gpuIdx = revealBody.indexOf("gpu.sync(");
+    const fitIdx = revealBody.indexOf("fitNow(cause);");
+    const settleIdx = revealBody.indexOf("fits.settle(undefined, cause);");
+    const guardIdx = revealBody.indexOf("if (options?.preserveFocus || shouldPreserveFocusOnReveal(activeEl, sessionRoot)) return;");
+    const findIdx = revealBody.indexOf("if (findOpen) findInput?.focus();");
+    const termIdx = revealBody.indexOf("else term?.focus();");
+    expect(gpuIdx).toBeGreaterThan(-1);
+    expect(fitIdx).toBeGreaterThan(gpuIdx);
+    expect(settleIdx).toBeGreaterThan(fitIdx);
+    expect(guardIdx).toBeGreaterThan(settleIdx);
+    expect(findIdx).toBeGreaterThan(guardIdx);
+    expect(termIdx).toBeGreaterThan(findIdx);
+  });
+
+  it("still forces declineButton when awaitingAcknowledgement is true and focus is outside the prompt", () => {
+    const ackIdx = revealBody.indexOf("if (awaitingAcknowledgement)");
+    const guardIdx = revealBody.indexOf("if (options?.preserveFocus || shouldPreserveFocusOnReveal(activeEl, sessionRoot)) return;");
+    expect(ackIdx).toBeGreaterThan(-1);
+    expect(ackIdx).toBeLessThan(guardIdx);
+    expect(revealBody).toContain('activeEl.closest("[data-terminal-acknowledge]") !== null');
+    expect(revealBody).toContain("if (!insideAck) declineButton?.focus({ preventScroll: true });");
   });
 });
