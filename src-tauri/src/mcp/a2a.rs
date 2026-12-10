@@ -401,6 +401,7 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            caller_token: crate::desktop::instance::caller_ipc_token(&profile),
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }

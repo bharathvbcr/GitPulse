@@ -127,6 +127,7 @@ pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result
             .forward(&Request::Browse {
                 repo: repo.to_owned(),
                 url: url.to_owned(),
+                caller_token: crate::desktop::instance::caller_ipc_token(dir),
             })
             .map_err(|why| {
                 format!(
