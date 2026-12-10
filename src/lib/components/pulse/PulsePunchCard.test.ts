@@ -9,8 +9,17 @@ describe("PulsePunchCard component", () => {
     expect(source).not.toContain("86400");
   });
 
-  it("exposes the matrix to assistive tech as a grid", () => {
-    expect(source).toContain('role="gridcell"');
+  it("exposes the matrix to assistive tech as a semantic data table", () => {
+    expect(source).toContain("<table");
+    expect(source).toContain('<caption class="sr-only">');
+    expect(source).toContain("<thead>");
+    expect(source).toContain("<tbody>");
+    expect(source).toContain('scope="col"');
+    expect(source).toContain('scope="row"');
+    expect(source).toContain('aria-hidden="true"');
+    expect(source).toContain("formatPunchCardCellLabel(cell)");
+    expect(source).not.toContain('role="gridcell"');
+    expect(source).not.toContain('tabindex="0"');
   });
 
   it("renders an empty hour slot instead of collapsing it", () => {

@@ -1,5 +1,10 @@
 <script lang="ts">
   import { computeHeatmap } from "../../pulse/metrics";
+  import {
+    computeHeatmapMonthSpans,
+    formatHeatmapDayLabel,
+    transposeHeatmapWeeks,
+  } from "../../pulse/matrixA11y";
   import type { HeatmapDay, PulseCommitSummary } from "../../pulse/types";
   import { repoStore } from "../../stores/repoStore";
   import { filterStore } from "../../stores/filterStore";
@@ -18,29 +23,8 @@
   let hoveredDay = $state<HeatmapDay | null>(null);
 
   const weeks = $derived(computeHeatmap(commits, 53, now, mode));
-
-  // Determine month labels across the top
-  const monthLabels = $derived.by(() => {
-    const labels: { name: string; weekIndex: number }[] = [];
-    let lastMonth = -1;
-
-    for (const week of weeks) {
-      // Look at the first valid day of the week
-      const day = week.days.find((d) => d !== null);
-      if (day) {
-        const d = new Date(day.timestamp);
-        const m = d.getMonth();
-        if (m !== lastMonth) {
-          labels.push({
-            name: d.toLocaleString("default", { month: "short" }),
-            weekIndex: week.weekIndex,
-          });
-          lastMonth = m;
-        }
-      }
-    }
-    return labels;
-  });
+  const heatmapRows = $derived(transposeHeatmapWeeks(weeks));
+  const monthSpans = $derived(computeHeatmapMonthSpans(weeks));
 
   function cellColor(level: number): string {
     switch (level) {
@@ -63,13 +47,6 @@
     filterStore.setSearch(`date:${day.date}`);
     repoStore.setActiveTab("history");
   }
-
-  function handleDayKey(day: HeatmapDay, event: KeyboardEvent) {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      handleDayClick(day);
-    }
-  }
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-3">
@@ -91,61 +68,89 @@
     />
   </div>
 
-  <!-- Heatmap Calendar Grid -->
+  <!-- Heatmap Calendar Table -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[720px]">
-      <!-- Month headers -->
-      <div class="flex text-micro text-textMuted h-4 relative">
-        <div class="w-6 shrink-0"></div>
-        <div class="flex-1 flex relative">
-          {#each monthLabels as month}
-            <span
-              class="absolute truncate"
-              style="left: {month.weekIndex * 13.5}px;"
+    <table class="border-separate border-spacing-[3px] table-fixed min-w-[720px]">
+      <caption class="sr-only">
+        Contribution calendar over the past 53 weeks by {mode === "count" ? "commit count" : "lines changed"}
+      </caption>
+      <colgroup>
+        <col class="w-7" />
+        {#each weeks as week (week.weekIndex)}
+          <col class="w-[10.5px]" />
+        {/each}
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col" class="relative w-7 p-0">
+            <span class="sr-only">Day</span>
+          </th>
+          {#each monthSpans as month (`${month.startWeekIndex}-${month.name}`)}
+            <th
+              scope="col"
+              colspan={month.colSpan}
+              class="relative p-0 pb-1 text-left text-micro font-normal text-textMuted whitespace-nowrap overflow-visible"
             >
-              {month.name}
-            </span>
+              {#if month.colSpan >= 2}
+                <span aria-hidden="true">{month.name}</span>
+                <span class="sr-only">{month.fullName}</span>
+              {:else}
+                <span class="sr-only">{month.fullName}</span>
+              {/if}
+            </th>
           {/each}
-        </div>
-      </div>
-
-      <!-- 7 rows x 53 columns -->
-      <div class="flex gap-1">
-        <!-- Day labels column -->
-        <div class="flex flex-col justify-between text-micro text-textMuted w-6 pt-0.5 pb-0.5 shrink-0">
-          <span class="h-2.5">Sun</span>
-          <span class="h-2.5">Tue</span>
-          <span class="h-2.5">Thu</span>
-          <span class="h-2.5">Sat</span>
-        </div>
-
-        <!-- Weeks -->
-        <div class="flex gap-[3px] flex-1">
-          {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-[3px]">
-              {#each week.days as day, dIdx (dIdx)}
-                {#if day}
-                  <!-- Justified: interactive calendar cell navigates to history on click -->
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <div
-                    role="gridcell"
-                    tabindex="0"
+        </tr>
+      </thead>
+      <tbody>
+        {#each heatmapRows as row (row.dayIndex)}
+          <tr>
+            <th
+              scope="row"
+              class="relative w-7 p-0 pr-1 text-left text-micro font-normal text-textMuted leading-none align-middle"
+            >
+              {#if row.showVisibleLabel}
+                <span aria-hidden="true">{row.shortLabel}</span>
+                <span class="sr-only">{row.fullLabel}</span>
+              {:else}
+                <span class="sr-only">{row.fullLabel}</span>
+              {/if}
+            </th>
+            {#each row.days as day, wIdx (wIdx)}
+              <td
+                class="relative w-[10.5px] h-[10.5px] p-0 align-middle"
+                onmouseenter={() => (hoveredDay = day)}
+                onmouseleave={() => {
+                  if (hoveredDay?.date === day?.date) hoveredDay = null;
+                }}
+              >
+                {#if day && day.count > 0}
+                  <button
+                    type="button"
                     onclick={() => handleDayClick(day)}
-                    onkeydown={(e) => handleDayKey(day, e)}
-                    onmouseenter={() => (hoveredDay = day)}
-                    onmouseleave={() => (hoveredDay = null)}
-                    class="w-[10.5px] h-[10.5px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer {cellColor(day.level)}"
-                    title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                  ></div>
+                    onfocus={() => (hoveredDay = day)}
+                    onblur={() => {
+                      if (hoveredDay?.date === day.date) hoveredDay = null;
+                    }}
+                    aria-label={formatHeatmapDayLabel(day, true)}
+                    title={formatHeatmapDayLabel(day)}
+                    class="block w-[10.5px] h-[10.5px] p-0 border-0 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent {cellColor(day.level)}"
+                  ></button>
+                {:else if day}
+                  <span
+                    class="block w-[10.5px] h-[10.5px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) {cellColor(day.level)}"
+                    title={formatHeatmapDayLabel(day)}
+                  >
+                    <span class="sr-only">{formatHeatmapDayLabel(day)}</span>
+                  </span>
                 {:else}
-                  <div class="w-[10.5px] h-[10.5px]"></div>
+                  <span class="block w-[10.5px] h-[10.5px]" aria-hidden="true"></span>
                 {/if}
-              {/each}
-            </div>
-          {/each}
-        </div>
-      </div>
-    </div>
+              </td>
+            {/each}
+          </tr>
+        {/each}
+      </tbody>
+    </table>
   </div>
 
   <!-- Footer Info & Legend -->

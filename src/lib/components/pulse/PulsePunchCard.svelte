@@ -1,5 +1,10 @@
 <script lang="ts">
   import { computePunchCard } from "../../pulse/metrics";
+  import {
+    PULSE_DAYS,
+    formatPunchCardCellLabel,
+    formatPunchCardHour,
+  } from "../../pulse/matrixA11y";
   import type { PulseCommitSummary, PunchCardCell } from "../../pulse/types";
   import { Clock, Moon, ShieldCheck } from "@lucide/svelte";
 
@@ -14,14 +19,16 @@
   const punch = $derived(computePunchCard(commits));
   let hoveredCell = $state<PunchCardCell | null>(null);
 
-  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21];
+  const hours = Array.from({ length: 24 }, (_, h) => h);
+  const visibleHours = new Set([0, 3, 6, 9, 12, 15, 18, 21]);
 
-  function formatHour(h: number): string {
-    if (h === 0) return "12am";
-    if (h === 12) return "12pm";
-    return h < 12 ? `${h}am` : `${h - 12}pm`;
-  }
+  const cellBySlot = $derived.by(() => {
+    const map = new Map<string, PunchCardCell>();
+    for (const cell of punch.cells) {
+      map.set(`${cell.dayOfWeek}:${cell.hour}`, cell);
+    }
+    return map;
+  });
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-3.5">
@@ -46,39 +53,63 @@
     </div>
   </div>
 
-  <!-- 24-hour grid -->
+  <!-- 24-hour semantic data table -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[620px]">
-      <!-- Hour header labels -->
-      <div class="flex text-micro text-textMuted h-4">
-        <div class="w-8 shrink-0"></div>
-        <div class="flex-1 grid grid-cols-24 text-center">
-          {#each Array(24) as _, h}
-            <span class="truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}">
-              {formatHour(h)}
-            </span>
+    <table class="w-full min-w-[620px] table-fixed border-separate border-spacing-x-1 border-spacing-y-1.5">
+      <caption class="sr-only">
+        Commit punch card by day of week and hour of day ({scoped ? "selected author, local time" : "all authors, local time"})
+      </caption>
+      <colgroup>
+        <col class="w-8" />
+        {#each hours as h (h)}
+          <col />
+        {/each}
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col" class="relative w-8 p-0">
+            <span class="sr-only">Day</span>
+          </th>
+          {#each hours as h (h)}
+            <th
+              scope="col"
+              class="relative p-0 pb-1 text-center text-micro font-medium text-textPrimary whitespace-nowrap"
+            >
+              {#if visibleHours.has(h)}
+                {formatPunchCardHour(h)}
+              {:else}
+                <span class="sr-only">{formatPunchCardHour(h)}</span>
+              {/if}
+            </th>
           {/each}
-        </div>
-      </div>
+        </tr>
+      </thead>
+      <tbody>
+        {#each PULSE_DAYS as day (day.dayIndex)}
+          <tr>
+            <th
+              scope="row"
+              class="relative w-8 p-0 pr-2 text-right text-micro font-medium text-textMuted align-middle"
+            >
+              <span aria-hidden="true">{day.shortLabel}</span>
+              <span class="sr-only">{day.fullLabel}</span>
+            </th>
+            {#each hours as h (h)}
+              {@const cell = cellBySlot.get(`${day.dayIndex}:${h}`)}
+              {@const count = cell?.count ?? 0}
+              {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
+              {@const isStandard = day.dayIndex >= 1 && day.dayIndex <= 5 && h >= 9 && h < 18}
 
-      <!-- 7 day rows -->
-      <div class="flex flex-col gap-1.5">
-        {#each dayNames as dayName, dayIdx}
-          <div class="flex items-center gap-2">
-            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
-            <div class="flex-1 grid grid-cols-24 gap-1 items-center h-5">
-              {#each Array(24) as _, h}
-                {@const cell = punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
-                {@const count = cell?.count ?? 0}
-                {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
-                {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
-
+              <td
+                class="relative h-5 p-0 align-middle"
+                onmouseenter={() => (hoveredCell = cell ?? null)}
+                onmouseleave={() => {
+                  if (hoveredCell === cell) hoveredCell = null;
+                }}
+              >
                 <div
-                  role="gridcell"
-                  tabindex="0"
-                  onmouseenter={() => (hoveredCell = cell ?? null)}
-                  onmouseleave={() => (hoveredCell = null)}
-                  class="flex items-center justify-center h-5 w-full cursor-pointer group"
+                  aria-hidden="true"
+                  class="flex items-center justify-center h-5 w-full group"
                 >
                   {#if count > 0}
                     <div
@@ -91,12 +122,13 @@
                     ></div>
                   {/if}
                 </div>
-              {/each}
-            </div>
-          </div>
+                <span class="sr-only">{formatPunchCardCellLabel(cell)}</span>
+              </td>
+            {/each}
+          </tr>
         {/each}
-      </div>
-    </div>
+      </tbody>
+    </table>
   </div>
 
   <!-- Footer Info & Privacy notice -->
@@ -104,7 +136,7 @@
   <div class="flex items-center justify-between text-meta text-textMuted">
     <div>
       {#if hoveredCell && hoveredCell.count > 0}
-        <span class="font-medium text-textPrimary">{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span>:
+        <span class="font-medium text-textPrimary">{PULSE_DAYS[hoveredCell.dayOfWeek].shortLabel} at {formatPunchCardHour(hoveredCell.hour)}</span>:
         <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? '' : 's'}</span>
         {#if hoveredCell.churn > 0}
           <span class="text-micro text-textMuted ml-1">({hoveredCell.churn.toLocaleString()} lines churned)</span>
