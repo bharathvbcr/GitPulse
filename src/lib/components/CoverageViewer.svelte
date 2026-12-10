@@ -2404,7 +2404,7 @@
                           class="font-mono text-textPrimary/80"
                         >
                           {step.command}
-                        </code>&#32;{/each}
+                        </code>&nbsp;{/each}
                     </p>
                   {/if}
                   {#if view.durationHint}

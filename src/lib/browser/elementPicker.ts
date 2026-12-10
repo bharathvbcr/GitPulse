@@ -770,8 +770,8 @@ export function formatRichElementPrompt(
 
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
   const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
-  // eslint-disable-next-line no-control-regex -- intentional control character matching
   const singleLine = raw
+    // eslint-disable-next-line no-control-regex -- intentional control character matching
     .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
     .replace(/ {2,}/g, " ")
     .trim();

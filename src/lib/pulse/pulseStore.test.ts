@@ -71,7 +71,11 @@ describe("pulseStore", () => {
 
     const store = createPulseStore({ fetchReport, cache });
 
-    const emitted: unknown[] = [];
+    const emitted: (ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never)[] = [];
     const unsub = store.subscribe((s) => emitted.push(s));
 
     const loadPromise = store.load("/path/to/repo");

@@ -18,10 +18,10 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "lint": "node ../../node_modules/eslint/bin/eslint.js --config ../../eslint.config.mjs --max-warnings 0 .",
-    "lint:fix": "node ../../node_modules/eslint/bin/eslint.js --config ../../eslint.config.mjs --fix --max-warnings 0 .",
-    "format": "node ../../node_modules/prettier/bin/prettier.cjs --config ../../.prettierrc.json --ignore-path ../../.prettierignore --write .",
-    "format:check": "node ../../node_modules/prettier/bin/prettier.cjs --config ../../.prettierrc.json --ignore-path ../../.prettierignore --check ."
+    "lint": "cd ../.. && node node_modules/eslint/bin/eslint.js --max-warnings 0 packages/waylode-core",
+    "lint:fix": "cd ../.. && node node_modules/eslint/bin/eslint.js --fix --max-warnings 0 packages/waylode-core",
+    "format": "cd ../.. && node node_modules/prettier/bin/prettier.cjs --write packages/waylode-core",
+    "format:check": "cd ../.. && node node_modules/prettier/bin/prettier.cjs --check packages/waylode-core"
   },
   "devDependencies": {
     "typescript": "~6.0.3",

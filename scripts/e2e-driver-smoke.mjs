@@ -1399,8 +1399,8 @@ async function runSmoke(opts) {
     driverProc.stdout?.destroy();
     driverProc.stderr?.destroy();
     summary.exitCode = exitCode;
-    summary.ok =
-      exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);
+    // prettier-ignore
+    summary.ok = exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);
     writeFileSync(path.join(opts.artifactsDir, "summary.json"), JSON.stringify(summary, null, 2));
     if (!opts.keepTemp) {
       try {

@@ -4,7 +4,7 @@ import { dispatchNativeMenu as _dispatchNativeMenu } from "./nativeActions";
 import { subscribeNativeShell, syncRecentMenu, takePendingOpen } from "./nativeShell";
 import { terminalDropZones } from "../terminal/dropZoneRegistry";
 
-type NativeListener = (event: { payload: unknown }) => unknown;
+type NativeListener = tauriEvent.EventCallback<unknown>;
 
 const dispatchNativeMenu = vi.mocked(_dispatchNativeMenu);
 const invokeMock = vi.fn();
@@ -169,13 +169,17 @@ describe("native shell integration", () => {
     expect(openErrorListener).not.toBeNull();
     expect(dragDropListener).not.toBeNull();
 
-    menuListener?.({ payload: { id: "open" } });
+    menuListener?.({ event: "gitpulse-menu", id: 1, payload: { id: "open" } });
     expect(dispatchNativeMenu).toHaveBeenCalledWith({ id: "open" }, handlers);
 
-    openRepoListener?.({ payload: { path: "/repo/open-repo-path" } });
+    openRepoListener?.({
+      event: "gitpulse-open-repo",
+      id: 2,
+      payload: { path: "/repo/open-repo-path" },
+    });
     expect(handlers.openRepo).toHaveBeenCalledWith("/repo/open-repo-path");
 
-    openErrorListener?.({ payload: "bad command" });
+    openErrorListener?.({ event: "gitpulse-open-error", id: 3, payload: "bad command" });
     expect(handlers.openError).toHaveBeenCalledWith("bad command");
 
     unsubscribe();

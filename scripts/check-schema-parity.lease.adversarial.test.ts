@@ -142,8 +142,11 @@ if [ "$1" = "--version" ]; then ${body}; fi
           `echo "devmap 0.2.5 (store schema 27, stack lease format 99999999999999999999)"`,
           doctor,
         ),
-      ) as Record<string, unknown>;
-      expect(judge(owner, devmapReading({ ...c, extract: 94 })).verdict).not.toBe("match");
+      );
+      expect(
+        judge(owner, devmapReading({ ...c, extract: 94 } as Parameters<typeof devmapReading>[0]))
+          .verdict,
+      ).not.toBe("match");
     });
     it(`[${tag}] CRLF / uppercase / extra spaces`, async () => {
       expect(

@@ -571,8 +571,8 @@ const WEAK_TITLE_CLAUSE = /^(?:\d+|[A-Za-z]{1,4}|[A-Za-z](?:\.[A-Za-z])+)$/;
  * joiner, and the bidi embeddings and isolates that can make a title read
  * differently from the text it holds.
  */
-// eslint-disable-next-line no-control-regex -- intentional control character matching
 const INVISIBLE =
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u200B-\u200D\uFEFF\u2060\u202A-\u202E\u2066-\u2069]/g;
 /** Unicode's line and paragraph separators, which `\n` splitting would miss. */
 const LINE_SEPARATORS = /\u2028|\u2029/g;

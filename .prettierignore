@@ -31,6 +31,7 @@ yarn.lock
 
 # Non-target asset and documentation trees
 brand/
+src/lib/components/Logo.svelte
 contracts/
 docs/
 plugins/

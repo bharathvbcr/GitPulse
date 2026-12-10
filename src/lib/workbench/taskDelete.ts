@@ -46,8 +46,8 @@ const RETRYABLE_CODES = new Set([
 
 export function displayTitle(title: unknown, cap = 80): string {
   if (typeof title !== "string") return "(untitled)";
-  // eslint-disable-next-line no-control-regex -- intentional control character matching
   const cleaned = title
+    // eslint-disable-next-line no-control-regex -- intentional control character matching
     .replace(/[\u0000-\u001F\u007F]/g, " ")
     .replace(/\s+/g, " ")
     .trim();

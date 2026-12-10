@@ -276,11 +276,11 @@ describe("committed baselines", () => {
     expect(baseline.schema).toBe(1);
     expect(`${baseline.runner_class}.json`).toBe(file);
     expect(Object.keys(baseline.benches).length).toBeGreaterThan(0);
-    for (const [bench, entry] of Object.entries<{ rows: Record<string, { nsPerIter: number }> }>(
-      baseline.benches,
-    )) {
+    for (const [bench, entry] of Object.entries<{
+      rows: Record<string, { min_ns: number; counters: unknown }>;
+    }>(baseline.benches)) {
       expect(Object.keys(entry.rows).length, bench).toBeGreaterThan(0);
-      for (const [name, row] of Object.entries<{ nsPerIter: number }>(entry.rows)) {
+      for (const [name, row] of Object.entries<{ min_ns: number; counters: unknown }>(entry.rows)) {
         expect(row.min_ns, `${bench}/${name}`).toBeGreaterThan(0);
         expect(row.counters, `${bench}/${name}`).toBeTypeOf("object");
       }

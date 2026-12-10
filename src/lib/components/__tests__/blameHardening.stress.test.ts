@@ -244,7 +244,7 @@ describe("BlameViewer SWR Hardening & Concurrency Stress Tests", () => {
       const state = {
         blameLines: [mockLine(1), mockLine(2)],
         listScroll: 300,
-        selection: { kind: "band", id: "older" } as never,
+        selection: { kind: "band", id: "older" } as { kind: string; id: string } | null,
         loadedSubject: "/repo\0fileA.ts",
       };
 

@@ -212,8 +212,8 @@
    * row would keep offering Merge and Discard on a directory that is gone.
    */
   let removedWorktrees = $state<ReadonlySet<string>>(new Set());
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const worktreeRemoved = (runId: string) => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     removedWorktrees = new Set(removedWorktrees).add(runId);
   };
   let decisionRefresh = $state(0);
