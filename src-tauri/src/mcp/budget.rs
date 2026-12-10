@@ -7,541 +7,32 @@
 //! documents in [`super::resources`], ledger pages in [`crate::ledger`]) stay
 //! under a budget derived from that one constant, and say when they cut.
 //!
-//! A tool result is shortened by cutting lists, never by dropping keys: every
-//! facet of a payload survives, a list keeps a prefix of its elements, and the
-//! payload says what was cut ([`TRUNCATION_KEY`]) and flips the `truncated`
-//! flags it already carries, so a reader that checks only those still learns
-//! the result is partial.
+//! The budgeting engine itself lives in the shared vendored crate
+//! [`devmap_wire_budget`] so GitPulse MCP, DevMap MCP, and DevMap CLI enforce
+//! the exact same wire-budgeting, count-reconciliation (`shown + hidden ==
+//! total`), cursor-safety, and tool-accurate `retry_guidance` rules.
 
-use std::io;
-
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 use super::MAX_FRAME_BYTES;
 
-/// Room the response around a tool result takes: `jsonrpc`, `resultType`,
-/// `_meta`, the content block and `isError`. The id is measured separately.
-pub(super) const ENVELOPE_RESERVE_BYTES: usize = 512;
-
-/// Largest the compact text block of a modern result may be. A modern client
-/// reads `structuredContent`; the text exists for clients that read nothing
-/// else, and carrying both full-size doubled every large result on the wire.
-pub(super) const TEXT_MIRROR_BYTES: usize = 256 * 1024;
-
-/// The top-level key a cut payload gains, describing the cut.
-pub(super) const TRUNCATION_KEY: &str = "result_truncation";
-
-/// Rounds of cutting before a payload is given up on. Each round removes at
-/// least the overshoot, so a payload that is still too big after this many has
-/// nothing left that cutting a list can shorten.
-const MAX_ROUNDS: usize = 64;
-
-/// Bytes each round cuts beyond the overshoot, for the marker it adds and the
-/// counts it rewrites.
-const MARKER_SLACK_BYTES: usize = 512;
-
-/// Cut lists the marker describes one by one, and the bytes each entry takes.
-/// The rest are counted in `arrays_total`.
-const MARKER_ENTRIES: usize = 64;
-const MARKER_ENTRY_BYTES: usize = 96;
+pub(super) use devmap_wire_budget::{
+    escaped_len, escaped_prefix, fit, fit_for_tool, Fitted, ENVELOPE_RESERVE_BYTES,
+    TEXT_MIRROR_BYTES, TRUNCATION_KEY,
+};
 
 /// What a response with this request id may spend on one tool result.
 pub(super) fn tool_budget(id: &Value) -> usize {
-    let id_bytes = serde_json::to_string(id).map_or(0, |text| text.len());
-    MAX_FRAME_BYTES.saturating_sub(id_bytes + ENVELOPE_RESERVE_BYTES)
-}
-
-/// Bytes `text` takes as a JSON string, quotes included.
-///
-/// The frame is measured on the wire, where a quote, a backslash or a control
-/// character grows two to six times. A budget on raw length is not a budget.
-pub(super) fn escaped_len(text: &str) -> usize {
-    2 + text.bytes().map(byte_cost).sum::<usize>()
-}
-
-/// Bytes one byte of text takes inside a JSON string, as `serde_json` writes
-/// it: a quote, a backslash and the named control characters take two, any
-/// other control character six, everything else (every byte of a multi-byte
-/// character included) one. The one owner of the figure: the per-character
-/// prefix walk and the byte counter both read it.
-fn byte_cost(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
-        0..=0x1f => 6,
-        _ => 1,
-    }
-}
-
-/// [`byte_cost`] summed over the bytes of one character.
-fn char_cost(character: char) -> usize {
-    if character.is_ascii() {
-        byte_cost(character as u8)
-    } else {
-        character.len_utf8()
-    }
-}
-
-/// The longest prefix of `text`, ending on a character boundary, that takes at
-/// most `budget` bytes inside a JSON string.
-pub(super) fn escaped_prefix(text: &str, budget: usize) -> &str {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        used += char_cost(character);
-        if used > budget {
-            return &text[..index];
-        }
-    }
-    text
-}
-
-/// What a tool result is sent as.
-pub(super) struct Fitted {
-    /// The text block: compact JSON.
-    pub(super) text: String,
-    /// `structuredContent`, present in the modern era only.
-    pub(super) structured: Option<Value>,
-}
-
-/// Fit `payload` into `budget` wire bytes.
-///
-/// * **Legacy** (`modern` false): the text is the only copy and gets the whole
-///   budget; it is shortened only as far as cutting the payload requires.
-/// * **Modern**: `structuredContent` is the payload, cut to what the budget
-///   leaves after the text. The text is the same compact JSON up to
-///   [`TEXT_MIRROR_BYTES`] (never more than half the budget); past that it is the
-///   compact form of the payload cut to that size, still JSON of the same shape.
-///
-/// `Err` is the message of a tool execution error: the payload is too large
-/// and holds no list left to cut, or what is left is a page (a list beside a
-/// `next_cursor`) whose cursor cannot follow a cut. A page is cut only when its
-/// cursor is numeric and its rows carry integer ids, so the cursor can be moved
-/// to the last kept row; any other page is refused, with a message telling the
-/// caller to retry with a smaller `limit`, rather than cut into a cursor that
-/// skips rows or a `has_more` with no cursor to continue from.
-pub(super) fn fit(modern: bool, payload: Value, budget: usize) -> Result<Fitted, String> {
-    let compact = serde_json::to_string(&payload)
-        .map_err(|error| format!("result could not be serialized: {error}"))?;
-    if !modern {
-        if escaped_len(&compact) <= budget {
-            return Ok(Fitted {
-                text: compact,
-                structured: None,
-            });
-        }
-        let original = compact.len();
-        drop(compact);
-        let cut = truncate(payload, original, budget, escaped_compact_len)
-            .map_err(|refusal| refusal_message(&refusal, original, budget))?;
-        return Ok(Fitted {
-            text: to_compact(&cut)?,
-            structured: None,
-        });
-    }
-
-    let original = compact.len();
-    // The mirror never takes more than half the budget, so the copy a modern
-    // client reads always has at least the other half to itself.
-    let mirror = TEXT_MIRROR_BYTES.min(budget / 2);
-    let text = if escaped_len(&compact) <= mirror {
-        compact
-    } else {
-        drop(compact);
-        match truncate(payload.clone(), original, mirror, escaped_compact_len) {
-            Ok(cut) => to_compact(&cut)?,
-            // Whatever stops the mirror (a page that cannot be cut honestly, or
-            // a payload of long text with no list to cut) is the mirror's
-            // problem, not the call's: the text says so and points at
-            // `structuredContent`, which carries the result whole when the
-            // budget allows. The call fails only if that copy cannot fit,
-            // below. (An escaped-twice log field, as in `gitpulse_get_task`,
-            // passes the mirror's half-budget long before the budget.)
-            Err(_) => to_compact(&json!({
-                TRUNCATION_KEY: {
-                    "budget_bytes": mirror,
-                    "original_bytes": original,
-                    "arrays": [],
-                    "arrays_total": 0,
-                    "note": "this result is too large to mirror as text; read structuredContent",
-                }
-            }))?,
-        }
-    };
-    let room = budget.saturating_sub(escaped_len(&text));
-    let structured = if original <= room {
-        payload
-    } else {
-        truncate(payload, original, room, compact_len)
-            .map_err(|refusal| refusal_message(&refusal, original, budget))?
-    };
-    Ok(Fitted {
-        text,
-        structured: Some(structured),
-    })
-}
-
-fn to_compact(value: &Value) -> Result<String, String> {
-    serde_json::to_string(value).map_err(|error| format!("result could not be serialized: {error}"))
-}
-
-/// Counts what is written, keeping nothing.
-struct Counter(usize);
-
-impl io::Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// [`Counter`], counting each byte as it costs inside a JSON string.
-struct EscapedCounter(usize);
-
-impl io::Write for EscapedCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.iter().map(|byte| byte_cost(*byte)).sum::<usize>();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The compact serialized size of `value`.
-fn compact_len(value: &Value) -> usize {
-    let mut counter = Counter(0);
-    // A `Value` always serializes; the counter cannot fail.
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
-/// The size of `value`'s compact text as a JSON string on the wire.
-fn escaped_compact_len(value: &Value) -> usize {
-    let mut counter = EscapedCounter(2);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
-/// One list that was cut, for the `arrays` member of [`TRUNCATION_KEY`].
-struct Cut {
-    pointer: String,
-    kept: usize,
-    total: usize,
-}
-
-/// The lists cut so far, in the order they were first cut, indexed by pointer
-/// so recording a cut of a list already cut is a lookup, not a scan.
-#[derive(Default)]
-struct Cuts {
-    list: Vec<Cut>,
-    index: std::collections::HashMap<String, usize>,
-}
-
-impl Cuts {
-    fn record(&mut self, pointer: &str, kept: usize, total: usize) {
-        match self.index.get(pointer) {
-            Some(at) => self.list[*at].kept = kept,
-            None => {
-                self.index.insert(pointer.to_string(), self.list.len());
-                self.list.push(Cut {
-                    pointer: pointer.to_string(),
-                    kept,
-                    total,
-                });
-            }
-        }
-    }
-}
-
-/// `payload` with lists cut until `measure(payload) <= limit`.
-///
-/// Each round takes the lists with two or more elements that are not inside
-/// another such list, and cuts them largest first, each to a prefix (never
-/// fewer than one element, so a list never disappears), until the round has
-/// removed the overshoot. A round therefore converges however many lists the
-/// payload holds: a payload of four hundred two-element lists is one round, not
-/// four hundred. A list of one element is descended into rather than cut, and
-/// a list inside a cut list is reached once its parent is down to one element.
-/// If every list is down to one element and the payload is still over, the
-/// round empties lists, largest first: a result with empty lists and a marker
-/// saying so beats a refusal for a payload whose lists could still be cut.
-///
-/// The work is bounded: at most [`MAX_ROUNDS`] rounds, each linear in the
-/// payload, and a round that finds nothing to cut ends the loop.
-fn truncate(
-    mut payload: Value,
-    original: usize,
-    limit: usize,
-    measure: fn(&Value) -> usize,
-) -> Result<Value, Refusal> {
-    let mut cuts = Cuts::default();
-    // Whether a paged list was left alone because cutting it could not keep its
-    // cursor honest; if the payload then stays over, that is the reason.
-    let mut paged_left_alone = false;
-    for _ in 0..MAX_ROUNDS {
-        let size = measure(&payload);
-        if size <= limit {
-            return Ok(payload);
-        }
-        // First keep a head of every list; only when every list is down to one
-        // element and the payload is still over is a list emptied, largest
-        // first, because a payload whose smallest form is over the budget is
-        // otherwise refused although its lists could still be cut.
-        let mut cut_any = false;
-        let mut need = size - limit + MARKER_SLACK_BYTES;
-        for (floor, min_len) in [(1, 2), (0, 1)] {
-            let (lists, left_alone) = cuttable_lists(&payload, min_len, floor);
-            paged_left_alone |= left_alone;
-            if floor == 1 {
-                need += MARKER_ENTRY_BYTES * lists.len().min(MARKER_ENTRIES);
-            }
-            for pointer in lists {
-                if need == 0 {
-                    break;
-                }
-                let removed = cut_list(&mut payload, &pointer, need, floor, &mut cuts);
-                cut_any |= removed > 0;
-                need = need.saturating_sub(removed);
-            }
-            if need == 0 {
-                break;
-            }
-        }
-        if !cut_any {
-            break;
-        }
-        describe_cuts(&mut payload, limit, original, &cuts.list);
-    }
-    if measure(&payload) <= limit {
-        return Ok(payload);
-    }
-    Err(if paged_left_alone {
-        Refusal::Paged
-    } else {
-        Refusal::NothingToCut
-    })
-}
-
-/// Why a payload could not be brought under its budget.
-enum Refusal {
-    /// It holds no list left to cut.
-    NothingToCut,
-    /// What remains is a page whose cursor cannot be kept honest across a cut.
-    Paged,
-}
-
-/// The message of the tool execution error for a payload that cannot be cut
-/// down: what it weighs, what it may, and what the caller can do.
-fn refusal_message(refusal: &Refusal, original: usize, budget: usize) -> String {
-    match refusal {
-        Refusal::NothingToCut => format!(
-            "tool result is {original} bytes and cannot be shortened to its {budget} byte \
-             budget: it holds no list left to cut. Ask for less (a narrower argument or a \
-             smaller limit)."
-        ),
-        Refusal::Paged => format!(
-            "tool result is {original} bytes, over its {budget} byte budget, and it is a page \
-             whose cursor cannot be moved without skipping rows, so it is not cut. Retry with a \
-             smaller `limit`."
-        ),
-    }
-}
-
-/// Whether the cursor beside a list can follow a cut of it: numeric, with an
-/// integer `id` on every element, so it can be moved to the last kept one.
-fn cursor_can_follow(cursor: &Value, items: &[Value]) -> bool {
-    (cursor.is_i64() || cursor.is_u64()) && has_row_ids(items)
-}
-
-/// Whether a list is a list of rows, each with an integer `id`.
-fn has_row_ids(items: &[Value]) -> bool {
-    !items.is_empty()
-        && items
-            .iter()
-            .all(|item| item.get("id").is_some_and(Value::is_i64))
-}
-
-/// JSON pointers to the lists with at least `min_len` elements that are not
-/// inside another such list, largest (by serialized bytes) first, and whether a
-/// list was left out because it is a page (its object holds a `next_cursor`)
-/// whose cursor [cannot follow a cut](cursor_can_follow) or that `floor` would
-/// empty. A page is cut only where its cursor can be moved, so a cut can never
-/// leave a reader a cursor that skips the dropped rows, nor `has_more` with no
-/// cursor to continue from.
-fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, bool) {
-    struct Walk {
-        min_len: usize,
-        floor: usize,
-        found: Vec<(usize, String)>,
-        left_alone: bool,
-    }
-    fn walk(value: &Value, pointer: &mut String, state: &mut Walk) {
-        match value {
-            // Not descended into: cutting it shortens whatever is inside.
-            Value::Array(items) if items.len() >= state.min_len => {
-                state.found.push((compact_len(value), pointer.clone()));
-            }
-            Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    let mark = pointer.len();
-                    pointer.push('/');
-                    pointer.push_str(&index.to_string());
-                    walk(item, pointer, state);
-                    pointer.truncate(mark);
-                }
-            }
-            Value::Object(members) => {
-                let cursor = members.get("next_cursor");
-                // A cursor names the last row of one list. With two lists whose
-                // rows both carry ids it cannot be told which, and moving it for
-                // one would skip rows of the other's page: neither is cut.
-                let id_lists = members
-                    .values()
-                    .filter(|member| matches!(member, Value::Array(items) if has_row_ids(items)))
-                    .count();
-                for (key, item) in members {
-                    if let (Value::Array(items), Some(cursor)) = (item, cursor) {
-                        if items.len() >= state.min_len
-                            && !(state.floor >= 1
-                                && id_lists <= 1
-                                && cursor_can_follow(cursor, items))
-                        {
-                            state.left_alone = true;
-                            continue;
-                        }
-                    }
-                    let mark = pointer.len();
-                    pointer.push('/');
-                    pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
-                    walk(item, pointer, state);
-                    pointer.truncate(mark);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut state = Walk {
-        min_len,
-        floor,
-        found: Vec::new(),
-        left_alone: false,
-    };
-    walk(root, &mut String::new(), &mut state);
-    state.found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    (
-        state
-            .found
-            .into_iter()
-            .map(|(_, pointer)| pointer)
-            .collect(),
-        state.left_alone,
-    )
-}
-
-/// Cut the list at `pointer` to the longest prefix that removes at least
-/// `overshoot` bytes (or to one element), and bring its parent's counts and
-/// flags into line. Returns the bytes removed.
-fn cut_list(
-    root: &mut Value,
-    pointer: &str,
-    overshoot: usize,
-    floor: usize,
-    cuts: &mut Cuts,
-) -> usize {
-    let Some(Value::Array(items)) = root.pointer_mut(pointer) else {
-        return 0;
-    };
-    let before = items.len();
-    let mut keep = before;
-    let mut removed = 0;
-    while keep > floor && removed < overshoot {
-        keep -= 1;
-        removed += compact_len(&items[keep]) + 1;
-    }
-    items.truncate(keep);
-    let last_id = items
-        .last()
-        .and_then(|item| item.get("id"))
-        .and_then(Value::as_i64);
-
-    cuts.record(pointer, keep, before);
-
-    let removed_bytes = removed;
-    let (parent_pointer, key) = pointer.rsplit_once('/').unwrap_or(("", pointer));
-    let key = key.replace("~1", "/").replace("~0", "~");
-    let Some(Value::Object(parent)) = root.pointer_mut(parent_pointer) else {
-        return removed_bytes;
-    };
-    if keep == before {
-        return removed_bytes;
-    }
-    for count in ["shown", "returned"] {
-        if parent.get(count).is_some_and(Value::is_number) {
-            parent.insert(count.into(), json!(keep));
-        }
-    }
-    // Flags that already say "more exists" say it now, whatever they said.
-    for flag in ["truncated".to_string(), format!("{key}_truncated")] {
-        if parent.get(&flag).is_some_and(Value::is_boolean) {
-            parent.insert(flag, json!(true));
-        }
-    }
-    // A cursor says where the next page starts, and the rows this cut dropped
-    // are the next page's first, so a numeric cursor naming the last row of the
-    // page is moved back to the last row that is left. Only such a page was
-    // chosen for cutting ([`cuttable_lists`]); any other (the task board's
-    // cursor is opaque) is never cut, because a cursor that skips the dropped
-    // rows, or `has_more` with no cursor, is an outcome a reader cannot detect.
-    if let (Some(id), Some(cursor)) = (last_id, parent.get_mut("next_cursor")) {
-        *cursor = json!(id);
-        // And the page says that more follows, in whichever flag it has: the
-        // dropped rows are what follows, whatever the flag said of the page it
-        // was cut from.
-        for flag in ["has_more", "truncated"] {
-            if parent.get(flag).is_some_and(Value::is_boolean) {
-                parent.insert(flag.into(), json!(true));
-            }
-        }
-    }
-    removed_bytes
-}
-
-/// Write [`TRUNCATION_KEY`] and the top-level `truncated` flag.
-///
-/// `arrays` lists the first [`MARKER_ENTRIES`] cut lists; `arrays_total` is how
-/// many were cut, so a long list of cuts is a counted sample, not a silent one.
-fn describe_cuts(payload: &mut Value, limit: usize, original: usize, cuts: &[Cut]) {
-    let Value::Object(root) = payload else {
-        return;
-    };
-    let arrays: Vec<Value> = cuts
-        .iter()
-        .take(MARKER_ENTRIES)
-        .map(|cut| json!({ "pointer": cut.pointer, "kept": cut.kept, "total": cut.total }))
-        .collect();
-    root.insert(
-        TRUNCATION_KEY.into(),
-        json!({
-            "budget_bytes": limit,
-            "original_bytes": original,
-            "arrays": arrays,
-            "arrays_total": cuts.len(),
-        }),
-    );
-    set_truncated(root);
-}
-
-fn set_truncated(root: &mut Map<String, Value>) {
-    if root.get("truncated").is_none_or(Value::is_boolean) {
-        root.insert("truncated".into(), json!(true));
-    }
+    devmap_wire_budget::tool_budget_for_frame(MAX_FRAME_BYTES, id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devmap_wire_budget::{compact_len, escaped_compact_len};
+    use serde_json::json;
+
+    const MARKER_ENTRIES: usize = 64;
 
     fn rows(count: usize, size: usize) -> Vec<Value> {
         (0..count)
@@ -938,5 +429,39 @@ mod tests {
         let long = tool_budget(&json!("x".repeat(1000)));
         assert_eq!(small - long, 1001);
         assert!(small <= MAX_FRAME_BYTES - ENVELOPE_RESERVE_BYTES);
+    }
+
+    #[test]
+    fn cut_list_recalculates_hidden_so_shown_plus_hidden_equals_total() {
+        let payload = json!({
+            "total": 40,
+            "shown": 40,
+            "hidden": 0,
+            "truncated": false,
+            "items": rows(40, 2000),
+        });
+        let structured = fit_for_tool(Some("waylode_codeintel_explore"), true, payload, 30_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept = structured["items"].as_array().unwrap().len() as u64;
+        assert!(kept < 40);
+        assert_eq!(structured["shown"].as_u64(), Some(kept));
+        assert_eq!(structured["hidden"].as_u64(), Some(40 - kept));
+        assert_eq!(structured["truncated"], true);
+        let guidance = structured[TRUNCATION_KEY]["retry_guidance"]
+            .as_str()
+            .expect("retry_guidance present");
+        assert!(guidance.contains("`budget`"), "{guidance}");
+        assert!(guidance.contains("`limit`"), "{guidance}");
+    }
+
+    #[test]
+    fn oversized_refusal_for_known_tool_names_real_narrowing_parameters() {
+        let payload = json!({ "blob": "x".repeat(200_000) });
+        let err = fit_for_tool(Some("waylode_codeintel_status"), true, payload, 10_000)
+            .err()
+            .expect("refused");
+        assert!(err.contains("`summary`"), "{err}");
     }
 }

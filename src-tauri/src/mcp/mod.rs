@@ -5242,8 +5242,8 @@ fn list_result(
 /// pretty-printing cost a third again, and bounded in the modern era because
 /// carrying every large payload twice at full size did the rest. A payload too
 /// large to cut is a tool execution error that says so.
-fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
-    match budget::fit(modern, payload, budget) {
+fn complete_tool_result(modern: bool, tool: Option<&str>, payload: Value, budget: usize) -> Value {
+    match budget::fit_for_tool(tool, modern, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
@@ -9011,7 +9011,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    let completed = complete_tool_result(modern, payload, room);
+                    let completed = complete_tool_result(modern, Some(name), payload, room);
                     inspector::record_completed_call(
                         name,
                         repo_path_arg,

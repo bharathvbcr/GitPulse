@@ -1,0 +1,18 @@
+[package]
+name = "devmap-wire-budget"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+authors = ["DevCouncil Team"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Shared wire-size response budgeter and tool capability registry for DevMap CLI and MCP servers"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+serde_json = { version = "1.0" }
