@@ -142,6 +142,13 @@ export const GATES = [
     covers: ["./actionlint -color"],
   },
   {
+    id: "shell-lint",
+    name: "Shell script lint (shellcheck)",
+    program: "bun",
+    args: ["run", "check:shell"],
+    covers: ["bun run check:shell"],
+  },
+  {
     // ci.yml's fixture-authors job checks the pushed range; here it checks what
     // this checkout has not pushed, which is what the next push would add.
     id: "fixture-authors",

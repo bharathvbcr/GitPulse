@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,8 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 import {
   CHECK_TIMEOUT_MS,
   ENV_SCRIPT_TIMEOUT_MS,
+  GOFMT_TIMEOUT_MS,
+  checkGoFormat,
   goVersionOf,
   parseEnvLines,
   spawnBounded,
@@ -27,10 +30,74 @@ describe("gusset:check child processes", () => {
     expect(parseEnvLines(String(result.stdout))).toEqual({ A: "1" });
   });
 
-  it("bounds both children with a finite deadline", () => {
-    for (const ms of [ENV_SCRIPT_TIMEOUT_MS, CHECK_TIMEOUT_MS]) {
+  it("bounds all children with a finite deadline", () => {
+    for (const ms of [ENV_SCRIPT_TIMEOUT_MS, CHECK_TIMEOUT_MS, GOFMT_TIMEOUT_MS]) {
       expect(Number.isFinite(ms)).toBe(true);
       expect(ms).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("gusset:check gofmt pre-check", () => {
+  it("returns 0 when gofmt -l . produces empty output", () => {
+    const errors: string[] = [];
+    const code = checkGoFormat(
+      "/tmp/go",
+      (() => ({ status: 0, stdout: "" })) as unknown as typeof spawnBounded,
+      (msg) => errors.push(msg),
+    );
+    expect(code).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  it("returns 1 and prints unformatted file paths when gofmt -l . output is non-empty", () => {
+    const errors: string[] = [];
+    const code = checkGoFormat(
+      "/tmp/go",
+      (() => ({ status: 0, stdout: "cmd/gusset-check/main.go\npkg/foo.go\n" })) as unknown as typeof spawnBounded,
+      (msg) => errors.push(msg),
+    );
+    expect(code).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("cmd/gusset-check/main.go");
+    expect(errors[0]).toContain("pkg/foo.go");
+  });
+
+  it("returns 2 when gofmt cannot run or exits non-zero", () => {
+    const errors: string[] = [];
+    const enoent = Object.assign(new Error("spawn gofmt ENOENT"), { code: "ENOENT" });
+    expect(
+      checkGoFormat(
+        "/tmp/go",
+        (() => ({ status: null, error: enoent })) as unknown as typeof spawnBounded,
+        (msg) => errors.push(msg),
+      ),
+    ).toBe(2);
+    expect(
+      checkGoFormat(
+        "/tmp/go",
+        (() => ({ status: 2, stdout: "" })) as unknown as typeof spawnBounded,
+        (msg) => errors.push(msg),
+      ),
+    ).toBe(2);
+    expect(errors).toHaveLength(2);
+  });
+
+  it("detects an unformatted Go file using real gofmt when available", () => {
+    const probe = spawnSync("gofmt", ["-h"], { stdio: "ignore" });
+    if (probe.error) return;
+
+    const dir = mkdtempSync(join(tmpdir(), "gitpulse-gofmt-"));
+    try {
+      writeFileSync(join(dir, "bad.go"), "package main\nfunc main(){println(1)}\n");
+      const errors: string[] = [];
+      expect(checkGoFormat(dir, spawnBounded, (msg) => errors.push(msg))).toBe(1);
+      expect(errors[0]).toContain("bad.go");
+
+      writeFileSync(join(dir, "bad.go"), "package main\n\nfunc main() { println(1) }\n");
+      expect(checkGoFormat(dir, spawnBounded, () => {})).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
