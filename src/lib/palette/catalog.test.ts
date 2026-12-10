@@ -442,6 +442,52 @@ describe("command catalog and context", () => {
     await commands.find(command => command.id === "move_tab_right")?.action(); expect(move).toHaveBeenLastCalledWith("b", 1);
     await helpCommands(() => {}).find(command => command.id === "help_map_docs")?.action(); expect(navigate).toHaveBeenLastCalledWith("code", "map");
   });
+
+  it("lists built-in presets, saved profiles, Agent Focus toggle, and layout geometry controls and runs them immediately", async () => {
+    const { featureStore } = await import("../features/featureStore");
+    const { buildSavedProfile, WORKSPACE_PRESETS } = await import("../settings/profiles");
+    const { focusModeStore } = await import("../stores/focusModeStore");
+    interfaceStore.reset();
+    focusModeStore.exit();
+    vi.spyOn(featureStore, "save").mockResolvedValue(true);
+
+    interfaceStore.setSidebarSide("right");
+    interfaceStore.setPanelModes({ sidebar: "overlay", dock: "docked" });
+    interfaceStore.saveProfile(buildSavedProfile(get(interfaceStore), "saved-review", "My Review", []));
+    interfaceStore.setSidebarSide("left");
+    interfaceStore.setPanelModes({ sidebar: "docked", dock: "docked" });
+
+    const commands = buildCommands(ready(), () => {});
+    for (const preset of WORKSPACE_PRESETS) {
+      expect(commands.find((c) => c.id === `preset:${preset.id}`), preset.id).toBeDefined();
+    }
+    const savedCmd = commands.find((c) => c.id === "profile:saved-review");
+    expect(savedCmd?.label).toContain("My Review");
+    await savedCmd?.action();
+    expect(get(interfaceStore).sidebarSide).toBe("right");
+    expect(get(interfaceStore).panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+
+    await commands.find((c) => c.id === "preset:code-review")?.action();
+    expect(get(interfaceStore).activeProfileId).toBe("code-review");
+    expect(get(interfaceStore).diffLayout).toBe("split");
+    expect(get(interfaceStore).terminalDockPosition).toBe("right");
+
+    await commands.find((c) => c.id === "layout.sidebarSide")?.action();
+    expect(get(interfaceStore).sidebarSide).toBe("right");
+    await commands.find((c) => c.id === "layout.dockPosition")?.action();
+    expect(get(interfaceStore).terminalDockPosition).toBe("bottom");
+    await commands.find((c) => c.id === "layout.density")?.action();
+    expect(get(interfaceStore).density).toBe("comfortable");
+    await commands.find((c) => c.id === "layout.panelMode.sidebar")?.action();
+    expect(get(interfaceStore).panelModes.sidebar).toBe("docked");
+    await commands.find((c) => c.id === "layout.panelMode.dock")?.action();
+    expect(get(interfaceStore).panelModes.dock).toBe("overlay");
+    await commands.find((c) => c.id === "focus.toggle")?.action();
+    expect(get(focusModeStore).active).toBe(true);
+
+    focusModeStore.exit();
+    interfaceStore.reset();
+  });
 });
 
 describe("palette labels agree with the native menu", () => {

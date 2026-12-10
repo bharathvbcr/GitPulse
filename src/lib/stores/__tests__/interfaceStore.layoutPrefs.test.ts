@@ -149,11 +149,13 @@ describe("interfaceStore layout, section and profile preferences", () => {
   it("restores user defaults while keeping saved profiles", () => {
     interfaceStore.saveProfile({ id: "keep", name: "Keep", schema: "waylode-profile/1", createdAt: 2, payload: {} });
     interfaceStore.setZenMode(true);
+    interfaceStore.setPanelModes({ sidebar: "overlay", dock: "overlay" });
     interfaceStore.setFieldHue(200);
     interfaceStore.setWallpaperMotion(false);
     interfaceStore.restoreUserDefaults();
     const prefs = get(interfaceStore);
     expect(prefs.zenMode).toBe(false);
+    expect(prefs.panelModes).toEqual({ sidebar: "docked", dock: "docked" });
     expect(prefs.savedProfiles.map((p) => p.id)).toEqual(["keep"]);
     interfaceStore.reset();
     expect(get(interfaceStore).savedProfiles).toEqual([]);
@@ -204,6 +206,34 @@ describe("interfaceStore across windows", () => {
       onStorage!({ key: "gitpulse_interface_prefs", newValue: storage.getItem("gitpulse_interface_prefs") });
       expect(get(store).zenMode).toBe(true);
       expect(get(store).sidebarSide).toBe("right");
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
+
+  it("hydrates legacy gitpulse_panel_modes when interface prefs are missing or omit panelModes", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_panel_modes: JSON.stringify({ sidebar: "overlay", dock: "docked" }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage, addEventListener: () => {} },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const first = await import("../interfaceStore");
+      expect(get(first.interfaceStore).panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+
+      // Existing interface prefs without panelModes still fall back to legacy key.
+      storage.setItem("gitpulse_interface_prefs", JSON.stringify({ sidebarSide: "right" }));
+      vi.resetModules();
+      const second = await import("../interfaceStore");
+      expect(get(second.interfaceStore).sidebarSide).toBe("right");
+      expect(get(second.interfaceStore).panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");
