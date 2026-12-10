@@ -18,6 +18,7 @@ const {
   createSnapshotDriftRefresher,
   formatPickedElementReference,
   hasPickSnapshotDrifted,
+  isLoopbackUrl,
   isOccluded,
   lastAddress,
   normalizeAddress,
@@ -184,6 +185,35 @@ describe("the address bar", () => {
     ["", ""],
   ])("reads %j as %j", (typed, url) => {
     expect(normalizeAddress(typed)).toBe(url);
+  });
+
+  it("allows only http(s) loopback URLs in isLoopbackUrl", () => {
+    for (const ok of [
+      "http://localhost:3000/",
+      "https://localhost:8443/app",
+      "http://LOCALHOST:5173/path?a=1",
+      "http://127.0.0.1:8080/",
+      "https://127.42.0.1/status",
+      "http://[::1]:4000/",
+      "https://[::1]/",
+    ]) {
+      expect(isLoopbackUrl(ok), ok).toBe(true);
+    }
+    for (const bad of [
+      "https://example.com/",
+      "http://localhost.example.com/",
+      "http://evil.localhost/",
+      "http://localhost@example.com/",
+      "http://0.0.0.0:3000/",
+      "http://10.0.0.1:8080/",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "ws://localhost:5173/",
+      "not a url",
+      "",
+    ]) {
+      expect(isLoopbackUrl(bad), bad).toBe(false);
+    }
   });
 
   describe("the last address", () => {

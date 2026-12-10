@@ -4,16 +4,33 @@
 
 use super::{
     cap, policy, Bounds, BrowserError, BrowserPaneInfo, PageEvent, PaneEvent, PaneRegistry,
-    PaneScope, MAX_TITLE_CHARS, MAX_URL_CHARS,
+    PaneScope, MAX_PANES, MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
 use crate::repository_trust::DirectoryKey;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
-use std::cell::RefCell;
+use objc2_foundation::NSString;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
 };
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {
+    static NSDefaultRunLoopMode: &'static NSString;
+}
+
+/// Bounded wait for `WKContentRuleListStore` compilation on the main run loop.
+/// Kept well below `desktop::MAIN_THREAD_WAIT` (10 s) so a slow cold compile
+/// leaves ample headroom for webview creation, rule attachment, and initial
+/// navigation without outliving the IPC caller's timeout.
+const CONTENT_RULE_COMPILE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
@@ -40,6 +57,19 @@ thread_local! {
     // `Sync`, so the panes live in the main thread's own worktree-scoped
     // registry and every entry point checks it is running there.
     static PANES: RefCell<PaneRegistry<PaneHandle>> = RefCell::new(PaneRegistry::new());
+    // Compiled loopback-only `WKContentRuleList`, cached on the main thread
+    // after the first successful compilation so subsequent panes attach with
+    // zero compilation overhead. Failures are never cached.
+    static LOOPBACK_CONTENT_RULE_LIST: RefCell<Option<Retained<AnyObject>>> =
+        const { RefCell::new(None) };
+    // Monotonic counter incremented by `close_all()` so any in-flight `open()`
+    // that was pumping the main run loop during compilation aborts instead of
+    // inserting a pane after session teardown.
+    static CLOSE_ALL_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static NEXT_OPEN_TOKEN: Cell<u64> = const { Cell::new(1) };
+    // In-flight pane opens currently compiling content rules on the main run
+    // loop, keyed by pane id -> open token.
+    static PENDING_OPENS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -53,13 +83,182 @@ fn rect(bounds: Bounds) -> Rect {
     }
 }
 
+/// Compiles `encoded_rules` into a `WKContentRuleList` via
+/// `WKContentRuleListStore.defaultStore` on the macOS main thread.
+///
+/// Pumps the main `NSRunLoop` in `NSDefaultRunLoopMode` until WebKit delivers
+/// the completion handler or [`CONTENT_RULE_COMPILE_TIMEOUT`] elapses. Fails
+/// closed with [`BrowserError::Native`] on any compilation, runtime, or
+/// timeout error.
+fn compile_content_rule_list(
+    identifier: &str,
+    encoded_rules: &str,
+) -> Result<Retained<AnyObject>, BrowserError> {
+    use block2::RcBlock;
+    use objc2::exception::catch;
+    use objc2::runtime::AnyClass;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSError;
+    use std::panic::AssertUnwindSafe;
+
+    let store_cls = AnyClass::get(c"WKContentRuleListStore")
+        .ok_or_else(|| BrowserError::Native("WKContentRuleListStore is unavailable".into()))?;
+
+    let outcome: Rc<RefCell<Option<Result<Retained<AnyObject>, String>>>> =
+        Rc::new(RefCell::new(None));
+    let outcome_cb = Rc::clone(&outcome);
+    let block = RcBlock::new(move |rule_list: *mut AnyObject, error: *mut NSError| {
+        let parsed = catch(AssertUnwindSafe(
+            || -> Result<Retained<AnyObject>, String> {
+                if !error.is_null() {
+                    let desc = unsafe { (&*error).localizedDescription() }.to_string();
+                    return Err(format!("content rule list compilation failed: {desc}"));
+                }
+                // SAFETY: `rule_list` is a borrowed `WKContentRuleList*` delivered by WebKit on
+                // the main thread; `Retained::retain` increments its retain count so we own a
+                // reference past the completion handler's lifetime.
+                unsafe { Retained::retain(rule_list) }
+                    .ok_or_else(|| "content rule list compilation returned null".to_owned())
+            },
+        ));
+        let result = match parsed {
+            Ok(res) => res,
+            Err(Some(exc)) => Err(format!(
+                "Objective-C exception handling compiled content rule list: {exc:?}"
+            )),
+            Err(None) => {
+                Err("Unknown Objective-C exception handling compiled content rule list".to_owned())
+            }
+        };
+        *outcome_cb.borrow_mut() = Some(result);
+    });
+
+    let id_ns = NSString::from_str(identifier);
+    let rules_ns = NSString::from_str(encoded_rules);
+    let dispatched = catch(AssertUnwindSafe(|| unsafe {
+        let store: *mut AnyObject = msg_send![store_cls, defaultStore];
+        if store.is_null() {
+            return Err("WKContentRuleListStore.defaultStore returned null".to_owned());
+        }
+        let _: () = msg_send![
+            &*store,
+            compileContentRuleListForIdentifier: &*id_ns,
+            encodedContentRuleList: &*rules_ns,
+            completionHandler: &*block
+        ];
+        Ok(())
+    }));
+    match dispatched {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => return Err(BrowserError::Native(why)),
+        Err(Some(exc)) => {
+            return Err(BrowserError::Native(format!(
+                "Objective-C exception compiling content rule list: {exc:?}"
+            )));
+        }
+        Err(None) => {
+            return Err(BrowserError::Native(
+                "Unknown Objective-C exception compiling content rule list".into(),
+            ));
+        }
+    }
+
+    let deadline = Instant::now() + CONTENT_RULE_COMPILE_TIMEOUT;
+    loop {
+        if let Some(result) = outcome.borrow_mut().take() {
+            return result.map_err(BrowserError::Native);
+        }
+        if Instant::now() >= deadline {
+            return Err(BrowserError::Native(
+                "timed out compiling WebKit content rule list".into(),
+            ));
+        }
+        let ran = catch(AssertUnwindSafe(|| unsafe {
+            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), mainRunLoop];
+            if run_loop.is_null() {
+                return false;
+            }
+            let limit_date: Option<Retained<AnyObject>> =
+                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.01_f64];
+            let Some(limit_date) = limit_date else {
+                return false;
+            };
+            let progressed: bool = msg_send![
+                &*run_loop,
+                runMode: NSDefaultRunLoopMode,
+                beforeDate: &*limit_date
+            ];
+            progressed
+        }));
+        match ran {
+            Ok(true) => {}
+            Ok(false) => std::thread::sleep(Duration::from_millis(1)),
+            Err(Some(exc)) => {
+                return Err(BrowserError::Native(format!(
+                    "Objective-C exception waiting for content rule list: {exc:?}"
+                )));
+            }
+            Err(None) => {
+                return Err(BrowserError::Native(
+                    "Unknown Objective-C exception waiting for content rule list".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Returns the cached loopback-only `WKContentRuleList`, compiling it on first
+/// use. Must be called on the macOS main thread without holding `PANES`
+/// borrowed (since compilation pumps the main run loop).
+fn loopback_content_rule_list() -> Result<Retained<AnyObject>, BrowserError> {
+    if let Some(cached) = LOOPBACK_CONTENT_RULE_LIST.with(|slot| slot.borrow().clone()) {
+        return Ok(cached);
+    }
+    let rules_json = policy::content_rule_list_json();
+    let compiled = compile_content_rule_list(policy::CONTENT_RULE_LIST_ID, &rules_json)?;
+    LOOPBACK_CONTENT_RULE_LIST.with(|slot| {
+        *slot.borrow_mut() = Some(compiled.clone());
+    });
+    Ok(compiled)
+}
+
+/// Attaches a compiled `WKContentRuleList` to `webview`'s own
+/// `WKUserContentController` (never the main Waylode Tauri webview).
+fn attach_content_rule_list(webview: &WebView, rule_list: &AnyObject) -> Result<(), BrowserError> {
+    use objc2::exception::catch;
+    use objc2::msg_send;
+    use std::panic::AssertUnwindSafe;
+    use wry::WebViewExtMacOS as _;
+
+    let manager = webview.manager();
+    let raw_manager = Retained::as_ptr(&manager) as *mut AnyObject;
+    if raw_manager.is_null() {
+        return Err(BrowserError::Native(
+            "webview userContentController handle is null".into(),
+        ));
+    }
+    let attached = catch(AssertUnwindSafe(|| unsafe {
+        let _: () = msg_send![&*raw_manager, addContentRuleList: rule_list];
+    }));
+    match attached {
+        Ok(()) => Ok(()),
+        Err(Some(exc)) => Err(BrowserError::Native(format!(
+            "Objective-C exception attaching content rule list: {exc:?}"
+        ))),
+        Err(None) => Err(BrowserError::Native(
+            "Unknown Objective-C exception attaching content rule list".into(),
+        )),
+    }
+}
+
 /// A pane's webview configuration. Deliberately absent: an IPC handler, any
 /// custom scheme, and any initialization script (see the module docs). The
 /// page-load and title handlers are native delegate callbacks; they put
-/// nothing into the page.
+/// nothing into the page. Also deliberately absent: `.with_url(...)`, so the
+/// caller attaches the compiled `WKContentRuleList` to the pane's
+/// `WKUserContentController` before loading the initial URL.
 fn builder(
     id: &str,
-    url: &str,
     bounds: Bounds,
     meta: Arc<Mutex<PaneMeta>>,
     sink: Option<EventSink>,
@@ -80,7 +279,6 @@ fn builder(
     let load_meta = meta.clone();
     let title_meta = meta;
     WebViewBuilder::new()
-        .with_url(url)
         .with_bounds(rect(bounds))
         // A non-persistent WKWebsiteDataStore: nothing shared with GitPulse's
         // own webview or with another pane, nothing written to disk.
@@ -130,6 +328,139 @@ fn builder(
     // when none is installed (`wkwebview/navigation.rs`).
 }
 
+struct PendingOpenGuard {
+    id: String,
+    token: u64,
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        PENDING_OPENS.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if pending.get(&self.id).copied() == Some(self.token) {
+                pending.remove(&self.id);
+            }
+        });
+    }
+}
+
+fn reserve_pending_open(
+    id: &str,
+    scope: &PaneScope,
+) -> Result<(PendingOpenGuard, u64), BrowserError> {
+    let start_gen = CLOSE_ALL_GENERATION.with(Cell::get);
+    let token = NEXT_OPEN_TOKEN.with(|next| {
+        let current = next.get();
+        next.set(current.wrapping_add(1).max(1));
+        current
+    });
+    PANES.with(|panes| {
+        let panes = panes.borrow();
+        PENDING_OPENS.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if pending.contains_key(id) {
+                return Err(BrowserError::AlreadyOpen);
+            }
+            panes.can_open(id, scope)?;
+            if panes.len() + pending.len() >= MAX_PANES {
+                return Err(BrowserError::TooMany);
+            }
+            pending.insert(id.to_owned(), token);
+            Ok(())
+        })
+    })?;
+    Ok((
+        PendingOpenGuard {
+            id: id.to_owned(),
+            token,
+        },
+        start_gen,
+    ))
+}
+
+fn check_open_capacity(id: &str, scope: &PaneScope) -> Result<(), BrowserError> {
+    PANES.with(|panes| panes.borrow().can_open(id, scope))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_compiled_rules(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    url: &str,
+    bounds: Bounds,
+    scope: PaneScope,
+    repo_path: Option<String>,
+    sink: Option<EventSink>,
+    compile_rules: impl FnOnce() -> Result<Retained<AnyObject>, BrowserError>,
+) -> Result<(), BrowserError> {
+    main_thread()?;
+    let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
+    let initial_url = cap(url.as_str(), MAX_URL_CHARS);
+    let (pending_guard, start_gen) = reserve_pending_open(id, &scope)?;
+
+    // Compile the `WKContentRuleList` before building the webview (without
+    // holding `PANES` borrowed while pumping the main run loop). Fails closed
+    // with `BrowserError::Native` if compilation fails.
+    let rule_list = compile_rules()?;
+
+    // Abort if `close_all()` or `close(id)` ran while the main run loop was
+    // pumping during compilation so a pane never survives session teardown.
+    let still_pending = CLOSE_ALL_GENERATION.with(Cell::get) == start_gen
+        && PENDING_OPENS.with(|pending| {
+            pending.borrow().get(&pending_guard.id).copied() == Some(pending_guard.token)
+        });
+    if !still_pending {
+        return Err(BrowserError::Native(
+            "pane open cancelled because the session was closed during content rule compilation"
+                .into(),
+        ));
+    }
+
+    // Re-check capacity after run-loop pumping in case another main-thread
+    // open raced while compiling.
+    check_open_capacity(id, &scope)?;
+
+    let meta = Arc::new(Mutex::new(PaneMeta {
+        url: initial_url,
+        title: String::new(),
+    }));
+
+    // tao's window handle is the window's *current* content view, read on
+    // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
+    // the pane lands beside Tauri's webview even after wry has replaced the
+    // content view with its own parent view.
+    let webview = builder(id, bounds, meta.clone(), sink)
+        .build_as_child(window)
+        .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
+
+    // Attach the loopback content rule list before the initial URL loads.
+    attach_content_rule_list(&webview, &rule_list)?;
+
+    webview
+        .load_url(url.as_str())
+        .map_err(|e| BrowserError::Native(format!("could not load initial url: {e}")))?;
+
+    {
+        use wry::WebViewExtMacOS as _;
+        let raw = Retained::as_ptr(&webview.webview()) as *mut std::ffi::c_void;
+        // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
+        let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
+    }
+    PANES.with(|panes| {
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneHandle {
+                webview,
+                repo_path,
+                meta,
+            },
+            scope,
+        );
+    });
+    drop(pending_guard);
+    Ok(())
+}
+
 /// Opens pane `id` on `window` at `bounds`, showing `url`, bound to verified
 /// worktree `scope` and reporting its page to `sink`. Main thread only.
 pub fn open(
@@ -155,41 +486,38 @@ pub fn open_for_repo(
     repo_path: Option<String>,
     sink: Option<EventSink>,
 ) -> Result<(), BrowserError> {
-    main_thread()?;
-    let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
-    let initial_url = cap(url.as_str(), MAX_URL_CHARS);
-    PANES.with(|panes| {
-        {
-            let panes = panes.borrow();
-            panes.can_open(id, &scope)?;
-        }
-        let meta = Arc::new(Mutex::new(PaneMeta {
-            url: initial_url,
-            title: String::new(),
-        }));
-        // tao's window handle is the window's *current* content view, read on
-        // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
-        // the pane lands beside Tauri's webview even after wry has replaced the
-        // content view with its own parent view.
-        let webview = builder(id, url.as_str(), bounds, meta.clone(), sink)
-            .build_as_child(window)
-            .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
-        {
-            use wry::WebViewExtMacOS as _;
-            let raw = objc2::rc::Retained::as_ptr(&webview.webview()) as *mut std::ffi::c_void;
-            // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
-            let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
-        }
-        panes.borrow_mut().insert(
-            id.to_owned(),
-            PaneHandle {
-                webview,
-                repo_path,
-                meta,
-            },
-            scope,
-        );
-        Ok(())
+    open_with_compiled_rules(
+        window,
+        id,
+        url,
+        bounds,
+        scope,
+        repo_path,
+        sink,
+        loopback_content_rule_list,
+    )
+}
+
+/// Integration-test helper that attempts to compile a hardcoded malformed
+/// `WKContentRuleList` payload, verifying fail-closed `BrowserError::Native`
+/// behavior without allowing callers to supply arbitrary permissive rules.
+/// Main thread only.
+#[doc(hidden)]
+pub fn open_with_malformed_content_rules(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    url: &str,
+    bounds: Bounds,
+    scope: PaneScope,
+) -> Result<(), BrowserError> {
+    open_with_compiled_rules(window, id, url, bounds, scope, None, None, || {
+        let _ = compile_content_rule_list(
+            "com.waylode.browser.malformed-rules-probe",
+            "not-valid-content-rule-json",
+        )?;
+        Err(BrowserError::Native(
+            "malformed content rule list unexpectedly compiled".into(),
+        ))
     })
 }
 
@@ -319,6 +647,9 @@ pub fn set_visible(id: &str, visible: bool) -> Result<(), BrowserError> {
 /// Removes pane `id` from the window. Main thread only.
 pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
+    PENDING_OPENS.with(|pending| {
+        pending.borrow_mut().remove(id);
+    });
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
     let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
@@ -334,6 +665,8 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
+    CLOSE_ALL_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    PENDING_OPENS.with(|pending| pending.borrow_mut().clear());
     let entries = PANES.with(|panes| panes.borrow_mut().remove_all());
     let count = entries.len();
     drop(entries);
