@@ -208,6 +208,13 @@ describe("DiffViewer wiring", () => {
     expect(source).toContain("selectCompareFileDiff(compareBase, commitId, entry.path)");
   });
 
+  it("lists a turn checkpoint's files and routes clicks through redacted per-file turn diffs", () => {
+    expect(source).toContain('"cmd_list_turn_checkpoint_files"');
+    expect(source).toContain("selectTurnFileDiff(");
+    expect(source).toContain('data-testid="turn-context-banner"');
+    expect(source).toContain("confirmAndRestoreTurnCheckpoint");
+  });
+
   it("toggles the History tab with ⌥H by physical key", () => {
     // Option+H types "˙" on macOS; matching `event.key` would never fire there.
     expect(source).toContain('event.code === "KeyH"');
@@ -263,6 +270,21 @@ describe("DiffFileRail tabs", () => {
       statuses: [],
     });
     expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain("Compared files");
+  });
+
+  it("heads a turn checkpoint's file list as turn files and preserves rename oldPath", () => {
+    const turnRail = buildFileRail({
+      selectionKind: "turn",
+      commitFiles: [
+        { path: "src/new.ts", old_path: "src/old.ts", status_code: "R", additions: 2, deletions: 1 },
+      ],
+      commitFilesTruncated: false,
+      commitFilesTotal: 0,
+      statuses: [],
+    });
+    expect(turnRail.source).toBe("turn");
+    expect(turnRail.entries[0]?.oldPath).toBe("src/old.ts");
+    expect(render(DiffFileRail, { props: props({ rail: turnRail }) }).body).toContain("Turn files");
   });
 });
 

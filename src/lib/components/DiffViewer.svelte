@@ -253,12 +253,23 @@
     buildFileRail,
     railPosition,
     stepFile,
+    type CommitFileLike,
     type RailEntry,
   } from "../diff/fileRail";
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
   import { shortHash } from "../format";
   import type { CompareFiles } from "../diff/compareTypes";
+  import { confirmAndRestoreTurnCheckpoint } from "../diff/turnCheckpointRestore";
+  import {
+    formatOmissionSummary,
+    formatRelativeTurnTime,
+    listTurnCheckpoints,
+    totalOmittedFiles,
+    type TurnCheckpointFiles,
+    type TurnCheckpointRestore,
+    type TurnCheckpointSummary,
+  } from "../diff/turnCheckpoints";
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
@@ -281,7 +292,10 @@
     Palette,
     PanelLeftOpen,
     PictureInPicture2,
+    RotateCcw,
     Send,
+    ShieldAlert,
+    ShieldCheck,
     Trash2,
     WrapText,
   } from "@lucide/svelte";
@@ -589,6 +603,16 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  const currentTurnId = $derived(
+    $repoStore.selectionKind === "turn" ? $repoStore.selectedTurnId : null,
+  );
+  const currentTurnAgainstId = $derived(
+    $repoStore.selectionKind === "turn" ? $repoStore.selectedTurnAgainstId : null,
+  );
+  const currentTurnCheckpointRef = $derived(
+    $repoStore.selectionKind === "turn" ? $repoStore.selectedTurnCheckpointRef : null,
+  );
+  const isTurnMode = $derived($repoStore.selectionKind === "turn" && currentTurnId !== null);
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -1098,13 +1122,14 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    $repoStore.selectionKind === "file" &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${currentTurnId ?? ""}\u0000${currentTurnAgainstId ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1114,7 +1139,7 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${currentTurnId ?? ""}\u0000${currentTurnAgainstId ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1417,8 +1442,123 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
+  // --- Turn checkpoint mode --------------------------------------------------
+  let turnCheckpoints = $state<TurnCheckpointSummary[]>([]);
+  let turnMetaRepo: string | null = null;
+  let turnMetaGuard: AsyncGuard | null = null;
+  let fetchedTurnFiles = $state<{
+    key: string;
+    files: TurnCheckpointFiles | null;
+    error: string | null;
+  } | null>(null);
+  let turnFilesFetchedFor: string | null = null;
+  let turnFilesGuard: AsyncGuard | null = null;
+  let turnRestoring = $state(false);
+
+  const activeTurn = $derived(
+    currentTurnId ? (turnCheckpoints.find((entry) => entry.id === currentTurnId) ?? null) : null,
+  );
+  const previousTurnIdForActive = $derived.by(() => {
+    if (!currentTurnId) return null;
+    const idx = turnCheckpoints.findIndex((entry) => entry.id === currentTurnId);
+    if (idx < 0 || idx + 1 >= turnCheckpoints.length) return null;
+    return turnCheckpoints[idx + 1].id;
+  });
+  const turnHasDiffBase = $derived(
+    currentTurnAgainstId !== null || activeTurn === null || activeTurn.parent !== null,
+  );
+  const turnFilesKey = $derived(
+    isTurnMode && currentTurnId ? `${currentTurnId}..${currentTurnAgainstId ?? "HEAD"}` : null,
+  );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (repo !== turnMetaRepo) {
+      turnMetaRepo = repo;
+      turnCheckpoints = [];
+      fetchedTurnFiles = null;
+      turnFilesFetchedFor = null;
+      turnMetaGuard?.cancel();
+      turnFilesGuard?.cancel();
+    }
+    if (!repo || !isTurnMode || !currentTurnId) return;
+    if (turnCheckpoints.some((entry) => entry.id === currentTurnId)) return;
+    turnMetaGuard?.cancel();
+    const guard = createAsyncGuard();
+    turnMetaGuard = guard;
+    void (async () => {
+      try {
+        const list = await listTurnCheckpoints(repo, 60);
+        if (guard.isLive()) turnCheckpoints = list.entries;
+      } catch {
+        // Metadata is supplemental; file listing and diff still work by turn id.
+      }
+    })();
+  });
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const key = turnFilesKey;
+    const turnId = currentTurnId;
+    const against = currentTurnAgainstId;
+    const checkpointRef = currentTurnCheckpointRef;
+    const hasBase = turnHasDiffBase;
+    void filesRetry;
+    if (!repo || !key || !turnId || !hasBase) {
+      turnFilesGuard?.cancel();
+      if (!key) turnFilesFetchedFor = null;
+      return;
+    }
+    if (turnFilesFetchedFor === key) return;
+    turnFilesFetchedFor = key;
+    turnFilesGuard?.cancel();
+    const guard = createAsyncGuard();
+    turnFilesGuard = guard;
+    void (async () => {
+      try {
+        const files = await invoke<TurnCheckpointFiles>("cmd_list_turn_checkpoint_files", {
+          repoPath: repo,
+          id: turnId,
+          against,
+        });
+        if (!guard.isLive()) return;
+        fetchedTurnFiles = { key, files, error: null };
+        if (
+          checkpointRef &&
+          $repoStore.selectionKind === "turn" &&
+          $repoStore.selectedTurnId === turnId &&
+          $repoStore.selectedTurnAgainstId === against &&
+          $repoStore.selectedFilePath === null &&
+          files.files.length > 0
+        ) {
+          const first = files.files[0];
+          void repoStore.selectTurnFileDiff(
+            turnId,
+            against,
+            checkpointRef,
+            first.path,
+            first.old_path ?? null,
+          );
+        }
+      } catch (error) {
+        if (guard.isLive()) fetchedTurnFiles = { key, files: null, error: formatError(error) };
+      }
+    })();
+  });
+
+  $effect(() => () => {
+    turnMetaGuard?.cancel();
+    turnFilesGuard?.cancel();
+  });
+
+  /** The current turn checkpoint's file list, when it has landed for this turn/base pair. */
+  const turnFilesRead = $derived(
+    turnFilesKey !== null && fetchedTurnFiles?.key === turnFilesKey ? fetchedTurnFiles : null,
+  );
+
   /** The files of the change on screen, from whichever source has them. */
-  const commitFiles = $derived.by<CommitFileChange[] | null>(() => {
+  const commitFiles = $derived.by<CommitFileLike[] | null>(() => {
+    if (turnFilesKey !== null) return turnFilesRead?.files?.files ?? null;
     if (compareKey !== null) return compareRead?.files?.files ?? null;
     const commitId = $repoStore.selectedCommitId;
     if (!commitId) return null;
@@ -1429,17 +1569,27 @@
 
   /** Why the file list of the change on screen is missing, when its read failed. */
   const filesError = $derived(
-    compareKey !== null
-      ? (compareRead?.error ?? null)
-      : fetchedFiles?.commitId === $repoStore.selectedCommitId
-        ? (fetchedFiles?.error ?? null)
-        : null,
+    turnFilesKey !== null
+      ? (turnFilesRead?.error ?? null)
+      : compareKey !== null
+        ? (compareRead?.error ?? null)
+        : fetchedFiles?.commitId === $repoStore.selectedCommitId
+          ? (fetchedFiles?.error ?? null)
+          : null,
   );
 
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              turnFilesKey !== null
+                ? "the files of this turn checkpoint"
+                : compareBase !== null
+                  ? "the files of the compared commits"
+                  : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1448,6 +1598,7 @@
   function retryCommitFiles(): void {
     fetchedFor = null;
     compareFetchedFor = null;
+    turnFilesFetchedFor = null;
     filesRetry += 1;
   }
 
@@ -1463,10 +1614,13 @@
       // on screen.
       commitFiles,
       commitFilesTruncated:
-        compareKey !== null
-          ? compareRead?.files?.truncated === true
-          : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+        turnFilesKey !== null
+          ? turnFilesRead?.files?.truncated === true
+          : compareKey !== null
+            ? compareRead?.files?.truncated === true
+            : details?.files_list_truncated === true,
+      commitFilesTotal:
+        turnFilesKey !== null || compareKey !== null ? 0 : (details?.files_total_count ?? 0),
       statuses: $repoStore.statuses,
     }),
   );
@@ -1487,6 +1641,9 @@
 
   /** What the rail's change line says is on screen. */
   const changeLabel = $derived.by(() => {
+    if (isTurnMode && currentTurnId) {
+      return `Turn · ${activeTurn?.label || currentTurnId}`;
+    }
     const commitId = currentCommitId;
     if (!commitId) {
       return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
@@ -1972,9 +2129,67 @@
     void repoStore.previewUncommitted();
   }
 
+  /** Opens a turn checkpoint in DiffViewer's dedicated turn selection mode. */
+  function pickTurnCheckpoint(
+    entry: TurnCheckpointSummary,
+    previousTurnId: string | null,
+    entries: readonly TurnCheckpointSummary[],
+  ): void {
+    turnCheckpoints = entries.length > 0 ? [...entries] : [entry];
+    railOpen = true;
+    railTab = "files";
+    turnFilesFetchedFor = null;
+    void repoStore.selectTurnDiff(entry.id, previousTurnId, entry.ref_name);
+  }
+
+  /** Toggles between Previous-turn and Since-HEAD comparison bases in turn mode. */
+  function setTurnCompareBase(againstPrevious: boolean): void {
+    if (!currentTurnId || !currentTurnCheckpointRef) return;
+    const nextAgainst = againstPrevious ? previousTurnIdForActive : null;
+    if (nextAgainst === currentTurnAgainstId) return;
+    turnFilesFetchedFor = null;
+    void repoStore.selectTurnDiff(currentTurnId, nextAgainst, currentTurnCheckpointRef);
+  }
+
+  async function restoreActiveTurn(): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !currentTurnId || !currentTurnCheckpointRef || turnRestoring) return;
+    turnRestoring = true;
+    try {
+      const target = activeTurn ?? {
+        id: currentTurnId,
+        ref_name: currentTurnCheckpointRef,
+        label: currentTurnId,
+      };
+      const outcome = await confirmAndRestoreTurnCheckpoint(repo, target, {
+        refreshRepo: (path) => repoStore.refresh(path),
+      });
+      if (outcome.status === "restored") {
+        handleTurnRestored(outcome.result);
+      }
+    } finally {
+      turnRestoring = false;
+    }
+  }
+
+  function handleTurnRestored(_result: TurnCheckpointRestore): void {
+    turnFilesFetchedFor = null;
+    filesRetry += 1;
+  }
+
   /** Opens a rail entry through whichever command its source requires. */
   function openRailEntry(entry: RailEntry): void {
     const commitId = $repoStore.selectedCommitId;
+    if (rail.source === "turn" && currentTurnId && currentTurnCheckpointRef) {
+      void repoStore.selectTurnFileDiff(
+        currentTurnId,
+        currentTurnAgainstId,
+        currentTurnCheckpointRef,
+        entry.path,
+        entry.oldPath ?? null,
+      );
+      return;
+    }
     if (rail.source === "compare" && commitId && compareBase) {
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
       return;
@@ -2360,11 +2575,21 @@
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
+      selectedTurnId: turnId,
+      selectedTurnAgainstId: turnAgainstId,
+      selectedTurnCheckpointRef: turnRef,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
     } = $repoStore;
-    if (selectionKind === "range" && path) {
+    if (selectionKind === "turn" && turnId && turnRef) {
+      if (path) {
+        const match = rail.entries.find((entry) => entry.path === path);
+        void repoStore.selectTurnFileDiff(turnId, turnAgainstId, turnRef, path, match?.oldPath ?? null);
+      } else {
+        void repoStore.selectTurnDiff(turnId, turnAgainstId, turnRef);
+      }
+    } else if (selectionKind === "range" && path) {
       const [from, to] = path.split("...");
       if (from && to) void repoStore.selectRangeDiff(from, to);
     } else if (selectionKind === "compare" && base && commitId) {
@@ -2837,6 +3062,105 @@
     </div>
   {/if}
 
+  {#if isTurnMode && currentTurnId}
+    <div
+      class="shrink-0 bg-surface/60 px-3 py-2 font-sans space-y-1.5"
+      data-testid="turn-context-banner"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <span class="inline-flex items-center gap-1 text-meta font-semibold text-textPrimary truncate">
+            <History size={13} class="shrink-0 text-accent" />
+            <span class="truncate">{activeTurn?.label || currentTurnId}</span>
+          </span>
+          {#if activeTurn}
+            <span class="font-mono text-micro text-textMuted">
+              {formatRelativeTurnTime(activeTurn.created_at)}
+            </span>
+            {#if activeTurn.branch}
+              <span class="gp-chip" data-tone="neutral">{activeTurn.branch}</span>
+            {/if}
+            {#if activeTurn.event}
+              <span class="font-mono text-micro text-textMuted">{activeTurn.event}</span>
+            {/if}
+          {/if}
+          {#if turnFilesRead?.files}
+            <span class="font-mono text-micro text-textMuted">
+              {shortHash(turnFilesRead.files.base_commit)} → {shortHash(turnFilesRead.files.commit)}
+            </span>
+          {:else if activeTurn}
+            <span class="font-mono text-micro text-textMuted">{shortHash(activeTurn.commit)}</span>
+          {/if}
+          {#if $repoStore.selectedDiffRedacted}
+            <span
+              class="gp-chip inline-flex items-center gap-1"
+              data-tone="warn"
+              data-testid="turn-redacted-badge"
+              title="Secret-like strings in this turn diff were redacted before rendering"
+            >
+              <ShieldCheck size={11} />
+              <span>Secrets redacted</span>
+            </span>
+          {/if}
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          {#if previousTurnIdForActive && (activeTurn === null || activeTurn.parent !== null)}
+            <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Turn diff base">
+              <button
+                type="button"
+                class="gp-seg-btn px-2! text-micro"
+                data-testid="turn-base-previous"
+                aria-pressed={currentTurnAgainstId !== null}
+                data-active={currentTurnAgainstId !== null ? "true" : "false"}
+                onclick={() => setTurnCompareBase(true)}
+              >
+                Previous turn
+              </button>
+              <button
+                type="button"
+                class="gp-seg-btn px-2! text-micro"
+                data-testid="turn-base-head"
+                aria-pressed={currentTurnAgainstId === null}
+                data-active={currentTurnAgainstId === null ? "true" : "false"}
+                onclick={() => setTurnCompareBase(false)}
+              >
+                Since HEAD
+              </button>
+            </div>
+          {/if}
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            data-testid="turn-banner-restore-btn"
+            disabled={turnRestoring || !currentTurnCheckpointRef}
+            onclick={() => void restoreActiveTurn()}
+            title="Restore worktree to this turn checkpoint"
+          >
+            <RotateCcw size={12} />
+            <span>{turnRestoring ? "Restoring…" : "Restore"}</span>
+          </button>
+        </div>
+      </div>
+
+      {#if activeTurn && (totalOmittedFiles(activeTurn.omissions) > 0 || activeTurn.omissions.wholesale)}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro flex flex-wrap items-center gap-x-2 gap-y-0.5"
+          data-testid="turn-omission-banner"
+          role="status"
+        >
+          <span class="inline-flex items-center gap-1 font-medium text-textPrimary">
+            <ShieldAlert size={12} class="text-warn shrink-0" />
+            <span>Checkpoint omissions:</span>
+          </span>
+          {#each formatOmissionSummary(activeTurn.omissions) as note (note)}
+            <span class="text-textMuted">{note}</span>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if rail.entries.length > 0}
     <div class="mx-3 mt-2 shrink-0">
       <!-- Named by its scope, because the header chip answers the same
@@ -2904,7 +3228,12 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              activeTurnId: currentTurnId,
+              onSelectTurn: pickTurnCheckpoint,
+              onRestored: handleTurnRestored,
+            }}
           />
         {/snippet}
       </DiffFileRail>

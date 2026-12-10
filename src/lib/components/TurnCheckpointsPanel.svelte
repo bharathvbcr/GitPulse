@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { repoStore } from "../stores/repoStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import { confirmAndRestoreTurnCheckpoint } from "../diff/turnCheckpointRestore";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
@@ -13,14 +15,25 @@
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
   interface Props {
     repoPath: string | null;
+    /** Currently active turn checkpoint id when DiffViewer owns the turn diff. */
+    activeTurnId?: string | null;
+    /** Hands off turn inspection to DiffViewer's dedicated turn selection mode. */
+    onSelectTurn?: (
+      entry: TurnCheckpointSummary,
+      previousTurnId: string | null,
+      entries: readonly TurnCheckpointSummary[],
+    ) => void;
+    /** Notifies the parent when a restore completes so turn lists/diffs can refresh. */
+    onRestored?: (result: TurnCheckpointRestore) => void;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, activeTurnId = null, onSelectTurn, onRestored }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -32,6 +45,7 @@
   let diffData = $state<TurnCheckpointDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
+  let restoringId = $state<string | null>(null);
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -99,8 +113,13 @@
   }
 
   function selectTurn(entry: TurnCheckpointSummary) {
+    const prevId = previousIdFor(entry.id);
+    if (onSelectTurn) {
+      onSelectTurn(entry, prevId, listData?.entries ?? []);
+      return;
+    }
     selected = entry;
-    const hasPrev = previousIdFor(entry.id) !== null;
+    const hasPrev = prevId !== null;
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
@@ -109,6 +128,23 @@
       return;
     }
     void loadDiffForSelected(hasPrev);
+  }
+
+  async function handleRestore(entry: TurnCheckpointSummary, event?: MouseEvent) {
+    event?.stopPropagation();
+    if (!repoPath || restoringId !== null) return;
+    restoringId = entry.id;
+    try {
+      const outcome = await confirmAndRestoreTurnCheckpoint(repoPath, entry, {
+        refreshRepo: (path) => repoStore.refresh(path),
+      });
+      if (outcome.status === "restored") {
+        onRestored?.(outcome.result);
+        void refresh();
+      }
+    } finally {
+      restoringId = null;
+    }
   }
 
   function backToList() {
@@ -164,6 +200,17 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-size="sm"
+        disabled={restoringId !== null}
+        onclick={() => void handleRestore(selected!)}
+        title="Restore worktree to this turn checkpoint"
+      >
+        <RotateCcw size={11} />
+        <span>{restoringId === selected.id ? "Restoring…" : "Restore"}</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
@@ -282,28 +329,49 @@
       {:else}
         {#each filtered as entry (entry.id)}
           {@const omitted = totalOmittedFiles(entry.omissions)}
-          <button
-            type="button"
-            class="w-full rounded border border-border/65 bg-background/60 px-2 py-1.5 text-left hover:border-accent/65 transition-colors space-y-1"
-            onclick={() => selectTurn(entry)}
+          {@const isActive = activeTurnId === entry.id}
+          <div
+            class="w-full rounded border {isActive ? 'border-accent/65 bg-accent/10' : 'border-border/65 bg-background/60 hover:border-accent/65'} transition-colors"
+            data-testid="turn-checkpoint-row"
+            data-active={isActive ? "true" : "false"}
           >
-            <div class="flex items-start justify-between gap-1.5">
-              <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
-              <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
+            <button
+              type="button"
+              class="w-full px-2 py-1.5 text-left space-y-1"
+              onclick={() => selectTurn(entry)}
+            >
+              <div class="flex items-start justify-between gap-1.5">
+                <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
+                <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
+              </div>
+              <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">
+                <span class="truncate">
+                  {entry.files} {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
+                </span>
+                <span class="shrink-0 flex items-center gap-1.5" title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}>
+                  {#if omitted > 0}
+                    <span class="text-warn" title="{omitted} omitted files">!{omitted}</span>
+                  {/if}
+                  {#if !entry.stats_complete}~{/if}<span class="text-ok">+{entry.additions}</span>
+                  <span class="text-danger">−{entry.deletions}</span>
+                </span>
+              </div>
+            </button>
+            <div class="flex items-center justify-end px-2 pb-1.5">
+              <button
+                type="button"
+                class="gp-btn text-micro!"
+                data-size="sm"
+                data-testid="turn-row-restore-btn"
+                disabled={restoringId !== null}
+                onclick={(event) => void handleRestore(entry, event)}
+                title="Restore worktree to this turn checkpoint"
+              >
+                <RotateCcw size={10} />
+                <span>{restoringId === entry.id ? "Restoring…" : "Restore"}</span>
+              </button>
             </div>
-            <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">
-              <span class="truncate">
-                {entry.files} {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
-              </span>
-              <span class="shrink-0 flex items-center gap-1.5" title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}>
-                {#if omitted > 0}
-                  <span class="text-warn" title="{omitted} omitted files">!{omitted}</span>
-                {/if}
-                {#if !entry.stats_complete}~{/if}<span class="text-ok">+{entry.additions}</span>
-                <span class="text-danger">−{entry.deletions}</span>
-              </span>
-            </div>
-          </button>
+          </div>
         {/each}
         {#if listData?.truncated}
           <div class="px-2 py-1 text-micro text-textMuted">

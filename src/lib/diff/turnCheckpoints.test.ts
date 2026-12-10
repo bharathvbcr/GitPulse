@@ -8,9 +8,11 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
   diffTurnCheckpoint,
+  diffTurnCheckpointFile,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  listTurnCheckpointFiles,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
@@ -77,6 +79,31 @@ describe("turnCheckpoints IPC wrappers", () => {
           worktreePath: "/tmp/wt",
           checkpointRef: "refs/gitpulse/turns/key/001",
           force: true,
+        },
+      ],
+    ]);
+  });
+
+  it("calls per-file list and redacted diff commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await listTurnCheckpointFiles("/tmp/repo", "turn-001", "turn-000");
+    await diffTurnCheckpointFile("/tmp/repo", "turn-001", "src/new.ts", {
+      against: "turn-000",
+      oldPath: "src/old.ts",
+    });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_turn_checkpoint_files",
+        { repoPath: "/tmp/repo", id: "turn-001", against: "turn-000" },
+      ],
+      [
+        "cmd_diff_turn_checkpoint_file",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-001",
+          against: "turn-000",
+          filePath: "src/new.ts",
+          oldPath: "src/old.ts",
         },
       ],
     ]);

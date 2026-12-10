@@ -20,7 +20,7 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+export type RailSource = "commit" | "compare" | "turn" | "worktree" | "none";
 
 export interface RailEntry {
   path: string;
@@ -54,6 +54,7 @@ export interface FileRail {
 /** Shape of `CommitFileChange`, structurally so this module imports no store. */
 export interface CommitFileLike {
   path: string;
+  old_path?: string | null;
   status_code: string;
   additions: number;
   deletions: number;
@@ -76,7 +77,7 @@ export interface WorktreeFileLike {
 
 export interface RailInput {
   /** How the current selection was made. */
-  selectionKind: "file" | "commit" | "range" | "compare";
+  selectionKind: "file" | "commit" | "range" | "compare" | "turn";
   /**
    * The changed files of the selection on screen: the commit's for a commit,
    * the comparison's for a compare. Null while they have not landed.
@@ -106,7 +107,11 @@ export const EMPTY_RAIL: FileRail = {
  * comparison (`base..target`) does: its file list is a read of its own.
  */
 export function buildFileRail(input: RailInput): FileRail {
-  if (input.selectionKind === "commit" || input.selectionKind === "compare") {
+  if (
+    input.selectionKind === "commit" ||
+    input.selectionKind === "compare" ||
+    input.selectionKind === "turn"
+  ) {
     const files = input.commitFiles;
     // Null means the details have not landed yet — distinct from a commit
     // that genuinely changed nothing, which is why the rail renders nothing
@@ -116,6 +121,7 @@ export function buildFileRail(input: RailInput): FileRail {
       source: input.selectionKind,
       entries: files.map((file) => ({
         path: file.path,
+        oldPath: file.old_path ?? undefined,
         statusCode: file.status_code,
         additions: file.additions,
         deletions: file.deletions,

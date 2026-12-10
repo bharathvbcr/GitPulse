@@ -135,7 +135,9 @@
       ? "Commit files"
       : rail.source === "compare"
         ? "Compared files"
-        : "Changed files",
+        : rail.source === "turn"
+          ? "Turn files"
+          : "Changed files",
   );
 
   const viewedCount = $derived(

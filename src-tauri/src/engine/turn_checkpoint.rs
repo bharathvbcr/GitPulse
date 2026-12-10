@@ -65,7 +65,7 @@
 //!   lock, so a long capture never blocks a user's commit. A second request for
 //!   a worktree whose capture is running is answered `coalesced`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -79,7 +79,7 @@ use sha2::{Digest, Sha256};
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    sandbox_join, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -1424,6 +1424,315 @@ fn resolve_checkpoint(repo: &Path, key: &str, id: &str) -> Result<String, String
     Ok(oid)
 }
 
+fn resolve_diff_endpoints(
+    repo: &Path,
+    id: &str,
+    against: Option<&str>,
+) -> Result<(String, String), String> {
+    let line = resolve_line(repo)?;
+    let commit = resolve_checkpoint(repo, &line.key, id)?;
+    let base = match against {
+        Some(other) => resolve_checkpoint(repo, &line.key, other)?,
+        None => commit_tree_and_parent(repo, &commit)?
+            .1
+            .ok_or("the checkpoint has no parent commit to compare with")?,
+    };
+    Ok((base, commit))
+}
+
+fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+/// One changed file between two turn checkpoint states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFileChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status_code: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// File list for a turn checkpoint diff (`list_turn_checkpoint_files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFiles {
+    pub id: String,
+    pub against: Option<String>,
+    pub base_commit: String,
+    pub commit: String,
+    pub files: Vec<TurnCheckpointFileChange>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+}
+
+/// Redacted single-file patch for a turn checkpoint (`diff_turn_checkpoint_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFileDiff {
+    pub id: String,
+    pub against: Option<String>,
+    pub base_commit: String,
+    pub commit: String,
+    pub file_path: String,
+    pub text: String,
+    pub truncated: bool,
+    pub truncation_reason: Option<String>,
+    pub redacted: bool,
+}
+
+fn parse_turn_name_status_z(stdout: &str) -> HashMap<String, (String, Option<String>)> {
+    let mut map = HashMap::new();
+    let mut tokens = stdout.split('\0');
+    while let Some(raw_status) = tokens.next() {
+        let status = raw_status.trim_start_matches('\n');
+        if status.is_empty() {
+            continue;
+        }
+        let code = status.chars().next().unwrap_or('M');
+        if code == 'R' || code == 'C' {
+            let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
+                break;
+            };
+            if !new.is_empty() {
+                map.insert(
+                    new.to_string(),
+                    (code.to_string(), (!old.is_empty()).then(|| old.to_string())),
+                );
+            }
+        } else {
+            let Some(path) = tokens.next() else {
+                break;
+            };
+            if !path.is_empty() {
+                map.insert(path.to_string(), (code.to_string(), None));
+            }
+        }
+    }
+    map
+}
+
+fn parse_turn_numstat_z(
+    stdout: &str,
+    statuses: &HashMap<String, (String, Option<String>)>,
+) -> Vec<TurnCheckpointFileChange> {
+    let mut files = Vec::new();
+    let mut tokens = stdout.split('\0');
+    while let Some(head) = tokens.next() {
+        let head = head.trim_start_matches('\n');
+        let mut fields = head.splitn(3, '\t');
+        let add_s = fields.next().unwrap_or("");
+        let Some(del_s) = fields.next() else {
+            continue;
+        };
+        let binary = add_s == "-" && del_s == "-";
+        let additions = add_s.parse::<usize>().unwrap_or(0);
+        let deletions = del_s.parse::<usize>().unwrap_or(0);
+        let path_field = fields.next().unwrap_or("");
+        let (numstat_old, path) = if path_field.is_empty() {
+            match (tokens.next(), tokens.next()) {
+                (Some(old), Some(new)) if !old.is_empty() && !new.is_empty() => {
+                    (Some(old.to_string()), new.to_string())
+                }
+                (Some(only), _) if !only.is_empty() => (None, only.to_string()),
+                _ => continue,
+            }
+        } else {
+            (None, path_field.to_string())
+        };
+        let (status_code, old_path) = if let Some((code, status_old)) = statuses.get(&path) {
+            (code.clone(), numstat_old.or_else(|| status_old.clone()))
+        } else {
+            let code = match (&numstat_old, binary) {
+                (Some(_), _) => "R",
+                (None, true) => "B",
+                (None, false) => "M",
+            };
+            (code.to_string(), numstat_old)
+        };
+        files.push(TurnCheckpointFileChange {
+            path,
+            old_path,
+            status_code,
+            additions,
+            deletions,
+        });
+    }
+    files
+}
+
+fn find_turn_rename_source(
+    repo: &Path,
+    base: &str,
+    commit: &str,
+    file_path: &str,
+) -> Result<Option<String>, String> {
+    let (stdout, _) = git_text_capped(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--name-status",
+            "--diff-filter=RC",
+            "-z",
+            base,
+            commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+    let mut tokens = stdout.split('\0');
+    while let (Some(_status), Some(old), Some(new)) = (tokens.next(), tokens.next(), tokens.next())
+    {
+        if new == file_path && !old.is_empty() {
+            return Ok(Some(old.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Lists the changed files from `against` (or the checkpoint's parent commit)
+/// to checkpoint `id` with `-M` rename detection enabled.
+pub fn list_turn_checkpoint_files(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+) -> Result<TurnCheckpointFiles, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let (base, commit) = resolve_diff_endpoints(&repo, id, against)?;
+    let (numstat, numstat_cut) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--numstat",
+            "-z",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+    let (name_status, status_cut) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--name-status",
+            "-z",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+    let statuses = parse_turn_name_status_z(&name_status);
+    let files = parse_turn_numstat_z(&numstat, &statuses);
+    let cut = numstat_cut.or(status_cut);
+    Ok(TurnCheckpointFiles {
+        id: id.to_string(),
+        against: against.map(str::to_string),
+        base_commit: base,
+        commit,
+        files,
+        truncated: cut.is_some(),
+        truncation_reason: cut.map(|reason| reason.describe()),
+    })
+}
+
+/// The redacted patch for a single file from `against` (or the checkpoint's
+/// parent commit) to checkpoint `id`, with `-M` rename pairing and
+/// `dc_redact::redact_secrets` always enforced.
+pub fn diff_turn_checkpoint_file(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+    file_path: &str,
+    old_path: Option<&str>,
+) -> Result<TurnCheckpointFileDiff, String> {
+    if file_path.is_empty() {
+        return Err("file path must not be empty".into());
+    }
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    sandbox_join(&repo, file_path)?;
+    if let Some(old) = old_path.filter(|s| !s.is_empty()) {
+        sandbox_join(&repo, old)?;
+    }
+    let (base, commit) = resolve_diff_endpoints(&repo, id, against)?;
+
+    let run_file_diff = |specs: &[String]| {
+        let mut args: Vec<&str> = vec![
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--unified=3",
+            &base,
+            &commit,
+            "--",
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        git_text_capped(&repo, &args, crate::engine::budget::MAX_DIFF_BYTES)
+            .map_err(|e| e.message().to_string())
+    };
+
+    let mut specs = vec![literal_pathspec(file_path)];
+    if let Some(old) = old_path.filter(|s| !s.is_empty() && *s != file_path) {
+        specs.push(literal_pathspec(old));
+    }
+
+    let (mut raw_patch, mut cut) = run_file_diff(&specs)?;
+    if old_path.is_none()
+        && (raw_patch.starts_with("new file mode ") || raw_patch.contains("\nnew file mode "))
+    {
+        if let Some(source) = find_turn_rename_source(&repo, &base, &commit, file_path)? {
+            if source != file_path {
+                sandbox_join(&repo, &source)?;
+                specs.push(literal_pathspec(&source));
+                let (paired_patch, paired_cut) = run_file_diff(&specs)?;
+                if !paired_patch.is_empty() {
+                    raw_patch = paired_patch;
+                    cut = paired_cut;
+                }
+            }
+        }
+    }
+
+    let text = if cut.is_some() {
+        crate::engine::budget::drop_partial_last_line(raw_patch)
+    } else {
+        raw_patch
+    };
+    let redacted_text = dc_redact::redact_secrets(&text);
+    Ok(TurnCheckpointFileDiff {
+        id: id.to_string(),
+        against: against.map(str::to_string),
+        base_commit: base,
+        commit,
+        file_path: file_path.to_string(),
+        redacted: redacted_text != text,
+        text: redacted_text,
+        truncated: cut.is_some(),
+        truncation_reason: cut.map(|reason| reason.describe()),
+    })
+}
+
 /// The patch from `against` (or the checkpoint's parent commit) to the
 /// checkpoint `id`, bounded, with external diff drivers and textconv off.
 pub fn diff_turn_checkpoint(
@@ -1432,14 +1741,7 @@ pub fn diff_turn_checkpoint(
     against: Option<&str>,
 ) -> Result<TurnCheckpointDiff, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
-    let line = resolve_line(&repo)?;
-    let commit = resolve_checkpoint(&repo, &line.key, id)?;
-    let base = match against {
-        Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
-        None => commit_tree_and_parent(&repo, &commit)?
-            .1
-            .ok_or("the checkpoint has no parent commit to compare with")?,
-    };
+    let (base, commit) = resolve_diff_endpoints(&repo, id, against)?;
     let (patch, incomplete) = git_text_capped(
         &repo,
         &[
