@@ -7,7 +7,11 @@ import { askText } from "../stores/modalStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
-import { disabledFeatures } from "../features/featureStore";
+import { disabledFeatures, featureStore } from "../features/featureStore";
+import { focusModeStore } from "../stores/focusModeStore";
+import { WORKSPACE_PRESETS } from "../settings/profiles";
+import { panelModes } from "../ui/panelMode";
+import { runRegisteredAction } from "./actionRegistry";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
 import { requestTreeReveal } from "../files/revealRequests";
@@ -198,6 +202,10 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
+  const iface = get(interfaceStore);
+  const focusActive = get(focusModeStore).active;
+  const currentPanelModes = get(panelModes);
+  const disabled = disabledFeatures();
   const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
     { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
       interfaceStore.setGlobalSurface("repository");
@@ -297,6 +305,88 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
+    {
+      id: "focus.toggle",
+      label: focusActive
+        ? "Toggle Agent Focus — exit and restore hidden views"
+        : "Toggle Agent Focus — keep Work, Mavi and terminal dock",
+      description: focusActive
+        ? "Restore the views, active tab, and dock state saved before entering Agent Focus."
+        : "Hide secondary views and focus Work, Mavi, and the terminal dock.",
+      keywords: "focus.toggle agent focus mode enter exit toggle views",
+      category: "Layout",
+      icon: Layers,
+      shortcut: "⌘⇧Z",
+      badge: focusActive ? "Active" : undefined,
+      action: () => runRegisteredAction("focus.toggle", disabled),
+    },
+    {
+      id: "layout.sidebarSide",
+      label: iface.sidebarSide === "left" ? "Move sidebar to right" : "Move sidebar to left",
+      description: `Current: ${iface.sidebarSide} · Flip the repository sidebar between left and right.`,
+      keywords: "layout.sidebarSide sidebar side left right position flip move",
+      category: "Layout",
+      icon: LayoutGrid,
+      action: () => runRegisteredAction("layout.sidebarSide", disabled),
+    },
+    {
+      id: "layout.dockPosition",
+      label: iface.terminalDockPosition === "bottom" ? "Move terminal dock to right" : "Move terminal dock to bottom",
+      description: `Current: ${iface.terminalDockPosition} · Move the terminal dock between bottom and right.`,
+      keywords: "layout.dockPosition terminal dock position bottom right move",
+      category: "Layout",
+      icon: Terminal,
+      action: () => runRegisteredAction("layout.dockPosition", disabled),
+    },
+    {
+      id: "layout.density",
+      label: "Cycle interface density",
+      description: `Current: ${iface.density} · Switch between compact, comfortable, and spacious density.`,
+      keywords: "layout.density density compact comfortable spacious spacing layout",
+      category: "Layout",
+      icon: LayoutGrid,
+      action: () => runRegisteredAction("layout.density", disabled),
+    },
+    {
+      id: "layout.panelMode.sidebar",
+      label: "Toggle sidebar panel mode",
+      description: `Current: ${currentPanelModes.sidebar} · Switch the sidebar between docked and overlay.`,
+      keywords: "layout.panelMode.sidebar sidebar panel mode docked overlay float",
+      category: "Layout",
+      icon: LayoutGrid,
+      action: () => runRegisteredAction("layout.panelMode.sidebar", disabled),
+    },
+    {
+      id: "layout.panelMode.dock",
+      label: "Toggle terminal dock panel mode",
+      description: `Current: ${currentPanelModes.dock} · Switch the terminal dock between docked and overlay.`,
+      keywords: "layout.panelMode.dock terminal dock panel mode docked overlay float",
+      category: "Layout",
+      icon: Terminal,
+      action: () => runRegisteredAction("layout.panelMode.dock", disabled),
+    },
+    ...WORKSPACE_PRESETS.map((preset) => ({
+      id: `preset:${preset.id}`,
+      label: `Apply workspace preset: ${preset.name}`,
+      description: preset.summary,
+      keywords: `workspace preset profile mode layout ${preset.id} ${preset.name}`,
+      category: "Layout",
+      icon: Layers,
+      badge: iface.activeProfileId === preset.id ? "Active" : undefined,
+      action: async () => {
+        // Rust owns disabled features, so save them first; abort the whole preset if refused.
+        const saved = await featureStore.save(preset.disabledFeatures);
+        if (!saved) {
+          const reason = get(featureStore).error ?? "Feature settings couldn't be saved.";
+          const message = `"${preset.name}" was not applied: ${reason}`;
+          toastStore.add({ kind: "error", message });
+          return { ok: false, error: message };
+        }
+        interfaceStore.applySettingsPatch(preset.prefsPatch);
+        toastStore.add({ kind: "success", message: `Applied "${preset.name}" preset.` });
+        return { ok: true };
+      },
+    })),
     { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",

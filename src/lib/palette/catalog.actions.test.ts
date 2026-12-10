@@ -3,6 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore, type RepoState } from "../stores/repoStore";
+import { focusModeStore } from "../stores/focusModeStore";
+import { featureStore } from "../features/featureStore";
+import { HIDDEN_REASON } from "../features/clamp";
+import { panelModes } from "../ui/panelMode";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
 import { toastStore } from "../stores/toastStore";
@@ -104,5 +108,87 @@ describe("palette commands that hand off to the stores and views", () => {
     vi.mocked(copyText).mockResolvedValueOnce(false);
     await find(ready(), "terminal_flicker").action();
     expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "warning" }));
+  });
+
+  it("executes all 6 layout and focus commands from the Command Palette", async () => {
+    interfaceStore.reset();
+    focusModeStore.exit();
+    panelModes.set("sidebar", "docked");
+    panelModes.set("dock", "docked");
+
+    const state = ready();
+    await find(state, "focus.toggle").action();
+    expect(get(focusModeStore).active).toBe(true);
+    await find(state, "focus.toggle").action();
+    expect(get(focusModeStore).active).toBe(false);
+
+    await find(state, "layout.sidebarSide").action();
+    expect(get(interfaceStore).sidebarSide).toBe("right");
+
+    await find(state, "layout.dockPosition").action();
+    expect(get(interfaceStore).terminalDockPosition).toBe("right");
+
+    interfaceStore.setDensity("compact");
+    await find(state, "layout.density").action();
+    expect(get(interfaceStore).density).toBe("comfortable");
+
+    await find(state, "layout.panelMode.sidebar").action();
+    expect(get(panelModes).sidebar).toBe("overlay");
+
+    await find(state, "layout.panelMode.dock").action();
+    expect(get(panelModes).dock).toBe("overlay");
+  });
+
+  it("gates dock layout palette commands when hide:terminal is active", () => {
+    const sub = vi.spyOn(featureStore, "subscribe").mockImplementation((run) => {
+      run({ disabled: ["hide:terminal"], unknown: [], unreadable: false, error: null, loaded: true });
+      return () => {};
+    });
+    try {
+      const commands = buildCommands(ready(), () => {});
+      expect(commands.find((c) => c.id === "layout.dockPosition")?.disabledReason).toBe(HIDDEN_REASON);
+      expect(commands.find((c) => c.id === "layout.panelMode.dock")?.disabledReason).toBe(HIDDEN_REASON);
+      expect(commands.find((c) => c.id === "focus.toggle")?.disabledReason).toBeUndefined();
+      expect(commands.find((c) => c.id === "layout.sidebarSide")?.disabledReason).toBeUndefined();
+    } finally {
+      sub.mockRestore();
+    }
+  });
+
+  it("applies built-in workspace presets by saving disabledFeatures before patching interfaceStore", async () => {
+    interfaceStore.reset();
+    const order: string[] = [];
+    const save = vi.spyOn(featureStore, "save").mockImplementation(async () => {
+      order.push("featureStore.save");
+      return true;
+    });
+    const patch = vi.spyOn(interfaceStore, "applySettingsPatch").mockImplementation((p) => {
+      order.push("interfaceStore.applySettingsPatch");
+      // Call through isn't needed for order check, but let's verify patch payload too.
+      expect(p.sidebarSide).toBe("left");
+      expect(p.terminalDockPosition).toBe("bottom");
+      expect(p.density).toBe("compact");
+      expect(p.diffLayout).toBe("unified");
+    });
+    const toast = vi.spyOn(toastStore, "add").mockImplementation(() => 0 as never);
+
+    const result = await find(ready(), "preset:minimal").action();
+    expect(result).toEqual({ ok: true });
+    expect(order).toEqual(["featureStore.save", "interfaceStore.applySettingsPatch"]);
+    expect(save).toHaveBeenCalledWith(expect.arrayContaining(["view:mavi", "view:insights"]));
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "success" }));
+  });
+
+  it("aborts preset application and reports feedback when Rust refuses featureStore.save", async () => {
+    const save = vi.spyOn(featureStore, "save").mockResolvedValue(false);
+    const patch = vi.spyOn(interfaceStore, "applySettingsPatch");
+    const toast = vi.spyOn(toastStore, "add").mockImplementation(() => 0 as never);
+
+    const result = await find(ready(), "preset:pure-git").action();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(patch).not.toHaveBeenCalled();
+    expect(result).toEqual(expect.objectContaining({ ok: false, error: expect.stringContaining("Pure Git") }));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "error" }));
   });
 });

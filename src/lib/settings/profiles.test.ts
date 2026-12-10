@@ -81,6 +81,29 @@ describe("profiles export/import and presets", () => {
     expect(WORKSPACE_PRESETS.map((p) => p.id)).toEqual(["full-agentic", "pure-git", "minimal"]);
   });
 
+  it("includes sidebarSide, terminalDockPosition, density, and diffLayout on every built-in preset", () => {
+    interfaceStore.reset();
+    for (const preset of WORKSPACE_PRESETS) {
+      expect(preset.prefsPatch.sidebarSide, preset.id).toBeDefined();
+      expect(preset.prefsPatch.terminalDockPosition, preset.id).toBeDefined();
+      expect(preset.prefsPatch.density, preset.id).toBeDefined();
+      expect(preset.prefsPatch.diffLayout, preset.id).toBeDefined();
+
+      // Mutate geometry away from the preset, then apply and verify all four update.
+      interfaceStore.setSidebarSide("right");
+      interfaceStore.setTerminalDockPosition("right");
+      interfaceStore.setDensity("spacious");
+      interfaceStore.setDiffLayout(preset.prefsPatch.diffLayout === "split" ? "unified" : "split");
+
+      interfaceStore.applySettingsPatch(preset.prefsPatch);
+      const prefs = get(interfaceStore);
+      expect(prefs.sidebarSide, preset.id).toBe(preset.prefsPatch.sidebarSide);
+      expect(prefs.terminalDockPosition, preset.id).toBe(preset.prefsPatch.terminalDockPosition);
+      expect(prefs.density, preset.id).toBe(preset.prefsPatch.density);
+      expect(prefs.diffLayout, preset.id).toBe(preset.prefsPatch.diffLayout);
+    }
+  });
+
   it("only turns off ids the one grammar knows, and never a hide or a pinned id", () => {
     const known = new Set(FEATURE_CATALOG.map((entry) => entry.id));
     for (const preset of WORKSPACE_PRESETS) {

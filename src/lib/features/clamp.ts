@@ -167,7 +167,9 @@ export function featureReasonForItem(
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
-  if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
+  if (itemId === "terminal-dock" || itemId === "layout.dockPosition" || itemId === "layout.panelMode.dock") {
+    return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
+  }
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);
   if (!view) return undefined;
