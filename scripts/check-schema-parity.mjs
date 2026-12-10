@@ -365,8 +365,217 @@ export function schemasAt(devcouncil, rev, run = spawnSync, registry = SCHEMAS) 
 }
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
+export const ENVELOPE_PARITY_READER = "Waylode MCP envelope (vs devmap-serve budgeted_envelope)";
+export const STATUS_PARITY_READER = "Waylode MCP status readiness (vs devmap-serve status)";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+
+export const SHARED_ENVELOPE_KEYS = Object.freeze([
+  "source_freshness",
+  "items",
+  "shown",
+  "hidden",
+  "total",
+  "truncated",
+  "walk_incomplete",
+  "note",
+]);
+
+export const SHARED_STATUS_KEYS = Object.freeze([
+  "source_freshness",
+  "query_ready",
+  "schema_outdated",
+  "rebuild_required",
+  "degraded_reason",
+]);
+
+/**
+ * Finds the matching `}` for the `{` at `openIndex` in comment-blanked Rust
+ * source, skipping string literals so braces inside descriptions are ignored.
+ *
+ * @param {string} code
+ * @param {number} openIndex
+ * @returns {number} index of matching `}`, or -1
+ */
+function findMatchingBrace(code, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === '"') {
+      i++;
+      while (i < code.length && code[i] !== '"') {
+        if (code[i] === "\\") i++;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts top-level property names and their normalized JSON Schema `"type"`
+ * from a Rust `json!({ ... "properties": { ... } ... })` block following
+ * `anchor`.
+ *
+ * @param {string} source
+ * @param {RegExp} anchor
+ * @returns {Record<string, string> | null}
+ */
+export function extractSchemaProperties(source, anchor) {
+  const code = withoutComments(source);
+  const startMatch = anchor.exec(code);
+  if (startMatch === null) return null;
+  const propsMatch = /"properties"\s*:\s*\{/.exec(code.slice(startMatch.index));
+  if (propsMatch === null) return null;
+  const openBrace = startMatch.index + propsMatch.index + propsMatch[0].length - 1;
+  const closeBrace = findMatchingBrace(code, openBrace);
+  if (closeBrace === -1) return null;
+
+  const body = code.slice(openBrace + 1, closeBrace);
+  /** @type {Record<string, string>} */
+  const out = {};
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /[\s,]/.test(body[i])) i++;
+    if (i >= body.length) break;
+    const keyMatch = /^"([^"]+)"\s*:\s*\{/.exec(body.slice(i));
+    if (keyMatch === null) {
+      i++;
+      continue;
+    }
+    const key = keyMatch[1];
+    const propOpen = i + keyMatch[0].length - 1;
+    const propClose = findMatchingBrace(body, propOpen);
+    if (propClose === -1) return null;
+    const propBody = body.slice(propOpen + 1, propClose);
+    const single = /"type"\s*:\s*"([^"]+)"/.exec(propBody);
+    const union = /"type"\s*:\s*\[([^\]]+)\]/.exec(propBody);
+    if (single !== null) {
+      out[key] = single[1];
+    } else if (union !== null) {
+      const types = [...union[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+      if (types.length > 0) out[key] = types.join("|");
+    }
+    i = propClose + 1;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** @param {string} source */
+export function waylodeEnvelopeProperties(source) {
+  return extractSchemaProperties(source, /\bfn\s+envelope_schema\b/);
+}
+
+/** @param {string} source */
+export function upstreamEnvelopeProperties(source) {
+  return extractSchemaProperties(source, /\bfn\s+budgeted_envelope\b/);
+}
+
+/** @param {string} source */
+export function waylodeStatusProperties(source) {
+  return extractSchemaProperties(source, /\bfn\s+status_output_schema\b/);
+}
+
+/** @param {string} source */
+export function upstreamStatusProperties(source) {
+  return extractSchemaProperties(source, /"status"\s*=>\s*json!\s*\(\s*\{/);
+}
+
+/**
+ * Compares required shared schema properties and types between Waylode and
+ * DevCouncil's `devmap-serve`.
+ *
+ * @param {string} reader
+ * @param {readonly string[]} keys
+ * @param {Record<string, string> | null} waylode
+ * @param {Record<string, string> | null} upstream
+ * @returns {Row}
+ */
+export function schemaPropertiesParityRow(reader, keys, waylode, upstream) {
+  if (waylode === null) {
+    return { reader, verdict: "unverifiable", detail: `Waylode schema properties unreadable in ${GITPULSE_TOOLS_FILE}` };
+  }
+  if (upstream === null) {
+    return { reader, verdict: "unverifiable", detail: `upstream schema properties unreadable in ${UPSTREAM_TOOLS_FILE}` };
+  }
+  /** @type {string[]} */
+  const diffs = [];
+  for (const key of keys) {
+    const w = waylode[key];
+    const u = upstream[key];
+    if (w === undefined && u === undefined) {
+      diffs.push(`${key} missing in both`);
+    } else if (w === undefined) {
+      diffs.push(`${key} missing in waylode-mcp (devmap-serve has ${u})`);
+    } else if (u === undefined) {
+      diffs.push(`${key} missing in devmap-serve (waylode-mcp has ${w})`);
+    } else if (w !== u) {
+      diffs.push(`${key}: waylode-mcp=${w} vs devmap-serve=${u}`);
+    }
+  }
+  if (diffs.length > 0) {
+    return { reader, verdict: "stale", detail: diffs.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `${keys.length} shared properties match (${keys.join(", ")})` };
+}
+
+/**
+ * @param {Record<string, string> | null} waylode
+ * @param {Record<string, string> | null} upstream
+ * @returns {Row}
+ */
+export function envelopeParityRow(waylode, upstream) {
+  return schemaPropertiesParityRow(ENVELOPE_PARITY_READER, SHARED_ENVELOPE_KEYS, waylode, upstream);
+}
+
+/**
+ * @param {Record<string, string> | null} waylode
+ * @param {Record<string, string> | null} upstream
+ * @returns {Row}
+ */
+export function statusParityRow(waylode, upstream) {
+  return schemaPropertiesParityRow(STATUS_PARITY_READER, SHARED_STATUS_KEYS, waylode, upstream);
+}
+
+/**
+ * Reads Waylode's `devmap_parity.rs` and DevCouncil's `devmap-serve/src/mcp.rs`
+ * from disk and returns the envelope and status readiness parity rows.
+ *
+ * @param {string} devcouncil
+ * @returns {[Row, Row]}
+ */
+export function mcpContractParityRowsIn(devcouncil) {
+  /** @type {string | null} */
+  let waylodeSrc = null;
+  /** @type {string | null} */
+  let upstreamSrc = null;
+  try {
+    waylodeSrc = readFileSync(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE), "utf8");
+  } catch {
+    // reported as unverifiable
+  }
+  try {
+    upstreamSrc = readFileSync(path.join(devcouncil, OWNER_PREFIX, UPSTREAM_TOOLS_FILE), "utf8");
+  } catch {
+    // reported as unverifiable
+  }
+  return [
+    envelopeParityRow(
+      waylodeSrc === null ? null : waylodeEnvelopeProperties(waylodeSrc),
+      upstreamSrc === null ? null : upstreamEnvelopeProperties(upstreamSrc),
+    ),
+    statusParityRow(
+      waylodeSrc === null ? null : waylodeStatusProperties(waylodeSrc),
+      upstreamSrc === null ? null : upstreamStatusProperties(upstreamSrc),
+    ),
+  ];
+}
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -874,6 +1083,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   const rows = readings.map((reading) => judge(owner, reading, registry));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  rows.push(...mcpContractParityRowsIn(devcouncil));
   return { owner, ownerError: null, devcouncil, registry, rows };
 }
 
