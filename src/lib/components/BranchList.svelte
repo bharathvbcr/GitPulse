@@ -1259,10 +1259,7 @@
   children with roving tabindex; faking it announces broken structure to
   screen readers. Rows stay real buttons so native semantics carry instead.
 -->
-<!-- Justified: the Branches region stays focusable and handles arrow-key
-     navigation across rows (while keeping native `<button>` semantics rather
-     than faking an ARIA tree). Removing `tabindex="0"` or `onkeydown` would
-     make keyboard row navigation unreachable. -->
+<!-- Justified: the Branches region stays focusable (`tabindex="0"`) and handles arrow-key navigation (`onkeydown`) across native button rows rather than faking an ARIA tree. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
