@@ -314,6 +314,30 @@ describe("HostLoadSection", () => {
     expect(saved.settings.interval_secs).toBe(300);
     expect(get(manviSteward).settings.interval_secs).toBe(300);
   });
+
+  it("renders Health · Host load header with Memory: critical badge and top-right Admit anyway button when refusing", async () => {
+    const severe = hostLoadStatusFixture();
+    severe.sensor.level = "critical";
+    severe.governor.verdict.admit = false;
+    severe.governor.verdict.tier = "severe";
+    severe.governor.override_remaining_s = null;
+    vi.mocked(invoke).mockResolvedValueOnce(severe);
+    await refreshHostLoad();
+
+    const body = render(HostLoadSection).body;
+    expect(body).toContain('data-testid="host-load-header"');
+    expect(body).toContain("Health · Host load");
+    expect(body).toContain('data-testid="host-load-memory-badge"');
+    expect(body).toContain("Memory: critical");
+    expect(body).toContain('data-testid="host-load-admit-anyway"');
+    expect(body).toContain("Admit anyway");
+
+    const leasesSource = readFileSync(new URL("./HostLoadLeases.svelte", import.meta.url), "utf8");
+    expect(leasesSource).toContain("Resource Queue");
+    expect(leasesSource).toContain("Agent launch queue");
+    expect(leasesSource).toContain("Build slot queue");
+    expect(leasesSource).toContain('data-testid="host-load-cancel-launch"');
+  });
 });
 
 const source = readFileSync(new URL("./HostLoadSection.svelte", import.meta.url), "utf8");

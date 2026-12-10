@@ -10,7 +10,7 @@
 
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
-import { waitingLabel } from "../health/leases";
+import { launchWaitingLabel, waitingLabel } from "../health/leases";
 import type { LeaseWaiter } from "../stores/hostLoadStore";
 import { isProvablyIdle, type TerminalContext } from "./sessionContext";
 import {
@@ -207,6 +207,8 @@ export function terminalPillView(
     activity?: Readonly<Record<string, TerminalContext | null | undefined>>;
     /** Builds waiting for a lease slot; a session at its head of one says so. Absent says nothing. */
     buildQueue?: readonly LeaseWaiter[];
+    /** Agent launches waiting for a launch slot; takes precedence over buildQueue if both match. */
+    launchQueue?: readonly LeaseWaiter[];
     identity?: PathIdentityOptions;
     /** Open dock tab count in the current repository (including Browser/File tabs). */
     openTabs?: number;
@@ -247,7 +249,10 @@ export function terminalPillView(
   const views = ranked.map((session): PillSessionView => {
     const context = input.activity?.[session.key] ?? null;
     const launcherKind = inferLauncherKind(session);
-    const waiting = session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null;
+    const launchWait =
+      session.sessionId && input.launchQueue ? launchWaitingLabel(input.launchQueue, session.sessionId) : null;
+    const waiting =
+      launchWait ?? (session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null);
     const phrase = waiting ?? activityPhrase(session.status, context, launcherKind);
     const place = placeOf(context?.cwd ?? session.checkout, context?.repo_dir);
     const agentLabel = launcherLabel(launcherKind);

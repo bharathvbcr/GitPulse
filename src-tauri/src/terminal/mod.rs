@@ -4877,8 +4877,38 @@ pub(crate) fn spawn_at_with_isolation(
     // refuse under severe memory pressure; the user's own interactive shell
     // (no program and not orchestrated) is never gated.
     if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
-        crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
-            .map_err(|refused| refused.message())?;
+        #[cfg(unix)]
+        {
+            let (source, priority) = if orchestrated.is_some() {
+                ("orchestrator", crate::sysload::lease::Priority::Run)
+            } else {
+                ("terminal", crate::sysload::lease::Priority::Terminal)
+            };
+            let label = program
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("agent")
+                .to_string();
+            let req = crate::sysload::lease::LaunchRequest {
+                site: crate::sysload::Site::PtySpawn,
+                repo_path: repo.to_string_lossy().into_owned(),
+                source: source.to_string(),
+                label,
+                priority,
+                terminal_session: orchestrated.as_ref().map(|m| m.parent_session_id.clone()),
+                run_id: None,
+                wait_budget: std::time::Duration::ZERO,
+            };
+            crate::sysload::lease::broker_admit_launch(&req)
+                .map(|_| ())
+                .map_err(|refused| refused.message())?;
+        }
+        #[cfg(not(unix))]
+        {
+            crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
+                .map_err(|refused| refused.message())?;
+        }
     }
     let session_id = next_session_id();
     // The session's identity is minted here, once. Its launcher comes from the

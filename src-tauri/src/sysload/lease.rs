@@ -63,6 +63,28 @@ pub const DIR_NAME: &str = "leases";
 /// The sub-directory of waiters' tickets.
 pub const QUEUE_DIR: &str = "queue";
 
+/// The sub-directory under `<config>/leases/` for the dedicated agent launch pool.
+pub const LAUNCH_DIR: &str = "launch";
+
+/// Cross-process human override signal file under `<config>/leases/`, written
+/// only after native dialog confirmation in [`super::admit_anyway`].
+pub const OVERRIDE_FILE: &str = "override.json";
+
+/// Default concurrent agent launch slots on a healthy host.
+pub const DEFAULT_LAUNCH_SLOTS: u32 = DEFAULT_SLOTS;
+
+/// Which resource pool a lease slot or queue ticket belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pool {
+    /// Heavy build commands (`cargo`, `go`, etc.) in `<config>/leases/`.
+    #[default]
+    Build,
+    /// Agent launches (TaskHandoff, orchestrated children, CLI/MCP callers) in
+    /// `<config>/leases/launch/`.
+    Launch,
+}
+
 /// How many slot files exist. More than [`MAX_SLOTS`], so a build that waited
 /// too long (an overflow) still has a file to hold.
 pub const SLOT_FILES: usize = 16;
@@ -127,6 +149,12 @@ pub struct LeaseRecord {
     pub verdict_unavailable_reason: Option<String>,
     /// Started without a slot after waiting too long.
     pub overflow: bool,
+    /// Which resource pool this record belongs to (`build` or `launch`).
+    #[serde(default)]
+    pub pool: Pool,
+    /// Human-readable launch source (e.g. `Task handoff · Claude Code`), when set.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl LeaseRecord {
@@ -135,6 +163,10 @@ impl LeaseRecord {
         self.cwd = self.cwd.chars().take(CWD_CHARS).collect();
         self.label = self.label.chars().take(64).collect();
         self.session_key = self.session_key.chars().take(160).collect();
+        self.source = self
+            .source
+            .map(|s| s.chars().take(128).collect::<String>())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -245,6 +277,115 @@ pub fn capacity(configured: u32, load: &Load) -> LeaseCapacity {
     }
 }
 
+/// Launch slot capacity derived from the governor's [`PublishedVerdict`] and
+/// [`crate::tool_config::HostLoadSessions`].
+///
+/// Unlike build slots, launch capacity also enforces the live session cap
+/// (`refuse_at` under `Clear`, `elevated_refuse_above` under `Elevated`). A
+/// human-confirmed `admit_anyway` override lifts refusal for the override window.
+pub fn launch_capacity(
+    configured: u32,
+    sessions: &crate::tool_config::HostLoadSessions,
+    active_sessions: Option<u32>,
+    load: &Load,
+    override_active: bool,
+) -> LeaseCapacity {
+    let configured = configured.clamp(1, MAX_SLOTS);
+    if override_active {
+        let tier = match load {
+            Load::Verdict(v) => Some(v.tier),
+            Load::Unknown(_) => None,
+        };
+        return LeaseCapacity {
+            configured,
+            slots: 1,
+            refuses: false,
+            tier,
+            note: Some("admitted by human override".to_string()),
+        };
+    }
+    match load {
+        Load::Unknown(why) => LeaseCapacity {
+            configured,
+            slots: configured,
+            refuses: false,
+            tier: None,
+            note: Some(format!("launch slots not lowered for load: {why}")),
+        },
+        Load::Verdict(verdict) if !verdict.admit || verdict.tier >= Tier::Severe => LeaseCapacity {
+            configured,
+            slots: 0,
+            refuses: true,
+            tier: Some(verdict.tier),
+            note: Some(if verdict.admit {
+                "no new agent launches while the host load is severe".to_string()
+            } else {
+                "no new agent launches while the governor is not admitting launches".to_string()
+            }),
+        },
+        Load::Verdict(verdict) if verdict.tier >= Tier::Elevated => {
+            if let Some(active) = active_sessions {
+                if active > sessions.elevated_refuse_above {
+                    return LeaseCapacity {
+                        configured,
+                        slots: 0,
+                        refuses: true,
+                        tier: Some(verdict.tier),
+                        note: Some(format!(
+                            "session cap reached under elevated load ({active} > {})",
+                            sessions.elevated_refuse_above
+                        )),
+                    };
+                }
+            }
+            let headroom = active_sessions.map_or(configured, |active| {
+                sessions.elevated_refuse_above.saturating_sub(active).max(1)
+            });
+            let slots = (configured / 2).max(1).min(headroom);
+            LeaseCapacity {
+                configured,
+                slots,
+                refuses: false,
+                tier: Some(verdict.tier),
+                note: (slots < configured)
+                    .then(|| format!("lowered from {configured} while the host load is elevated")),
+            }
+        }
+        Load::Verdict(verdict) => {
+            if let Some(active) = active_sessions {
+                if active >= sessions.refuse_at {
+                    return LeaseCapacity {
+                        configured,
+                        slots: 0,
+                        refuses: true,
+                        tier: Some(verdict.tier),
+                        note: Some(format!(
+                            "session cap reached ({active} of {})",
+                            sessions.refuse_at
+                        )),
+                    };
+                }
+            }
+            let headroom = active_sessions.map_or(configured, |active| {
+                sessions.refuse_at.saturating_sub(active)
+            });
+            let slots = configured.min(headroom);
+            LeaseCapacity {
+                configured,
+                slots,
+                refuses: slots == 0,
+                tier: Some(verdict.tier),
+                note: (slots < configured).then(|| {
+                    format!(
+                        "capped by remaining session headroom ({headroom} before {})",
+                        sessions.refuse_at
+                    )
+                }),
+            }
+        }
+    }
+}
+
 /// Whether the waiter at `rank` (0 is next) may take a slot while `held` are
 /// held: only a waiter ahead of the number of free slots may, so two slots
 /// freeing at once serve the first two waiters and nobody else.
@@ -335,6 +476,18 @@ pub struct LeaseStatus {
     pub unleased_error: Option<String>,
     /// The monotonic clock the records are dated on, to age them.
     pub now_mono_ns: u64,
+    /// Configured agent launch slot count before load/session lowering.
+    pub launch_configured: u32,
+    /// How many agent launches may proceed now, and why.
+    pub launch_capacity: LeaseCapacity,
+    /// Active agent launch slot holders.
+    pub launch_holders: Vec<LeaseHolder>,
+    /// Queued agent launch waiters in service order (`Terminal` > `Run` > `Observed`).
+    pub launch_queue: Vec<LeaseWaiter>,
+    /// Launch slot files and tickets that could not be read.
+    pub launch_unreadable: Vec<String>,
+    /// Why the launch lease directory could not be used at all.
+    pub launch_error: Option<String>,
 }
 
 /// Counts the leased builds among `rows` (`pid`, `ppid`, whether its argv is a
@@ -411,7 +564,41 @@ pub fn status(
     misses: Result<(usize, bool), String>,
     scan_processes: bool,
 ) -> LeaseStatus {
+    status_with_sessions(
+        config_dir,
+        settings,
+        &crate::tool_config::HostLoadSessions::default(),
+        None,
+        false,
+        load,
+        misses,
+        scan_processes,
+    )
+}
+
+/// The unified lease state for Health across both the `build` and `launch` pools.
+#[allow(clippy::too_many_arguments)]
+pub fn status_with_sessions(
+    config_dir: Option<&Path>,
+    settings: &crate::tool_config::HostLoadLeases,
+    sessions: &crate::tool_config::HostLoadSessions,
+    active_sessions: Option<u32>,
+    override_active: bool,
+    load: &Load,
+    misses: Result<(usize, bool), String>,
+    scan_processes: bool,
+) -> LeaseStatus {
+    let now_clock = super::Clock::now();
+    let effective_override = override_active
+        || config_dir.is_some_and(|cfg| override_active_on_disk(cfg, now_clock.wall_ms));
     let capacity = capacity(settings.slots, load);
+    let launch_cap = launch_capacity(
+        DEFAULT_LAUNCH_SLOTS,
+        sessions,
+        active_sessions,
+        load,
+        effective_override,
+    );
     let mut out = LeaseStatus {
         on: settings.mode == crate::tool_config::LeaseMode::On,
         configured: settings.slots,
@@ -427,7 +614,13 @@ pub fn status(
         misses_error: None,
         unleased_running: None,
         unleased_error: None,
-        now_mono_ns: super::Clock::now().mono_ns,
+        now_mono_ns: now_clock.mono_ns,
+        launch_configured: DEFAULT_LAUNCH_SLOTS,
+        launch_capacity: launch_cap,
+        launch_holders: Vec::new(),
+        launch_queue: Vec::new(),
+        launch_unreadable: Vec::new(),
+        launch_error: None,
     };
     match misses {
         Ok((n, truncated)) => {
@@ -438,6 +631,7 @@ pub fn status(
     }
     let Some(config) = config_dir else {
         out.error = Some("there is no per-user config directory (HOME unset)".into());
+        out.launch_error = out.error.clone();
         return out;
     };
     let bin = bin_dir(config);
@@ -457,10 +651,20 @@ pub fn status(
             }
             Err(why) => out.error = Some(why),
         }
+        match Dir::open_pool(&lease_dir(config), Pool::Launch) {
+            Ok(dir) => {
+                let board = dir.board(&Own::default());
+                out.launch_holders = board.holders;
+                out.launch_queue = board.waiters;
+                out.launch_unreadable = board.unreadable;
+            }
+            Err(why) => out.launch_error = Some(why),
+        }
     }
     #[cfg(not(unix))]
     {
         out.error = Some("build leases are not supported on this platform".into());
+        out.launch_error = out.error.clone();
     }
     if scan_processes {
         match unleased_running(&out.holders, &out.queue) {
@@ -478,6 +682,50 @@ pub fn status(
 /// `<config>/leases`.
 pub fn lease_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(DIR_NAME)
+}
+
+/// Pool directory under `<config>/leases/`: the root for [`Pool::Build`] and
+/// `<config>/leases/launch` for [`Pool::Launch`].
+pub fn pool_dir(config_dir: &Path, pool: Pool) -> PathBuf {
+    match pool {
+        Pool::Build => lease_dir(config_dir),
+        Pool::Launch => lease_dir(config_dir).join(LAUNCH_DIR),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OverrideSignal {
+    expires_wall_ms: u64,
+}
+
+/// Publishes a cross-process override signal file under `<config>/leases/override.json`
+/// and wakes any in-process launch waiters. Called only after human confirmation
+/// in [`super::admit_anyway`].
+pub fn publish_override_signal(config_dir: &Path, expires_wall_ms: u64) {
+    let dir = lease_dir(config_dir);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let body = serde_json::to_vec(&OverrideSignal { expires_wall_ms });
+        if let Ok(bytes) = body {
+            let tmp = dir.join(format!("{OVERRIDE_FILE}.{}.tmp", std::process::id()));
+            let target = dir.join(OVERRIDE_FILE);
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &target);
+            }
+        }
+    }
+    #[cfg(unix)]
+    unix::wake_waiters();
+}
+
+/// Whether a human-confirmed override signal is still active on disk at `now_wall_ms`.
+pub fn override_active_on_disk(config_dir: &Path, now_wall_ms: u64) -> bool {
+    let path = lease_dir(config_dir).join(OVERRIDE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    serde_json::from_slice::<OverrideSignal>(&bytes)
+        .map(|sig| sig.expires_wall_ms > now_wall_ms)
+        .unwrap_or(false)
 }
 
 /// `<config>/lease-bin`: the folder of `cargo` and `go` links an agent's PATH
@@ -847,21 +1095,30 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub use unix::{Dir, Grant, Own, Ticket};
+pub use unix::{
+    acquire_launch, broker_admit_launch, cancel_launch_ticket, enqueue_launch_ticket,
+    release_launch_ticket, wake_waiters, Dir, EnqueuedLaunch, Grant, LaunchAcquired, LaunchGuard,
+    LaunchPolicy, LaunchPorts, LaunchRequest, Own, Ticket,
+};
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
     use std::io::{self, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
 
     use crate::fs_entry;
 
     use super::{
-        order, parse_record, slot_name, Board, LeaseHolder, LeaseRecord, LeaseWaiter,
-        MAX_QUEUE_SCAN, QUEUE_DIR, SLOT_FILES,
+        launch_capacity, lease_dir, may_take, order, override_active_on_disk, parse_record,
+        slot_name, Board, LeaseCapacity, LeaseHolder, LeaseRecord, LeaseWaiter, Load, Pool,
+        Priority, DEFAULT_LAUNCH_SLOTS, LAUNCH_DIR, MAX_QUEUE_SCAN, QUEUE_DIR, SLOT_FILES,
     };
 
     /// What a lock probe saw.
@@ -869,6 +1126,122 @@ mod unix {
     enum Probe {
         Free,
         Held(i32),
+    }
+
+    /// Process-wide descriptor guard preventing the POSIX record-lock
+    /// close-unlock trap (`lease.rs` module docs): any slot or ticket file
+    /// currently locked by this process is registered here by path, so
+    /// [`Dir::board`], [`Dir::take`], and [`Dir::take_overflow`] never open a
+    /// second descriptor to a path this process already locks.
+    #[derive(Default)]
+    struct ProcessLocks {
+        slots: HashMap<PathBuf, (usize, LeaseRecord)>,
+        tickets: HashMap<PathBuf, HeldTicketMeta>,
+    }
+
+    #[derive(Clone)]
+    struct HeldTicketMeta {
+        name: String,
+        record: LeaseRecord,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    fn process_locks() -> &'static Mutex<ProcessLocks> {
+        static LOCKS: OnceLock<Mutex<ProcessLocks>> = OnceLock::new();
+        LOCKS.get_or_init(|| Mutex::new(ProcessLocks::default()))
+    }
+
+    fn held_ui_tickets() -> &'static Mutex<HashMap<String, Ticket>> {
+        static TICKETS: OnceLock<Mutex<HashMap<String, Ticket>>> = OnceLock::new();
+        TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn waiter_signal() -> &'static (Mutex<u64>, Condvar) {
+        static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+        SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    /// Wakes all in-process launch waiters (called on human `admit_anyway`
+    /// override grant or ticket cancellation).
+    pub fn wake_waiters() {
+        let (lock, cvar) = waiter_signal();
+        let mut gen = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *gen = gen.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    fn wait_for_signal_or_timeout(timeout: Duration) {
+        let (lock, cvar) = waiter_signal();
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = cvar.wait_timeout(guard, timeout);
+    }
+
+    fn canonical_or_raw(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn register_slot(path: &Path, slot: usize, record: LeaseRecord) -> PathBuf {
+        let key = canonical_or_raw(path);
+        let mut locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.slots.insert(key.clone(), (slot, record));
+        key
+    }
+
+    fn unregister_slot(key: &Path) {
+        let mut locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.slots.remove(key);
+    }
+
+    fn is_slot_held_in_process(path: &Path) -> Option<(usize, LeaseRecord)> {
+        let key = canonical_or_raw(path);
+        let locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.slots.get(&key).cloned()
+    }
+
+    fn register_ticket(
+        path: &Path,
+        name: String,
+        record: LeaseRecord,
+        cancelled: Arc<AtomicBool>,
+    ) -> PathBuf {
+        let key = canonical_or_raw(path);
+        let mut locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.tickets.insert(
+            key.clone(),
+            HeldTicketMeta {
+                name,
+                record,
+                cancelled,
+            },
+        );
+        key
+    }
+
+    fn unregister_ticket(key: &Path) {
+        let mut locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.tickets.remove(key);
+    }
+
+    fn held_ticket_in_process(path: &Path) -> Option<HeldTicketMeta> {
+        let key = canonical_or_raw(path);
+        let locks = process_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.tickets.get(&key).cloned()
     }
 
     fn flock(kind: i32) -> libc::flock {
@@ -948,13 +1321,16 @@ mod unix {
         /// makes it a waiter. Other readers cannot order it until it is.
         pub record_error: Option<String>,
         path: PathBuf,
-        file: File,
+        registry_key: PathBuf,
+        cancelled: Arc<AtomicBool>,
+        file: Option<File>,
     }
 
     impl Ticket {
         /// Takes this waiter out of the queue.
         pub fn withdraw(self) {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(cancel_marker_for(&self.path));
         }
 
         pub fn own(&self) -> Own {
@@ -962,6 +1338,21 @@ mod unix {
                 slot: None,
                 ticket: Some(self.name.clone()),
             }
+        }
+
+        /// Whether this ticket has been cancelled in-process or via a sibling
+        /// `.cancel` marker file.
+        pub fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Acquire) || cancel_marker_for(&self.path).exists()
+        }
+    }
+
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            // Close the owned fd BEFORE removing from the process lock registry
+            // so no concurrent thread in this process can open it while locked.
+            drop(self.file.take());
+            unregister_ticket(&self.registry_key);
         }
     }
 
@@ -977,15 +1368,33 @@ mod unix {
         /// held. Giving it back would run the build unleased beside every
         /// other one, on the machine least able to take it.
         pub record_error: Option<String>,
-        file: File,
+        registry_key: PathBuf,
+        file: Option<File>,
     }
 
     impl Grant {
         /// Leaves the descriptor open through `exec` and returns its number.
         pub fn keep_for_exec(&self) -> io::Result<i32> {
-            keep_across_exec(&self.file)?;
-            Ok(self.file.as_raw_fd())
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| io::Error::other("grant descriptor already closed"))?;
+            keep_across_exec(file)?;
+            Ok(file.as_raw_fd())
         }
+    }
+
+    impl Drop for Grant {
+        fn drop(&mut self) {
+            drop(self.file.take());
+            unregister_slot(&self.registry_key);
+        }
+    }
+
+    fn cancel_marker_for(ticket_path: &Path) -> PathBuf {
+        let mut s = ticket_path.as_os_str().to_os_string();
+        s.push(".cancel");
+        PathBuf::from(s)
     }
 
     /// The lease directory.
@@ -1014,6 +1423,21 @@ mod unix {
             })
         }
 
+        /// Opens the directory for a specific [`Pool`] under the lease `root`:
+        /// `root` itself for [`Pool::Build`] (preserving on-disk compatibility
+        /// for `slot-1..slot-16` and `overflow-1`) and `root/launch` for
+        /// [`Pool::Launch`].
+        pub fn open_pool(root: &Path, pool: Pool) -> Result<Self, String> {
+            match pool {
+                Pool::Build => Self::open(root),
+                Pool::Launch => {
+                    // Ensure parent lease directory is private too.
+                    Self::open(root)?;
+                    Self::open(&root.join(LAUNCH_DIR))
+                }
+            }
+        }
+
         pub fn root(&self) -> &Path {
             &self.root
         }
@@ -1028,7 +1452,9 @@ mod unix {
 
         /// The holders and the live queue, in service order. A dead ticket is
         /// deleted here. The calling process's own slot and ticket are never
-        /// opened (see the module docs); the caller accounts for them.
+        /// opened (see the module docs); any other slot/ticket held by this
+        /// process is synthesized from the process descriptor guard without
+        /// opening a second descriptor.
         ///
         /// The queue is read before the slots, on purpose. A waiter that takes
         /// a slot locks it and only then removes its ticket, so a reader that
@@ -1046,6 +1472,9 @@ mod unix {
         /// does not exist), `Err` when it could not be read or probed.
         fn read_holder(&self, name: &str) -> Result<Option<(i32, Option<LeaseRecord>)>, String> {
             let path = self.root.join(name);
+            if let Some((_slot, record)) = is_slot_held_in_process(&path) {
+                return Ok(Some((record.pid, Some(record))));
+            }
             let Some(file) = fs_entry::open_private_record_readonly(&path)? else {
                 return Ok(None);
             };
@@ -1111,6 +1540,19 @@ mod unix {
                     continue;
                 }
                 let path = entry.path();
+                // Never open a launch-pool ticket file already locked by this
+                // process: synthesize its record directly from the descriptor
+                // guard. Build-pool callers run in child processes and pass
+                // `ticket.own()` explicitly, preserving legacy probe semantics.
+                if let Some(held) = held_ticket_in_process(&path) {
+                    if held.record.pool == Pool::Launch {
+                        board.waiters.push(LeaseWaiter {
+                            name: held.name,
+                            record: held.record,
+                        });
+                        continue;
+                    }
+                }
                 let file = match fs_entry::open_private_record_readonly(&path) {
                     Ok(Some(file)) => file,
                     Ok(None) => continue,
@@ -1123,6 +1565,7 @@ mod unix {
                     // Nobody holds the lock: the waiter died.
                     Ok(Probe::Free) => {
                         let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(cancel_marker_for(&path));
                     }
                     Ok(Probe::Held(_)) => {
                         use std::io::Read;
@@ -1146,12 +1589,13 @@ mod unix {
         /// Puts `record` in the queue. The ticket is locked by this process
         /// from the moment it exists.
         pub fn enqueue(&self, record: &LeaseRecord) -> Result<Ticket, String> {
-            let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            for attempt in 0..3u64 {
+            let bounded = record.clone().bounded();
+            let body = serde_json::to_vec(&bounded).map_err(|e| e.to_string())?;
+            for attempt in 0..8u64 {
                 let name = format!(
                     "{:020}-{}.json",
-                    record.enqueued_mono_ns.saturating_add(attempt),
-                    record.pid
+                    bounded.enqueued_mono_ns.saturating_add(attempt),
+                    bounded.pid
                 );
                 let path = self.queue().join(&name);
                 let mut file = match OpenOptions::new()
@@ -1164,7 +1608,7 @@ mod unix {
                 {
                     Ok(file) => file,
                     // The same instant, by a process with the same pid: a
-                    // leftover of an earlier run. Take the next name.
+                    // leftover of an earlier run or concurrent in-process enqueue.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(error) => {
                         return Err(format!(
@@ -1195,33 +1639,47 @@ mod unix {
                     })
                     .unwrap_or(false);
                 if same {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let registry_key = register_ticket(
+                        &path,
+                        name.clone(),
+                        bounded.clone(),
+                        Arc::clone(&cancelled),
+                    );
                     return Ok(Ticket {
                         name,
                         record_error,
                         path,
-                        file,
+                        registry_key,
+                        cancelled,
+                        file: Some(file),
                     });
                 }
             }
-            Err("a ticket was deleted three times as it was made".into())
+            Err("a ticket was deleted repeatedly as it was made".into())
         }
 
         /// Whether `ticket`'s file is still in the queue. A waiter that finds
         /// it gone queues again rather than waiting in no line.
         pub fn still_queued(&self, ticket: &Ticket) -> bool {
-            match (std::fs::metadata(&ticket.path), ticket.file.metadata()) {
+            let Some(file) = ticket.file.as_ref() else {
+                return false;
+            };
+            match (std::fs::metadata(&ticket.path), file.metadata()) {
                 (Ok(path), Ok(file)) => path.ino() == file.ino() && path.dev() == file.dev(),
                 _ => false,
             }
         }
 
-        /// Tries to take `slot`. `Ok(None)` when another process holds it (the
-        /// race was lost: ask again after the next read), `Err` when the file
-        /// cannot be used at all. Once the lock is taken the slot is this
-        /// process's, whether or not its record could be written
-        /// ([`Grant::record_error`]).
+        /// Tries to take `slot`. `Ok(None)` when another process (or another
+        /// holder in this process) holds it, `Err` when the file cannot be used
+        /// at all. Once the lock is taken the slot is this process's, whether
+        /// or not its record could be written ([`Grant::record_error`]).
         pub fn take(&self, slot: usize, record: &LeaseRecord) -> Result<Option<Grant>, String> {
             let path = self.slot_path(slot);
+            if is_slot_held_in_process(&path).is_some() {
+                return Ok(None);
+            }
             let file = fs_entry::open_private_record(&path)?;
             match try_lock(&file) {
                 Ok(true) => {}
@@ -1229,11 +1687,13 @@ mod unix {
                 Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
             }
             let record_error = self.write_record(slot, record).err();
+            let registry_key = register_slot(&path, slot, record.clone());
             Ok(Some(Grant {
                 slot,
                 record: record.clone(),
                 record_error,
-                file,
+                registry_key,
+                file: Some(file),
             }))
         }
 
@@ -1244,6 +1704,9 @@ mod unix {
         /// file cannot be used at all.
         pub fn take_overflow(&self, record: &LeaseRecord) -> Result<Option<Grant>, String> {
             let path = self.root.join(super::OVERFLOW_SLOT);
+            if is_slot_held_in_process(&path).is_some() {
+                return Ok(None);
+            }
             let file = fs_entry::open_private_record(&path)?;
             match try_lock(&file) {
                 Ok(true) => {}
@@ -1251,11 +1714,13 @@ mod unix {
                 Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
             }
             let record_error = self.write_record_as(super::OVERFLOW_SLOT, record).err();
+            let registry_key = register_slot(&path, 0, record.clone());
             Ok(Some(Grant {
                 slot: 0,
                 record: record.clone(),
                 record_error,
-                file,
+                registry_key,
+                file: Some(file),
             }))
         }
 
@@ -1303,6 +1768,480 @@ mod unix {
             }
             written
         }
+    }
+
+    /// Result of enqueuing a UI-held launch ticket in `<config>/leases/launch/queue/`.
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct EnqueuedLaunch {
+        pub ticket_name: String,
+        pub position: usize,
+        pub queued_total: usize,
+    }
+
+    fn valid_ticket_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name.ends_with(".json")
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
+    }
+
+    /// Enqueues a live POSIX-locked launch ticket held by the app process on
+    /// behalf of a UI caller (e.g. `TaskHandoffForm.svelte`) until it is
+    /// promoted or cancelled via [`cancel_launch_ticket`].
+    pub fn enqueue_launch_ticket(
+        config_dir: &Path,
+        source: String,
+        label: String,
+        cwd: String,
+        priority: Priority,
+        terminal_session: Option<String>,
+        run_id: Option<String>,
+    ) -> Result<EnqueuedLaunch, String> {
+        let dir = Dir::open_pool(&lease_dir(config_dir), Pool::Launch)?;
+        let pid = i32::try_from(std::process::id()).unwrap_or(0);
+        let now = crate::sysload::Clock::now().mono_ns;
+        let session_key = if let Some(ref id) = run_id {
+            format!("run:{id}")
+        } else if let Some(ref id) = terminal_session {
+            format!("terminal:{id}")
+        } else {
+            format!("process:{pid}-0")
+        };
+        let record = LeaseRecord {
+            pid,
+            start_us: 0,
+            session_key,
+            priority,
+            terminal_session,
+            run_id,
+            cwd,
+            label,
+            enqueued_mono_ns: now,
+            granted_mono_ns: None,
+            tier_at_grant: None,
+            verdict_unavailable_reason: None,
+            overflow: false,
+            pool: Pool::Launch,
+            source: Some(source),
+        };
+        let ticket = dir.enqueue(&record)?;
+        let ticket_name = ticket.name.clone();
+        {
+            let mut held = held_ui_tickets()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.insert(ticket_name.clone(), ticket);
+        }
+        let board = dir.board(&Own::default());
+        let position = board
+            .waiters
+            .iter()
+            .position(|w| w.name == ticket_name)
+            .map_or(1, |idx| idx + 1);
+        Ok(EnqueuedLaunch {
+            ticket_name,
+            position,
+            queued_total: board.waiters.len(),
+        })
+    }
+
+    /// Releases a UI-held launch ticket without leaving a cancel marker behind
+    /// (used when a queued UI form is promoted and retries its launch).
+    pub fn release_launch_ticket(ticket_name: &str) -> bool {
+        let removed = held_ui_tickets()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(ticket_name);
+        if let Some(ticket) = removed {
+            ticket.withdraw();
+            wake_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels a queued launch ticket by `ticket_name` — works for UI-held
+    /// tickets, in-process blocking launch waiters, and cross-process CLI/MCP
+    /// waiters (via a sibling `.cancel` marker file).
+    pub fn cancel_launch_ticket(config_dir: &Path, ticket_name: &str) -> Result<bool, String> {
+        if !valid_ticket_name(ticket_name) {
+            return Err("invalid launch ticket name".to_string());
+        }
+        if release_launch_ticket(ticket_name) {
+            return Ok(true);
+        }
+        // Check in-process blocking waiters registered in PROCESS_LOCKS.
+        {
+            let locks = process_locks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for meta in locks.tickets.values() {
+                if meta.name == ticket_name {
+                    meta.cancelled.store(true, Ordering::Release);
+                    wake_waiters();
+                    return Ok(true);
+                }
+            }
+        }
+        // External process waiter: drop a sibling `.cancel` marker if the
+        // ticket file still exists in `<config>/leases/launch/queue/`.
+        let dir = Dir::open_pool(&lease_dir(config_dir), Pool::Launch)?;
+        let ticket_path = dir.queue().join(ticket_name);
+        if !ticket_path.exists() {
+            return Ok(false);
+        }
+        let marker = cancel_marker_for(&ticket_path);
+        std::fs::write(&marker, b"cancel")
+            .map_err(|e| format!("could not write cancel marker {}: {e}", marker.display()))?;
+        Ok(true)
+    }
+
+    /// Policy for waiting in the agent launch queue.
+    #[derive(Debug, Clone)]
+    pub struct LaunchPolicy {
+        pub slots: u32,
+        pub wait_hard: Duration,
+        pub poll: Duration,
+    }
+
+    impl Default for LaunchPolicy {
+        fn default() -> Self {
+            Self {
+                slots: DEFAULT_LAUNCH_SLOTS,
+                wait_hard: Duration::from_secs(300),
+                poll: Duration::from_millis(250),
+            }
+        }
+    }
+
+    /// Ports injected into [`acquire_launch`] so tests can drive load verdicts,
+    /// session counts, overrides, and clocks deterministically.
+    pub trait LaunchPorts {
+        fn load(&mut self) -> Load;
+        fn sessions_config(&mut self) -> crate::tool_config::HostLoadSessions {
+            crate::tool_config::HostLoadSessions::default()
+        }
+        fn active_sessions(&mut self) -> Option<u32> {
+            None
+        }
+        fn override_active(&mut self) -> bool {
+            false
+        }
+        fn now_ns(&self) -> u64;
+        fn sleep(&mut self, how_long: Duration);
+    }
+
+    /// Outcome of waiting for a slot in the agent launch pool.
+    #[derive(Debug)]
+    pub enum LaunchAcquired {
+        Granted {
+            grant: Grant,
+            waited: Duration,
+            capacity: LeaseCapacity,
+            overridden: bool,
+        },
+        Cancelled {
+            waited: Duration,
+        },
+        GaveUp {
+            waited: Duration,
+            capacity: LeaseCapacity,
+        },
+    }
+
+    /// Enqueues `template` in the `launch` pool and waits in deterministic
+    /// priority order (`Terminal` < `Run` < `Observed`) until a launch slot
+    /// opens, a human-confirmed `admit_anyway` override wakes it, the ticket is
+    /// cancelled, or `policy.wait_hard` expires.
+    ///
+    /// Never grants an overflow launch while `PublishedVerdict.admit` is false.
+    pub fn acquire_launch(
+        dir: &Dir,
+        template: &LeaseRecord,
+        policy: &LaunchPolicy,
+        ports: &mut dyn LaunchPorts,
+    ) -> Result<LaunchAcquired, String> {
+        let started = ports.now_ns();
+        let mut launch_template = template.clone();
+        launch_template.pool = Pool::Launch;
+        let mut ticket = dir.enqueue(&launch_template)?;
+        let mut rounds: u64 = 0;
+        loop {
+            rounds += 1;
+            let now = ports.now_ns();
+            let waited = Duration::from_nanos(now.saturating_sub(started));
+            if ticket.is_cancelled() {
+                ticket.withdraw();
+                return Ok(LaunchAcquired::Cancelled { waited });
+            }
+            if !dir.still_queued(&ticket) {
+                ticket = dir.enqueue(&launch_template)?;
+            }
+            let load = ports.load();
+            let sessions_cfg = ports.sessions_config();
+            let active = ports.active_sessions();
+            let overridden = ports.override_active();
+            let cap = launch_capacity(policy.slots, &sessions_cfg, active, &load, overridden);
+
+            let own = ticket.own();
+            let mut board = dir.board(&own);
+            board.waiters.push(LeaseWaiter {
+                name: ticket.name.clone(),
+                record: launch_template.clone(),
+            });
+            order(&mut board.waiters, &board.holders);
+            let rank = board
+                .waiters
+                .iter()
+                .position(|w| w.name == ticket.name)
+                .unwrap_or(0);
+            let held = board.occupied();
+
+            // Never allow any launch while capacity refuses (e.g. !verdict.admit
+            // without a human-confirmed override).
+            if !cap.refuses && may_take(rank, held, &cap) {
+                let granted_record = LeaseRecord {
+                    granted_mono_ns: Some(now),
+                    tier_at_grant: cap.tier,
+                    verdict_unavailable_reason: match &load {
+                        Load::Unknown(why) => Some(why.clone()),
+                        Load::Verdict(_) => None,
+                    },
+                    overflow: false,
+                    pool: Pool::Launch,
+                    ..launch_template.clone()
+                };
+                for slot in Dir::free_slots(&board, &own) {
+                    if let Ok(Some(grant)) = dir.take(slot, &granted_record) {
+                        let after = dir.board(&Own {
+                            slot: Some(grant.slot),
+                            ticket: Some(ticket.name.clone()),
+                        });
+                        if after.occupied() < cap.slots as usize {
+                            ticket.withdraw();
+                            return Ok(LaunchAcquired::Granted {
+                                grant,
+                                waited,
+                                capacity: cap,
+                                overridden,
+                            });
+                        }
+                        drop(grant);
+                    }
+                }
+            }
+
+            if waited >= policy.wait_hard {
+                ticket.withdraw();
+                return Ok(LaunchAcquired::GaveUp {
+                    waited,
+                    capacity: cap,
+                });
+            }
+
+            let spread = Duration::from_millis(
+                (u64::try_from(launch_template.pid).unwrap_or(0) * 37 + rounds) % 60,
+            );
+            ports.sleep(policy.poll + spread);
+        }
+    }
+
+    /// Launch admission request routed through the unified lease broker.
+    #[derive(Debug, Clone)]
+    pub struct LaunchRequest {
+        pub site: crate::sysload::Site,
+        pub repo_path: String,
+        pub source: String,
+        pub label: String,
+        pub priority: Priority,
+        pub terminal_session: Option<String>,
+        pub run_id: Option<String>,
+        /// Maximum time to wait in the launch queue when pressure or capacity
+        /// blocks immediate admission. `Duration::ZERO` fails fast after
+        /// checking admission (used by synchronous callers and tests).
+        pub wait_budget: Duration,
+    }
+
+    /// Holds an admitted launch slot (when the lease directory is available)
+    /// for the duration of the launch handshake.
+    #[derive(Debug)]
+    pub struct LaunchGuard {
+        pub admitted: crate::sysload::Admitted,
+        pub grant: Option<Grant>,
+    }
+
+    struct LiveLaunchPorts {
+        config_dir: Option<PathBuf>,
+    }
+
+    impl LaunchPorts for LiveLaunchPorts {
+        fn load(&mut self) -> Load {
+            let report = crate::sysload::governor_report();
+            let verdict = &report.verdict;
+            if verdict.sensor.governs() {
+                Load::Verdict(crate::sysload::PublishedVerdict::of(verdict))
+            } else {
+                Load::Unknown(verdict.message.clone())
+            }
+        }
+
+        fn sessions_config(&mut self) -> crate::tool_config::HostLoadSessions {
+            crate::tool_config::host_load_sessions()
+        }
+
+        fn override_active(&mut self) -> bool {
+            let report = crate::sysload::governor_report();
+            if report.override_remaining_s.is_some() {
+                return true;
+            }
+            let now_ms = crate::sysload::Clock::now().wall_ms;
+            self.config_dir
+                .as_deref()
+                .is_some_and(|cfg| override_active_on_disk(cfg, now_ms))
+        }
+
+        fn now_ns(&self) -> u64 {
+            crate::sysload::Clock::now().mono_ns
+        }
+
+        fn sleep(&mut self, how_long: Duration) {
+            wait_for_signal_or_timeout(how_long);
+        }
+    }
+
+    /// Routes an agent launch through the unified lease broker (`Pool::Launch`)
+    /// and the load governor ([`crate::sysload::admit`]).
+    ///
+    /// When `req.wait_budget` is zero (or a single-threaded test holds an
+    /// injected governor), returns the governor's [`crate::sysload::Refused`]
+    /// immediately without blocking. Otherwise enqueues a live POSIX-locked
+    /// ticket under `<config>/leases/launch/queue/` until pressure clears, a
+    /// human-confirmed `admit_anyway` override wakes it, or it is cancelled.
+    pub fn broker_admit_launch(
+        req: &LaunchRequest,
+    ) -> Result<LaunchGuard, crate::sysload::Refused> {
+        let config_dir = crate::tool_config::default_config_dir();
+        let wait_budget = req.wait_budget;
+
+        // Fast path: ask the governor first.
+        match crate::sysload::admit(req.site, &req.repo_path) {
+            Ok(admitted) => {
+                let grant = try_take_immediate_launch_slot(config_dir.as_deref(), req);
+                return Ok(LaunchGuard { admitted, grant });
+            }
+            Err(refused) => {
+                if wait_budget.is_zero() {
+                    return Err(refused);
+                }
+                let Some(cfg) = config_dir.as_deref() else {
+                    return Err(refused);
+                };
+                let Ok(dir) = Dir::open_pool(&lease_dir(cfg), Pool::Launch) else {
+                    return Err(refused);
+                };
+                let pid = i32::try_from(std::process::id()).unwrap_or(0);
+                let session_key = if let Some(ref id) = req.run_id {
+                    format!("run:{id}")
+                } else if let Some(ref id) = req.terminal_session {
+                    format!("terminal:{id}")
+                } else {
+                    format!("process:{pid}-0")
+                };
+                let record = LeaseRecord {
+                    pid,
+                    start_us: 0,
+                    session_key,
+                    priority: req.priority,
+                    terminal_session: req.terminal_session.clone(),
+                    run_id: req.run_id.clone(),
+                    cwd: req.repo_path.clone(),
+                    label: req.label.clone(),
+                    enqueued_mono_ns: crate::sysload::Clock::now().mono_ns,
+                    granted_mono_ns: None,
+                    tier_at_grant: None,
+                    verdict_unavailable_reason: None,
+                    overflow: false,
+                    pool: Pool::Launch,
+                    source: Some(req.source.clone()),
+                };
+                let policy = LaunchPolicy {
+                    slots: DEFAULT_LAUNCH_SLOTS,
+                    wait_hard: wait_budget,
+                    poll: Duration::from_millis(250),
+                };
+                let mut ports = LiveLaunchPorts {
+                    config_dir: Some(cfg.to_path_buf()),
+                };
+                match acquire_launch(&dir, &record, &policy, &mut ports) {
+                    Ok(LaunchAcquired::Granted {
+                        grant, overridden, ..
+                    }) => {
+                        // Re-verify through governor (records ledger entry).
+                        let admitted = match crate::sysload::admit(req.site, &req.repo_path) {
+                            Ok(admitted) => admitted,
+                            Err(_) if overridden => crate::sysload::Admitted {
+                                warning: Some(
+                                    "admitted by human override via launch lease broker"
+                                        .to_string(),
+                                ),
+                                overridden: true,
+                            },
+                            Err(still_refused) => return Err(still_refused),
+                        };
+                        Ok(LaunchGuard {
+                            admitted,
+                            grant: Some(grant),
+                        })
+                    }
+                    Ok(LaunchAcquired::Cancelled { .. }) => {
+                        let mut cancelled = refused;
+                        cancelled.verdict.message = "queued agent launch was cancelled".to_string();
+                        Err(cancelled)
+                    }
+                    Ok(LaunchAcquired::GaveUp { .. }) | Err(_) => Err(refused),
+                }
+            }
+        }
+    }
+
+    fn try_take_immediate_launch_slot(
+        config_dir: Option<&Path>,
+        req: &LaunchRequest,
+    ) -> Option<Grant> {
+        let cfg = config_dir?;
+        let dir = Dir::open_pool(&lease_dir(cfg), Pool::Launch).ok()?;
+        let board = dir.board(&Own::default());
+        let slot = Dir::lowest_free(&board, &Own::default())?;
+        let pid = i32::try_from(std::process::id()).unwrap_or(0);
+        let now = crate::sysload::Clock::now().mono_ns;
+        let session_key = if let Some(ref id) = req.run_id {
+            format!("run:{id}")
+        } else if let Some(ref id) = req.terminal_session {
+            format!("terminal:{id}")
+        } else {
+            format!("process:{pid}-0")
+        };
+        let record = LeaseRecord {
+            pid,
+            start_us: 0,
+            session_key,
+            priority: req.priority,
+            terminal_session: req.terminal_session.clone(),
+            run_id: req.run_id.clone(),
+            cwd: req.repo_path.clone(),
+            label: req.label.clone(),
+            enqueued_mono_ns: now,
+            granted_mono_ns: Some(now),
+            tier_at_grant: None,
+            verdict_unavailable_reason: None,
+            overflow: false,
+            pool: Pool::Launch,
+            source: Some(req.source.clone()),
+        };
+        dir.take(slot, &record).ok().flatten()
     }
 }
 

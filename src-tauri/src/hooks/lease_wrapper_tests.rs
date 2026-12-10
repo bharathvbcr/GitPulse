@@ -77,6 +77,8 @@ fn mine(now: u64) -> LeaseRecord {
         tier_at_grant: None,
         verdict_unavailable_reason: None,
         overflow: false,
+        pool: crate::sysload::lease::Pool::Build,
+        source: None,
     }
 }
 

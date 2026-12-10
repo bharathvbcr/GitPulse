@@ -21,7 +21,14 @@
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import {
+    admitAnyway,
+    cancelQueuedLaunch,
+    enqueueLaunchTicket,
+    HOST_PRESSURE_REFUSAL,
+    loadLeaseStatus,
+  } from "../stores/hostLoadStore";
+  import { ordinal } from "../health/leases";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -123,8 +130,14 @@
   let provisionWorktree = $state(false);
   let busy = $state(false);
   let error = $state("");
-  /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
+  /** The last launch was refused by the load governor: offer Retry, Cancel and Admit anyway. */
   let refusedByPressure = $state(false);
+  /** Broker ticket filename held while queued under host pressure, or null. */
+  let queuedTicketName = $state<string | null>(null);
+  let queuedPosition = $state<number | null>(null);
+  let queuedTotal = $state<number>(0);
+  let cancellingQueue = $state(false);
+  let queuePollTimer: ReturnType<typeof setInterval> | null = null;
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -214,7 +227,99 @@
 
   export function launchState(): HandoffGate { return gate; }
 
-  onDestroy(() => { disposed = true; });
+  function stopQueuePolling() {
+    if (queuePollTimer !== null) {
+      clearInterval(queuePollTimer);
+      queuePollTimer = null;
+    }
+  }
+
+  async function releaseQueuedTicket() {
+    stopQueuePolling();
+    const ticket = queuedTicketName;
+    queuedTicketName = null;
+    queuedPosition = null;
+    queuedTotal = 0;
+    if (ticket) {
+      try {
+        await cancelQueuedLaunch(ticket);
+      } catch {
+        // Best-effort cleanup; kernel drops the lock on process exit regardless.
+      }
+    }
+  }
+
+  async function pollQueuedPosition() {
+    const ticket = queuedTicketName;
+    if (!ticket || disposed) return;
+    try {
+      const status = await loadLeaseStatus(true);
+      if (disposed || queuedTicketName !== ticket || !status) return;
+      const queue = status.launch_queue ?? [];
+      queuedTotal = queue.length;
+      const idx = queue.findIndex((w) => w.name === ticket);
+      if (idx < 0) {
+        // Ticket was cancelled externally (e.g., from Health · Resource Queue).
+        stopQueuePolling();
+        queuedTicketName = null;
+        queuedPosition = null;
+        refusedByPressure = false;
+        note = "Queued launch was cancelled.";
+        return;
+      }
+      queuedPosition = idx + 1;
+      const cap = status.launch_capacity ?? status.capacity;
+      if (!cap.refuses && cap.slots > 0 && idx === 0 && !busy) {
+        await releaseQueuedTicket();
+        if (!disposed) void launch();
+      }
+    } catch {
+      // Keep waiting until the next poll.
+    }
+  }
+
+  async function enqueueForPressure() {
+    if (queuedTicketName || disposed) return;
+    try {
+      const ticket = await enqueueLaunchTicket({
+        label: `${settings.provider}:${taskId}`,
+        cwd: normalizeCheckout(checkout),
+        source: "TaskHandoffForm",
+        priority: "run",
+      });
+      if (!ticket || disposed) {
+        if (ticket) void cancelQueuedLaunch(ticket);
+        return;
+      }
+      queuedTicketName = ticket;
+      await pollQueuedPosition();
+      if (!disposed && queuedTicketName === ticket) {
+        stopQueuePolling();
+        queuePollTimer = setInterval(() => void pollQueuedPosition(), 2_000);
+      }
+    } catch {
+      // Fallback: Try again / Admit anyway remain available even if broker dir is unavailable.
+    }
+  }
+
+  async function cancelQueued() {
+    cancellingQueue = true;
+    try {
+      await releaseQueuedTicket();
+      if (!disposed) {
+        refusedByPressure = false;
+        error = "";
+        note = "Queued launch cancelled.";
+      }
+    } finally {
+      if (!disposed) cancellingQueue = false;
+    }
+  }
+
+  onDestroy(() => {
+    disposed = true;
+    void releaseQueuedTicket();
+  });
 
   // A model typed for one agent names nothing for another, and a managed
   // attempt takes none, so a change of either clears it — however `settings`
@@ -296,6 +401,7 @@
       error = explainError(cause);
       return;
     }
+    await releaseQueuedTicket();
     await launch();
   }
 
@@ -327,6 +433,7 @@
     const preparing = onPreparing;
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
+    await releaseQueuedTicket();
     busy = true; error = ""; note = ""; refusedByPressure = false;
     try {
       if (!pending) {
@@ -399,6 +506,7 @@
       if (disposed) return;
       error = explainError(cause);
       refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
+      if (refusedByPressure) void enqueueForPressure();
       if (settled) pending = null;
       // The store answered and the reply could not be read: it committed or
       // refused, and replaying gets the same unreadable answer, so the retry
@@ -577,12 +685,31 @@
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
   {#if refusedByPressure}
-    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
-         asks again; Admit anyway asks in a system dialog, then asks again. -->
-    <p class="meta" data-testid="handoff-pressure-actions">
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>Try again</button>
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>Admit anyway</button>
-    </p>
+    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). The
+         broker holds a live queue ticket until pressure clears, Cancel drops
+         it, or Admit anyway asks in a system dialog and retries. -->
+    <div class="pressure-queue" data-testid="handoff-pressure-actions">
+      {#if queuedTicketName}
+        <p class="meta" data-testid="handoff-pressure-ticket">
+          {#if queuedPosition !== null}
+            Queued for launch: {ordinal(queuedPosition)} of {Math.max(queuedTotal, queuedPosition)} in line.
+          {:else}
+            Queued for launch in the host load broker…
+          {/if}
+        </p>
+      {/if}
+      <p class="meta pressure-buttons">
+        <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>Try again</button>
+        <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>Admit anyway</button>
+        <button
+          type="button"
+          class="gp-btn"
+          disabled={locked || cancellingQueue}
+          onclick={() => void cancelQueued()}
+          data-testid="handoff-pressure-cancel"
+        >{cancellingQueue ? "Cancelling" : "Cancel"}</button>
+      </p>
+    </div>
   {/if}
 </div>
 
@@ -601,4 +728,6 @@
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .discard{margin-left:6px}
+  .pressure-queue{display:flex;flex-direction:column;gap:6px}
+  .pressure-buttons{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 </style>
