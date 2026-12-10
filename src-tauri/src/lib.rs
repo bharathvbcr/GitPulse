@@ -64,6 +64,7 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+pub mod managed_policy;
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;

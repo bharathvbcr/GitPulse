@@ -3533,24 +3533,117 @@ pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: b
 ///
 /// The in-process copy is reused only while the file still has the stamp it
 /// was read at; any outside change is picked up.
+fn merge_json_object(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    overlay: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, overlay_val) in overlay {
+        match (base.get_mut(key), overlay_val) {
+            (Some(serde_json::Value::Object(base_obj)), serde_json::Value::Object(over_obj)) => {
+                merge_json_object(base_obj, over_obj);
+            }
+            _ => {
+                base.insert(key.clone(), overlay_val.clone());
+            }
+        }
+    }
+}
+
+/// Applies read-only enterprise MDM overrides from `policy.tools` on top of a
+/// user-loaded [`ToolConfig`].
+pub fn apply_managed_policy(
+    config: &ToolConfig,
+    policy: &crate::managed_policy::ManagedPolicy,
+) -> Result<ToolConfig, String> {
+    let Some(tool_overrides) = policy.tools.as_ref().filter(|map| !map.is_empty()) else {
+        return Ok(config.clone());
+    };
+    let mut base = serde_json::to_value(config)
+        .map_err(|e| format!("failed to serialise base tools.json for policy merge: {e}"))?;
+    let Some(base_obj) = base.as_object_mut() else {
+        return Err("base tools.json did not serialise to a JSON object".into());
+    };
+    merge_json_object(base_obj, tool_overrides);
+    serde_json::from_value(base)
+        .map_err(|e| format!("managed policy produced an invalid ToolConfig: {e}"))
+}
+
+/// Preserves managed/locked fields by discarding user edits to any field locked
+/// by `policy` (restoring `previous` on disk for locked keys while keeping user
+/// edits to unlocked fields).
+pub fn strip_locked_user_edits(
+    previous: &ToolConfig,
+    candidate: &ToolConfig,
+    policy: &crate::managed_policy::ManagedPolicy,
+) -> Result<ToolConfig, String> {
+    if !policy.is_managed() || (!policy.has_tool_overrides() && policy.locked_fields.is_empty()) {
+        return Ok(candidate.clone());
+    }
+    let prev_val = serde_json::to_value(previous)
+        .map_err(|e| format!("failed to serialise previous tools.json: {e}"))?;
+    let mut cand_val = serde_json::to_value(candidate)
+        .map_err(|e| format!("failed to serialise candidate tools.json: {e}"))?;
+    let (Some(prev_obj), Some(cand_obj)) = (prev_val.as_object(), cand_val.as_object_mut()) else {
+        return Err("tools.json did not serialise to a JSON object".into());
+    };
+    for field in &policy.locked_fields {
+        if let Some(prev_field) = prev_obj.get(field) {
+            cand_obj.insert(field.clone(), prev_field.clone());
+        } else {
+            cand_obj.remove(field);
+        }
+    }
+    serde_json::from_value(cand_val)
+        .map_err(|e| format!("failed to apply locked-field preservation to tools.json: {e}"))
+}
+
+/// Loads `tools.json` from `path` and merges an explicit [`ManagedPolicy`] over
+/// it. Useful for deterministic testing without touching OS system paths.
+pub fn load_with_policy(
+    path: &Path,
+    policy: &crate::managed_policy::ManagedPolicy,
+) -> Result<ToolConfig, String> {
+    let cfg = read_disk(path)?;
+    apply_managed_policy(&cfg, policy)
+}
+
+/// Load the config from disk (or default) with read-only enterprise MDM policy
+/// overrides layered on top. Does not refuse on missing `tools.json`, but fails
+/// closed if a managed policy exists and is malformed or untrusted.
+///
+/// The in-process copy of user `tools.json` is reused only while the file still
+/// has the stamp it was read at; any outside change is picked up.
 pub fn load() -> Result<ToolConfig, String> {
+    let policy =
+        crate::managed_policy::load().map_err(|e| format!("failed to load managed policy: {e}"))?;
     let path = config_path()?;
     let stamp = stamp_of(&path);
-    {
+    let user_cfg = {
         let guard = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((cached_path, cached_stamp, cfg)) = guard.as_ref() {
             if *cached_path == path && *cached_stamp == stamp {
-                return Ok(cfg.clone());
+                Some(cfg.clone())
+            } else {
+                None
             }
+        } else {
+            None
         }
-    }
-    let cfg = read_disk(&path)?;
-    *cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path, stamp, cfg.clone()));
-    Ok(cfg)
+    };
+    let user_cfg = match user_cfg {
+        Some(cfg) => cfg,
+        None => {
+            let cfg = read_disk(&path)?;
+            *cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((path, stamp, cfg.clone()));
+            cfg
+        }
+    };
+    apply_managed_policy(&user_cfg, &policy)
 }
 
 /// Invalidate the in-process cache so the next [`load`] re-reads disk.
@@ -3640,8 +3733,11 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
 /// Read-modify-write under the writer lock and the file lock, starting from
 /// what is on disk now (never the cache), so concurrent updates of different
 /// fields do not lose each other and a hand edit is not overwritten by a
-/// stale copy. `edit` failing writes nothing.
+/// stale copy. `edit` failing writes nothing. User edits to fields locked by
+/// enterprise MDM policy are ignored.
 pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Result<T, String> {
+    let policy =
+        crate::managed_policy::load().map_err(|e| format!("failed to load managed policy: {e}"))?;
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -3651,14 +3747,19 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    let mut cfg = read_disk(&path)?;
+    let previous = read_disk(&path)?;
+    let mut cfg = apply_managed_policy(&previous, &policy)?;
     let out = edit(&mut cfg)?;
-    write_locked(&path, &cfg)?;
+    let to_write = strip_locked_user_edits(&previous, &cfg, &policy)?;
+    write_locked(&path, &to_write)?;
     Ok(out)
 }
 
-/// Replaces the whole config under the same locks as [`update`].
+/// Replaces the whole config under the same locks as [`update`], ignoring user
+/// edits to fields locked by enterprise MDM policy.
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
+    let policy =
+        crate::managed_policy::load().map_err(|e| format!("failed to load managed policy: {e}"))?;
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -3668,7 +3769,9 @@ pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    write_locked(&path, config)?;
+    let previous = read_disk(&path)?;
+    let to_write = strip_locked_user_edits(&previous, config, &policy)?;
+    write_locked(&path, &to_write)?;
     Ok(path)
 }
 
@@ -7998,6 +8101,57 @@ mod model_setting_tests {
         assert_eq!(
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
+        );
+    }
+
+    #[test]
+    fn managed_policy_overlays_tools_and_ignores_locked_user_edits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("tools.json");
+
+        let mut user_cfg = ToolConfig::default();
+        user_cfg.devmap.binary = Some("/usr/local/bin/user-devmap".into());
+        user_cfg.agent_defaults.max_live_runs = Some(8);
+        user_cfg.agent_defaults.allow_agent_shell_reads = Some(true);
+        let body = serde_json::to_string_pretty(&user_cfg).unwrap();
+        fs::write(&path, body).unwrap();
+
+        let policy = crate::managed_policy::parse_json_policy(
+            r#"{
+                "tools": {
+                    "agent_defaults": {
+                        "max_live_runs": 2,
+                        "allow_agent_shell_reads": false
+                    }
+                }
+            }"#,
+            "test-mdm",
+        )
+        .expect("parse managed policy");
+
+        let merged = load_with_policy(&path, &policy).expect("merge managed policy");
+        assert_eq!(merged.agent_defaults.max_live_runs, Some(2));
+        assert_eq!(merged.agent_defaults.allow_agent_shell_reads, Some(false));
+        assert_eq!(
+            merged.devmap.binary.as_deref(),
+            Some("/usr/local/bin/user-devmap")
+        );
+
+        let mut edited = user_cfg.clone();
+        edited.agent_defaults.max_live_runs = Some(16);
+        edited.devmap.binary = Some("/opt/homebrew/bin/devmap".into());
+
+        let sanitized =
+            strip_locked_user_edits(&user_cfg, &edited, &policy).expect("strip locked edits");
+        assert_eq!(
+            sanitized.agent_defaults.max_live_runs,
+            Some(8),
+            "locked field edit must be ignored and previous user value preserved"
+        );
+        assert_eq!(
+            sanitized.devmap.binary.as_deref(),
+            Some("/opt/homebrew/bin/devmap"),
+            "unlocked field edit must still be allowed"
         );
     }
 }

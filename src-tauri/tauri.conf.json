@@ -60,14 +60,18 @@
   "bundle": {
     "active": true,
     "macOS": {
-      "signingIdentity": "-"
+      "hardenedRuntime": true
     },
     "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
       "wix": {
         "version": "0.2.0.2",
         "upgradeCode": "b6ba8858-9476-58c2-a749-8f985b9a9d0a"
       },
       "nsis": {
+        "installMode": "both",
         "installerHooks": "windows/nsis-hooks.nsh"
       }
     },
@@ -106,5 +110,10 @@
         ]
       }
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI5RDA3RDMyQTkwQ0VCNkYKUldSdjZ3eXBNbjNRdVV2dDU5VTN1R0N1OXBhZ1piaTlJVmlkcHJpZ2h1VnNnampQR3NkaG1pYWYK"
+    }
   }
 }

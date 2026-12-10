@@ -58,36 +58,11 @@ pub(crate) fn unix_secs_now() -> i64 {
 }
 
 pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        vec![PathBuf::from(
-            "/Library/Application Support/Waylode/managed",
-        )]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        vec![PathBuf::from("/etc/waylode")]
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Vec::new()
-    }
+    crate::managed_policy::managed_enterprise_dirs()
 }
 
-#[cfg(unix)]
 pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Ok(false);
-    }
-    Ok(meta.uid() == 0 && (meta.mode() & 0o022) == 0)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_admin_owned_non_writable(_path: &Path) -> Result<bool, String> {
-    Ok(false)
+    crate::managed_policy::is_admin_owned_non_writable(path)
 }
 
 pub(crate) fn verify_managed_paths_ownership<F>(

@@ -100,11 +100,12 @@ from a source checkout.
   capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording,
   Accessibility/keylogging, or Contacts/Calendar/Photos; local-first with no analytics
   dependency added — full network audit pending).
-- **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
-  stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
-  across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
-  LaunchAgent pins to each build's code hash, so macOS treats a replaced ad-hoc build
-  as a new identity and may prompt again for protected folders or Automation. See
+- **Signing identity behavior:** Release builds are signed with a Developer ID
+  Application / Installer certificate (with Hardened Runtime enabled), notarized
+  with Apple `notarytool`, and stapled (`Waylode.app`, `.dmg`, and universal
+  `.pkg`), so macOS Gatekeeper accepts them and TCC permissions / LaunchAgent
+  pins persist across upgrades. Local ad-hoc builds (`APPLE_SIGNING_IDENTITY=-`)
+  bind TCC and LaunchAgent pins to each build's code hash. See
   [Onboarding and permissions](ONBOARDING.md) for the full matrix.
 
 #### Signing local builds
@@ -234,29 +235,21 @@ NSIS `-setup.exe` and a `.msi` (an MSI's version is `0.2.0.2`, see
 [Versions and channels](#versions-and-channels)).
 Verify the file against `SHA256SUMS.txt` first (see [Verifying downloads](#verifying-downloads)).
 
-**SmartScreen.** The Windows installers are not code-signed (no Authenticode
-certificate is used: `.github/workflows/release.yml` has no signing step or secret).
-Windows therefore shows "Windows protected your PC" when you run one. Choose
-**More info**, then **Run anyway**. Your browser may also warn when it downloads
-the file; keep it. If you downloaded it somewhere that marks it as from the
-internet, right-click the file, choose Properties, and tick Unblock to skip the
-prompt.
+**Signing & SmartScreen.** Release Windows installers (`.exe` and `.msi`) are
+Authenticode-signed (SHA-256 with RFC 3161 timestamps) inside the protected
+`release-signing` CI environment (`sign-installers.yml`) and verified with
+`signtool verify /pa` and `Get-AuthenticodeSignature` before publishing.
 
-**Install.** Run the installer and follow its prompts. The repository sets no NSIS
-`installMode`, so the `-setup.exe` uses Tauri's default, an install for the
-current user under `%LOCALAPPDATA%` that needs no administrator rights
-([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
-Whether the MSI installs per user or for the whole machine is not established here.
-A scripted run of the NSIS installer put the app under `%LOCALAPPDATA%\Waylode`.
-Open Waylode from the Start menu, then choose a repository. Git must be installed.
+**Install.** Run the installer and follow its prompts. The NSIS `-setup.exe`
+configures `"installMode": "both"`, allowing either a per-user install under
+`%LOCALAPPDATA%` or a machine-wide install (`/S /allusers`) for enterprise
+rollouts, alongside machine-wide `.msi` packages. Open Waylode from the Start
+menu, then choose a repository. Git must be installed.
 
 **WebView2.** Waylode draws its window with the Microsoft Edge WebView2 runtime.
-The repository sets no `webviewInstallMode`, so the installers use Tauri's
-default, `downloadBootstrapper`: the installer downloads the WebView2 runtime
-when it is missing, which needs an internet connection during install. Windows 11
-and up-to-date Windows 10 normally have the runtime already. If you install on a
-machine with no internet and no runtime, Waylode will not start; install the
-Evergreen runtime from Microsoft first.
+`src-tauri/tauri.conf.json` configures `"webviewInstallMode": { "type": "embedBootstrapper" }`
+so the WebView2 bootstrapper is embedded directly in the installer for offline
+and enterprise deployments.
 
 **Connecting agents.** On Windows, **Settings → Agents → Connect your agent** is not
 available in this beta. The panel reports that connecting an agent is not available

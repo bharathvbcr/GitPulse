@@ -1,0 +1,39 @@
+name: Download Release Assets
+description: >-
+  Downloads the build matrix's installer artifacts by EXACT name, one step per
+  runner, into one directory. Never a glob or a pattern: a stray or look-alike
+  artifact must not be able to join the set that gets signed or published. The
+  names are owned by releaseArtifactNames() in scripts/check-release-assets.mjs
+  (scripts/channel-workflows.test.ts pins this list to it).
+inputs:
+  path:
+    description: Directory the installers are downloaded into
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Download release-assets-macos-latest
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-assets-macos-latest
+        path: ${{ inputs.path }}
+    - name: Download release-assets-ubuntu-22.04
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-assets-ubuntu-22.04
+        path: ${{ inputs.path }}
+    - name: Download release-assets-ubuntu-22.04-arm
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-assets-ubuntu-22.04-arm
+        path: ${{ inputs.path }}
+    - name: Download release-assets-windows-11-arm
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-assets-windows-11-arm
+        path: ${{ inputs.path }}
+    - name: Download release-assets-windows-latest
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-assets-windows-latest
+        path: ${{ inputs.path }}
