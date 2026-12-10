@@ -25,6 +25,9 @@ fn make_dag(nodes: Vec<CampaignNode>, max_concurrency: usize) -> CampaignDag {
         repo_path: "/tmp/repo".to_string(),
         base_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
         max_concurrency,
+        max_budget_usd: None,
+        spent_usd: 0.0,
+        node_timeout_ms: None,
         nodes,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
@@ -266,6 +269,9 @@ fn saves_and_loads_supervisor_in_git_common_dir() {
         repo_path: repo_path.to_string(),
         base_oid: head.to_string(),
         max_concurrency: 2,
+        max_budget_usd: Some(25.0),
+        spent_usd: 0.0,
+        node_timeout_ms: Some(60_000),
         nodes: vec![
             CampaignNode::new("a1", "task-1", vec![], "claude", NodeRole::Author),
             CampaignNode::new(
@@ -364,4 +370,89 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
         "URL password leaked!"
     );
     assert!(!dc_redact::contains_secret(&serialized));
+}
+
+#[test]
+fn campaign_budget_cap_halts_new_launches_and_validates_bounds() {
+    let mut bad_budget = make_dag(
+        vec![CampaignNode::new(
+            "a1",
+            "t1",
+            vec![],
+            "claude",
+            NodeRole::Author,
+        )],
+        1,
+    );
+    bad_budget.max_budget_usd = Some(0.0);
+    assert!(matches!(
+        bad_budget.validate(),
+        Err(CampaignDagError::InvalidBudget(_))
+    ));
+
+    let mut bad_timeout = make_dag(
+        vec![CampaignNode::new(
+            "a1",
+            "t1",
+            vec![],
+            "claude",
+            NodeRole::Author,
+        )],
+        1,
+    );
+    bad_timeout.node_timeout_ms = Some(0);
+    assert!(matches!(
+        bad_timeout.validate(),
+        Err(CampaignDagError::InvalidTimeout { node_id: None, .. })
+    ));
+
+    let mut dag = make_dag(
+        vec![
+            CampaignNode::new("a1", "t1", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "t2", vec![], "claude", NodeRole::Author),
+        ],
+        2,
+    );
+    dag.max_budget_usd = Some(5.0);
+    let mut sup = CampaignDagSupervisor::new(dag).unwrap();
+    assert_eq!(sup.ready_nodes(), vec!["a1", "a2"]);
+
+    sup.start_node("a1", 100).unwrap();
+    assert!(!sup.record_node_cost("a1", 2.0, 200).unwrap());
+    assert_eq!(sup.ready_nodes(), vec!["a2"]);
+
+    // Tripping the budget ceiling halts ready_nodes and refuses start_node.
+    assert!(sup.record_node_cost("a1", 3.5, 300).unwrap());
+    assert!(sup.ready_nodes().is_empty());
+    assert!(sup.summary().budget_halted);
+    assert!(matches!(
+        sup.start_node("a2", 400),
+        Err(CampaignDagError::BudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn campaign_node_timeout_fails_runaway_node_and_blocks_dependents() {
+    let mut a1 = CampaignNode::new("a1", "t1", vec![], "claude", NodeRole::Author);
+    a1.lease_scopes = vec!["src/main.rs".into()];
+    let v1 = CampaignNode::new("v1", "t2", vec!["a1".into()], "codex", NodeRole::Verifier);
+    let mut dag = make_dag(vec![a1, v1], 2);
+    dag.node_timeout_ms = Some(1_000);
+    let mut sup = CampaignDagSupervisor::new(dag).unwrap();
+
+    sup.start_node("a1", 10_000).unwrap();
+    // Before timeout: nothing retired.
+    assert!(sup.enforce_node_timeouts(10_500).unwrap().is_empty());
+    assert_eq!(sup.dag.nodes[0].status, NodeStatus::Running);
+
+    // At/after timeout: a1 fails, its lease is released, and v1 is blocked.
+    let timed_out = sup.enforce_node_timeouts(11_000).unwrap();
+    assert_eq!(timed_out, vec!["a1"]);
+    assert_eq!(sup.dag.nodes[0].status, NodeStatus::Failed);
+    assert!(sup.dag.nodes[0]
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("timed out"));
+    assert_eq!(sup.dag.nodes[1].status, NodeStatus::Blocked);
 }

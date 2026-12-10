@@ -94,6 +94,10 @@ export interface BestOfNRaceView {
   winner_id: string | null;
   created_at: string;
   candidates: BestOfNCandidateResult[];
+  max_budget_usd?: number;
+  spent_usd?: number;
+  candidate_timeout_ms?: number;
+  halt_reason?: string;
 }
 
 export function listCampaigns(repoPath: string): Promise<CampaignDagView[]> {

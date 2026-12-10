@@ -248,6 +248,130 @@ pub(crate) fn synthetic(kind: &str, fields: Value) -> String {
     value.to_string()
 }
 
+/// A tool invocation extracted from an `assistant` wire frame for the
+/// host-side stall watchdog.
+#[derive(Debug, Clone)]
+pub(crate) struct WireToolUse {
+    pub id: String,
+    pub name: String,
+    pub input_json: String,
+}
+
+/// A tool result extracted from a `user` wire frame for the host-side stall
+/// watchdog.
+#[derive(Debug, Clone)]
+pub(crate) struct WireToolResult {
+    pub tool_use_id: String,
+    pub is_error: bool,
+    pub content_text: String,
+}
+
+/// Returns true if `tool_name` can mutate repository or environment state.
+/// Mirrors `Manvi/manvi/agent/progress.go`: mutating tools that succeed are
+/// credited as progress so legitimate edit-test-edit loops do not trip the
+/// no-progress watchdog.
+pub(crate) fn is_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Edit"
+            | "Write"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "Bash"
+            | "TodoWrite"
+            | "ApplyPatch"
+            | "FileEdit"
+            | "FileWrite"
+            | "Shell"
+            | "Exec"
+            | "write_file"
+            | "edit_file"
+            | "run_command"
+    )
+}
+
+/// Extracts `tool_use` blocks from an `assistant` wire frame.
+pub(crate) fn extract_tool_uses(value: &Value) -> Vec<WireToolUse> {
+    if value.get("type").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let name = block
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let input_json = block.get("input").map(Value::to_string).unwrap_or_default();
+        out.push(WireToolUse {
+            id,
+            name,
+            input_json,
+        });
+    }
+    out
+}
+
+/// Extracts `tool_result` blocks from a `user` wire frame.
+pub(crate) fn extract_tool_results(value: &Value) -> Vec<WireToolResult> {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        let tool_use_id = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let is_error = block
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let content_text = match block.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        out.push(WireToolResult {
+            tool_use_id,
+            is_error,
+            content_text,
+        });
+    }
+    out
+}
+
+/// Extracts cumulative USD spend reported on any wire frame (`total_cost_usd`
+/// or `cost_usd`).
+pub(crate) fn extract_cost_usd(value: &Value) -> Option<f64> {
+    value
+        .get("total_cost_usd")
+        .or_else(|| value.get("cost_usd"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 /// Validates an attachment path, rejecting empty or control-character paths.
 pub(crate) fn validate_attachment_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.trim().is_empty() {

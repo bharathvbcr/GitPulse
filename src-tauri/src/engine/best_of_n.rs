@@ -102,6 +102,7 @@ pub enum RaceStatus {
     ReadyForSelection,
     Promoted,
     Cancelled,
+    BudgetHalted,
 }
 
 impl RaceStatus {
@@ -111,6 +112,7 @@ impl RaceStatus {
             Self::ReadyForSelection => "ready_for_selection",
             Self::Promoted => "promoted",
             Self::Cancelled => "cancelled",
+            Self::BudgetHalted => "budget_halted",
         }
     }
 }
@@ -279,6 +281,18 @@ pub struct BestOfNRace {
     pub status: RaceStatus,
     pub winner_id: Option<String>,
     pub candidates: Vec<CandidateLane>,
+    /// Optional cumulative USD budget cap across all candidates in this race.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    /// Cumulative USD spend recorded across all candidates.
+    #[serde(default)]
+    pub spent_usd: f64,
+    /// Optional wall-clock timeout per candidate lane in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_timeout_ms: Option<u64>,
+    /// Reason the race was halted early (e.g. budget or timeout ceiling tripped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
 }
 
 /// Outcome of retiring one losing candidate worktree and branch.
@@ -333,6 +347,14 @@ pub struct BestOfNRaceView {
     pub winner_id: Option<String>,
     pub created_at: String,
     pub candidates: Vec<BestOfNCandidateResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub spent_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
 }
 
 impl BestOfNRace {
@@ -345,6 +367,10 @@ impl BestOfNRace {
             status: self.status.as_str().to_string(),
             winner_id: self.winner_id.clone(),
             created_at: self.created_at.clone(),
+            max_budget_usd: self.max_budget_usd,
+            spent_usd: self.spent_usd,
+            candidate_timeout_ms: self.candidate_timeout_ms,
+            halt_reason: self.halt_reason.clone(),
             candidates: self
                 .candidates
                 .iter()
@@ -390,6 +416,42 @@ impl BestOfNCoordinator {
         specs: &[BestOfNCandidateSpec],
         worktree_parent_dir: Option<&Path>,
     ) -> Result<BestOfNRace, CommandError> {
+        self.create_race_with_limits(
+            repo_path,
+            title,
+            prompt,
+            specs,
+            worktree_parent_dir,
+            None,
+            None,
+        )
+    }
+
+    /// Creates `N` isolated candidate worktrees with optional race-level USD
+    /// budget and per-candidate wall-clock timeout ceilings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_race_with_limits(
+        &self,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+        max_budget_usd: Option<f64>,
+        candidate_timeout_ms: Option<u64>,
+    ) -> Result<BestOfNRace, CommandError> {
+        if let Some(cap) = max_budget_usd {
+            if !cap.is_finite() || cap <= 0.0 {
+                return Err(CommandError::plain(format!(
+                    "Race max_budget_usd must be finite and > 0 (got {cap})."
+                )));
+            }
+        }
+        if let Some(0) = candidate_timeout_ms {
+            return Err(CommandError::plain(
+                "Race candidate_timeout_ms must be > 0.",
+            ));
+        }
         let title = title.trim();
         let prompt = prompt.trim();
         if title.is_empty() || title.len() > 200 {
@@ -529,6 +591,10 @@ impl BestOfNCoordinator {
             status: RaceStatus::Running,
             winner_id: None,
             candidates,
+            max_budget_usd,
+            spent_usd: 0.0,
+            candidate_timeout_ms,
+            halt_reason: None,
         };
         self.races
             .lock()
@@ -585,6 +651,15 @@ impl BestOfNCoordinator {
             let race = guard.get(race_id).ok_or_else(|| {
                 CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
             })?;
+            if matches!(
+                race.status,
+                RaceStatus::BudgetHalted | RaceStatus::Cancelled | RaceStatus::Promoted
+            ) {
+                return Err(CommandError::plain(format!(
+                    "Best-of-N race '{race_id}' is {} and cannot accept further candidate runs.",
+                    race.status.as_str()
+                )));
+            }
             let cand = race
                 .candidates
                 .iter()
@@ -598,39 +673,198 @@ impl BestOfNCoordinator {
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
 
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let race = guard
-            .get_mut(race_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
-        let cand = race
-            .candidates
-            .iter_mut()
-            .find(|c| c.id == candidate_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
-        cand.metrics.duration_ms = duration_ms;
-        cand.metrics.cost_usd = cost_usd.max(0.0);
-        cand.metrics.diff = diff;
-        cand.error = error.clone();
-        cand.status = if error.is_some() {
-            CandidateStatus::Failed
-        } else {
-            CandidateStatus::Completed
-        };
-        cand.score = score_candidate(&cand.metrics);
+        let (to_retire, repo_path_for_retire) = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let race = guard.get_mut(race_id).ok_or_else(|| {
+                CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
+            })?;
+            let timeout_cap = race.candidate_timeout_ms;
+            let cand = race
+                .candidates
+                .iter_mut()
+                .find(|c| c.id == candidate_id)
+                .ok_or_else(|| {
+                    CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
+                })?;
+            cand.metrics.duration_ms = duration_ms;
+            cand.metrics.cost_usd = if cost_usd.is_finite() {
+                cost_usd.max(0.0)
+            } else {
+                0.0
+            };
+            cand.metrics.diff = diff;
+            let timed_out = timeout_cap.is_some_and(|cap| duration_ms >= cap);
+            cand.error = error.clone().or_else(|| {
+                timed_out.then(|| {
+                    format!(
+                        "candidate timed out after {duration_ms}ms (limit {}ms)",
+                        timeout_cap.unwrap_or(0)
+                    )
+                })
+            });
+            cand.status = if cand.error.is_some() {
+                CandidateStatus::Failed
+            } else {
+                CandidateStatus::Completed
+            };
+            cand.score = score_candidate(&cand.metrics);
 
-        if race.candidates.iter().all(|c| {
-            matches!(
-                c.status,
-                CandidateStatus::Completed | CandidateStatus::Failed
-            )
-        }) && race.status == RaceStatus::Running
-        {
-            race.status = RaceStatus::ReadyForSelection;
+            race.spent_usd = race.candidates.iter().map(|c| c.metrics.cost_usd).sum();
+
+            if let Some(cap) = race.max_budget_usd {
+                if race.spent_usd >= cap {
+                    race.status = RaceStatus::BudgetHalted;
+                    race.halt_reason = Some(format!(
+                        "Best-of-N race budget cap reached (${:.2} / ${:.2}); remaining candidates retired.",
+                        race.spent_usd, cap
+                    ));
+                    let runaway: Vec<CandidateLane> = race
+                        .candidates
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                c.status,
+                                CandidateStatus::Provisioned
+                                    | CandidateStatus::Running
+                                    | CandidateStatus::Verifying
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    (runaway, race.repo_path.clone())
+                } else {
+                    if race.candidates.iter().all(|c| {
+                        matches!(
+                            c.status,
+                            CandidateStatus::Completed
+                                | CandidateStatus::Failed
+                                | CandidateStatus::Retired
+                        )
+                    }) && race.status == RaceStatus::Running
+                    {
+                        race.status = RaceStatus::ReadyForSelection;
+                    }
+                    (Vec::new(), String::new())
+                }
+            } else {
+                if race.candidates.iter().all(|c| {
+                    matches!(
+                        c.status,
+                        CandidateStatus::Completed
+                            | CandidateStatus::Failed
+                            | CandidateStatus::Retired
+                    )
+                }) && race.status == RaceStatus::Running
+                {
+                    race.status = RaceStatus::ReadyForSelection;
+                }
+                (Vec::new(), String::new())
+            }
+        };
+
+        if !to_retire.is_empty() {
+            for cand in &to_retire {
+                let _ = retire_candidate_lane(&repo_path_for_retire, cand);
+            }
+            let retired_ids: HashSet<String> = to_retire.into_iter().map(|c| c.id).collect();
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(race) = guard.get_mut(race_id) {
+                for cand in &mut race.candidates {
+                    if retired_ids.contains(&cand.id) {
+                        cand.status = CandidateStatus::Retired;
+                        cand.error = race.halt_reason.clone();
+                    }
+                }
+            }
         }
-        Ok(race.clone())
+        self.get_race(race_id)
+    }
+
+    /// Enforces race-level budget and candidate wall-clock timeout ceilings,
+    /// halting the race and retiring any remaining runaway candidates.
+    pub fn enforce_limits(
+        &self,
+        race_id: &str,
+        now_ms_override: Option<u64>,
+    ) -> Result<Vec<RetiredCandidateOutcome>, CommandError> {
+        let now = now_ms_override.unwrap_or_else(now_ms);
+        let (repo_path, reason, runaway) = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let race = guard.get_mut(race_id).ok_or_else(|| {
+                CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
+            })?;
+            if matches!(race.status, RaceStatus::Promoted | RaceStatus::Cancelled) {
+                return Ok(Vec::new());
+            }
+            let budget_tripped = race
+                .max_budget_usd
+                .filter(|cap| race.spent_usd >= *cap)
+                .map(|cap| {
+                    format!(
+                        "Best-of-N race budget cap reached (${:.2} / ${:.2}); remaining candidates retired.",
+                        race.spent_usd, cap
+                    )
+                });
+            let timeout_tripped = race
+                .candidate_timeout_ms
+                .filter(|cap| now.saturating_sub(race.created_at_ms) >= *cap)
+                .map(|cap| {
+                    format!(
+                        "Best-of-N candidate timeout reached ({cap}ms); runaway candidates retired."
+                    )
+                });
+            let Some(reason) = budget_tripped.or(timeout_tripped) else {
+                return Ok(Vec::new());
+            };
+            race.status = RaceStatus::BudgetHalted;
+            race.halt_reason = Some(reason.clone());
+            let runaway: Vec<CandidateLane> = race
+                .candidates
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.status,
+                        CandidateStatus::Provisioned
+                            | CandidateStatus::Running
+                            | CandidateStatus::Verifying
+                    )
+                })
+                .cloned()
+                .collect();
+            (race.repo_path.clone(), reason, runaway)
+        };
+
+        let mut retired = Vec::with_capacity(runaway.len());
+        let mut retired_ids = HashSet::new();
+        for cand in &runaway {
+            retired_ids.insert(cand.id.clone());
+            retired.push(retire_candidate_lane(&repo_path, cand));
+        }
+
+        if !retired_ids.is_empty() {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(race) = guard.get_mut(race_id) {
+                for cand in &mut race.candidates {
+                    if retired_ids.contains(&cand.id) {
+                        cand.status = CandidateStatus::Retired;
+                        cand.error = Some(reason.clone());
+                    }
+                }
+            }
+        }
+        Ok(retired)
     }
 
     /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
@@ -1311,5 +1545,117 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn enforces_race_budget_and_timeout_ceilings_and_retires_runaways() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Alpha".into(),
+                provider: "claude".into(),
+                model: None,
+            },
+            BestOfNCandidateSpec {
+                label: "Beta".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+        ];
+
+        // Invalid budget / timeout caps are rejected.
+        assert!(coordinator
+            .create_race_with_limits(
+                &root.to_string_lossy(),
+                "Bad Budget",
+                "Prompt",
+                &specs,
+                None,
+                Some(0.0),
+                None,
+            )
+            .is_err());
+        assert!(coordinator
+            .create_race_with_limits(
+                &root.to_string_lossy(),
+                "Bad Timeout",
+                "Prompt",
+                &specs,
+                None,
+                None,
+                Some(0),
+            )
+            .is_err());
+
+        // 1. Budget cap trips when cand-1 spends >= max_budget_usd, retiring cand-2.
+        let race = coordinator
+            .create_race_with_limits(
+                &root.to_string_lossy(),
+                "Budget Race",
+                "Prompt",
+                &specs,
+                None,
+                Some(4.0),
+                Some(60_000),
+            )
+            .expect("create budget-capped race");
+        let cand2_wt = PathBuf::from(&race.candidates[1].worktree_path);
+        assert!(cand2_wt.exists());
+
+        let updated = coordinator
+            .record_candidate_run(&race.id, "cand-1", 10_000, 4.5, None)
+            .expect("record cand-1");
+        assert_eq!(updated.status, RaceStatus::BudgetHalted);
+        assert_eq!(updated.spent_usd, 4.5);
+        assert!(updated
+            .halt_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("budget cap reached"));
+        assert_eq!(updated.candidates[1].status, CandidateStatus::Retired);
+        assert!(
+            !cand2_wt.exists(),
+            "runaway cand-2 worktree must be retired"
+        );
+
+        // Subsequent candidate runs are refused once BudgetHalted.
+        assert!(coordinator
+            .record_candidate_run(&race.id, "cand-2", 1_000, 0.5, None)
+            .is_err());
+
+        // 2. Timeout cap trips via enforce_limits and retires runaway candidates.
+        let timed_race = coordinator
+            .create_race_with_limits(
+                &root.to_string_lossy(),
+                "Timeout Race",
+                "Prompt",
+                &specs,
+                None,
+                Some(20.0),
+                Some(5_000),
+            )
+            .expect("create timeout-capped race");
+        let before = coordinator
+            .enforce_limits(&timed_race.id, Some(timed_race.created_at_ms + 1_000))
+            .expect("before timeout");
+        assert!(before.is_empty());
+
+        let retired = coordinator
+            .enforce_limits(&timed_race.id, Some(timed_race.created_at_ms + 6_000))
+            .expect("after timeout");
+        assert_eq!(retired.len(), 2);
+        for outcome in &retired {
+            assert!(outcome.worktree_removed, "{outcome:?}");
+            assert!(outcome.branch_deleted, "{outcome:?}");
+            assert!(!Path::new(&outcome.worktree_path).exists());
+        }
+        let after = coordinator.get_race(&timed_race.id).unwrap();
+        assert_eq!(after.status, RaceStatus::BudgetHalted);
+        assert!(after
+            .halt_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timeout reached"));
     }
 }

@@ -26,7 +26,7 @@ import { startPreparedAttempt } from "./taskTerminal";
 import { getVerification, runVerification } from "./verification";
 import { supportsManaged } from "./vocabulary";
 import { createWavePersister, findActiveWave, type WaveTaskApi } from "./waveStore";
-import { resumeWave, startWave, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
+import { resumeWave, startWave, waveBudgetExceededReason, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
 import type { TaskSuggestions } from "./client";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -69,7 +69,9 @@ export function readSuggestion(answer: TaskSuggestions): Suggestion {
 }
 
 function readRun(run: TaskRun): RunRead {
-  return { state: run.state, exitCode: run.exit_code, cwd: run.cwd, reason: run.reason };
+  const rawCost = (run as TaskRun & { cost_usd?: unknown }).cost_usd;
+  const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : undefined;
+  return { state: run.state, exitCode: run.exit_code, cwd: run.cwd, reason: run.reason, ...(costUsd !== undefined ? { costUsd } : {}) };
 }
 
 /** The checkout a wave launches from: the repository's first open tab, else the folder beside its common dir. */
@@ -130,7 +132,12 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
   return partial.length ? { held, partial: partial.join("; ") } : { held };
 }
 
-export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number): Promise<WaveDeps> {
+export interface WaveBudgetGuard {
+  maxBudgetUsd?: number;
+  getSpentUsd: () => number;
+}
+
+export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number, budget?: WaveBudgetGuard): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
   return {
     pollMs: 2_500,
@@ -163,6 +170,10 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       }
     },
     launch: async (taskId, ids, signal) => {
+      if (budget) {
+        const fault = waveBudgetExceededReason({ maxBudgetUsd: budget.maxBudgetUsd, spentUsd: budget.getSpentUsd() });
+        if (fault) throw new Error(fault);
+      }
       // The provider the person last chose when it can be supervised, else Claude; never bypass, which is acknowledged afresh on every launch.
       const saved = get(interfaceStore).taskHandoff;
       const latest = await bounded(getTask(taskId), undefined, undefined, signal);
@@ -266,12 +277,21 @@ function adopt(runner: WaveRunner): WaveRunner {
   return runner;
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }): Promise<WaveRunner> {
+export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; maxBudgetUsd?: number }): Promise<WaveRunner> {
   if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
   const found = await findActiveWave(taskApi);
   if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
   if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)));
+  let observedSpentUsd = 0;
+  const innerPersist = createWavePersister(taskApi);
+  const persist: WaveDeps["persist"] = async (record) => {
+    if (typeof record.spentUsd === "number" && Number.isFinite(record.spentUsd)) observedSpentUsd = record.spentUsd;
+    await innerPersist(record);
+  };
+  const budget: WaveBudgetGuard | undefined = input.maxBudgetUsd !== undefined
+    ? { maxBudgetUsd: input.maxBudgetUsd, getSpentUsd: () => current?.record().spentUsd ?? observedSpentUsd }
+    : undefined;
+  return adopt(await startWave(input, await waveDeps(input.repositoryId, persist, input.maxPriority, budget)));
 }
 
 /** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */
@@ -279,6 +299,14 @@ export async function resumeActiveWave(): Promise<{ runner: WaveRunner | null; c
   if (current) return { runner: current, complete: true };
   const found = await findActiveWave(taskApi);
   if (!found.record) return { runner: null, complete: found.complete };
-  const persist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
-  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority))), complete: found.complete };
+  let observedSpentUsd = found.record.spentUsd ?? 0;
+  const innerPersist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
+  const persist: WaveDeps["persist"] = async (record) => {
+    if (typeof record.spentUsd === "number" && Number.isFinite(record.spentUsd)) observedSpentUsd = record.spentUsd;
+    await innerPersist(record);
+  };
+  const budget: WaveBudgetGuard | undefined = found.record.maxBudgetUsd !== undefined
+    ? { maxBudgetUsd: found.record.maxBudgetUsd, getSpentUsd: () => current?.record().spentUsd ?? observedSpentUsd }
+    : undefined;
+  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority, budget))), complete: found.complete };
 }

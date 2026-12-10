@@ -58,6 +58,10 @@ function decodeMember(value: unknown): WaveMember | null {
     if (!oid.ok) return null;
     decoded[key] = oid.value;
   }
+  if (m.costUsd !== undefined) {
+    if (typeof m.costUsd !== "number" || !Number.isFinite(m.costUsd) || m.costUsd < 0) return null;
+    decoded.costUsd = m.costUsd;
+  }
   return decoded;
 }
 
@@ -85,6 +89,14 @@ export function decodeWave(logs: string | undefined): WaveRecord | null {
     const priority = int(r.maxPriority, 0, 9);
     if (priority === null) return null;
     decoded.maxPriority = priority;
+  }
+  if (r.maxBudgetUsd !== undefined) {
+    if (typeof r.maxBudgetUsd !== "number" || !Number.isFinite(r.maxBudgetUsd) || r.maxBudgetUsd <= 0) return null;
+    decoded.maxBudgetUsd = r.maxBudgetUsd;
+  }
+  if (r.spentUsd !== undefined) {
+    if (typeof r.spentUsd !== "number" || !Number.isFinite(r.spentUsd) || r.spentUsd < 0) return null;
+    decoded.spentUsd = r.spentUsd;
   }
   return decoded;
 }

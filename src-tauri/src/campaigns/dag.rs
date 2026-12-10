@@ -44,7 +44,7 @@ pub enum NodeStatus {
 }
 
 /// Single step in a Task-Board Campaign DAG.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CampaignNode {
     pub id: String,
     #[serde(default)]
@@ -65,6 +65,12 @@ pub struct CampaignNode {
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
+    /// Optional per-node wall-clock timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Cumulative USD cost recorded for this node.
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 impl CampaignNode {
@@ -96,12 +102,14 @@ impl CampaignNode {
             error: None,
             started_at_ms: None,
             finished_at_ms: None,
+            timeout_ms: None,
+            cost_usd: 0.0,
         }
     }
 }
 
 /// Declarative multi-step Campaign DAG specification + live state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CampaignDag {
     pub id: String,
     #[serde(default)]
@@ -109,13 +117,22 @@ pub struct CampaignDag {
     pub repo_path: String,
     pub base_oid: String,
     pub max_concurrency: usize,
+    /// Optional cumulative USD budget ceiling for the entire campaign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    /// Cumulative USD spend accrued across all campaign nodes.
+    #[serde(default)]
+    pub spent_usd: f64,
+    /// Optional default per-node wall-clock timeout in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_timeout_ms: Option<u64>,
     pub nodes: Vec<CampaignNode>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
 /// Typed failure modes for Campaign DAG validation and state transitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CampaignDagError {
     InvalidCampaignId(String),
     InvalidNodeId(String),
@@ -151,6 +168,15 @@ pub enum CampaignDagError {
     },
     VerifierGateNotSatisfied {
         reason: String,
+    },
+    InvalidBudget(String),
+    InvalidTimeout {
+        node_id: Option<String>,
+        timeout_ms: u64,
+    },
+    BudgetExceeded {
+        spent_usd: f64,
+        max_budget_usd: f64,
     },
     FormalViolation(CampaignViolation),
     Io(String),
@@ -204,6 +230,21 @@ impl std::fmt::Display for CampaignDagError {
             Self::VerifierGateNotSatisfied { reason } => {
                 write!(f, "adversarial verifier gate not satisfied: {reason}")
             }
+            Self::InvalidBudget(msg) => write!(f, "invalid campaign budget: {msg}"),
+            Self::InvalidTimeout {
+                node_id,
+                timeout_ms,
+            } => match node_id {
+                Some(id) => write!(f, "invalid timeout {timeout_ms}ms for node {id} (must be > 0)"),
+                None => write!(f, "invalid campaign node_timeout_ms {timeout_ms} (must be > 0)"),
+            },
+            Self::BudgetExceeded {
+                spent_usd,
+                max_budget_usd,
+            } => write!(
+                f,
+                "campaign budget exceeded (${spent_usd:.2} / ${max_budget_usd:.2}); new node launches are halted"
+            ),
             Self::FormalViolation(v) => write!(f, "formal campaign invariant violation: {v:?}"),
             Self::Io(msg) => write!(f, "campaign storage error: {msg}"),
         }
@@ -237,12 +278,43 @@ impl CampaignDag {
         if self.max_concurrency == 0 || self.max_concurrency > MAX_CAMPAIGN_CONCURRENCY {
             return Err(CampaignDagError::InvalidConcurrency(self.max_concurrency));
         }
+        if let Some(cap) = self.max_budget_usd {
+            if !cap.is_finite() || cap <= 0.0 {
+                return Err(CampaignDagError::InvalidBudget(format!(
+                    "max_budget_usd must be finite and > 0 (got {cap})"
+                )));
+            }
+        }
+        if !self.spent_usd.is_finite() || self.spent_usd < 0.0 {
+            return Err(CampaignDagError::InvalidBudget(format!(
+                "spent_usd must be finite and >= 0 (got {})",
+                self.spent_usd
+            )));
+        }
+        if let Some(0) = self.node_timeout_ms {
+            return Err(CampaignDagError::InvalidTimeout {
+                node_id: None,
+                timeout_ms: 0,
+            });
+        }
         validate_revision_oid(&self.base_oid)?;
 
         let mut index_by_id: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if !validate_identifier(&node.id) {
                 return Err(CampaignDagError::InvalidNodeId(node.id.clone()));
+            }
+            if let Some(0) = node.timeout_ms {
+                return Err(CampaignDagError::InvalidTimeout {
+                    node_id: Some(node.id.clone()),
+                    timeout_ms: 0,
+                });
+            }
+            if !node.cost_usd.is_finite() || node.cost_usd < 0.0 {
+                return Err(CampaignDagError::InvalidBudget(format!(
+                    "node {} cost_usd must be finite and >= 0 (got {})",
+                    node.id, node.cost_usd
+                )));
             }
             if node.task_id.trim().is_empty() {
                 return Err(CampaignDagError::EmptyField {
@@ -315,6 +387,17 @@ impl CampaignDag {
         }
 
         Ok(topo)
+    }
+
+    /// Returns true when the campaign has reached or exceeded its configured USD budget cap.
+    pub fn budget_exceeded(&self) -> bool {
+        self.max_budget_usd
+            .is_some_and(|cap| cap.is_finite() && self.spent_usd >= cap)
+    }
+
+    /// Returns the effective wall-clock timeout for `node` (node override or campaign default).
+    pub fn effective_node_timeout_ms(&self, node: &CampaignNode) -> Option<u64> {
+        node.timeout_ms.or(self.node_timeout_ms)
     }
 
     /// Returns the number of nodes currently in [`NodeStatus::Running`].
@@ -392,13 +475,19 @@ impl CampaignDag {
 }
 
 /// Summary status snapshot of a [`CampaignDagSupervisor`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CampaignDagSummary {
     pub id: String,
     pub repo_path: String,
     pub base_oid: String,
     pub target_oid: String,
     pub max_concurrency: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub spent_usd: f64,
+    #[serde(default)]
+    pub budget_halted: bool,
     pub total_nodes: usize,
     pub pending: usize,
     pub running: usize,
@@ -412,7 +501,7 @@ pub struct CampaignDagSummary {
 }
 
 /// Runtime supervisor pairing a [`CampaignDag`] with [`CampaignController`] formal invariants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CampaignDagSupervisor {
     pub dag: CampaignDag,
     pub controller: CampaignController,
@@ -446,8 +535,11 @@ impl CampaignDagSupervisor {
     }
 
     /// Returns node IDs eligible to launch now (fail-closed dependency gating,
-    /// bounded by `max_concurrency`).
+    /// bounded by `max_concurrency` and halted when `max_budget_usd` is reached).
     pub fn ready_nodes(&self) -> Vec<String> {
+        if self.dag.budget_exceeded() {
+            return Vec::new();
+        }
         let running = self.dag.running_count();
         if running >= self.dag.max_concurrency {
             return Vec::new();
@@ -486,6 +578,14 @@ impl CampaignDagSupervisor {
         node_id: &str,
         now_ms: u64,
     ) -> Result<BulletinEntry, CampaignDagError> {
+        if let Some(max_budget_usd) = self.dag.max_budget_usd {
+            if self.dag.spent_usd >= max_budget_usd {
+                return Err(CampaignDagError::BudgetExceeded {
+                    spent_usd: self.dag.spent_usd,
+                    max_budget_usd,
+                });
+            }
+        }
         let running = self.dag.running_count();
         if running >= self.dag.max_concurrency {
             return Err(CampaignDagError::ConcurrencyLimitReached {
@@ -630,6 +730,77 @@ impl CampaignDagSupervisor {
         }
     }
 
+    /// Records incremental USD spend for `node_id` and returns `true` when the
+    /// campaign budget ceiling has been reached or exceeded (halting new launches).
+    pub fn record_node_cost(
+        &mut self,
+        node_id: &str,
+        cost_usd: f64,
+        now_ms: u64,
+    ) -> Result<bool, CampaignDagError> {
+        if !cost_usd.is_finite() || cost_usd < 0.0 {
+            return Err(CampaignDagError::InvalidBudget(format!(
+                "node {node_id} cost_usd must be finite and >= 0 (got {cost_usd})"
+            )));
+        }
+        let idx = self
+            .dag
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id)
+            .ok_or_else(|| CampaignDagError::UnknownNode(node_id.to_string()))?;
+        self.dag.nodes[idx].cost_usd += cost_usd;
+        self.dag.spent_usd += cost_usd;
+        self.dag.updated_at_ms = now_ms;
+        if let Some(cap) = self.dag.max_budget_usd {
+            if self.dag.spent_usd >= cap {
+                let _ = self.controller.post_bulletin(
+                    node_id,
+                    "budget_halted",
+                    &format!("spent=${:.2} max_budget=${:.2}", self.dag.spent_usd, cap),
+                );
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fails any `Running` node whose elapsed wall-clock time meets or exceeds
+    /// its effective timeout (`node.timeout_ms` or `dag.node_timeout_ms`),
+    /// releasing its write leases and cascading `Blocked` downstream.
+    pub fn enforce_node_timeouts(&mut self, now_ms: u64) -> Result<Vec<String>, CampaignDagError> {
+        let timed_out: Vec<(String, u64)> = self
+            .dag
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if node.status != NodeStatus::Running {
+                    return None;
+                }
+                let started = node.started_at_ms?;
+                let timeout_ms = self.dag.effective_node_timeout_ms(node)?;
+                if now_ms.saturating_sub(started) >= timeout_ms {
+                    Some((node.id.clone(), timeout_ms))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut retired = Vec::with_capacity(timed_out.len());
+        for (node_id, timeout_ms) in timed_out {
+            self.complete_node(
+                &node_id,
+                false,
+                None,
+                Some(format!("node timed out after {timeout_ms}ms")),
+                now_ms,
+            )?;
+            retired.push(node_id);
+        }
+        Ok(retired)
+    }
+
     /// Marks every transitive `Pending` dependent of `failed_id` as `Blocked`.
     fn propagate_blocked(&mut self, failed_id: &str) {
         let mut newly_blocked = vec![failed_id.to_string()];
@@ -738,6 +909,9 @@ impl CampaignDagSupervisor {
             base_oid: self.dag.base_oid.clone(),
             target_oid: self.controller.target_oid().to_string(),
             max_concurrency: self.dag.max_concurrency,
+            max_budget_usd: self.dag.max_budget_usd,
+            spent_usd: self.dag.spent_usd,
+            budget_halted: self.dag.budget_exceeded(),
             total_nodes: self.dag.nodes.len(),
             pending,
             running,

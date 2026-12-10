@@ -17,7 +17,8 @@ use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -57,6 +58,119 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Consecutive tool-result steps without observable progress before halting.
+/// Mirrors `Manvi/manvi/agent/progress.go` (`NoProgressLimit = 3`).
+pub(crate) const NO_PROGRESS_LIMIT: usize = 3;
+/// Identical `(tool_name, input)` invocations in one turn before halting.
+/// Mirrors `Manvi/manvi/agent/loop.go` (`RepeatLimit = 3`).
+pub(crate) const REPEAT_LIMIT: usize = 3;
+
+/// Summary of why the host watchdog halted a Mavi thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviHaltInfo {
+    /// `"stalled"` or `"budget_halted"`.
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+enum WatchdogTrip {
+    NoProgress { tool: String, streak: usize },
+    RepeatLimit { tool: String, count: usize },
+}
+
+/// In-memory per-turn stall and repeat watchdog. Holds only SHA-256 digests
+/// and counters (never raw tool outputs on disk) and resets when each turn ends.
+#[derive(Default)]
+struct TurnWatchdog {
+    pending_tools: HashMap<String, String>,
+    repeat_counts: HashMap<[u8; 32], usize>,
+    seen_results: HashSet<[u8; 32]>,
+    no_progress_streak: usize,
+}
+
+impl TurnWatchdog {
+    fn reset(&mut self) {
+        self.pending_tools.clear();
+        self.repeat_counts.clear();
+        self.seen_results.clear();
+        self.no_progress_streak = 0;
+    }
+
+    fn call_digest(tool: &str, input_json: &str) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(tool.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(input_json.as_bytes());
+        hasher.finalize().into()
+    }
+
+    fn result_digest(tool: &str, is_error: bool, content: &str) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(tool.as_bytes());
+        hasher.update(if is_error {
+            b"\x00err\x00".as_slice()
+        } else {
+            b"\x00ok\x00".as_slice()
+        });
+        hasher.update(content.as_bytes());
+        hasher.finalize().into()
+    }
+
+    /// Inspects one parsed wire frame. Returns `Some(WatchdogTrip)` if the turn
+    /// breached `REPEAT_LIMIT` or `NO_PROGRESS_LIMIT`.
+    fn observe_frame(&mut self, value: &Value) -> Option<WatchdogTrip> {
+        let tool_uses = wire::extract_tool_uses(value);
+        for call in tool_uses {
+            if !call.id.is_empty() {
+                self.pending_tools.insert(call.id, call.name.clone());
+            }
+            let digest = Self::call_digest(&call.name, &call.input_json);
+            let count = self.repeat_counts.entry(digest).or_insert(0);
+            *count += 1;
+            if *count >= REPEAT_LIMIT {
+                return Some(WatchdogTrip::RepeatLimit {
+                    tool: call.name,
+                    count: *count,
+                });
+            }
+        }
+
+        let results = wire::extract_tool_results(value);
+        if results.is_empty() {
+            return None;
+        }
+        let mut progressed = false;
+        let mut last_tool = String::new();
+        for res in results {
+            let tool = self
+                .pending_tools
+                .remove(&res.tool_use_id)
+                .unwrap_or_else(|| "tool".to_owned());
+            last_tool = tool.clone();
+            let digest = Self::result_digest(&tool, res.is_error, &res.content_text);
+            let is_new = self.seen_results.insert(digest);
+            if is_new || (wire::is_mutating_tool(&tool) && !res.is_error) {
+                progressed = true;
+            }
+        }
+        if progressed {
+            self.no_progress_streak = 0;
+            None
+        } else {
+            self.no_progress_streak += 1;
+            if self.no_progress_streak >= NO_PROGRESS_LIMIT {
+                Some(WatchdogTrip::NoProgress {
+                    tool: last_tool,
+                    streak: self.no_progress_streak,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -121,6 +235,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Set when the host watchdog halted this thread for stall or budget overrun.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halted: Option<MaviHaltInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +263,8 @@ struct PendingModeSwitch {
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
+    watchdog_entry: Option<MaviEntry>,
+    trigger_interrupt: bool,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -189,6 +308,12 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Host-enforced cumulative spend ceiling for this session (USD).
+    max_budget_usd: Option<f64>,
+    /// Set when the host watchdog halts the session until the user acknowledges.
+    halted: Option<MaviHaltInfo>,
+    /// Per-turn in-memory stall/repeat watchdog; cleared when each turn ends.
+    watchdog: TurnWatchdog,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -356,6 +481,11 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                max_budget_usd: Some(
+                    crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_BUDGET_USD,
+                ),
+                halted: None,
+                watchdog: TurnWatchdog::default(),
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -412,9 +542,17 @@ impl Session {
             model.clone(),
             emit,
             resumed.clone(),
-            ctrl_tx,
+            ctrl_tx.clone(),
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(
+            config,
+            model,
+            resumed,
+            super::codex::DriverTurnLimits::default(),
+            msg_tx,
+            ctrl_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -438,9 +576,17 @@ impl Session {
             model.clone(),
             emit,
             None,
-            ctrl_tx,
+            ctrl_tx.clone(),
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(
+            config,
+            cwd,
+            model,
+            super::codex::DriverTurnLimits::default(),
+            msg_tx,
+            ctrl_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -497,6 +643,11 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                max_budget_usd: Some(
+                    crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_BUDGET_USD,
+                ),
+                halted: None,
+                watchdog: TurnWatchdog::default(),
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,7 +880,38 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            halted: core.halted.clone(),
         }
+    }
+
+    /// Configures the host-side cumulative USD budget ceiling for this session.
+    pub(crate) fn set_max_budget_usd(&self, budget: Option<f64>) {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.max_budget_usd = budget;
+    }
+
+    /// Clears a watchdog halt (and optionally raises `max_budget_usd`) so the
+    /// user can resume sending turns.
+    pub(crate) fn acknowledge_halt(
+        &self,
+        new_budget_usd: Option<f64>,
+    ) -> Result<MaviSummary, String> {
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(budget) = new_budget_usd {
+                let (_, validated) =
+                    crate::workbench::terminal_command::resolve_claude_execution_caps(
+                        None,
+                        Some(budget),
+                    )?;
+                core.max_budget_usd = Some(validated);
+            }
+            core.halted = None;
+            core.watchdog.reset();
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -878,6 +1060,12 @@ impl Session {
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref halt) = core.halted {
+                return Err(format!(
+                    "Thread halted ({}): {}. Acknowledge the halt or raise the budget before sending another turn.",
+                    halt.kind, halt.reason
+                ));
+            }
             match core.phase {
                 MaviPhase::Ended => {
                     return Err("The agent has ended. Start or resume the thread.".into())
@@ -913,6 +1101,7 @@ impl Session {
             core.baseline = baseline;
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
+            core.watchdog.reset();
             core.last_activity_ms = now_ms();
             core.turns
         };
@@ -1195,11 +1384,19 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.watchdog_entry.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
+                    if let Some(watchdog_entry) = outcome.watchdog_entry {
+                        batch.push(watchdog_entry);
+                    }
                     status_dirty |= outcome.dirty;
+                    if outcome.trigger_interrupt {
+                        let _ = self.interrupt();
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1419,6 +1616,9 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut watchdog_entry: Option<MaviEntry> = None;
+        let mut trigger_interrupt = false;
+        let was_active = matches!(core.phase, MaviPhase::Working | MaviPhase::Approval);
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1549,6 +1749,90 @@ impl Session {
         }
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
+            if let Some(cost) = wire::extract_cost_usd(value) {
+                if cost > core.cost_usd {
+                    core.cost_usd = cost;
+                    dirty = true;
+                }
+            }
+            // Host-side budget and stall/repeat watchdog (in-memory only).
+            if core.halted.is_none() {
+                if let Some(cap) = core.max_budget_usd {
+                    if core.cost_usd >= cap {
+                        let reason = format!(
+                            "Session spend (${:.2}) reached budget ceiling (${:.2}).",
+                            core.cost_usd, cap
+                        );
+                        core.halted = Some(MaviHaltInfo {
+                            kind: "budget_halted".to_owned(),
+                            reason: reason.clone(),
+                        });
+                        trigger_interrupt =
+                            matches!(core.phase, MaviPhase::Working | MaviPhase::Approval);
+                        let spent_cost_usd = core.cost_usd;
+                        watchdog_entry = Some(Self::push(
+                            &mut core,
+                            wire::synthetic(
+                                "mavi_budget_halted",
+                                json!({
+                                    "reason": reason,
+                                    "cost_usd": spent_cost_usd,
+                                    "max_budget_usd": cap,
+                                }),
+                            ),
+                            true,
+                        ));
+                        dirty = true;
+                    }
+                }
+            }
+            if core.halted.is_none() && was_active {
+                if let Some(trip) = core.watchdog.observe_frame(value) {
+                    let (kind_detail, reason, fields) = match trip {
+                        WatchdogTrip::NoProgress { tool, streak } => (
+                            "no_progress",
+                            format!(
+                                "Agent produced {streak} consecutive tool results without observable progress (last tool: {tool})."
+                            ),
+                            json!({
+                                "kind": "no_progress",
+                                "tool": tool,
+                                "streak": streak,
+                                "limit": NO_PROGRESS_LIMIT,
+                            }),
+                        ),
+                        WatchdogTrip::RepeatLimit { tool, count } => (
+                            "repeat_limit",
+                            format!(
+                                "Agent repeated identical {tool} tool call {count} times in one turn."
+                            ),
+                            json!({
+                                "kind": "repeat_limit",
+                                "tool": tool,
+                                "count": count,
+                                "limit": REPEAT_LIMIT,
+                            }),
+                        ),
+                    };
+                    let mut payload = fields;
+                    payload["reason"] = Value::String(reason.clone());
+                    core.halted = Some(MaviHaltInfo {
+                        kind: format!("stalled:{kind_detail}"),
+                        reason,
+                    });
+                    trigger_interrupt =
+                        matches!(core.phase, MaviPhase::Working | MaviPhase::Approval);
+                    watchdog_entry = Some(Self::push(
+                        &mut core,
+                        wire::synthetic("mavi_stalled", payload),
+                        true,
+                    ));
+                    dirty = true;
+                }
+            }
+        }
+        if matches!(prepared.signal, Signal::TurnEnded) {
+            core.watchdog.reset();
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -1564,6 +1848,8 @@ impl Session {
         LineOutcome {
             entry,
             mode_entry,
+            watchdog_entry,
+            trigger_interrupt,
             dirty,
             turn_ended,
             mode_reply,
@@ -3326,5 +3612,166 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_halts_on_no_progress_repeat_limit_and_budget_overrun_and_credits_mutating_edits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Unit-level check: mutating tools that succeed are credited as progress
+        //    so legitimate edit-test-edit loops do not trip the no-progress stall.
+        let mut wd = TurnWatchdog::default();
+        for i in 1..=5 {
+            let call = json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "id": format!("e{i}"), "name": "Edit", "input": {"file_path": "a.rs", "step": i}}]}
+            });
+            assert!(wd.observe_frame(&call).is_none());
+            let res = json!({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": format!("e{i}"), "is_error": false, "content": "ok"}]}
+            });
+            assert!(
+                wd.observe_frame(&res).is_none(),
+                "successful mutating Edit must be credited as progress"
+            );
+        }
+
+        // Helper that spawns a mock Claude stream-json process, records stdin
+        // lines (so we can prove Session::interrupt sent a control_request),
+        // and emits scripted NDJSON frames upon receiving a user turn.
+        let run_scenario = |name: &str, budget: Option<f64>, emitted_lines: &[String]| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let stdin_log = root.join("stdin.log");
+            let frames_file = root.join("frames.ndjson");
+            std::fs::write(&frames_file, emitted_lines.join("\n") + "\n").unwrap();
+            let script = root.join(format!("mock-{name}.sh"));
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+emitted=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  if [ "$emitted" -eq 0 ]; then
+    emitted=1
+    cat "{}"
+  fi
+done
+"#,
+                    stdin_log.display(),
+                    frames_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (emit, seen) = collector();
+            let mut cmd = Command::new(&script);
+            cmd.current_dir(&root);
+            let session = Session::spawn(
+                format!("mavi-wd-{name}"),
+                MaviTarget::Local {
+                    root: root.to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                None,
+                cmd,
+                emit,
+                super::super::history::History::default(),
+            )
+            .unwrap();
+            if let Some(cap) = budget {
+                session.set_max_budget_usd(Some(cap));
+            }
+            session.send("run task").unwrap();
+            (dir, session, seen, stdin_log)
+        };
+
+        let has_event = |seen: &Arc<Mutex<Vec<(&'static str, Value)>>>, kind: &str| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .any(|e| {
+                    e["line"]
+                        .as_str()
+                        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                        .is_some_and(|v| v["type"] == kind)
+                })
+        };
+
+        // 2. Three consecutive no-progress read-only tool results (distinct args, identical empty result)
+        //    trigger Session::interrupt and emit mavi_stalled.
+        let no_progress_frames: Vec<String> = vec![
+            // First result is new (seen for the first time -> progress).
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"foo1"}}]}}).to_string(),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g1","is_error":false,"content":"No matches"}]}}).to_string(),
+            // Next 3 results match the same SHA-256 digest -> 3 consecutive no-progress steps.
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"g2","name":"Grep","input":{"pattern":"foo2"}}]}}).to_string(),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g2","is_error":false,"content":"No matches"}]}}).to_string(),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"g3","name":"Grep","input":{"pattern":"foo3"}}]}}).to_string(),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g3","is_error":false,"content":"No matches"}]}}).to_string(),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"g4","name":"Grep","input":{"pattern":"foo4"}}]}}).to_string(),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g4","is_error":false,"content":"No matches"}]}}).to_string(),
+        ];
+        let (_d1, s1, seen1, log1) = run_scenario("no-progress", None, &no_progress_frames);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                has_event(&seen1, "mavi_stalled")
+                    && std::fs::read_to_string(&log1)
+                        .unwrap_or_default()
+                        .contains("\"subtype\":\"interrupt\"")
+            }
+        ));
+        assert!(s1.summary().halted.is_some());
+        assert!(
+            s1.send("queued follow-up").is_err(),
+            "halted session must block new turns until acknowledged"
+        );
+        s1.acknowledge_halt(None).unwrap();
+        assert!(s1.summary().halted.is_none());
+        s1.stop();
+
+        // 3. Three identical tool calls trigger Session::interrupt and emit mavi_stalled.
+        let repeat_frames: Vec<String> = (1..=3)
+            .map(|i| {
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":format!("r{i}"),"name":"Read","input":{"file_path":"same.rs"}}]}}).to_string()
+            })
+            .collect();
+        let (_d2, s2, seen2, log2) = run_scenario("repeat", None, &repeat_frames);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                has_event(&seen2, "mavi_stalled")
+                    && std::fs::read_to_string(&log2)
+                        .unwrap_or_default()
+                        .contains("\"subtype\":\"interrupt\"")
+            }
+        ));
+        assert!(s2.summary().halted.is_some());
+        s2.stop();
+
+        // 4. cost_usd overrun triggers Session::interrupt and emits mavi_budget_halted.
+        let budget_frames = vec![json!({"type":"mavi_codex_usage","cost_usd":1.25}).to_string()];
+        let (_d3, s3, seen3, log3) = run_scenario("budget", Some(1.00), &budget_frames);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                has_event(&seen3, "mavi_budget_halted")
+                    && std::fs::read_to_string(&log3)
+                        .unwrap_or_default()
+                        .contains("\"subtype\":\"interrupt\"")
+            }
+        ));
+        assert_eq!(
+            s3.summary().halted.as_ref().map(|h| h.kind.as_str()),
+            Some("budget_halted")
+        );
+        s3.stop();
     }
 }
