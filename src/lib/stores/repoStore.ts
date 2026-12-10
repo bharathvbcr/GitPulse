@@ -661,6 +661,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
     setError,
+    warming: deps.warming,
   });
 
   const viewNav = createViewNavigation({

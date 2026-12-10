@@ -1,3 +1,5 @@
+import type { Readable } from "svelte/store";
+import type { PressureInput } from "../stores/hostLoadStore";
 import { type PolicyVerdict } from "../stores/harnessStore";
 import { type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
@@ -496,5 +498,15 @@ export interface RepoStoreDeps {
      * them too, which the question has to say: they are not in it.
      */
     hostedFor?(repoPath: string): number;
+  };
+  /**
+   * Optional configuration and test seams for post-boot background tab warming.
+   */
+  warming?: {
+    maxTabs?: number;
+    startDelayMs?: number;
+    stepGapMs?: number;
+    pressure?: Readable<PressureInput>;
+    scheduleIdle?: (run: () => void, delayMs: number) => () => void;
   };
 }

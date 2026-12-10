@@ -336,6 +336,7 @@ describe("restored untrusted tabs", () => {
 
   function refusalCalls() {
     const calls: string[] = [];
+    const callsForRefused: string[] = [];
     const state = { granted: false };
     const base = makeInvoke({
       cmd_repository_trust: async () => preview as never,
@@ -347,6 +348,7 @@ describe("restored untrusted tabs", () => {
     const invoke: InvokeFn = async (command, args) => {
       calls.push(command);
       const path = String(args?.repoPath ?? "");
+      if (path === REFUSED) callsForRefused.push(command);
       if (
         !state.granted &&
         path === REFUSED &&
@@ -358,7 +360,7 @@ describe("restored untrusted tabs", () => {
       }
       return base(command, args);
     };
-    return { calls, invoke };
+    return { calls, callsForRefused, invoke };
   }
 
   function restoredStore(paths: string[], activePath: string, invoke: InvokeFn) {
@@ -436,7 +438,7 @@ describe("restored untrusted tabs", () => {
     vi.useFakeTimers();
     const sync = vi.spyOn(workspaceSync, "scheduleWorkspaceSync");
     const init = vi.spyOn(autoInit, "setScope");
-    const { calls, invoke } = refusalCalls();
+    const { callsForRefused, invoke } = refusalCalls();
     const store = restoredStore([REFUSED, TRUSTED], REFUSED, invoke);
     await store.restoreWorkspace();
     expect(get(store).trustRequired).toBe(true);
@@ -458,9 +460,9 @@ describe("restored untrusted tabs", () => {
 
     sync.mockClear();
     init.mockClear();
-    const mark = calls.length;
+    const mark = callsForRefused.length;
     await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 2);
-    const later = calls.slice(mark);
+    const later = callsForRefused.slice(mark);
     expect(later).not.toContain("cmd_get_status");
     expect(later).not.toContain("cmd_list_branches");
     expect(later).not.toContain("cmd_watch_repo");
@@ -4826,7 +4828,7 @@ describe("repoStore tab grouping", () => {
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
     const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    expect(gitCalls).toEqual(["cmd_resolve_repo"]);
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],

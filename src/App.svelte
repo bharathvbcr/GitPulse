@@ -1632,6 +1632,7 @@
     );
 
     return () => {
+      repoStore.cancelBackgroundWarming();
       listeners.dispose();
       if (dropHideTimer !== null) {
         clearTimeout(dropHideTimer);

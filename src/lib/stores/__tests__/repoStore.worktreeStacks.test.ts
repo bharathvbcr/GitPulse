@@ -247,13 +247,16 @@ describe("a family learned after the first open", () => {
       ),
     );
     await store.restoreWorkspace();
+    store.cancelBackgroundWarming();
     expect(atFirstRead).not.toBeNull();
     expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
-    expect(atFirstRead!.families[0]).toBeTruthy();
-    expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
-    expect(reads[0]).toBe(MAIN);
-    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
+    expect(atFirstRead!.families[2]).toBeTruthy();
+    expect(reads).toEqual([MAIN]);
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
+
+    const wtTab = get(store).openTabs.find((t) => t.path === wt("a"))!;
+    await store.activateTab(wtTab.id);
+    expect(familyOf(store, wt("a"))).toBe(familyOf(store, MAIN));
   });
 
   it("asks once per hydrate and never loops when the backend reports no family at all", async () => {

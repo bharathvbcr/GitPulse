@@ -60,7 +60,7 @@ function createHarness(overrides: Partial<BootStepDeps> = {}) {
 const RECENTS = ["/repos/alpha", "/repos/beta"];
 
 describe("runBootSequence", () => {
-  it("happy path: exact ordering, pending applied after restore, menu fed the passed recents", async () => {
+  it("happy path: exact ordering, repo-changed listener registered before restore, pending applied after restore, menu fed the passed recents", async () => {
     const h = createHarness({
       takePendingOpen: async () => {
         h.log.push("take-pending-open");
@@ -72,11 +72,11 @@ describe("runBootSequence", () => {
       "subscribe-native-shell",
       "track",
       "take-pending-open",
+      "listen-repo-changed",
+      "track",
       "restore-workspace",
       "open-repo:/repos/external",
       "sync-recent-menu:[/repos/alpha|/repos/beta]",
-      "listen-repo-changed",
-      "track",
     ]);
     expect(h.errors).toEqual([]);
     expect(h.tracked).toHaveLength(2);
