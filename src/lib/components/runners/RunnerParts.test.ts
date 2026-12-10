@@ -89,15 +89,15 @@ describe("UngatedChip", () => {
 
 describe("BringBackReview", () => {
   const review = (extra: Partial<SnapshotReview>): SnapshotReview => ({
-    id: "s",
-    lane: "l",
-    quarantine_ref: "refs/waylode/quarantine/x",
+    id: "194b1c2d3e4-a1b2c3d4e5f6",
+    lane: "runners/mini/s1",
+    quarantine_ref: "refs/gitpulse/quarantine-runner/194b1c2d3e4-a1b2c3d4e5f6/runners/mini/s1",
     manifest: {
       format_version: 1,
       source_repo_fingerprint: "f",
-      lane: "l",
+      lane: "runners/mini/s1",
       base_oid: "b",
-      tip_oid: "t",
+      tip_oid: "t0123456789abcdef",
       created_at: "now",
       files_changed: 600,
     },
@@ -105,18 +105,43 @@ describe("BringBackReview", () => {
     files: [{ path: "a.txt", status: "M", old_mode: "100644", new_mode: "100644" }],
     files_total: 600,
     files_truncated: false,
+    diff: "diff --git a/a.txt b/a.txt\n+hello\n",
+    diff_truncated: false,
+    secrets: [],
+    secrets_scan_incomplete: null,
+    diverged: false,
     ...extra,
   });
 
   it("says the list is partial, with both numbers and how to see the rest", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: true }) } });
     expect(body).toContain("Showing first 1 of 600 files");
-    expect(body).toContain("git diff abc123..refs/waylode/quarantine/x");
+    expect(body).toContain("git diff abc123..refs/gitpulse/quarantine-runner/194b1c2d3e4-a1b2c3d4e5f6/runners/mini/s1");
   });
 
   it("says nothing of truncation for a complete list", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: false }) } });
     expect(body).not.toContain("Showing first");
+  });
+
+  it("renders unified diff, secret scan alerts, divergence warning, and accept/discard controls", () => {
+    const { body } = render(BringBackReview, {
+      props: {
+        repoPath: "/tmp/repo",
+        review: review({
+          diverged: true,
+          secrets: [{ path: "secret.txt", line: 4, reason: "Possible secret or credential detected by dc_redact" }],
+        }),
+      },
+    });
+    expect(body).toContain("History rewritten");
+    expect(body).toContain("Remote history diverged");
+    expect(body).toContain("1 secret finding(s)");
+    expect(body).toContain("secret.txt:4");
+    expect(body).toContain("+hello");
+    expect(body).toContain("runner/rebased-s1-a1b2c3d4");
+    expect(body).toContain("Accept");
+    expect(body).toContain("Discard");
   });
 });
 

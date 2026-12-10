@@ -9,7 +9,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError,
+    RunnerQuarantineAcceptOutcome, RunnerQuarantineEntry, SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -240,6 +241,7 @@ impl From<LocalBundleError> for RunnerError {
             LocalBundleError::SnapshotRefused(message) => {
                 Self::Refused(refuse(Code::SnapshotRefused, message))
             }
+            LocalBundleError::Declined(message) => Self::Refused(refuse(Code::Declined, message)),
             LocalBundleError::Command(command) => Self::Command(command),
         }
     }
@@ -3789,10 +3791,10 @@ impl RunnerService {
 
     // ------------------------------------------------------------ bring back, clean up
 
-    /// Brings the session's work back into the repository's quarantine, to be
-    /// reviewed and accepted by the person as any snapshot is.
+    /// Brings the session's work back into the repository's runner quarantine,
+    /// to be reviewed, scanned for secrets, and accepted or discarded locally.
     pub fn bring_back(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
-        self.gate(true)?;
+        self.gate(false)?;
         let file = self.load()?;
         let (runner, session) = Self::session_in(&file, session_id)?;
         let (runner, session) = (runner.clone(), session.clone());
@@ -3900,7 +3902,7 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        let is_ancestor = git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
@@ -3912,25 +3914,91 @@ impl RunnerService {
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
-        {
-            return Err(refuse(
-                Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+        .is_ok();
+
+        let (effective_base, diverged) = if is_ancestor {
+            (session.head.clone(), false)
+        } else {
+            let mb_bytes = git_with_timeout(
+                &repo,
+                &hardened(&[
+                    "--git-dir",
+                    &bare,
+                    "merge-base",
+                    &session.head,
+                    &fetched.tip,
+                ]),
+                Duration::from_secs(60),
             )
-            .into());
-        }
+            .map_err(|_| {
+                refuse(
+                    Code::SnapshotRefused,
+                    "What the runner holds shares no common history with the commit the session \
+                     started from, so it was not brought back.",
+                )
+            })?;
+            let mb = String::from_utf8_lossy(&mb_bytes).trim().to_string();
+            if !is_hex_oid(&mb) {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "What the runner holds shares no common history with the commit the session \
+                     started from, so it was not brought back.",
+                )
+                .into());
+            }
+            let mb_on_local_ref = git_out(&repo, &["cat-file", "-e", &format!("{mb}^{{commit}}")])
+                .is_ok()
+                && !git_out(
+                    &repo,
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        &mb,
+                        "--count=1",
+                        "--format=%(refname)",
+                        "refs/heads",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                )
+                .map(|out| out.trim().is_empty())
+                .unwrap_or(true);
+            if !mb_on_local_ref {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "The remote history diverged and its common ancestor ({}) is not reachable \
+                         from any local branch, remote branch or tag here, so it was not brought back.",
+                        short(&mb)
+                    ),
+                )
+                .into());
+            }
+            if fetched.tip == mb {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "The runner's tip is an ancestor of the session's starting commit with no new \
+                     commits to bring back.",
+                )
+                .into());
+            }
+            (mb, true)
+        };
+
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &effective_base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let review = local_bundle::import_into_quarantine_with_diverged(
+            &session.repo_path,
+            &bundle,
+            diverged,
+        )?;
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
@@ -3942,6 +4010,45 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    /// Lists persisted runner quarantine entries in `repo_path`.
+    pub fn quarantine_list(
+        &self,
+        repo_path: &str,
+    ) -> Result<Vec<RunnerQuarantineEntry>, RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_list(repo_path)?)
+    }
+
+    /// Loads the review for a persisted runner quarantine entry.
+    pub fn quarantine_review(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_review(repo_path, id)?)
+    }
+
+    /// Accepts a runner quarantine entry onto `branch` after a native OS confirmation.
+    pub fn quarantine_accept(
+        &self,
+        repo_path: &str,
+        id: &str,
+        branch: &str,
+    ) -> Result<RunnerQuarantineAcceptOutcome, RunnerError> {
+        self.gate(false)?;
+        let confirm = self.deps().confirm.clone();
+        Ok(local_bundle::quarantine_accept(
+            repo_path, id, branch, &*confirm,
+        )?)
+    }
+
+    /// Discards a runner quarantine entry, removing all three quarantine refs.
+    pub fn quarantine_reject(&self, repo_path: &str, id: &str) -> Result<(), RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_reject(repo_path, id)?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
