@@ -62,21 +62,29 @@
   let parking = $state<string | null>(null);
   let outcome = $state("");
   let stopRefresh: (() => void) | null = null;
+  let refreshSeq = 0;
+  let destroyed = false;
 
   async function refresh() {
+    const seq = ++refreshSeq;
     try {
-      [leases, idle] = await Promise.all([loadLeaseStatus(), loadIdleReport()]);
+      const [nextLeases, nextIdle] = await Promise.all([loadLeaseStatus(), loadIdleReport()]);
+      if (destroyed || seq !== refreshSeq) return;
+      leases = nextLeases;
+      idle = nextIdle;
       error = null;
     } catch (cause) {
+      if (destroyed || seq !== refreshSeq) return;
       error = describeFailure({ verb: "read", object: "build slots" }, cause);
     }
   }
 
   onMount(() => {
     void refresh();
-    stopRefresh = createAdaptiveTimer(() => void refresh(), REFRESH_MS);
+    stopRefresh = createAdaptiveTimer(() => refresh(), REFRESH_MS);
   });
   onDestroy(() => {
+    destroyed = true;
     stopRefresh?.();
   });
 

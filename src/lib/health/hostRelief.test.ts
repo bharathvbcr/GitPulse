@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import HostReliefPanel from "../components/health/HostReliefPanel.svelte";
 import {
   endRequestOutcome,
+  HOST_RELIEF_POLL_MS,
   hostRelief,
   loadHostRelief,
   pausedRows,
@@ -497,5 +498,70 @@ describe("reading and resuming", () => {
     await vi.waitFor(() => expect(seen.at(-1)?.state).toBe("unreadable"));
     stopAgain();
     expect(seen.at(-1)).toMatchObject({ state: "unreadable", reason: "ipc down" });
+  });
+
+  it("keeps hostRelief reads single-flight across timer ticks and focus churn, and ignores post-unsubscribe responses", async () => {
+    vi.useFakeTimers();
+    let hasFocus = true;
+    const doc = Object.assign(new EventTarget(), {
+      hidden: false,
+      visibilityState: "visible",
+      hasFocus: () => hasFocus,
+    });
+    const frame = Object.assign(new EventTarget(), {
+      setTimeout: (handler: TimerHandler, ms?: number) => globalThis.setTimeout(handler, ms),
+      clearTimeout: (handle: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(handle),
+    });
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", frame);
+
+    let stop: (() => void) | null = null;
+    try {
+      const resolvers: Array<(value: ReliefOutcome) => void> = [];
+      vi.mocked(invoke).mockImplementation(
+        () =>
+          new Promise<ReliefOutcome>((resolve) => {
+            resolvers.push(resolve);
+          }) as never,
+      );
+
+      const seen: Array<ReliefOutcome | null> = [];
+      stop = hostRelief.subscribe((value) => seen.push(value));
+
+      // Initial subscribe starts exactly one IPC read.
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      // Advance past multiple poll intervals and churn blur/focus while the first read is still pending.
+      vi.advanceTimersByTime(15_000);
+      for (let i = 0; i < 5; i += 1) {
+        hasFocus = false;
+        frame.dispatchEvent(new Event("blur"));
+        hasFocus = true;
+        frame.dispatchEvent(new Event("focus"));
+      }
+      expect(invoke, "no duplicate cmd_host_relief_status while initial read is in flight").toHaveBeenCalledTimes(1);
+
+      // Resolve the first read; now the store updates and the next timer tick can fire.
+      const firstOutcome = fresh(status({ written_at_ms: NOW + 1 }));
+      resolvers.shift()!(firstOutcome);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual(firstOutcome);
+
+      // Next scheduled poll starts a second read.
+      await vi.advanceTimersByTimeAsync(HOST_RELIEF_POLL_MS);
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Unsubscribing before the second read resolves prevents updating the store.
+      stop();
+      stop = null;
+      const staleAfterStop = fresh(status({ written_at_ms: NOW + 2 }));
+      resolvers.shift()!(staleAfterStop);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual(firstOutcome);
+    } finally {
+      stop?.();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

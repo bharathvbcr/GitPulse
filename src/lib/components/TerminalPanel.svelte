@@ -1750,23 +1750,34 @@
       return;
     }
     let cancelled = false;
-    const load = () =>
-      fetchAgentPeers(path).then(
-        (snapshot) => {
-          if (cancelled) return;
-          const byTerminal = livePeerIdsByTerminal(snapshot.peers);
-          splitPeerIds = byTerminal;
-          splitReach = reachableAgentsByGroup(groups, byTerminal);
-        },
-        () => {
-          if (cancelled) return;
-          splitReach = {};
-          splitPeerIds = {};
-        },
-      );
+    let inFlight: Promise<void> | null = null;
+    let requestSeq = 0;
+    const load = () => {
+      if (inFlight) return inFlight;
+      const seq = ++requestSeq;
+      const flight = fetchAgentPeers(path)
+        .then(
+          (snapshot) => {
+            if (cancelled || seq !== requestSeq) return;
+            const byTerminal = livePeerIdsByTerminal(snapshot.peers);
+            splitPeerIds = byTerminal;
+            splitReach = reachableAgentsByGroup(groups, byTerminal);
+          },
+          () => {
+            if (cancelled || seq !== requestSeq) return;
+            splitReach = {};
+            splitPeerIds = {};
+          },
+        )
+        .finally(() => {
+          if (inFlight === flight) inFlight = null;
+        });
+      inFlight = flight;
+      return flight;
+    };
     // Peers register a moment after their pane starts: look again shortly, then now and then.
-    const soon = setTimeout(load, 1_500);
-    const stopEvery = createAdaptiveTimer(() => void load(), 30_000);
+    const soon = setTimeout(() => void load(), 1_500);
+    const stopEvery = createAdaptiveTimer(load, 30_000);
     void load();
     return () => {
       cancelled = true;
@@ -1971,16 +1982,25 @@
       return;
     }
     let cancelled = false;
+    let inFlight: Promise<void> | null = null;
+    let requestSeq = 0;
     const poll = () => {
-      void getCollisionRisk(here)
+      if (inFlight) return inFlight;
+      const seq = ++requestSeq;
+      const flight = getCollisionRisk(here)
         .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
+          if (!cancelled && seq === requestSeq) collisionSummary = risk;
         })
         .catch(() => {
-          if (!cancelled) collisionSummary = null;
+          if (!cancelled && seq === requestSeq) collisionSummary = null;
+        })
+        .finally(() => {
+          if (inFlight === flight) inFlight = null;
         });
+      inFlight = flight;
+      return flight;
     };
-    poll();
+    void poll();
     const stopTimer = createAdaptiveTimer(poll, 15_000);
     return () => {
       cancelled = true;

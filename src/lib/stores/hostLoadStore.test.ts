@@ -911,4 +911,66 @@ describe("hostLoadStore", () => {
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
     });
   });
+
+  describe("single-flight lease and idle reads", () => {
+    it("deduplicates concurrent loadLeaseStatus calls per queueOnly mode and clears after settlement", async () => {
+      let resolveFull!: (value: unknown) => void;
+      let resolveQueue!: (value: unknown) => void;
+      vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+        expect(cmd).toBe("cmd_host_load_leases");
+        const queueOnly = (args as { queueOnly?: boolean } | undefined)?.queueOnly ?? false;
+        return new Promise((resolve) => {
+          if (queueOnly) resolveQueue = resolve;
+          else resolveFull = resolve;
+        }) as never;
+      });
+
+      const fullA = loadLeaseStatus(false);
+      const fullB = loadLeaseStatus();
+      expect(fullA).toBe(fullB);
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      // A queueOnly caller does not share the full-scan promise (and vice versa).
+      const queueA = loadLeaseStatus(true);
+      const queueB = loadLeaseStatus(true);
+      expect(queueA).toBe(queueB);
+      expect(queueA).not.toBe(fullA);
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      const fullPayload = { on: true, configured: 2, holders: [], queue: [] };
+      const queuePayload = { on: true, configured: 2, holders: [], queue: [{ name: "q1" }] };
+      resolveFull(fullPayload);
+      resolveQueue(queuePayload);
+      await expect(fullA).resolves.toEqual(fullPayload);
+      await expect(queueA).resolves.toEqual(queuePayload);
+
+      // After settlement, a new call starts a fresh IPC request.
+      vi.mocked(invoke).mockResolvedValueOnce(fullPayload as never);
+      await expect(loadLeaseStatus(false)).resolves.toEqual(fullPayload);
+      expect(invoke).toHaveBeenCalledTimes(3);
+    });
+
+    it("deduplicates concurrent loadIdleReport calls and resets after rejection", async () => {
+      let rejectFirst!: (reason?: unknown) => void;
+      vi.mocked(invoke).mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }) as never,
+      );
+
+      const firstA = loadIdleReport();
+      const firstB = loadIdleReport();
+      expect(firstA).toBe(firstB);
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      rejectFirst(new Error("proc table busy"));
+      await expect(firstA).rejects.toThrow("proc table busy");
+
+      const report = { sessions: [], idle: 0, unknown: 0, idle_after_s: 600, park_after_s: 1200, error: null };
+      vi.mocked(invoke).mockResolvedValueOnce(report as never);
+      await expect(loadIdleReport()).resolves.toEqual(report);
+      expect(invoke).toHaveBeenCalledTimes(2);
+    });
+  });
 });

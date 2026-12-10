@@ -37,8 +37,16 @@ export interface AdaptiveTimerOptions {
   readLag?: () => number;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 function createPerTimerAdaptiveLoop(
-  tick: () => void,
+  tick: () => unknown,
   baseMs: number,
   host: AdaptiveHost,
   options: AdaptiveTimerOptions = {},
@@ -46,6 +54,7 @@ function createPerTimerAdaptiveLoop(
   const readLag = options.readLag ?? readEventLoopDelay;
   let handle: unknown = null;
   let disposed = false;
+  let inFlight = false;
 
   const clear = () => {
     if (handle === null) return;
@@ -54,7 +63,7 @@ function createPerTimerAdaptiveLoop(
   };
 
   const arm = () => {
-    if (disposed || handle !== null || host.isHidden()) return;
+    if (disposed || inFlight || handle !== null || host.isHidden()) return;
     const decision = decideCadence({
       baseMs,
       maxMs: options.maxMs,
@@ -66,12 +75,33 @@ function createPerTimerAdaptiveLoop(
     handle = host.setTimeout(() => {
       handle = null;
       if (disposed || host.isHidden()) return;
-      try {
-        tick();
-      } finally {
+      runTick();
+    }, decision.delayMs);
+  };
+
+  const runTick = () => {
+    if (disposed || inFlight) return;
+    inFlight = true;
+    let asyncInFlight = false;
+    try {
+      const result = tick();
+      if (isPromiseLike(result)) {
+        asyncInFlight = true;
+        // Catch before `.finally()` so a rejected async poll never surfaces as an
+        // unhandled rejection, while still clearing `inFlight` and re-arming.
+        Promise.resolve(result)
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+            if (!disposed) arm();
+          });
+      }
+    } finally {
+      if (!asyncInFlight) {
+        inFlight = false;
         if (!disposed) arm();
       }
-    }, decision.delayMs);
+    }
   };
 
   const onForeground = () => {
@@ -81,14 +111,10 @@ function createPerTimerAdaptiveLoop(
       return;
     }
     // Hide clears the handle, so the show or focus that follows still ticks
-    // once. A focus event that arrives while the timer is already armed must
-    // not catch up a second time.
-    if (handle !== null) return;
-    try {
-      tick();
-    } finally {
-      if (!disposed) arm();
-    }
+    // once. A focus event that arrives while the timer is already armed or an
+    // async tick is still in flight must not catch up a second time.
+    if (handle !== null || inFlight) return;
+    runTick();
   };
 
   if (!host.isHidden()) arm();
@@ -106,11 +132,13 @@ function createPerTimerAdaptiveLoop(
 
 /**
  * Runs `tick` on a cadence that stretches under load and stops in the background.
+ * When `tick` returns a PromiseLike, the next timeout is deferred until it
+ * settles and foreground returns do not stack a second in-flight call.
  * Each timer runs its own loop (`createPerTimerAdaptiveLoop`) on the host it is
  * given; there is no shared dispatcher.
  */
 export function createAdaptiveTimer(
-  tick: () => void,
+  tick: () => unknown,
   baseMs: number,
   host: AdaptiveHost | null = browserAdaptiveHost(),
   options: AdaptiveTimerOptions = {},

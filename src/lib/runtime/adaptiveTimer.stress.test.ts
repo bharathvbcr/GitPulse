@@ -156,6 +156,250 @@ describe("createAdaptiveTimer", () => {
   });
 });
 
+describe("createAdaptiveTimer async single-flight", () => {
+  afterEach(() => {
+    resetEventLoopDelay();
+    resetForegroundFocus();
+  });
+
+  function deferred() {
+    let resolve!: () => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function flushMicrotasks(turns = 6) {
+    for (let i = 0; i < turns; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  it("benchmarks slow async ticks + 10 hide/show focus cycles: before (void) stacks O(ticks+focus), after (returned promise) stays at 1", async () => {
+    const FOCUS_CYCLES = 10;
+    const BASE_MS = 100;
+
+    // Baseline ("before"): caller discards the promise (`void`), matching sync re-arm behavior.
+    const beforeEnv = fakeHost();
+    let beforeActive = 0;
+    let beforePeak = 0;
+    let beforeStarted = 0;
+    const beforePending: Array<ReturnType<typeof deferred>> = [];
+    const disposeBefore = createAdaptiveTimer(() => {
+      void (() => {
+        const d = deferred();
+        beforePending.push(d);
+        beforeStarted += 1;
+        beforeActive += 1;
+        beforePeak = Math.max(beforePeak, beforeActive);
+        return d.promise.finally(() => {
+          beforeActive -= 1;
+        });
+      })();
+    }, BASE_MS, beforeEnv.host);
+
+    // 3 timer ticks while slow work is still pending + 10 hide/show focus cycles.
+    for (let i = 0; i < 3; i += 1) beforeEnv.fireNext();
+    for (let i = 0; i < FOCUS_CYCLES; i += 1) {
+      beforeEnv.setHidden(true);
+      beforeEnv.setHidden(false);
+    }
+    disposeBefore();
+    for (const d of beforePending) d.resolve();
+    await flushMicrotasks();
+
+    // Fixed ("after"): caller returns the promise so createAdaptiveTimer awaits settlement.
+    const afterEnv = fakeHost();
+    let afterActive = 0;
+    let afterPeak = 0;
+    let afterStarted = 0;
+    const afterPending: Array<ReturnType<typeof deferred>> = [];
+    const disposeAfter = createAdaptiveTimer(() => {
+      const d = deferred();
+      afterPending.push(d);
+      afterStarted += 1;
+      afterActive += 1;
+      afterPeak = Math.max(afterPeak, afterActive);
+      return d.promise.finally(() => {
+        afterActive -= 1;
+      });
+    }, BASE_MS, afterEnv.host);
+
+    // First timer tick launches one slow request; no new timeout is armed until it settles.
+    afterEnv.fireNext();
+    expect(afterEnv.pending).toBe(0);
+    // 10 hide/show focus cycles while the first request is in flight launch zero duplicates.
+    for (let i = 0; i < FOCUS_CYCLES; i += 1) {
+      afterEnv.setHidden(true);
+      afterEnv.setHidden(false);
+      // Even attempting to fire a pending timer does nothing because none is armed.
+      afterEnv.fireNext();
+    }
+    expect(afterStarted).toBe(1);
+    expect(afterPeak).toBe(1);
+
+    // Once settled, the timer re-arms and subsequent ticks still run single-flight.
+    afterPending.shift()!.resolve();
+    await flushMicrotasks();
+    expect(afterEnv.pending).toBe(1);
+    afterEnv.fireNext();
+    expect(afterStarted).toBe(2);
+    expect(afterPeak).toBe(1);
+    afterPending.shift()!.resolve();
+    await flushMicrotasks();
+    disposeAfter();
+
+    // Before-and-after metrics assertion.
+    expect(beforePeak).toBe(3 + FOCUS_CYCLES);
+    expect(beforePeak).toBeGreaterThan(1);
+    expect(afterPeak).toBe(1);
+  });
+
+  it("enforces single-flight across PromiseLike thenables (regression guard for async-await gate)", async () => {
+    const env = fakeHost();
+    let active = 0;
+    let peak = 0;
+    let started = 0;
+    let finish: (() => void) | null = null;
+
+    const dispose = createAdaptiveTimer(() => {
+      started += 1;
+      active += 1;
+      peak = Math.max(peak, active);
+      const thenable: PromiseLike<void> = {
+        then<TResult1 = void, TResult2 = never>(
+          onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+        ): PromiseLike<TResult1 | TResult2> {
+          return new Promise<TResult1 | TResult2>((resolve, reject) => {
+            finish = () => {
+              active -= 1;
+              try {
+                if (onfulfilled) {
+                  resolve(onfulfilled(undefined));
+                } else {
+                  resolve(undefined as unknown as TResult1);
+                }
+              } catch (err) {
+                if (onrejected) {
+                  resolve(onrejected(err));
+                } else {
+                  reject(err);
+                }
+              }
+            };
+          });
+        },
+      };
+      return thenable;
+    }, 100, env.host);
+
+    env.fireNext();
+    expect(started).toBe(1);
+    expect(env.pending, "must not re-arm while PromiseLike tick is in flight").toBe(0);
+    // Promise.resolve(thenable) invokes thenable.then in a microtask.
+    await flushMicrotasks();
+
+    // Focus churn must not launch a second tick while inFlight is true.
+    env.setHidden(true);
+    env.setHidden(false);
+    expect(started).toBe(1);
+    expect(peak).toBe(1);
+    expect(finish).not.toBeNull();
+
+    finish!();
+    await flushMicrotasks();
+    expect(env.pending, "must re-arm once the PromiseLike tick settles").toBe(1);
+    dispose();
+  });
+
+  it("clears inFlight, emits no unhandled rejection, and re-arms after a rejected async tick", async () => {
+    const env = fakeHost();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let attempt = 0;
+      const first = deferred();
+      const second = deferred();
+      const dispose = createAdaptiveTimer(() => {
+        attempt += 1;
+        return attempt === 1 ? first.promise : second.promise;
+      }, 250, env.host);
+
+      env.fireNext();
+      expect(attempt).toBe(1);
+      expect(env.pending).toBe(0);
+
+      first.reject(new Error("ipc timeout"));
+      await flushMicrotasks();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(unhandled).toEqual([]);
+      expect(env.pending, "loop re-arms after rejection").toBe(1);
+
+      // Subsequent tick runs normally because inFlight was cleared.
+      env.fireNext();
+      expect(attempt).toBe(2);
+      expect(env.pending).toBe(0);
+      second.resolve();
+      await flushMicrotasks();
+      expect(env.pending).toBe(1);
+      dispose();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("does not re-arm if disposed while an async tick is in flight (resolve or reject)", async () => {
+    for (const mode of ["resolve", "reject"] as const) {
+      const env = fakeHost();
+      const d = deferred();
+      const dispose = createAdaptiveTimer(() => d.promise, 250, env.host);
+
+      env.fireNext();
+      expect(env.pending).toBe(0);
+
+      dispose();
+      if (mode === "resolve") d.resolve();
+      else d.reject(new Error("cancelled"));
+      await flushMicrotasks();
+
+      expect(env.pending, `must stay unarmed after dispose (${mode})`).toBe(0);
+      env.setHidden(false);
+      expect(env.pending, `foreground after dispose must not arm (${mode})`).toBe(0);
+    }
+  });
+
+  it("does not re-arm if hidden before settlement, then catches up once on return", async () => {
+    const env = fakeHost();
+    const d = deferred();
+    let calls = 0;
+    const dispose = createAdaptiveTimer(() => {
+      calls += 1;
+      return calls === 1 ? d.promise : Promise.resolve();
+    }, 250, env.host);
+
+    env.fireNext();
+    expect(calls).toBe(1);
+    env.setHidden(true);
+    d.resolve();
+    await flushMicrotasks();
+    expect(env.pending, "hidden timer stays unarmed after settlement").toBe(0);
+
+    env.setHidden(false);
+    expect(calls).toBe(2);
+    await flushMicrotasks();
+    expect(env.pending).toBe(1);
+    dispose();
+  });
+});
+
 describe("browser adaptive host", () => {
   afterEach(() => {
     resetEventLoopDelay();
