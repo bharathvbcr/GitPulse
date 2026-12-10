@@ -191,13 +191,14 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// What `provider`'s launch does about the hook. Claude Code and Codex take
+/// launch-time `PreToolUse` hooks (`claude` via `--settings`, `codex` via
+/// `-c` config overrides).
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !matches!(provider, "claude" | "codex") {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,7 +209,7 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode command gate: {reason}"
         );
     }
     decision
@@ -434,6 +435,84 @@ pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
         }
     }
     Value::Object(merged)
+}
+
+/// Serializes a subset of JSON values (strings, booleans, integers, arrays,
+/// objects) into a single-line TOML inline value for Codex `-c key=value`
+/// overrides.
+fn json_to_toml_inline(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c.is_control() => {
+                        return Err(format!(
+                            "cannot encode control character U+{:04X} in Codex hook config",
+                            c as u32
+                        ));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            Ok(out)
+        }
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(json_to_toml_inline(item)?);
+            }
+            Ok(format!("[{}]", parts.join(",")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let key = if k
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    && !k.is_empty()
+                {
+                    k.clone()
+                } else {
+                    json_to_toml_inline(&Value::String(k.clone()))?
+                };
+                parts.push(format!("{key}={}", json_to_toml_inline(v)?));
+            }
+            Ok(format!("{{{}}}", parts.join(",")))
+        }
+        Value::Null => Err("TOML does not support null values in Codex hook config".to_owned()),
+    }
+}
+
+/// Codex CLI `-c` overrides that enable hooks and inject Waylode's `PreToolUse`
+/// guard hooks (`collision-guard` and `command-gate`) even when the user's
+/// Codex profile has not enabled the Waylode plugin manually.
+pub(crate) fn codex_launch_flags(binary: &Path) -> Result<Vec<String>, String> {
+    codex_launch_flags_for(binary, cfg!(windows))
+}
+
+/// [`codex_launch_flags`] parameterized over platform (`windows`).
+pub(crate) fn codex_launch_flags_for(binary: &Path, windows: bool) -> Result<Vec<String>, String> {
+    let hooks = settings_hooks_for(binary, windows)?;
+    let pre_tool_use = hooks
+        .get("PreToolUse")
+        .ok_or_else(|| "the plugin hook manifest has no PreToolUse hooks".to_owned())?;
+    let encoded = json_to_toml_inline(pre_tool_use)?;
+    Ok(vec![
+        "-c".to_owned(),
+        "features.codex_hooks=true".to_owned(),
+        "-c".to_owned(),
+        format!("hooks.PreToolUse={encoded}"),
+    ])
 }
 
 #[cfg(all(test, unix))]
@@ -844,9 +923,38 @@ mod tests {
     }
 
     #[test]
+    fn codex_launches_are_injected_when_the_binary_is_there() {
+        let dir = temp("codex-launch");
+        let binary = dir.join("waylode-hook");
+        write(&dir, "waylode-hook", "#!/bin/sh\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let decision = {
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove("GITPULSE_HOOK_PATH")
+                .set("WAYLODE_HOOK_PATH", &binary);
+            for_launch("codex")
+        };
+        assert_eq!(decision, HookInjection::Inject(binary.clone()));
+
+        let flags = codex_launch_flags_for(&binary, false).unwrap();
+        assert_eq!(flags[0], "-c");
+        assert_eq!(flags[1], "features.codex_hooks=true");
+        assert_eq!(flags[2], "-c");
+        assert!(flags[3].starts_with("hooks.PreToolUse=["), "{}", flags[3]);
+        assert!(flags[3].contains("collision-guard"), "{}", flags[3]);
+        assert!(flags[3].contains("command-gate"), "{}", flags[3]);
+        assert!(flags[3].contains("timeout=10"), "{}", flags[3]);
+    }
+
+    #[test]
     fn other_providers_are_never_injected() {
-        assert_eq!(for_launch("codex"), HookInjection::NotApplicable);
         assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("grok"), HookInjection::NotApplicable);
     }
 
     #[test]

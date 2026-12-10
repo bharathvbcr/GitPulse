@@ -4216,6 +4216,19 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
             }),
             max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
         }
+    } else if matches!(provider.as_str(), "codex" | "cursor") {
+        let idle_wake = peer.auto_wake || peer.surface == "managed";
+        PeerCapabilities {
+            supports_idle_wake: idle_wake,
+            ungated: false,
+            gating_label: Some("hook_gated".to_string()),
+            idle_wake_label: Some(if idle_wake {
+                "Managed wake".to_string()
+            } else {
+                "Queued (next turn)".to_string()
+            }),
+            max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
+        }
     } else {
         let idle_wake = peer.auto_wake || peer.surface == "managed";
         PeerCapabilities {
