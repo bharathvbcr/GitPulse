@@ -11,8 +11,6 @@
     describeEndState,
     describeSender,
     dismissSessionLedgerRow,
-    loadTerminalIncidents,
-    mergeIncident,
     reopenAllSessionLedgerOffers,
     reopenBannerHeading,
     reopenSessionLedgerOffer,
@@ -22,25 +20,27 @@
     topLevelOffers,
     sessionLedgerStore,
     subscribeSessionLedger,
-    watchTerminalIncidents,
+    terminalIncidentsStore,
     type SessionLedgerOffer,
   } from "../../health/terminalIncidents";
+  import type { HealthTone } from "../../health/summary";
   import { launcherLabel, type LauncherKind } from "../../terminal/tabs";
-  import type { TerminalIncident } from "../../terminal/incident";
+
+  let { tone = null }: { tone?: HealthTone | null } = $props();
 
   /**
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
-  let incidents = $state<TerminalIncident[]>([]);
-  let loadError = $state<string | null>(null);
-  let loaded = $state(false);
   let expanded = $state(false);
   let ledgerExpanded = $state(false);
   let reopeningRowId = $state<string | null>(null);
   let reopeningAll = $state(false);
   let ledgerRowErrors = $state<Record<string, string>>({});
 
+  const incidents = $derived($terminalIncidentsStore.incidents);
+  const loadError = $derived($terminalIncidentsStore.error);
+  const loaded = $derived($terminalIncidentsStore.loaded);
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
@@ -97,29 +97,11 @@
   onMount(() => {
     const listeners = createListenerTracker();
     listeners.track(subscribeSessionLedger());
-    // Live events that arrive while the first read is in flight must survive it.
-    void watchTerminalIncidents((incident) => {
-      incidents = mergeIncident(incidents, incident);
-    })
-      .then((stop) => listeners.track(stop))
-      .catch((cause) => {
-        loadError = failureLine("watch", "terminal incidents", cause);
-      });
-    loadTerminalIncidents()
-      .then((rows) => {
-        incidents = rows.reduce((merged, row) => mergeIncident(merged, row), incidents);
-      })
-      .catch((cause) => {
-        loadError = failureLine("read", "terminal incidents", cause);
-      })
-      .finally(() => {
-        loaded = true;
-      });
     return () => listeners.dispose();
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<HealthSection id="terminal-incidents" {tone}>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>

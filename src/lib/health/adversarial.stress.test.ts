@@ -24,6 +24,8 @@ import {
 } from "./report";
 import { formatSectionCount, isBounded } from "./counts";
 import { summarizeHealth } from "./summary";
+import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
+import { EMPTY_MANVI_STEWARD_STATUS } from "../stores/stewardStore";
 import type { SecretsReport } from "../secrets/types";
 import type {
   CodeScanningReport,
@@ -493,7 +495,7 @@ describe("the verdict stays total and stays honest", () => {
       const summary = summarizeHealth(input);
       expect(typeof summary.headline).toBe("string");
       expect(summary.headline.length).toBeGreaterThan(0);
-      expect(summary.facets).toHaveLength(7);
+      expect(summary.facets).toHaveLength(9);
       for (const caveat of summary.caveats) expect(typeof caveat).toBe("string");
       // An error *is* the error branch, so the feed can never read as clear.
       expect(summary.clearClaimable).toBe(false);
@@ -570,6 +572,11 @@ describe("the verdict stays total and stays honest", () => {
                 codegraph,
                 deadCode,
                 secrets,
+                terminalIncidents: { incidents: [], loaded: true, error: null },
+                sessionLedger: { offers: [], reopenable_count: 0, unreadable_count: 0, reconcile_pending: false, error: null },
+                hostLoad: hostLoadStatusFixture(),
+                steward: EMPTY_MANVI_STEWARD_STATUS,
+                hostRelief: { state: "absent" },
               });
               const everyFacetClear = summary.facets.every((f) => f.tone === "clear");
               expect(

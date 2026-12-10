@@ -107,6 +107,14 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    sessionLedgerStore,
+    subscribeSessionLedger,
+    terminalIncidentsStore,
+  } from "../health/terminalIncidents";
+  import { hostRelief } from "../health/hostRelief";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { manviSteward } from "../stores/stewardStore";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -384,6 +392,11 @@
             }
           : null,
       secrets: secretsReport,
+      terminalIncidents: $terminalIncidentsStore,
+      sessionLedger: $sessionLedgerStore,
+      hostLoad: $hostLoadStatus,
+      steward: $manviSteward,
+      hostRelief: $hostRelief,
     });
   });
 
@@ -421,6 +434,8 @@
       "packages",
       "code-graph",
       "dead-code",
+      "terminal-incidents",
+      "host-load",
     ]) {
       ids.add(id);
     }
@@ -1148,6 +1163,7 @@
 
   // Declared last: the first call runs synchronously, during this script.
   onDestroy(currentRepoPath.subscribe((path) => untrack(() => followRepository(path))));
+  onDestroy(subscribeSessionLedger());
 
   async function openExternal(url: string) {
     // The shared opener throws on failure (no window.open fallback: inside a
@@ -2037,12 +2053,12 @@
         {/if}
       </HealthSection>
 
-      <TerminalIncidentsSection />
+      <TerminalIncidentsSection tone={facetTone("terminal-incidents")} />
 
       <!-- Machine-wide, not this repository's: the same readings under every
            repository's Health. Last, because it is context for the findings
            above rather than one of them. -->
-      <HealthSection id="host-load">
+      <HealthSection id="host-load" tone={facetTone("host-load")}>
         <HostLoadSection />
         <HostReliefSection />
       </HealthSection>

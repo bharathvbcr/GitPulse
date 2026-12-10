@@ -1,7 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
+import { writable, type Readable } from "svelte/store";
+import { createListenerTracker } from "../dom/listenerTracker";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { INCIDENT_EVENT, parseIncident, type TerminalIncident } from "../terminal/incident";
+import { describeFailure } from "../ui/copy/describeFailure";
 
 export {
   describeEndState,
@@ -16,10 +19,28 @@ export {
   sessionLedgerStore,
   subscribeSessionLedger,
   type SessionLedgerOffer,
+  type SessionLedgerStoreState,
 } from "../terminal/sessionLedger";
 
 /** The backend keeps this many; the view never holds more. */
 export const MAX_INCIDENTS_SHOWN = 32;
+
+export interface TerminalIncidentsState {
+  incidents: TerminalIncident[];
+  loaded: boolean;
+  error: string | null;
+}
+
+const EMPTY_INCIDENTS_STATE: TerminalIncidentsState = {
+  incidents: [],
+  loaded: false,
+  error: null,
+};
+
+function failureLine(verb: string, object: string, cause: unknown): string {
+  const failure = describeFailure({ verb, object }, cause);
+  return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+}
 
 /**
  * Folds one incident into the list: newest first, one row per id (a re-read
@@ -57,4 +78,69 @@ export async function watchTerminalIncidents(
     const incident = parseIncident(event.payload);
     if (incident) onIncident(incident);
   });
+}
+
+/**
+ * Shared terminal-incident state so HealthPanel and TerminalIncidentsSection
+ * share one IPC load and one live event subscription without duplicate calls.
+ */
+const incidentsWritable = writable<TerminalIncidentsState>(EMPTY_INCIDENTS_STATE, () => {
+  if (!isTauri()) return () => {};
+  let active = true;
+  const listeners = createListenerTracker();
+  // Live events that arrive while the first read is in flight must survive it.
+  void watchTerminalIncidents((incident) => {
+    if (!active) return;
+    incidentsWritable.update((current) => ({
+      ...current,
+      incidents: mergeIncident(current.incidents, incident),
+    }));
+  })
+    .then((stop) => listeners.track(stop))
+    .catch((cause) => {
+      if (!active) return;
+      incidentsWritable.update((current) => ({
+        ...current,
+        error: failureLine("watch", "terminal incidents", cause),
+      }));
+    });
+  void loadTerminalIncidents()
+    .then((rows) => {
+      if (!active) return;
+      incidentsWritable.update((current) => ({
+        incidents: rows.reduce((merged, row) => mergeIncident(merged, row), current.incidents),
+        loaded: true,
+        error: null,
+      }));
+    })
+    .catch((cause) => {
+      if (!active) return;
+      incidentsWritable.update((current) => ({
+        ...current,
+        loaded: true,
+        error: failureLine("read", "terminal incidents", cause),
+      }));
+    });
+  return () => {
+    active = false;
+    listeners.dispose();
+  };
+});
+
+export const terminalIncidentsStore: Readable<TerminalIncidentsState> = {
+  subscribe: incidentsWritable.subscribe,
+};
+
+/** Test-only helper to seed terminal incident state in unit/SSR tests. */
+export function setTerminalIncidentsForTest(next: TerminalIncidentsState): void {
+  incidentsWritable.set({
+    incidents: [...next.incidents],
+    loaded: next.loaded,
+    error: next.error,
+  });
+}
+
+/** Test-only helper to reset terminal incident state between tests. */
+export function resetTerminalIncidentsForTests(): void {
+  incidentsWritable.set(EMPTY_INCIDENTS_STATE);
 }

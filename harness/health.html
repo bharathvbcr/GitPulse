@@ -216,6 +216,12 @@
           case "cmd_codeintel_dead_symbols": return knobs.dead ? knobs.dead() : deadSymbols();
           case "cmd_codeintel_status": return codeintelStatus();
           case "cmd_scan_secrets": return knobs.secrets ? knobs.secrets() : secretsReport();
+          case "cmd_terminal_incidents":
+            return knobs.terminalIncidents ? knobs.terminalIncidents() : [];
+          case "cmd_terminal_session_ledger":
+            return knobs.sessionLedger
+              ? knobs.sessionLedger()
+              : { offers: [], reopenable_count: 0, unreadable_count: 0 };
           // The host-load card reads its own status. Unset, it is unimplemented
           // exactly as before, so no other check reads a verdict it moved; the
           // host-load checks set `knobs.hostLoad` to a typed status fixture.
@@ -256,6 +262,8 @@
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
       const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture } = await import("./hostLoadFixture.ts");
+      const { refreshHostLoad } = await import("../src/lib/stores/hostLoadStore");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -441,18 +449,25 @@
           // ---- Navigation ---------------------------------------------------
           check("facet chips are controls when their section is present", () => {
             const chips = root.querySelectorAll('[aria-label="Health summary by area"] button');
-            return chips.length >= 6;
+            return chips.length === 9;
           });
+          check("summary card groups chips into Repository and Agent & host rows", () =>
+            !!root.querySelector('[data-health-facet-group="repository"]')
+              && !!root.querySelector('[data-health-facet-group="runtime"]')
+              && has(root.querySelector('[data-health-facet-group="repository"]'), "Repository")
+              && has(root.querySelector('[data-health-facet-group="runtime"]'), "Agent & host"));
           check("every facet chip has readable text", () => {
             const chips = [...root.querySelectorAll('[aria-label="Health summary by area"] li')];
-            return chips.length > 0 && chips.every(chip => chip.textContent.trim().length > 3);
+            return chips.length === 9 && chips.every(chip => chip.textContent.trim().length > 3);
           });
-          {
+          for (const [chipLabel, targetId] of [["Outdated", "outdated"], ["Terminal incidents", "terminal-incidents"], ["Host & agents", "host-load"]]) {
+            scroller().scrollTo({ top: 0, behavior: "instant" });
+            await wait(40);
             // An in-page jump that the viewport follows but keyboard focus
             // does not is unusable without a mouse: the next Tab resumes from
             // the top of the page. Both halves are asserted.
             const chip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
-              .find(node => has(node, "Outdated"));
+              .find(node => has(node, chipLabel));
             const before = scroller().scrollTop;
             chip.click();
             // A smooth scroll takes as long as the engine makes it. Chrome was
@@ -460,9 +475,9 @@
             // the WKWebView leg only; it waits for movement, bounded.
             const settleBy = Date.now() + 2500;
             while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
-            check("the jump moves keyboard focus to the section", () =>
-              document.activeElement === section("outdated"));
+            check(`the ${chipLabel} facet chip scrolls to its section`, () => scroller().scrollTop > before);
+            check(`the ${chipLabel} jump moves keyboard focus to the section`, () =>
+              document.activeElement === section(targetId));
           }
 
           // ---- Accessibility -------------------------------------------------
@@ -613,7 +628,12 @@
           // The all-clear has to be *reachable*, or `clearClaimable` could be
           // vacuously false and the honesty invariant would be untested in the
           // only direction that costs anything. Every facet must be clean for
-          // it, which is the point: the GitHub feeds are cleared too.
+          // it, which is the point: the GitHub feeds and runtime monitors are
+          // cleared too.
+          knobs.hostLoad = () => ({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
+          knobs.hostLoadLeases = () => leaseStatusFixture();
+          knobs.hostLoadIdle = () => idleReportFixture();
+          await refreshHostLoad();
           githubMode = "clear";
           button("Check GitHub alerts").click();
           await until(() => !button("Check GitHub alerts").disabled);
@@ -629,6 +649,35 @@
           check("empty sections state their emptiness", () =>
             has(section("issues"), "No repository configuration issues")
               && has(section("outdated"), "No outdated npm packages"));
+
+          // Active host-load refusal with a clean repository scan must never
+          // show a green all-clear.
+          knobs.hostLoad = () => {
+            const calm = hostLoadStatusFixture();
+            return {
+              ...calm,
+              previous_boot: null,
+              problems: [],
+              governor: {
+                ...calm.governor,
+                verdict: {
+                  ...calm.governor.verdict,
+                  admit: false,
+                  tier: "severe",
+                  reason: "pressure",
+                  binding: "memory_pressure",
+                  message: "memory pressure critical",
+                },
+              },
+            };
+          };
+          await refreshHostLoad();
+          await tick();
+          check("active host refusal overrides a clean repository scan", () =>
+            has(section("summary"), "Action needed: Host & agents refusing launches")
+              && has(header(), "action needed")
+              && !has(root, "Every scan completed with no findings."));
+          knobs.hostLoad = null;
 
           await rescan("unrun");
           check("an audit that never ran is never shown as clean", () =>

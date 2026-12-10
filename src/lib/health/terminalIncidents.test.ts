@@ -8,12 +8,17 @@ import {
   MAX_INCIDENTS_SHOWN,
   describeSender,
   mergeIncident,
+  resetTerminalIncidentsForTests,
+  setTerminalIncidentsForTest,
+  terminalIncidentsStore,
 } from "./terminalIncidents";
+import { get } from "svelte/store";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
 import type { TerminalIncident } from "../terminal/incident";
 
 afterEach(() => {
   setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 });
+  resetTerminalIncidentsForTests();
 });
 
 const incident = (id: string, at_ms: number, over: Partial<TerminalIncident> = {}): TerminalIncident => ({
@@ -55,16 +60,24 @@ describe("terminal incidents", () => {
     expect(read("terminalIncidents.ts")).toMatch(/listen<unknown>\(INCIDENT_EVENT,/);
     expect(read("../terminal/incident.ts")).toContain('INCIDENT_EVENT = "terminal-incident"');
     expect(rustEmits(read("../../../src-tauri/src/terminal/incident.rs"))).toBe(true);
-    expect(read("../components/HealthPanel.svelte")).toContain("<TerminalIncidentsSection />");
+    expect(read("../components/HealthPanel.svelte")).toContain('<TerminalIncidentsSection tone={facetTone("terminal-incidents")} />');
     const rust = read("../../../src-tauri/src/terminal/incident.rs");
     for (const field of ["id", "signal", "at_ms", "session_ids", "sender", "sender_note"]) {
       expect(rust, field).toMatch(new RegExp(`pub ${field}:`));
     }
   });
 
-  it("renders its section shell", () => {
-    const { body } = render(TerminalIncidentsSection);
+  it("renders its section shell and shared terminalIncidentsStore state", () => {
+    setTerminalIncidentsForTest({
+      incidents: [incident("inc-1", 1_760_000_000_000, { sender: { pid: 42, name: "pkill" } })],
+      loaded: true,
+      error: null,
+    });
+    expect(get(terminalIncidentsStore).incidents).toHaveLength(1);
+    const { body } = render(TerminalIncidentsSection, { props: { tone: "critical" } });
     expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain("pkill[42]");
+    expect(body).toContain('data-tone="danger"');
   });
 
   it("renders Reopen N agents ledger offers, not restorable shells, unreadable corrupt rows, and per-row errors in Health (S2-03 & S2-05)", () => {

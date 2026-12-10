@@ -30,6 +30,14 @@
  */
 
 import { formatAuditCounts, formatAuditCoverage, normalizeSeverity } from "./format";
+import { admissionLine, diskFillLine, governorLine } from "./hostLoad";
+import {
+  pausedTrees,
+  reliefEnding,
+  reliefHeadline,
+  reliefSummary,
+  type ReliefOutcome,
+} from "./hostRelief";
 import { coverageGap, inventoryOnlyTruncation, observedTotal } from "./report";
 import type {
   CodeScanningReport,
@@ -39,6 +47,13 @@ import type {
 import type { CodeintelStatus } from "../codeintel/types";
 import { verdict as secretsVerdict } from "../secrets/summary";
 import type { SecretsReport } from "../secrets/types";
+import type { ManviStewardStatus } from "../steward/types";
+import type { HostLoadStatus } from "../stores/hostLoadStore";
+import type { TerminalIncident } from "../terminal/incident";
+import {
+  LEDGER_UNRECONCILED_TEXT,
+  type SessionLedgerStoreState,
+} from "../terminal/sessionLedger";
 
 /**
  * How a facet reads, worst last.
@@ -72,12 +87,16 @@ export function worstTone(tones: Iterable<HealthTone>): HealthTone {
  * `id` is a section id from `HEALTH_SECTIONS`, so a facet chip can scroll to
  * the section it summarises and the two lists cannot drift apart.
  */
+export type HealthFacetGroup = "repository" | "runtime";
+
 export interface HealthFacet {
   id: string;
   label: string;
   /** Short enough to sit in a chip: "1 high", "0 open", "not checked". */
   value: string;
   tone: HealthTone;
+  /** Which row of the summary card this facet belongs to. Defaults to `"repository"`. */
+  group?: HealthFacetGroup;
   /** Why this is not an all-clear. Absent only when the tone is `clear`. */
   caveat?: string;
 }
@@ -108,6 +127,13 @@ export interface DeadCodeSummaryInput {
   walkIncomplete: string | null;
 }
 
+/** Terminal incident feed state from `terminalIncidentsStore`. */
+export interface TerminalIncidentsSummaryInput {
+  incidents: readonly TerminalIncident[];
+  loaded: boolean;
+  error: string | null;
+}
+
 export interface HealthSummaryInput {
   report: DepsHealthReport;
   dependabot: DependabotReport | null;
@@ -119,6 +145,16 @@ export interface HealthSummaryInput {
    * which reads as "not scanned", never as no secrets.
    */
   secrets: SecretsReport | null;
+  /** Live terminal incidents feed; absent or unloaded reads as unknown. */
+  terminalIncidents?: TerminalIncidentsSummaryInput | null;
+  /** Durable session recovery ledger; absent, errored, or unreconciled reads as unknown. */
+  sessionLedger?: SessionLedgerStoreState | null;
+  /** Host-load sampler & governor status; absent, stale, or unavailable reads as unknown. */
+  hostLoad?: HostLoadStatus | null;
+  /** Periodic Manvi system steward status (critical throttling). */
+  steward?: ManviStewardStatus | null;
+  /** Memory-protection supervisor outcome; null, stale, or unreadable reads as unknown. */
+  hostRelief?: ReliefOutcome | null;
 }
 
 /** Advisory severity, as a tone. Shares `normalizeSeverity` with the badges. */
@@ -418,6 +454,365 @@ function deadCodeFacet(
   };
 }
 
+interface RuntimeSignal {
+  tone: HealthTone;
+  value: string;
+  caveat: string;
+}
+
+function combineRuntimeFacet(
+  id: string,
+  label: string,
+  clearValue: string,
+  signals: readonly RuntimeSignal[],
+): HealthFacet {
+  if (signals.length === 0) {
+    return { id, label, value: clearValue, tone: "clear", group: "runtime" };
+  }
+  const tone = worstTone(signals.map((signal) => signal.tone));
+  const primary = signals.find((signal) => signal.tone === tone) ?? signals[0];
+  return {
+    id,
+    label,
+    value: primary.value,
+    tone,
+    group: "runtime",
+    caveat: signals.map((signal) => signal.caveat).join(" "),
+  };
+}
+
+function terminalIncidentsFacet(
+  terminalIncidents: TerminalIncidentsSummaryInput | null | undefined,
+  sessionLedger: SessionLedgerStoreState | null | undefined,
+): HealthFacet {
+  const id = "terminal-incidents";
+  const label = "Terminal incidents";
+  const signals: RuntimeSignal[] = [];
+
+  if (!terminalIncidents) {
+    signals.push({
+      tone: "unknown",
+      value: "not checked",
+      caveat: "Terminal incidents have not been loaded yet.",
+    });
+  } else {
+    if (terminalIncidents.incidents.length > 0) {
+      const count = terminalIncidents.incidents.length;
+      const sessions = terminalIncidents.incidents.reduce(
+        (sum, incident) => sum + incident.session_ids.length,
+        0,
+      );
+      signals.push({
+        tone: "critical",
+        value: `${count} ${count === 1 ? "incident" : "incidents"}`,
+        caveat: `${count} terminal ${count === 1 ? "incident" : "incidents"} recorded (${sessions} ${sessions === 1 ? "session" : "sessions"} ended from outside Waylode).`,
+      });
+    }
+    if (terminalIncidents.error) {
+      signals.push({
+        tone: "unknown",
+        value: "unavailable",
+        caveat: terminalIncidents.error,
+      });
+    } else if (!terminalIncidents.loaded) {
+      signals.push({
+        tone: "unknown",
+        value: "loading",
+        caveat: "Terminal incidents are still loading.",
+      });
+    }
+  }
+
+  if (!sessionLedger) {
+    signals.push({
+      tone: "unknown",
+      value: "not checked",
+      caveat: "The terminal session recovery ledger has not been loaded yet.",
+    });
+  } else {
+    const unreadableCount = Math.max(
+      sessionLedger.unreadable_count,
+      sessionLedger.offers.filter((offer) => offer.end_state === "unreadable").length,
+    );
+    if (unreadableCount > 0) {
+      signals.push({
+        tone: "warn",
+        value: `${unreadableCount} unreadable`,
+        caveat: `${unreadableCount} corrupt, unreadable session ledger ${unreadableCount === 1 ? "row" : "rows"} couldn't be read.`,
+      });
+    }
+    const nonUnreadableOffers = sessionLedger.offers.filter(
+      (offer) => offer.end_state !== "unreadable",
+    );
+    if (nonUnreadableOffers.length > 0) {
+      const reopenable = nonUnreadableOffers.filter((offer) => offer.resumable).length;
+      const value =
+        reopenable > 0
+          ? `${reopenable} to reopen`
+          : `${nonUnreadableOffers.length} to review`;
+      signals.push({
+        tone: "warn",
+        value,
+        caveat:
+          reopenable > 0
+            ? `${reopenable} interrupted terminal ${reopenable === 1 ? "session" : "sessions"} can be reopened from the recovery ledger.`
+            : `${nonUnreadableOffers.length} ended terminal ${nonUnreadableOffers.length === 1 ? "session" : "sessions"} remain in the recovery ledger.`,
+      });
+    }
+    if (sessionLedger.error) {
+      signals.push({
+        tone: "unknown",
+        value: "unavailable",
+        caveat: `Terminal session ledger error: ${sessionLedger.error}.`,
+      });
+    }
+    if (sessionLedger.reconcile_pending === true) {
+      signals.push({
+        tone: "unknown",
+        value: "reconciling",
+        caveat: LEDGER_UNRECONCILED_TEXT,
+      });
+    }
+  }
+
+  return combineRuntimeFacet(id, label, "none", signals);
+}
+
+function hostLoadFacet(
+  hostLoad: HostLoadStatus | null | undefined,
+  steward: ManviStewardStatus | null | undefined,
+  hostRelief: ReliefOutcome | null | undefined,
+): HealthFacet {
+  const id = "host-load";
+  const label = "Host & agents";
+  const signals: RuntimeSignal[] = [];
+
+  if (!hostLoad) {
+    signals.push({
+      tone: "unknown",
+      value: "not checked",
+      caveat: "Host load status has not been read yet.",
+    });
+  } else {
+    const { sensor, governor, snapshot, procs } = hostLoad;
+    const { verdict } = governor;
+
+    if (
+      hostLoad.platform === "unavailable" ||
+      hostLoad.role === "unsupported" ||
+      hostLoad.role === "not_sampling"
+    ) {
+      signals.push({
+        tone: "unknown",
+        value: "unavailable",
+        caveat: sensor.reason?.trim() || "No host-load sensor is sampling on this machine.",
+      });
+    } else if (sensor.enabled === false || verdict.reason === "switched_off") {
+      signals.push({
+        tone: "unknown",
+        value: "switched off",
+        caveat: "Host-load monitoring is switched off in Settings.",
+      });
+    } else if (
+      sensor.state === "dead" ||
+      sensor.state === "stale_old" ||
+      verdict.reason === "sensor_unavailable" ||
+      sensor.level === null
+    ) {
+      signals.push({
+        tone: "unknown",
+        value: sensor.state === "dead" ? "no sampler" : "sensor stale",
+        caveat:
+          sensor.reason?.trim() ||
+          (verdict.reason === "sensor_unavailable" && verdict.message
+            ? `Host-load sensor unavailable: ${verdict.message}.`
+            : "The host-load sensor is stale or unavailable, so host load is unknown."),
+      });
+    }
+
+    if (sensor.level === "critical" || hostLoad.pressure === "critical") {
+      signals.push({
+        tone: "critical",
+        value: "critical pressure",
+        caveat: "Memory pressure on this machine is critical.",
+      });
+    } else if (sensor.level === "warn" || hostLoad.pressure === "warn") {
+      signals.push({
+        tone: "warn",
+        value: "memory warning",
+        caveat: "Memory pressure on this machine is at warning level.",
+      });
+    }
+
+    if (!verdict.admit) {
+      const overridden = governor.override_remaining_s !== null;
+      signals.push({
+        tone: overridden ? "warn" : "critical",
+        value: overridden ? "refusal overridden" : "refusing launches",
+        caveat: admissionLine(governor),
+      });
+    } else if (verdict.tier === "severe") {
+      signals.push({
+        tone: "critical",
+        value: "severe load",
+        caveat: governorLine(governor),
+      });
+    } else if (
+      verdict.tier === "elevated" ||
+      verdict.shed.background ||
+      verdict.shed.reactive
+    ) {
+      signals.push({
+        tone: "warn",
+        value: verdict.shed.background || verdict.shed.reactive ? "shedding load" : "elevated load",
+        caveat: governorLine(governor),
+      });
+    }
+
+    if (governor.disk_fill?.tier === "severe") {
+      signals.push({
+        tone: "critical",
+        value: "disk filling",
+        caveat: diskFillLine(governor.disk_fill),
+      });
+    } else if (governor.disk_fill?.tier === "elevated") {
+      signals.push({
+        tone: "warn",
+        value: "disk filling",
+        caveat: diskFillLine(governor.disk_fill),
+      });
+    }
+
+    if (snapshot?.compressor_thrash) {
+      signals.push({
+        tone: "warn",
+        value: "compressor thrashing",
+        caveat: "The memory compressor is thrashing.",
+      });
+    }
+
+    if (procs && !procs.ok) {
+      signals.push({
+        tone: "unknown",
+        value: "process table error",
+        caveat: procs.error?.trim()
+          ? `Couldn't read the process table: ${procs.error.trim()}.`
+          : "Couldn't read the process table; running sessions and memory use are unknown.",
+      });
+    }
+
+    const memguardWarnings = procs?.memguard.warnings ?? [];
+    if (procs?.memguard.warn || memguardWarnings.length > 0 || snapshot?.memguard_warn) {
+      signals.push({
+        tone: "warn",
+        value: "memguard warning",
+        caveat:
+          memguardWarnings.length > 0
+            ? memguardWarnings.join(" ")
+            : "Memguard reported a warning.",
+      });
+    }
+
+    const orphanCount = procs ? procs.orphans.length : (snapshot?.orphans ?? 0);
+    if (orphanCount > 0) {
+      signals.push({
+        tone: "warn",
+        value: `${orphanCount} ${orphanCount === 1 ? "orphan" : "orphans"}`,
+        caveat: `${orphanCount} orphaned ${orphanCount === 1 ? "process" : "processes"} detected in git worktrees.`,
+      });
+    }
+
+    if (hostLoad.problems.length > 0) {
+      signals.push({
+        tone: "warn",
+        value: "sampler warning",
+        caveat: hostLoad.problems.join(" "),
+      });
+    }
+  }
+
+  if (steward?.critical_throttle_active) {
+    const throttled = steward.throttled_count;
+    signals.push({
+      tone: "critical",
+      value: throttled > 0 ? `${throttled} throttled` : "steward throttling",
+      caveat: `Manvi steward critical slowdown is active (${throttled} agent worker ${throttled === 1 ? "process" : "processes"} throttled).`,
+    });
+  }
+
+  if (hostRelief === null || hostRelief === undefined) {
+    signals.push({
+      tone: "unknown",
+      value: "relief unknown",
+      caveat: "Memory protection status has not been read yet.",
+    });
+  } else if (hostRelief.state === "unreadable") {
+    signals.push({
+      tone: "unknown",
+      value: "relief unreadable",
+      caveat: reliefHeadline(hostRelief),
+    });
+  } else if (hostRelief.state === "stale") {
+    const paused = pausedTrees(hostRelief.status).length;
+    if (paused > 0) {
+      signals.push({
+        tone: "critical",
+        value: `${paused} paused`,
+        caveat: reliefHeadline(hostRelief),
+      });
+    } else {
+      signals.push({
+        tone: "unknown",
+        value: "relief stale",
+        caveat: reliefHeadline(hostRelief),
+      });
+    }
+  } else if (hostRelief.state === "fresh") {
+    const status = hostRelief.status;
+    const summary = reliefSummary(status);
+    const ending = reliefEnding(status).length;
+    if (summary.paused > 0) {
+      signals.push({
+        tone: "critical",
+        value: `${summary.paused} paused`,
+        caveat: reliefHeadline(hostRelief),
+      });
+    } else if (ending > 0) {
+      signals.push({
+        tone: "critical",
+        value: `${ending} ending`,
+        caveat: reliefHeadline(hostRelief),
+      });
+    } else if (summary.slowed > 0) {
+      signals.push({
+        tone: "warn",
+        value: `${summary.slowed} slowed`,
+        caveat: reliefHeadline(hostRelief),
+      });
+    } else if (
+      summary.offers.length > 0 ||
+      summary.wouldPause.length > 0 ||
+      summary.wouldSlow > 0 ||
+      !summary.idle
+    ) {
+      signals.push({
+        tone: "warn",
+        value: summary.failedToAct ? "relief failure" : "relief active",
+        caveat: reliefHeadline(hostRelief),
+      });
+    }
+    if (status.failures.length > 0 && !summary.failedToAct) {
+      signals.push({
+        tone: "warn",
+        value: "relief failure",
+        caveat: `Memory protection couldn't pause or resume ${status.failures.length} process(es).`,
+      });
+    }
+  }
+
+  return combineRuntimeFacet(id, label, "calm", signals);
+}
+
 const HEADLINE_PREFIX: Readonly<Record<HealthTone, string>> = Object.freeze({
   critical: "Action needed",
   warn: "Review",
@@ -434,16 +829,30 @@ const HEADLINE_PREFIX: Readonly<Record<HealthTone, string>> = Object.freeze({
  * reader cannot be told two different things about one scan.
  */
 export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
-  const { report, dependabot, codeScanning, codegraph, deadCode, secrets } = input;
+  const {
+    report,
+    dependabot,
+    codeScanning,
+    codegraph,
+    deadCode,
+    secrets,
+    terminalIncidents,
+    sessionLedger,
+    hostLoad,
+    steward,
+    hostRelief,
+  } = input;
 
   const facets: HealthFacet[] = [
-    vulnerabilityFacet(report),
-    githubFacet("dependabot", "Dependabot", dependabot),
-    githubFacet("code-scanning", "Code scanning", codeScanning),
-    secretsFacet(secrets),
-    issuesFacet(report),
-    outdatedFacet(report),
-    deadCodeFacet(codegraph, deadCode),
+    { ...vulnerabilityFacet(report), group: "repository" },
+    { ...githubFacet("dependabot", "Dependabot", dependabot), group: "repository" },
+    { ...githubFacet("code-scanning", "Code scanning", codeScanning), group: "repository" },
+    { ...secretsFacet(secrets), group: "repository" },
+    { ...issuesFacet(report), group: "repository" },
+    { ...outdatedFacet(report), group: "repository" },
+    { ...deadCodeFacet(codegraph, deadCode), group: "repository" },
+    terminalIncidentsFacet(terminalIncidents, sessionLedger),
+    hostLoadFacet(hostLoad, steward, hostRelief),
   ];
 
   const tone = worstTone(facets.map((facet) => facet.tone));
