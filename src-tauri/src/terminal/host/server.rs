@@ -50,6 +50,111 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Maximum wait for a single 64 KiB paced attach-replay chunk acknowledgement.
+const REPLAY_CHUNK_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Environment variable overriding the default attach transcript replay cap (bytes).
+const ATTACH_REPLAY_BYTES_ENV: &str = "WAYLODE_ATTACH_REPLAY_BYTES";
+
+#[derive(Default)]
+struct ReplayPacerState {
+    acked_seq: Option<u64>,
+    cancelled: bool,
+}
+
+/// Coordinates per-chunk client acknowledgements (`Request::ReplayAck`) during
+/// a Protocol v7 paced attach replay.
+#[derive(Default)]
+struct ReplayPacer {
+    state: Mutex<ReplayPacerState>,
+    changed: Condvar,
+}
+
+impl ReplayPacer {
+    fn ack(&self, seq: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.acked_seq = Some(state.acked_seq.map_or(seq, |prev| prev.max(seq)));
+        self.changed.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for(&self, seq: u64, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.acked_seq.is_some_and(|acked| acked >= seq) {
+                return Ok(());
+            }
+            if state.cancelled {
+                return Err("paced replay cancelled because the app disconnected".into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("timed out waiting for ReplayAck(seq={seq})"));
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Removes a session's pacer entry when the paced attach finishes or drops.
+struct ReplayPacerRegistration {
+    pacers: Arc<Mutex<HashMap<String, Arc<ReplayPacer>>>>,
+    session: Option<String>,
+    pacer: Arc<ReplayPacer>,
+}
+
+impl ReplayPacerRegistration {
+    fn new(pacers: Arc<Mutex<HashMap<String, Arc<ReplayPacer>>>>) -> Self {
+        Self {
+            pacers,
+            session: None,
+            pacer: Arc::new(ReplayPacer::default()),
+        }
+    }
+
+    fn ensure_registered(&mut self, session: &str) -> &Arc<ReplayPacer> {
+        if self.session.is_none() {
+            self.pacers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(session.to_owned(), self.pacer.clone());
+            self.session = Some(session.to_owned());
+        }
+        &self.pacer
+    }
+}
+
+impl Drop for ReplayPacerRegistration {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let mut map = self.pacers.lock().unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&session)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.pacer))
+            {
+                map.remove(&session);
+            }
+        }
+    }
+}
+
+fn configured_attach_replay_bytes() -> usize {
+    std::env::var(ATTACH_REPLAY_BYTES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(engine::DEFAULT_ATTACH_REPLAY_BYTES, |bytes| {
+            bytes.clamp(crate::terminal::RING_BYTES, engine::MAX_ATTACH_REPLAY_BYTES)
+        })
+}
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -383,6 +488,8 @@ struct Host {
     /// Test-only master holds (`Request::Hold`), released by `Release` or
     /// when the connection that took them ends.
     holds: Mutex<HashMap<String, engine::MasterHold>>,
+    /// Active Protocol v7 paced attach-replay pacers, keyed by session id.
+    replay_pacers: Arc<Mutex<HashMap<String, Arc<ReplayPacer>>>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
@@ -401,6 +508,27 @@ impl Host {
 
     fn sink(&self) -> OutputSink {
         link_sink(self.link.clone())
+    }
+
+    fn attach_replay(&self) -> engine::AttachReplay {
+        let link = self.link.clone();
+        let mut reg = ReplayPacerRegistration::new(self.replay_pacers.clone());
+        engine::AttachReplay {
+            transcripts: self.transcripts.as_ref().ok().cloned(),
+            max_bytes: configured_attach_replay_bytes(),
+            time_budget: engine::DEFAULT_REPLAY_TIME_BUDGET,
+            send_chunk: Box::new(move |session, seq, chunk, remaining| {
+                let pacer = reg.ensure_registered(session).clone();
+                link.send(
+                    &HostFrame::ReplayChunk {
+                        session: session.to_owned(),
+                        seq,
+                    },
+                    chunk,
+                )?;
+                pacer.wait_for(seq, remaining.min(REPLAY_CHUNK_ACK_TIMEOUT))
+            }),
+        }
     }
 
     fn control(&self, request: Request) -> Result<serde_json::Value, String> {
@@ -482,6 +610,7 @@ impl Host {
                 rows,
                 cols,
                 self.sink(),
+                Some(self.attach_replay()),
             )?),
             Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
                 &self.engine,
@@ -489,6 +618,7 @@ impl Host {
                 rows,
                 cols,
                 self.sink(),
+                Some(self.attach_replay()),
             )),
             Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
@@ -552,6 +682,7 @@ impl Host {
             | Request::Write { .. }
             | Request::Resize { .. }
             | Request::Ack { .. }
+            | Request::ReplayAck { .. }
             | Request::Background { .. }
             | Request::Limit { .. }
             | Request::Stall { .. } => Err("not a control request".into()),
@@ -576,6 +707,19 @@ impl Host {
                     engine::acknowledge_output(&self.engine, &session, bytes)
                         .map(|()| serde_json::Value::Null),
                 );
+            }
+            // Inline: wakes the waiting paced attach-replay stream without
+            // queuing behind the control pool.
+            Request::ReplayAck { session, seq } => {
+                let pacer = self
+                    .replay_pacers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&session)
+                    .cloned();
+                if let Some(pacer) = pacer {
+                    pacer.ack(seq);
+                }
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
@@ -676,6 +820,18 @@ impl Host {
             }
         }
         let _finish = Finish(self);
+        {
+            let pacers: Vec<Arc<ReplayPacer>> = self
+                .replay_pacers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            for pacer in pacers {
+                pacer.cancel();
+            }
+        }
         let detached = engine::detach_all(&self.engine);
         let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(PoisonError::into_inner));
         for (_, hold) in holds {
@@ -926,6 +1082,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         receipts,
         transcripts,
         holds: Mutex::default(),
+        replay_pacers: Arc::default(),
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),

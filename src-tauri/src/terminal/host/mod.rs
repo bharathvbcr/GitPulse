@@ -16,7 +16,7 @@ pub mod legacy;
 pub mod proto;
 mod receipts;
 pub mod server;
-mod transcripts;
+pub(in crate::terminal) mod transcripts;
 
 use std::path::PathBuf;
 

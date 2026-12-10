@@ -1189,3 +1189,81 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
+
+#[test]
+fn attach_snapshot_reads_exact_boundary_without_duplicating_concurrent_writes() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let tap = store.arm("term-1-1", None).unwrap();
+    let prefix = stream(300);
+    let suffix = b"LIVE_BYTES_AFTER_SNAPSHOT".to_vec();
+    tap.chunk(&prefix);
+    let rx = store
+        .enqueue_attach_snapshot("term-1-1")
+        .expect("live session enqueues snapshot");
+    // Immediately write live bytes that belong to the handoff queue, not replay.
+    tap.chunk(&suffix);
+    let snapshot = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attach = store
+        .read_for_attach("term-1-1", &snapshot, 4096)
+        .expect("snapshot reads cleanly");
+    assert_eq!(attach.bytes, prefix);
+    assert_eq!(attach.retained, prefix.len() as u64);
+    assert!(!attach.rotated);
+    assert!(!attach.clipped);
+    assert_eq!(attach.unrecorded_bytes, 0);
+    assert_eq!(attach.recording_error, None);
+    drop(tap);
+}
+
+#[test]
+fn attach_snapshot_handles_rotation_and_clips_to_max_bytes() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let tap = store.arm("term-1-1", None).unwrap();
+    let expected = stream(1000);
+    for piece in expected.chunks(80) {
+        tap.chunk(piece);
+    }
+    let rx = store.enqueue_attach_snapshot("term-1-1").unwrap();
+    let snapshot = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attach = store
+        .read_for_attach("term-1-1", &snapshot, 128)
+        .expect("clipped attach read succeeds");
+    assert_eq!(attach.bytes.len(), 128);
+    assert!(expected.ends_with(&attach.bytes));
+    assert!(attach.rotated);
+    assert!(attach.clipped);
+    assert!(attach.retained > 128);
+    drop(tap);
+}
+
+#[test]
+fn attach_snapshot_refuses_symlinked_segment() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(b"hello world");
+    let rx = store.enqueue_attach_snapshot("term-1-1").unwrap();
+    let snapshot = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Replace the segment file with a symlink before the lock-free read.
+    let seg = files(&dir).join("term-1-1.log");
+    let outside = dir.path().join("outside");
+    std::fs::write(&outside, b"secret").unwrap();
+    std::fs::remove_file(&seg).unwrap();
+    symlink(&outside, &seg).unwrap();
+    let err = store
+        .read_for_attach("term-1-1", &snapshot, 4096)
+        .expect_err("symlinked segment must be refused");
+    assert!(
+        err.contains("symbolic link") || err.contains("replaced"),
+        "{err}"
+    );
+    drop(tap);
+}

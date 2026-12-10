@@ -27,6 +27,7 @@ mod ipc;
 #[cfg(unix)]
 mod jobs;
 pub mod lifecycle;
+mod mode_tracker;
 pub mod orchestrate;
 pub mod port_probe;
 #[cfg(unix)]
@@ -647,6 +648,13 @@ struct SessionEntry {
     /// a view taking the session over holds it across its replay, so the two
     /// never interleave.
     ring: Arc<Mutex<ring::Ring>>,
+    /// Lightweight host-side mode tracker (alternate screen, bracketed paste,
+    /// mouse reporting, application cursor keys, cursor visibility, window title).
+    modes: Arc<Mutex<mode_tracker::ModeTracker>>,
+    /// Bounded live-output handoff queue active only during a paced attach replay
+    /// so live PTY bytes produced while streaming the transcript append in strict
+    /// order after replay completes.
+    handoff: Arc<Mutex<HandoffQueue>>,
     /// Structured OSC 7 / 133 / 7501 and loopback readiness telemetry observed
     /// by `SessionWatcher`, plus a condition variable woken on transitions.
     telemetry: SharedSessionTelemetry,
@@ -1167,10 +1175,6 @@ impl Engine {
     pub(in crate::terminal) fn set_output_stall_timeout(&self, timeout: Duration) {
         let ms = timeout.as_millis().clamp(10, 300_000) as u64;
         self.output_stall_ms.store(ms, Ordering::Release);
-    }
-
-    fn output_stall(&self) -> Duration {
-        Duration::from_millis(self.output_stall_ms.load(Ordering::Acquire))
     }
 
     /// Records `meta` in this engine's `agent_meta` map without IPC forwarding.
@@ -4149,11 +4153,125 @@ fn unseen(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
     }
 }
 
+/// Default maximum transcript bytes streamed on attach (4 MiB).
+pub(in crate::terminal) const DEFAULT_ATTACH_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling for configurable attach replay (8 MiB, two 4 MiB transcript segments).
+pub(in crate::terminal) const MAX_ATTACH_REPLAY_BYTES: usize = 8 * 1024 * 1024;
+/// Size of each paced attach-replay chunk on the wire (64 KiB).
+pub(in crate::terminal) const REPLAY_CHUNK_BYTES: usize = 64 * 1024;
+/// Default wall-clock time budget for streaming a paced attach replay.
+pub(in crate::terminal) const DEFAULT_REPLAY_TIME_BUDGET: Duration = Duration::from_secs(5);
+/// Maximum live PTY bytes buffered in memory while a paced attach replay streams.
+const HANDOFF_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum time attach waits for the transcript writer to record a snapshot barrier.
+#[cfg(unix)]
+const TRANSCRIPT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded live-output queue active during a paced attach replay.
+#[derive(Default)]
+struct HandoffQueue {
+    active: bool,
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    dropped_bytes: u64,
+}
+
+impl HandoffQueue {
+    fn begin(&mut self) -> bool {
+        if self.active {
+            return false;
+        }
+        self.active = true;
+        self.chunks.clear();
+        self.queued_bytes = 0;
+        self.dropped_bytes = 0;
+        true
+    }
+
+    fn push(&mut self, data: &[u8]) -> bool {
+        if !self.active {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        if self.queued_bytes.saturating_add(data.len()) > HANDOFF_QUEUE_BYTES {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(data.len() as u64);
+            return true;
+        }
+        self.queued_bytes += data.len();
+        self.chunks.push_back(data.to_vec());
+        true
+    }
+
+    fn drain_and_finish(&mut self) -> (std::collections::VecDeque<Vec<u8>>, u64) {
+        self.active = false;
+        self.queued_bytes = 0;
+        (
+            std::mem::take(&mut self.chunks),
+            std::mem::take(&mut self.dropped_bytes),
+        )
+    }
+
+    fn cancel(&mut self) {
+        self.active = false;
+        self.chunks.clear();
+        self.queued_bytes = 0;
+        self.dropped_bytes = 0;
+    }
+}
+
+/// Ensures an aborted attach always deactivates the session's handoff queue.
+struct HandoffGuard<'a> {
+    handoff: &'a Mutex<HandoffQueue>,
+    active: bool,
+}
+
+impl<'a> HandoffGuard<'a> {
+    fn new(handoff: &'a Mutex<HandoffQueue>) -> Self {
+        Self {
+            handoff,
+            active: true,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for HandoffGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel();
+        }
+    }
+}
+
+/// Paced attach-replay chunk sender callback provided by the PTY host server.
+#[cfg(unix)]
+pub(in crate::terminal) type ReplayChunkSender =
+    Box<dyn FnMut(&str, u64, &[u8], Duration) -> Result<(), String> + Send>;
+
+/// Host-provided durable transcript source and paced chunk transport for attach.
+#[cfg(unix)]
+pub(in crate::terminal) struct AttachReplay {
+    pub transcripts: Option<Arc<host::transcripts::Transcripts>>,
+    pub max_bytes: usize,
+    pub time_budget: Duration,
+    pub send_chunk: ReplayChunkSender,
+}
+
 /// What a view taking a session over needs of it.
 struct Takeover {
     flow: Arc<OutputFlow>,
     output: Arc<OutputSlot>,
     ring: Arc<Mutex<ring::Ring>>,
+    modes: Arc<Mutex<mode_tracker::ModeTracker>>,
+    handoff: Arc<Mutex<HandoffQueue>>,
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
@@ -4166,6 +4284,8 @@ impl Takeover {
             flow: session.flow.clone(),
             output: session.output.clone(),
             ring: session.ring.clone(),
+            modes: session.modes.clone(),
+            handoff: session.handoff.clone(),
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
@@ -4173,17 +4293,19 @@ impl Takeover {
         }
     }
 
-    /// Hands the session to `output` at `rows`×`cols`: the ring's newest bytes
-    /// first, on the new view's fresh window, then everything the program
-    /// prints from here on, then a resize nudge so a full-screen program also
-    /// redraws itself. `forced` takes it from a view that still holds it.
+    /// Hands the session to `output` at `rows`×`cols`: streams durable
+    /// transcript history (or falls back to the 512 KiB ring) with a clean
+    /// mode-reset preamble and tracked mode restoration, drains live PTY bytes
+    /// buffered in the bounded handoff queue in strict order, then applies a
+    /// selective resize nudge only when geometry changed or an alternate-screen
+    /// TUI's transcript was rotated/resized.
     fn hand_to(
         self,
         output: OutputSink,
         rows: u16,
         cols: u16,
         forced: bool,
-        stall: Duration,
+        #[cfg(unix)] mut attach_replay: Option<AttachReplay>,
     ) -> Result<TerminalSpawned, String> {
         if forced {
             take_from(&self.flow, &self.ring);
@@ -4192,58 +4314,316 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
-        // Whether the new view is now shown everything the program has
-        // printed (see `Nudge::Attach`).
+
+        // Phase 1 (brief Ring lock, zero disk I/O): activate the bounded
+        // handoff queue, snapshot tracked modes and ring fallback, and enqueue
+        // a non-blocking transcript snapshot barrier.
+        let modes_at_snapshot;
+        let ring_fallback;
+        let produced_while_detached;
+        #[cfg(unix)]
+        let snapshot_rx;
+        {
+            let ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.flow.is_detached() {
+                return Err("This terminal is already shown in a tab.".into());
+            }
+            let began = self
+                .handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin();
+            if !began {
+                return Err("This terminal is already shown in a tab.".into());
+            }
+            modes_at_snapshot = self
+                .modes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot();
+            ring_fallback = ring.peek_attach_fallback();
+            produced_while_detached = ring.produced_while_detached();
+            #[cfg(unix)]
+            {
+                snapshot_rx = attach_replay
+                    .as_ref()
+                    .and_then(|cfg| cfg.transcripts.as_ref())
+                    .and_then(|store| store.enqueue_attach_snapshot(&self.spawned.id));
+            }
+        }
+        let mut handoff_guard = HandoffGuard::new(&self.handoff);
+
+        // Phase 2 (outside Ring lock): read durable transcript tail from disk
+        // (with ring fallback on missing/unreadable/non-Unix) and stream paced
+        // 64 KiB replay chunks with a clean reset preamble and mode restoration.
         let mut replay_is_whole;
+        let raw_replay_bytes;
+        let mut loss_notice: Option<String> = None;
+
+        #[cfg(unix)]
+        {
+            let replay_cap = attach_replay
+                .as_ref()
+                .map_or(DEFAULT_ATTACH_REPLAY_BYTES, |cfg| {
+                    cfg.max_bytes.clamp(RING_BYTES, MAX_ATTACH_REPLAY_BYTES)
+                });
+            let transcript_result = match (
+                attach_replay
+                    .as_ref()
+                    .and_then(|cfg| cfg.transcripts.as_ref()),
+                snapshot_rx,
+            ) {
+                (Some(store), Some(rx)) => match rx.recv_timeout(TRANSCRIPT_SNAPSHOT_TIMEOUT) {
+                    Ok(snapshot) => store.read_for_attach(&self.spawned.id, &snapshot, replay_cap),
+                    Err(_) => Err("timed out waiting for transcript writer to settle".to_owned()),
+                },
+                (Some(_), None) => Err("session transcript is not being recorded".to_owned()),
+                (None, _) => Err(String::new()),
+            };
+
+            match transcript_result {
+                Ok(tx_read) => {
+                    raw_replay_bytes = tx_read.bytes;
+                    replay_is_whole = !tx_read.rotated
+                        && !tx_read.clipped
+                        && tx_read.unrecorded_bytes == 0
+                        && tx_read.recording_error.is_none()
+                        && self.size_mark.all_drawn_at_current_size();
+                    let lost = produced_while_detached
+                        .saturating_sub(raw_replay_bytes.len() as u64)
+                        .max(tx_read.unrecorded_bytes);
+                    if lost > 0 {
+                        loss_notice = Some(ring::lost_notice_with_kept(
+                            lost,
+                            raw_replay_bytes.len().max(RING_BYTES),
+                        ));
+                    }
+                }
+                Err(reason) => {
+                    if !reason.is_empty() {
+                        log::warn!(
+                            target: "terminal",
+                            "transcript attach read failed, falling back to {} KiB ring: {reason}",
+                            RING_BYTES / 1024
+                        );
+                    }
+                    raw_replay_bytes = ring_fallback.bytes;
+                    replay_is_whole =
+                        ring_fallback.complete && self.size_mark.all_drawn_at_current_size();
+                    if ring_fallback.lost_while_detached > 0 {
+                        loss_notice = Some(ring::lost_notice(ring_fallback.lost_while_detached));
+                    } else if !reason.is_empty() && !ring_fallback.complete {
+                        loss_notice = Some(format!(
+                            "Saved transcript could not be read ({reason}); showing the last {} KiB from memory.",
+                            RING_BYTES / 1024
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            raw_replay_bytes = ring_fallback.bytes;
+            replay_is_whole = ring_fallback.complete && self.size_mark.all_drawn_at_current_size();
+            if ring_fallback.lost_while_detached > 0 {
+                loss_notice = Some(ring::lost_notice(ring_fallback.lost_while_detached));
+            }
+        }
+
+        if let Some(message) = loss_notice {
+            self.events.loss(TerminalLossPayload {
+                id: self.spawned.id.clone(),
+                message,
+            });
+        }
+
+        // Without the queries in it (every one a view answers): each was
+        // answered when it was printed, by the view shown it or by the reader,
+        // and a view answering a replayed one would type a second answer at
+        // the program (see `cursor_query`).
+        let replayed = cursor_query::without_queries(&raw_replay_bytes);
+        let preamble = mode_tracker::TerminalModes::reset_preamble();
+        let restore = modes_at_snapshot.restore_sequence();
+
+        #[cfg(unix)]
+        if let Some(cfg) = attach_replay.as_mut() {
+            let started = Instant::now();
+            let mut seq = 0u64;
+            let mut skipped_bytes = 0usize;
+            let mut stream_failed = false;
+
+            let rem = cfg.time_budget.saturating_sub(started.elapsed());
+            if !rem.is_zero() {
+                if (cfg.send_chunk)(&self.spawned.id, seq, preamble, rem).is_ok() {
+                    self.flow.record_replay(preamble.len());
+                    seq += 1;
+                } else {
+                    replay_is_whole = false;
+                    stream_failed = true;
+                }
+            } else {
+                replay_is_whole = false;
+            }
+
+            if !stream_failed {
+                let total = replayed.len();
+                let mut sent = 0usize;
+                for chunk in replayed.chunks(REPLAY_CHUNK_BYTES) {
+                    let rem = cfg.time_budget.saturating_sub(started.elapsed());
+                    if rem.is_zero() {
+                        skipped_bytes = total.saturating_sub(sent);
+                        replay_is_whole = false;
+                        break;
+                    }
+                    match (cfg.send_chunk)(&self.spawned.id, seq, chunk, rem) {
+                        Ok(()) => {
+                            self.flow.record_replay(chunk.len());
+                            sent += chunk.len();
+                            seq += 1;
+                        }
+                        Err(err) => {
+                            log::warn!(target: "terminal", "paced attach replay interrupted: {err}");
+                            skipped_bytes = total.saturating_sub(sent);
+                            replay_is_whole = false;
+                            stream_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if skipped_bytes > 0 {
+                self.events.loss(TerminalLossPayload {
+                    id: self.spawned.id.clone(),
+                    message: format!(
+                        "Attach replay hit its time budget; {} of older output was skipped to keep the terminal responsive.",
+                        if skipped_bytes >= 1024 * 1024 {
+                            format!("{:.1} MiB", skipped_bytes as f64 / (1024.0 * 1024.0))
+                        } else if skipped_bytes >= 1024 {
+                            format!("{} KiB", skipped_bytes / 1024)
+                        } else {
+                            format!("{skipped_bytes} bytes")
+                        }
+                    ),
+                });
+            }
+
+            if !stream_failed && !restore.is_empty() {
+                let rem = cfg
+                    .time_budget
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_millis(250));
+                if (cfg.send_chunk)(&self.spawned.id, seq, &restore, rem).is_ok() {
+                    self.flow.record_replay(restore.len());
+                } else {
+                    replay_is_whole = false;
+                }
+            }
+        } else {
+            // In-process fallback (e.g. unit tests without host transport).
+            if output.bytes(&self.spawned.id, preamble).is_ok() {
+                self.flow.record_replay(preamble.len());
+            } else {
+                replay_is_whole = false;
+            }
+            for chunk in replayed.chunks(REPLAY_CHUNK_BYTES) {
+                if output.bytes(&self.spawned.id, chunk).is_ok() {
+                    self.flow.record_replay(chunk.len());
+                } else {
+                    replay_is_whole = false;
+                    break;
+                }
+            }
+            if !restore.is_empty() {
+                if output.bytes(&self.spawned.id, &restore).is_ok() {
+                    self.flow.record_replay(restore.len());
+                } else {
+                    replay_is_whole = false;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if output.bytes(&self.spawned.id, preamble).is_ok() {
+                self.flow.record_replay(preamble.len());
+            } else {
+                replay_is_whole = false;
+            }
+            for chunk in replayed.chunks(REPLAY_CHUNK_BYTES) {
+                if output.bytes(&self.spawned.id, chunk).is_ok() {
+                    self.flow.record_replay(chunk.len());
+                } else {
+                    replay_is_whole = false;
+                    break;
+                }
+            }
+            if !restore.is_empty() {
+                if output.bytes(&self.spawned.id, &restore).is_ok() {
+                    self.flow.record_replay(restore.len());
+                } else {
+                    replay_is_whole = false;
+                }
+            }
+        }
+
+        // Phase 3 (brief Ring lock): commit attach, drain buffered live PTY
+        // bytes from the handoff queue in strict FIFO order, and resume live
+        // delivery.
+        let alternate_screen;
         {
             let mut ring = self
                 .ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !self.flow.attach() {
-                return Err("This terminal is already shown in a tab.".into());
+                return Err(format!("Terminal session '{}' has ended", self.spawned.id));
             }
-            // The new view's channel, before anything is sent to it: the
-            // replay and the repaint are what it is shown first.
             self.output.replace(output);
-            let replay = ring.attached();
-            if replay.lost_while_detached > 0 {
+            ring.clear_detached();
+            let (live_chunks, handoff_dropped) = self
+                .handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain_and_finish();
+            handoff_guard.defuse();
+            if handoff_dropped > 0 {
+                replay_is_whole = false;
                 self.events.loss(TerminalLossPayload {
                     id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
+                    message: format!(
+                        "Live output exceeded the attach handoff buffer: {handoff_dropped} bytes were dropped while replaying history."
+                    ),
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
-            // Without the queries in it (every one a view answers): each was
-            // answered when it was printed, by the view shown it or by the
-            // reader, and a view answering a replayed one would type a second
-            // answer at the program (see `cursor_query`).
-            let replayed = cursor_query::without_queries(&replay.bytes);
-            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
-                // The ring is one window, and the window is fresh, so this
-                // never waits; anything but Deliver means the view went away.
-                match self.flow.reserve(chunk.len(), stall) {
-                    Ok(Route::Deliver | Route::Resume) => {
-                        if sink.bytes(&self.spawned.id, chunk).is_err() {
-                            self.flow.shed(chunk.len());
-                            replay_is_whole = false;
-                            break;
-                        }
-                    }
-                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
-                        replay_is_whole = false;
-                        break;
-                    }
+            for chunk in live_chunks {
+                if sink.bytes(&self.spawned.id, &chunk).is_ok() {
+                    self.flow.record_replay(chunk.len());
+                } else {
+                    replay_is_whole = false;
+                    break;
                 }
             }
+            alternate_screen = self
+                .modes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot()
+                .alternate_screen;
         }
+
         let changed_size = repaint(
             &self.master,
             &program_label(&self.spawned.shell),
             rows,
             cols,
-            Nudge::Attach { replay_is_whole },
+            Nudge::Attach {
+                replay_is_whole,
+                alternate_screen,
+            },
         );
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
@@ -4336,6 +4716,7 @@ pub(in crate::terminal) fn engine_attach_session(
     rows: u16,
     cols: u16,
     output: OutputSink,
+    #[cfg(unix)] attach_replay: Option<AttachReplay>,
 ) -> Result<TerminalSpawned, String> {
     let (takeover, entry_rows, entry_cols) = engine
         .lock_sessions()
@@ -4343,7 +4724,10 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
+    #[cfg(unix)]
+    let out = takeover.hand_to(output, rows, cols, false, attach_replay);
+    #[cfg(not(unix))]
+    let out = takeover.hand_to(output, rows, cols, false);
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
@@ -4382,6 +4766,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     rows: u16,
     cols: u16,
     output: OutputSink,
+    #[cfg(unix)] attach_replay: Option<AttachReplay>,
 ) -> Option<TerminalSpawned> {
     let takeover = engine
         .lock_sessions()
@@ -4391,12 +4776,16 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
-    // never be shown or repaid. A fresh window, the ring and a repaint are what
-    // a view that starts here needs.
-    takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
-        .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+    // never be shown or repaid. A fresh window, the transcript/ring and mode
+    // restoration are what a view that starts here needs.
+    #[cfg(unix)]
+    let res = takeover.hand_to(output, rows, cols, true, attach_replay);
+    #[cfg(not(unix))]
+    let res = takeover.hand_to(output, rows, cols, true);
+    res.inspect_err(
+        |error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"),
+    )
+    .ok()
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -4425,12 +4814,18 @@ fn repaint_current(master: &SharedMaster, program: &str) {
 /// Why a program is asked to redraw, which decides whether it must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nudge {
-    /// A view took the session over and was shown its ring. When that ring
-    /// is every byte the program ever printed (`replay_is_whole`), replaying
-    /// it rebuilds the screen exactly, and a PTY that is already the size
-    /// the view asked for needs no `SIGWINCH` to redraw it: the program
-    /// repainting over a correct screen is the flicker.
-    Attach { replay_is_whole: bool },
+    /// A view took the session over and was shown its transcript/ring replay
+    /// plus restored terminal modes.
+    ///
+    /// Primary-screen shells (`!alternate_screen`) never receive a synthetic
+    /// `cols - 1` -> `cols` resize nudge when geometry is unchanged, avoiding
+    /// duplicated shell prompts. Alternate-screen TUIs (`alternate_screen`)
+    /// receive the nudge only when their transcript was rotated/truncated or
+    /// the PTY was resized after output was printed (`!replay_is_whole`).
+    Attach {
+        replay_is_whole: bool,
+        alternate_screen: bool,
+    },
     /// Output was shed while the view fell behind, and what it missed is not
     /// in the screen it has. Always redrawn.
     Resume,
@@ -4448,10 +4843,27 @@ impl Nudge {
     /// size asked for.
     fn is_redundant(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
         match self {
-            Nudge::Attach { replay_is_whole } => {
-                replay_is_whole && current == Some((target.rows, target.cols))
+            Nudge::Attach {
+                replay_is_whole,
+                alternate_screen,
+            } => {
+                if current != Some((target.rows, target.cols)) {
+                    return false;
+                }
+                !alternate_screen || replay_is_whole
             }
             Nudge::Resume => false,
+        }
+    }
+
+    /// Whether a synthetic `cols - 1` -> `cols` double-resize is needed to
+    /// force a redraw (only for alternate-screen TUIs or post-shedding resume).
+    fn needs_synthetic_nudge(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
+        match self {
+            Nudge::Resume => true,
+            Nudge::Attach {
+                alternate_screen, ..
+            } => alternate_screen && current == Some((target.rows, target.cols)),
         }
     }
 }
@@ -4479,26 +4891,41 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
     if why.is_redundant(current, target) {
         log::info!(
             target: "terminal",
-            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            "{program} terminal: resize nudge skipped ({}): size is unchanged ({}x{})",
             why.cause(),
             target.cols,
             target.rows
         );
         return false;
     }
-    log::info!(
-        target: "terminal",
-        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
-        why.cause(),
-        current.map_or(0, |(_, cols)| cols),
-        current.map_or(0, |(rows, _)| rows),
-        nudge.cols,
-        nudge.rows,
-        target.cols,
-        target.rows
-    );
-    for size in [nudge, target] {
-        if let Err(error) = master.resize(size) {
+    if why.needs_synthetic_nudge(current, target) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+            why.cause(),
+            current.map_or(0, |(_, cols)| cols),
+            current.map_or(0, |(rows, _)| rows),
+            nudge.cols,
+            nudge.rows,
+            target.cols,
+            target.rows
+        );
+        for size in [nudge, target] {
+            if let Err(error) = master.resize(size) {
+                log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
+            }
+        }
+    } else {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize ({}) {}x{} -> {}x{}",
+            why.cause(),
+            current.map_or(0, |(_, cols)| cols),
+            current.map_or(0, |(rows, _)| rows),
+            target.cols,
+            target.rows
+        );
+        if let Err(error) = master.resize(target) {
             log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
         }
     }
@@ -5579,6 +6006,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             answer_before_close(&wait, &writer);
         });
     }
+    let modes = Arc::new(Mutex::new(mode_tracker::ModeTracker::default()));
+    let handoff = Arc::new(Mutex::new(HandoffQueue::default()));
     let entry = SessionEntry {
         master: master.clone(),
         writer: writer_arc,
@@ -5603,6 +6032,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         geometry,
         events: events.clone(),
         ring: ring.clone(),
+        modes: modes.clone(),
+        handoff: handoff.clone(),
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
@@ -5644,6 +6075,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_modes = modes.clone();
+    let thread_handoff = handoff.clone();
     let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
@@ -5746,6 +6179,18 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
+                thread_modes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .feed(data);
+                if thread_handoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(data)
+                {
+                    drop(kept);
+                    return requests;
+                }
                 let delivery = output_flow.reserve(n, stall).map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
@@ -7174,7 +7619,8 @@ pub(in crate::terminal) mod engine {
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_write_pty_bytes as write_pty_bytes, AttachReplay, DEFAULT_ATTACH_REPLAY_BYTES,
+        DEFAULT_REPLAY_TIME_BUDGET, MAX_ATTACH_REPLAY_BYTES,
     };
 }
 

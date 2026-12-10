@@ -136,10 +136,44 @@ enum Op {
     Open(String, Option<String>),
     Data(String, Vec<u8>),
     Gap(String, u64),
+    /// Captures the exact segment `(dev, ino, len)` boundary for an attaching
+    /// view once all preceding `Op::Data` for `session` have been written to
+    /// disk, without doing any disk reads on the writer thread.
+    Snapshot(String, std::sync::mpsc::SyncSender<AttachSnapshot>),
     /// The session ended: sync and release its file.
     Close(String),
     /// The session never started.
     Discard(String),
+}
+
+/// Segment `(dev, ino, len)` captured at the exact moment an attach began.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::terminal) struct SegmentPoint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+/// Exact disk boundary for a session's transcript at the moment an attach
+/// activated its live handoff queue.
+#[derive(Debug, Clone)]
+pub(in crate::terminal) struct AttachSnapshot {
+    prev: Option<SegmentPoint>,
+    curr: Option<SegmentPoint>,
+    unrecorded_bytes: u64,
+    recording_error: Option<String>,
+}
+
+/// Raw transcript bytes read for an attach replay (up to the snapshot boundary).
+#[derive(Debug)]
+pub(in crate::terminal) struct AttachTranscript {
+    pub bytes: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub retained: u64,
+    pub rotated: bool,
+    pub clipped: bool,
+    pub unrecorded_bytes: u64,
+    pub recording_error: Option<String>,
 }
 
 impl Op {
@@ -148,6 +182,7 @@ impl Op {
             Op::Open(session, _)
             | Op::Data(session, _)
             | Op::Gap(session, _)
+            | Op::Snapshot(session, _)
             | Op::Close(session)
             | Op::Discard(session) => session,
         }
@@ -270,7 +305,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The host's transcript store.
-pub(super) struct Transcripts {
+pub(in crate::terminal) struct Transcripts {
     inner: Arc<Inner>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -388,6 +423,36 @@ impl Transcripts {
         run_id: Option<&str>,
     ) -> TranscriptRead {
         self.inner.read(session, max_bytes, redact, run_id)
+    }
+
+    /// Enqueues a non-blocking snapshot barrier behind every `Op::Data` queued
+    /// for `session` so far. Safe to call while holding the `Ring` mutex: it
+    /// only pushes to the in-memory queue and never performs disk I/O.
+    pub(in crate::terminal) fn enqueue_attach_snapshot(
+        &self,
+        session: &str,
+    ) -> Option<std::sync::mpsc::Receiver<AttachSnapshot>> {
+        let mut queue = lock(&self.inner.queue);
+        if queue.shutdown || !queue.recording.contains(session) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        queue.push(Op::Snapshot(session.to_owned(), tx), 0);
+        drop(queue);
+        self.inner.work.notify_one();
+        Some(rx)
+    }
+
+    /// Reads up to `max_bytes` of `session`'s transcript up to `snapshot`,
+    /// completely outside the `Ring` mutex and enforcing all security checks
+    /// (`O_NOFOLLOW`, regular file, owner UID).
+    pub(in crate::terminal) fn read_for_attach(
+        &self,
+        session: &str,
+        snapshot: &AttachSnapshot,
+        max_bytes: usize,
+    ) -> Result<AttachTranscript, String> {
+        self.inner.read_for_attach(session, snapshot, max_bytes)
     }
 
     /// Writes out what is queued and stops the writer.
@@ -631,6 +696,31 @@ impl Inner {
                     dropped,
                 };
                 self.append(&session, gap_marker(dropped).as_bytes());
+            }
+            Op::Snapshot(session, tx) => {
+                let curr = lock(&self.files).get(&session).and_then(|log| {
+                    log.file.metadata().ok().map(|m| SegmentPoint {
+                        dev: m.dev(),
+                        ino: m.ino(),
+                        len: log.len,
+                    })
+                });
+                let prev = std::fs::symlink_metadata(self.previous(&session))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| SegmentPoint {
+                        dev: m.dev(),
+                        ino: m.ino(),
+                        len: m.len(),
+                    });
+                let unrecorded_bytes = lock(&self.queue).unrecorded(&session);
+                let recording_error = lock(&self.failures).get(&session).cloned();
+                let _ = tx.send(AttachSnapshot {
+                    prev,
+                    curr,
+                    unrecorded_bytes,
+                    recording_error,
+                });
             }
             Op::Close(session) => {
                 let log = lock(&self.files).remove(&session);
@@ -1353,6 +1443,82 @@ impl Inner {
             clipped: start > 0,
             ended: last.ended,
         }))
+    }
+
+    fn read_for_attach(
+        &self,
+        session: &str,
+        snapshot: &AttachSnapshot,
+        max_bytes: usize,
+    ) -> Result<AttachTranscript, String> {
+        if !crate::terminal::is_session_id(session) {
+            return Err(format!("{session:?} is not a session id"));
+        }
+        if snapshot.curr.is_none() && snapshot.prev.is_none() {
+            return Err("no transcript segments exist for this session".to_owned());
+        }
+        let (previous_path, current_path) = (self.previous(session), self.path(session));
+        for _ in 0..READ_ATTEMPTS {
+            let opened_prev = Segment::open(&previous_path)?;
+            let opened_curr = Segment::open(&current_path)?;
+            if !(Segment::is_current(&opened_prev, &previous_path)?
+                && Segment::is_current(&opened_curr, &current_path)?)
+            {
+                continue;
+            }
+            let candidates: Vec<Segment> = opened_prev.into_iter().chain(opened_curr).collect();
+            let mut matched = Vec::new();
+            for point in [snapshot.prev, snapshot.curr].into_iter().flatten() {
+                if let Some(seg) = candidates
+                    .iter()
+                    .find(|s| s.device == point.dev && s.inode == point.ino)
+                {
+                    let capped_len = point.len.min(seg.skip + seg.effective);
+                    let effective = capped_len.saturating_sub(seg.skip);
+                    matched.push(Segment {
+                        file: seg
+                            .file
+                            .try_clone()
+                            .map_err(|e| format!("{}: {e}", seg.path.display()))?,
+                        path: seg.path.clone(),
+                        device: seg.device,
+                        inode: seg.inode,
+                        skip: seg.skip,
+                        effective,
+                        continued: seg.continued,
+                        ended: false,
+                    });
+                }
+            }
+            if matched.is_empty() {
+                return Err(
+                    "transcript segments were rotated or removed before attach read".to_owned(),
+                );
+            }
+            let Some(raw) = Self::tail_of(&matched, max_bytes)? else {
+                return Err("transcript segments were empty".to_owned());
+            };
+            // If `snapshot.prev` existed at snapshot time but was already evicted
+            // before we opened it, mark the stream as rotated so callers know.
+            let prev_missing = snapshot.prev.is_some()
+                && !matched.iter().any(|s| {
+                    snapshot
+                        .prev
+                        .is_some_and(|p| s.device == p.dev && s.inode == p.ino)
+                });
+            return Ok(AttachTranscript {
+                bytes: raw.bytes,
+                retained: raw.retained,
+                rotated: raw.rotated || prev_missing,
+                clipped: raw.clipped,
+                unrecorded_bytes: snapshot.unrecorded_bytes,
+                recording_error: snapshot.recording_error.clone(),
+            });
+        }
+        Err(format!(
+            "{} was rotated again and again while it was being read for attach",
+            current_path.display()
+        ))
     }
 }
 

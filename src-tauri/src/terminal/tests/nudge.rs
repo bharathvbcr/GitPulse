@@ -82,15 +82,38 @@ fn an_attach_at_another_size_still_makes_the_program_redraw() {
     assert!(redrew, "no SIGWINCH reached the program");
 }
 
-/// The defect: nothing recorded that the PTY had changed size during the
-/// session. Bytes drawn at 80 columns, a resize to 100 and a reattach at 100
-/// replayed the 80-column frames at 100 columns, and the nudge was skipped as
-/// "the replay is the whole output at an unchanged size", so no SIGWINCH
-/// repaired the screen.
+/// On the primary screen, reattaching at the PTY's current size after an
+/// earlier resize must skip the `cols - 1 -> cols` nudge so shells do not
+/// repaint duplicate prompts.
 #[test]
-fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+fn a_primary_screen_attach_after_an_earlier_resize_at_unchanged_size_does_not_make_the_program_redraw(
+) {
     let state = TerminalSessions::default();
     let (_dir, spawned, first) = spawn_at_24x80(&state, "");
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
+    resize_session(&state, &spawned.id, 30, 100).unwrap();
+    // The resize's own SIGWINCH, printed by the program before the detach.
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
+    assert!(detach_session(&state, &spawned.id).unwrap());
+    let (second, shown) = recording();
+    attach_session(&state, &spawned.id, 30, 100, second).unwrap();
+    let replayed = seen(&shown).matches("winch").count();
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown).matches("winch").count();
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert_eq!(
+        after, replayed,
+        "primary-screen attach at unchanged size sent SIGWINCH"
+    );
+}
+
+/// On the alternate screen (full-screen TUI), bytes drawn at 80 columns before
+/// a resize to 100 mean the replayed stream is mixed-geometry, so reattaching
+/// at 100 columns must still send SIGWINCH to trigger a clean TUI redraw.
+#[test]
+fn an_alternate_screen_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+    let state = TerminalSessions::default();
+    let (_dir, spawned, first) = spawn_at_24x80(&state, "printf '\\033[?1049h';");
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
     resize_session(&state, &spawned.id, 30, 100).unwrap();
     // The resize's own SIGWINCH, printed by the program before the detach.
@@ -104,7 +127,10 @@ fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
         seen(&shown).matches("winch").count() > replayed
     });
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program after the attach");
+    assert!(
+        redrew,
+        "no SIGWINCH reached the alternate-screen program after the attach"
+    );
 }
 
 /// The defect: any resize ever made, even before the program printed its first
@@ -142,15 +168,13 @@ fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_red
     assert_eq!(after, replayed, "the attach made the program redraw");
 }
 
-/// The ring is one window long: once it has dropped output the replay is not
-/// the screen, and the program must redraw it even at an unchanged size.
+/// On the primary screen, wrapping the in-memory ring at an unchanged geometry
+/// must NOT trigger a SIGWINCH resize nudge.
 #[test]
-fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
+fn a_primary_screen_attach_after_the_ring_wrapped_at_unchanged_size_does_not_make_the_program_redraw(
+) {
     let state = TerminalSessions::default();
     let (_dir, spawned, _first) = spawn_at_24x80(&state, "head -c 600000 /dev/zero | tr '\\0' a;");
-    // The first view acknowledges nothing, so the reader waits on its window
-    // once it has sent one: past the ring's size is as far as it gets, and is
-    // enough for the ring to have dropped its oldest bytes.
     let past_the_ring = RING_BYTES as u64;
     assert!(
         wait_until(Duration::from_secs(20), || ring_written(
@@ -163,39 +187,103 @@ fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
     attach_session(&state, &spawned.id, 24, 80, second).unwrap();
-    // The replay filled the new view's window, as a full ring does; a view
-    // acknowledges what it has painted, and without that nothing more is sent.
     let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
     assert!(
         replayed >= RING_BYTES,
         "a full ring was replayed: {replayed}"
     );
     acknowledge_output(&state, &spawned.id, replayed).unwrap();
-    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program");
+    assert!(
+        !after.contains("winch"),
+        "primary-screen attach after ring wrap sent SIGWINCH"
+    );
 }
 
-/// The decision, without a PTY: only an attach with a whole replay at the
-/// size already set may skip, and a resume after shedding never does.
+/// On the alternate screen (full-screen TUI), once the durable transcript is
+/// clipped past the attach replay cap (`DEFAULT_ATTACH_REPLAY_BYTES`), the
+/// replay is not the full screen, so the TUI must receive SIGWINCH to redraw
+/// cleanly even at an unchanged size.
+#[test]
+fn an_alternate_screen_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
+    let state = TerminalSessions::default();
+    let gate = tempfile::tempdir().unwrap();
+    let up_file = gate.path().join("up");
+    let go_file = gate.path().join("go");
+    let script = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; printf '\\033[?1049h'; head -c 4500000 /dev/zero | tr '\\0' a;",
+        up_file.display(),
+        go_file.display()
+    );
+    let (_dir, spawned, _first) = spawn_at_24x80(&state, &script);
+    assert!(wait_until(Duration::from_secs(10), || up_file.exists()));
+    // Detach before printing >4 MiB so the reader drains at full speed without
+    // stalling on the unacknowledged first view's 512 KiB window.
+    assert!(detach_session(&state, &spawned.id).unwrap());
+    std::fs::write(&go_file, b"").unwrap();
+    let past_attach_cap = DEFAULT_ATTACH_REPLAY_BYTES as u64 + 100_000;
+    assert!(
+        wait_until(Duration::from_secs(20), || ring_written(
+            &state,
+            &spawned.id
+        ) >= past_attach_cap),
+        "the session printed {} bytes",
+        ring_written(&state, &spawned.id)
+    );
+    let (second, shown) = recording();
+    attach_session(&state, &spawned.id, 24, 80, second).unwrap();
+    let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
+    assert!(
+        replayed >= DEFAULT_ATTACH_REPLAY_BYTES,
+        "expected clipped 4 MiB replay, got {replayed}"
+    );
+    acknowledge_output(&state, &spawned.id, replayed).unwrap();
+    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert!(redrew, "no SIGWINCH reached the alternate-screen program");
+}
+
+/// The decision, without a PTY: primary-screen attaches at unchanged geometry
+/// skip the nudge; alternate-screen attaches skip only when the replay is whole
+/// at unchanged geometry; a resume after shedding never skips.
 #[test]
 fn only_a_whole_replay_at_an_unchanged_size_makes_a_nudge_redundant() {
     let target = bounded_pty_size(24, 80);
     let same = Some((24, 80));
-    let whole = Nudge::Attach {
+    let primary_whole = Nudge::Attach {
         replay_is_whole: true,
+        alternate_screen: false,
     };
-    let partial = Nudge::Attach {
+    let primary_partial = Nudge::Attach {
         replay_is_whole: false,
+        alternate_screen: false,
     };
-    assert!(whole.is_redundant(same, target));
-    assert!(!partial.is_redundant(same, target));
+    let alt_whole = Nudge::Attach {
+        replay_is_whole: true,
+        alternate_screen: true,
+    };
+    let alt_partial = Nudge::Attach {
+        replay_is_whole: false,
+        alternate_screen: true,
+    };
+    assert!(primary_whole.is_redundant(same, target));
+    assert!(primary_partial.is_redundant(same, target));
+    assert!(alt_whole.is_redundant(same, target));
+    assert!(!alt_partial.is_redundant(same, target));
     assert!(
-        !whole.is_redundant(Some((24, 81)), target),
+        !primary_whole.is_redundant(Some((24, 81)), target),
         "columns differ"
     );
-    assert!(!whole.is_redundant(Some((25, 80)), target), "rows differ");
-    assert!(!whole.is_redundant(None, target), "size unknown");
+    assert!(
+        !primary_whole.is_redundant(Some((25, 80)), target),
+        "rows differ"
+    );
+    assert!(!primary_whole.is_redundant(None, target), "size unknown");
     assert!(!Nudge::Resume.is_redundant(same, target));
-    assert_eq!((whole.cause(), Nudge::Resume.cause()), ("attach", "resume"));
+    assert_eq!(
+        (primary_whole.cause(), Nudge::Resume.cause()),
+        ("attach", "resume")
+    );
 }
