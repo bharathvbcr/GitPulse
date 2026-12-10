@@ -731,6 +731,7 @@ pub fn run() {
             cmd_unstage_file,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
+            cmd_revert_selective_patch,
             cmd_commit,
             cmd_quick_commit,
             cmd_checkout_branch,

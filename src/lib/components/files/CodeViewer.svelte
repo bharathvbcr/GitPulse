@@ -32,11 +32,15 @@
     Loader2,
     Send,
     ChevronDown,
+    ChevronUp,
     ListPlus,
     ListTree,
     ArrowUpRight,
     ArrowDownLeft,
     X,
+    Plus,
+    Minus,
+    Undo2,
   } from "@lucide/svelte";
   import {
     extractIdentifierAt,
@@ -71,7 +75,17 @@
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
-  import type { LineEnding } from "../../files/types";
+  import type { BlameLine, LineEnding } from "../../files/types";
+  import type { DiffPayload } from "../../repos/storeTypes";
+  import { parseUnifiedDiff, type AnnotatedDiffLine } from "../../diff/wordDiff";
+  import { buildFilePatchFromLines } from "../../diff/patchBuilder";
+  import {
+    buildInlineDiffModel,
+    findAdjacentHunk,
+    type InlineDiffHunk,
+  } from "../../diff/inlineDiffGutter";
+  import { shortHash } from "../../format";
+  import { isUncommittedLine } from "../../metrics/blameTimeline";
 
   let {
     filePath,
@@ -88,6 +102,9 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    blameLens = false,
+    diffLens = false,
+    onRefreshFile,
   }: {
     filePath: string;
     content: string;
@@ -118,6 +135,12 @@
      * the active repository's.
      */
     agentSend?: { repoPath: string; checkout: string };
+    /** When true, renders a synchronized inline Git blame column beside line numbers without unmounting the editor. */
+    blameLens?: boolean;
+    /** When true, highlights changed lines inline and shows the inline diff navigation bar. */
+    diffLens?: boolean;
+    /** Called after reverting a hunk in the working tree so the parent reloads disk contents. */
+    onRefreshFile?: () => Promise<void> | void;
   } = $props();
 
   let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
@@ -158,7 +181,7 @@
     const repo = $currentRepoPath;
     const path = filePath;
     symbolIntelGuard?.cancel();
-    if (!repo || !path || isEditing) {
+    if (!repo || !path) {
       symbolIntel = null;
       return;
     }
@@ -175,8 +198,200 @@
       });
   });
 
+  // Inline diff gutter + hunk peek state
+  let unstagedDiffLines = $state.raw<AnnotatedDiffLine[]>([]);
+  let stagedDiffLines = $state.raw<AnnotatedDiffLine[]>([]);
+  let diffRefreshSeq = $state(0);
+  let diffGuard: ReturnType<typeof createAsyncGuard> | null = null;
+  let activeHunkId = $state<string | null>(null);
+  let hunkAnchorEl = $state<HTMLElement | undefined>(undefined);
+  let hunkActionPending = $state(false);
+
+  const activeFileStatus = $derived.by(() => {
+    if (readOnly || !filePath) return null;
+    return $repoStore.statuses.find((s) => s.path === filePath) ?? null;
+  });
+  const activeFileDiffKey = $derived(
+    activeFileStatus
+      ? `${activeFileStatus.status_code}:${Number(activeFileStatus.is_staged)}:${activeFileStatus.additions}:${activeFileStatus.deletions}`
+      : "",
+  );
+  const diffModel = $derived(buildInlineDiffModel(unstagedDiffLines, stagedDiffLines));
+  const activeHunk = $derived(activeHunkId ? (diffModel.hunksById.get(activeHunkId) ?? null) : null);
+  const activeHunkIndex = $derived(
+    activeHunk ? diffModel.hunks.findIndex((h) => h.id === activeHunk.id) : -1,
+  );
+  const hunkPopoverOptions = $derived<PopoverOptions>({
+    anchor: { kind: "element", element: hunkAnchorEl, gap: 6, place: "below", align: "start" },
+    estimate: { width: 460, height: 240 },
+    inset: 8,
+    dismiss: {
+      inside: "[data-hunk-peek-popover], [data-diff-marker]",
+      pointer: "pointerdown",
+      escape: "capture",
+    },
+    onDismiss: () => {
+      activeHunkId = null;
+    },
+  });
+
+  $effect(() => {
+    const repo = agentSend?.repoPath ?? $currentRepoPath;
+    const path = filePath;
+    const statusKey = activeFileDiffKey;
+    const forceFetch = diffLens;
+    const _seq = diffRefreshSeq;
+    const _contentLen = content.length;
+    diffGuard?.cancel();
+    if (readOnly || !repo || !path || (!statusKey && !forceFetch)) {
+      unstagedDiffLines = [];
+      stagedDiffLines = [];
+      return;
+    }
+    const guard = createAsyncGuard();
+    diffGuard = guard;
+    void Promise.all([
+      invoke<DiffPayload>("cmd_get_file_diff", {
+        repoPath: repo,
+        filePath: path,
+        isStaged: false,
+        ignoreWhitespace: false,
+      }).catch(() => null),
+      invoke<DiffPayload>("cmd_get_file_diff", {
+        repoPath: repo,
+        filePath: path,
+        isStaged: true,
+        ignoreWhitespace: false,
+      }).catch(() => null),
+    ]).then(([unstagedPayload, stagedPayload]) => {
+      if (!guard.isLive()) return;
+      unstagedDiffLines = unstagedPayload?.content ? parseUnifiedDiff(unstagedPayload.content) : [];
+      stagedDiffLines = stagedPayload?.content ? parseUnifiedDiff(stagedPayload.content) : [];
+    });
+  });
+
+  // Synchronized inline blame gutter lens
+  let blameLines = $state.raw<BlameLine[]>([]);
+  let blameLoading = $state(false);
+  let blameError = $state<string | null>(null);
+  let hoverBlameCommit = $state<string | null>(null);
+  let blameGuard: ReturnType<typeof createAsyncGuard> | null = null;
+  const blameByLine = $derived.by(() => {
+    const map = new Map<number, BlameLine>();
+    for (const line of blameLines) map.set(line.line_no, line);
+    return map;
+  });
+
+  $effect(() => {
+    const repo = agentSend?.repoPath ?? $currentRepoPath;
+    const path = filePath;
+    const enabled = blameLens;
+    const _seq = diffRefreshSeq;
+    blameGuard?.cancel();
+    if (!enabled || readOnly || !repo || !path) {
+      blameLoading = false;
+      blameError = null;
+      return;
+    }
+    const guard = createAsyncGuard();
+    blameGuard = guard;
+    blameLoading = true;
+    blameError = null;
+    void invoke<BlameLine[]>("cmd_get_file_blame", {
+      repoPath: repo,
+      filePath: path,
+      revision: null,
+    })
+      .then((lines) => {
+        if (!guard.isLive()) return;
+        blameLines = lines;
+        blameLoading = false;
+      })
+      .catch((err: unknown) => {
+        if (!guard.isLive()) return;
+        blameLines = [];
+        blameLoading = false;
+        blameError = describeError(err, "repo");
+      });
+  });
+
+  function formatBlameDate(timestamp: number): string {
+    if (!timestamp) return "";
+    const d = new Date(timestamp * 1000);
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function openHunkPeek(hunkId: string, anchor?: HTMLElement | null) {
+    if (activeHunkId === hunkId) {
+      activeHunkId = null;
+      return;
+    }
+    if (anchor) hunkAnchorEl = anchor;
+    activeHunkId = hunkId;
+  }
+
+  function navigateHunk(direction: 1 | -1) {
+    const next = findAdjacentHunk(diffModel.hunks, activeHunkId, selectedLine ?? 1, direction);
+    if (!next) return;
+    selectedLine = next.anchorLine;
+    selectedLineEnd = null;
+    selectedColumn = 1;
+    scrollToLine(next.anchorLine - 1);
+    if (activeHunkId !== null) {
+      activeHunkId = next.id;
+    }
+  }
+
+  async function runHunkAction(hunk: InlineDiffHunk, action: "stage" | "unstage" | "revert") {
+    if (hunkActionPending) return;
+    const sourceLines = hunk.source === "staged" ? stagedDiffLines : unstagedDiffLines;
+    const patch = buildFilePatchFromLines(sourceLines, filePath, new Set(hunk.changeIndices));
+    if (!patch) {
+      toastStore.error("Could not build patch for this hunk.");
+      return;
+    }
+    if (action === "revert") {
+      const target = repoStore.captureTarget();
+      const unsavedNote = hasUnsavedChanges
+        ? " You also have unsaved editor edits in this file."
+        : "";
+      const confirmed = await askConfirm({
+        title: "Revert Hunk?",
+        message: `Revert this hunk (+${hunk.addedCount} / -${hunk.deletedCount}) in ${filePath}? This modifies the file on disk and cannot be undone.${unsavedNote}`,
+        confirmLabel: "Revert Hunk",
+        cancelLabel: "Cancel",
+      });
+      if (!confirmed) return;
+      hunkActionPending = true;
+      try {
+        const outcome = await repoStore.revertSelectivePatch(patch, target);
+        if (!outcome.ok) return;
+        activeHunkId = null;
+        diffRefreshSeq += 1;
+        await onRefreshFile?.();
+        toastStore.info("Reverted hunk.");
+      } finally {
+        hunkActionPending = false;
+      }
+      return;
+    }
+
+    hunkActionPending = true;
+    try {
+      const outcome = await repoStore.stageSelectivePatch(patch, action === "stage");
+      if (!outcome.ok) return;
+      activeHunkId = null;
+      diffRefreshSeq += 1;
+      toastStore.info(action === "stage" ? "Staged hunk." : "Unstaged hunk.");
+    } finally {
+      hunkActionPending = false;
+    }
+  }
+
   $effect(() => () => {
     symbolIntelGuard?.cancel();
+    diffGuard?.cancel();
+    blameGuard?.cancel();
     if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
   });
 
@@ -228,6 +443,23 @@
   let editorTextareaEl: HTMLTextAreaElement | undefined = $state();
 
   let scrollTop = $state(0);
+  let editScrollLeft = $state(0);
+  /** Fixed pixel width of the left gutter (diff bar + optional blame column + line numbers). */
+  let gutterWidthPx = $derived(12 + (blameLens ? 176 : 0) + 48);
+
+  function handleEditorScroll(event: Event) {
+    const el = event.currentTarget as HTMLTextAreaElement;
+    scrollTop = el.scrollTop;
+    editScrollLeft = el.scrollLeft;
+  }
+
+  $effect(() => {
+    const el = editorTextareaEl;
+    if (!isEditing || !el) return;
+    if (Math.abs(el.scrollTop - scrollTop) > 0.5) {
+      el.scrollTop = scrollTop;
+    }
+  });
 
   let language = $derived<SupportedLanguage>(detectLanguageFromPath(filePath));
   /**
@@ -831,6 +1063,8 @@
         selectedLine = null;
         selectedLineEnd = null;
         selectedColumn = 1;
+        activeHunkId = null;
+        editScrollLeft = 0;
       });
       return;
     }
@@ -1202,21 +1436,56 @@
         Showing the first {MAX_RENDER_LINES.toLocaleString()} lines. Open the file externally to view the rest.
       </div>
     {/if}
-    {#if isEditing}
-      <!-- Inline Code Editor Mode -->
-      <textarea
-        bind:this={editorTextareaEl}
-        value={editDraft}
-        oninput={onEditInput}
-        disabled={isSaving}
-        spellcheck="false"
-        class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
-        style="font-size: {0.75 * (zoomPercent / 100)}rem;"
-      ></textarea>
-    {:else}
-      <!-- Read-Only Syntax Highlighted View -->
-      <div class="relative flex-1 w-full min-h-0 flex">
-        <div class="relative flex-1 min-w-0 min-h-0">
+    {#if diffLens && !readOnly}
+      <div
+        class="shrink-0 px-3 py-1 bg-surface/70 gp-section-edge flex items-center justify-between gap-2 text-micro select-none"
+        data-testid="code-diff-lens-bar"
+      >
+        <div class="flex items-center gap-2 font-mono">
+          <span class="font-semibold text-info">Inline Diff</span>
+          {#if diffModel.hunks.length > 0}
+            <span class="text-textMuted">{diffModel.hunks.length} {diffModel.hunks.length === 1 ? "hunk" : "hunks"}</span>
+            <span class="text-ok">+{diffModel.totalAdded}</span>
+            <span class="text-danger">-{diffModel.totalDeleted}</span>
+          {:else}
+            <span class="text-textMuted">No uncommitted changes in this file</span>
+          {/if}
+        </div>
+        {#if diffModel.hunks.length > 0}
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              onclick={() => navigateHunk(-1)}
+              class="gp-icon-btn text-textMuted hover:text-textPrimary"
+              data-size="sm"
+              aria-label="Previous change"
+              title="Previous change"
+            >
+              <ChevronUp size={12} />
+            </button>
+            <button
+              type="button"
+              onclick={() => navigateHunk(1)}
+              class="gp-icon-btn text-textMuted hover:text-textPrimary"
+              data-size="sm"
+              aria-label="Next change"
+              title="Next change"
+            >
+              <ChevronDown size={12} />
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+    {#if blameLens && blameError}
+      <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-micro select-none" role="status">
+        Blame unavailable: {blameError}
+      </div>
+    {/if}
+
+    <!-- Unified Syntax-Highlighted Surface (Read-Only + Highlighted Edit Overlay) -->
+    <div class="relative flex-1 w-full min-h-0 flex">
+      <div class="relative flex-1 min-w-0 min-h-0">
         <div
           class="font-mono text-xs min-w-full h-full"
           style="font-size: {0.75 * (zoomPercent / 100)}rem;"
@@ -1225,7 +1494,7 @@
             items={rawLines}
             rowHeight={rowPx}
             overscan={OVERSCAN}
-            contentWidth
+            contentWidth={!isEditing}
             bind:scrollTop
             class="h-full"
           >
@@ -1242,16 +1511,102 @@
                 ? sliceTokensWithMatches(lineText, tokens, lineMatches, (text) => ({ text, type: "text" as const }))
                 : null}
               {@const symEntry = symbolIntel?.byStartLine.get(lineNum) ?? null}
+              {@const marker = diffModel.markersByLine.get(lineNum) ?? null}
+              {@const blameEntry = blameLens ? (blameByLine.get(lineNum) ?? null) : null}
+              {@const prevBlameEntry = blameLens && lineNum > 1 ? (blameByLine.get(lineNum - 1) ?? null) : null}
+              {@const sameBlameAsPrev = Boolean(blameEntry && prevBlameEntry && blameEntry.commit_id === prevBlameEntry.commit_id)}
+              {@const blameHovered = Boolean(blameEntry && hoverBlameCommit && blameEntry.commit_id === hoverBlameCommit)}
+              {@const diffTint = diffLens && marker
+                ? marker.kind === "add"
+                  ? "bg-ok/10"
+                  : marker.kind === "modify"
+                    ? "bg-warn/10"
+                    : "bg-danger/10"
+                : ""}
               <div
-                class="relative flex items-center w-max min-w-full overflow-hidden {isHighlighted
+                class="relative flex items-center {isEditing ? 'w-full' : 'w-max min-w-full'} overflow-hidden {isHighlighted
                   ? 'bg-accent/15'
-                  : 'hover:bg-surface/50'}"
+                  : blameHovered
+                    ? 'bg-accent/10'
+                    : diffTint
+                      ? diffTint
+                      : 'hover:bg-surface/50'}"
                 style:height="{rowPx}px"
                 style:line-height="{rowPx}px"
               >
                 {#if isHighlighted}
                   <span class="absolute inset-y-0 left-0 w-[2px] bg-accent" aria-hidden="true"></span>
                 {/if}
+
+                <!-- Inline Diff Gutter Slot (12px) -->
+                <div class="w-3 shrink-0 self-stretch flex items-center justify-center select-none">
+                  {#if marker}
+                    <button
+                      type="button"
+                      data-diff-marker
+                      data-diff-kind={marker.kind}
+                      data-diff-source={marker.source}
+                      data-testid="diff-gutter-marker"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        openHunkPeek(marker.hunkId, e.currentTarget as HTMLElement);
+                      }}
+                      aria-label="{marker.source === 'staged' ? 'Staged' : 'Unstaged'} {marker.kind} change at line {lineNum}"
+                      title="{marker.source === 'staged' ? 'Staged' : 'Unstaged'} {marker.kind === 'delete' ? `${marker.deletedCount} deleted line${marker.deletedCount === 1 ? '' : 's'}` : marker.kind}{marker.hasStaged && marker.hasUnstaged ? ' (staged & unstaged)' : ''} — click to inspect hunk"
+                      class="w-full h-full flex items-center justify-center cursor-pointer hover:bg-surfaceHover/80"
+                    >
+                      {#if marker.kind === "delete"}
+                        <span
+                          class="w-2 h-1 rounded-xs {marker.source === 'staged' ? 'bg-info' : 'bg-danger'}"
+                          aria-hidden="true"
+                        ></span>
+                      {:else}
+                        <span
+                          class="w-[3px] h-full {marker.source === 'staged'
+                            ? (marker.kind === 'add' ? 'bg-ok/45 ring-1 ring-inset ring-ok' : 'bg-warn/45 ring-1 ring-inset ring-warn')
+                            : (marker.kind === 'add' ? 'bg-ok' : 'bg-warn')}"
+                          aria-hidden="true"
+                        ></span>
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
+
+                <!-- Synchronized Inline Blame Gutter Column (176px when enabled) -->
+                {#if blameLens}
+                  <div
+                    role="group"
+                    aria-label="Git blame for line {lineNum}"
+                    data-blame-line={lineNum}
+                    data-blame-target-line={isHighlighted ? "true" : undefined}
+                    class="w-44 shrink-0 self-stretch px-1.5 flex items-center gap-1.5 text-micro font-mono select-none overflow-hidden bg-surface/35"
+                    data-testid="code-inline-blame-cell"
+                    onpointerenter={() => { hoverBlameCommit = blameEntry?.commit_id ?? null; }}
+                    onpointerleave={() => { hoverBlameCommit = null; }}
+                  >
+                    {#if blameLoading && blameLines.length === 0}
+                      <span class="text-faint truncate">Loading…</span>
+                    {:else if blameEntry && !sameBlameAsPrev}
+                      {@const uncommitted = isUncommittedLine(blameEntry)}
+                      {#if uncommitted}
+                        <span class="text-warn truncate flex-1" title="Uncommitted change">Uncommitted</span>
+                      {:else}
+                        <button
+                          type="button"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            repoStore.inspectCommitInHistory(blameEntry.commit_id);
+                          }}
+                          class="text-accent hover:underline shrink-0 cursor-pointer"
+                          title="Inspect commit {shortHash(blameEntry.commit_id)} ({blameEntry.author_name})"
+                        >{shortHash(blameEntry.commit_id)}</button>
+                        <span class="text-textMuted truncate flex-1" title={blameEntry.author_name}>{blameEntry.author_name}</span>
+                        <span class="text-faint shrink-0">{formatBlameDate(blameEntry.timestamp)}</span>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
+
                 <button
                   type="button"
                   onclick={(e) => handleLineClick(lineNum, e)}
@@ -1260,73 +1615,97 @@
                   {lineNum}
                 </button>
 
-                <div class="pr-4 whitespace-pre flex items-center">
-                  {#if tokens.length === 0}
-                    <span>&nbsp;</span>
-                  {:else if spans}
-                    {#each spans as span}
+                <div
+                  class="pl-2 pr-4 whitespace-pre flex items-center {isEditing ? 'flex-1 overflow-hidden pointer-events-none' : ''}"
+                >
+                  <div
+                    class="flex items-center whitespace-pre"
+                    style:transform={isEditing && editScrollLeft ? `translateX(-${editScrollLeft}px)` : undefined}
+                  >
+                    {#if tokens.length === 0}
+                      <span>&nbsp;</span>
+                    {:else if spans}
+                      {#each spans as span}
+                        <span
+                          class="{tokenClass(span.type)} {span.match === 'active'
+                            ? 'rounded-sm bg-warn text-onWarn'
+                            : span.match === 'match'
+                              ? 'rounded-sm bg-warn/30'
+                              : ''}"
+                        >
+                          {#if showWhitespace}
+                            {span.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
+                          {:else}
+                            {span.text}
+                          {/if}
+                        </span>
+                      {/each}
+                    {:else}
+                      {#each tokens as token, tokIdx}
+                        <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without altering keyboard tab order on thousands of inline tokens. -->
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <!-- svelte-ignore a11y_click_events_have_key_events -->
+                        <span
+                          class="{tokenClass(token.type)} {!isEditing && (token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function') ? 'hover:underline decoration-accent/50' : ''}"
+                          title={!isEditing && (token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function') ? `${shortcutTextLabel('⌘', $hostPlatform.os)}-click or F12 / gd for definition` : undefined}
+                          onclick={(e) => { if (!isEditing) handleTokenClick(e, lineText, token.text, tokenOffsetInLine(tokens, tokIdx)); }}
+                        >
+                          {#if showWhitespace}
+                            {token.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
+                          {:else}
+                            {token.text}
+                          {/if}
+                        </span>
+                      {/each}
+                    {/if}
+                    {#if symEntry && !isEditing}
                       <span
-                        class="{tokenClass(span.type)} {span.match === 'active'
-                          ? 'rounded-sm bg-warn text-onWarn'
-                          : span.match === 'match'
-                            ? 'rounded-sm bg-warn/30'
-                            : ''}"
+                        class="ml-3 inline-flex items-center gap-1 select-none font-sans text-micro"
+                        data-testid="code-symbol-pills"
                       >
-                        {#if showWhitespace}
-                          {span.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
-                        {:else}
-                          {span.text}
-                        {/if}
+                        <span
+                          class="gp-chip px-1.5! py-0! text-micro!"
+                          data-tone={symEntry.callerCount > 0 ? "accent" : "neutral"}
+                          title={symEntry.sampleCallers.length > 0
+                            ? `Callers:\n${symEntry.sampleCallers.map((c) => `• ${c.source_symbol} (${c.source_file})`).join("\n")}`
+                            : "No known callers"}
+                        >
+                          <ArrowDownLeft size={9} />{symEntry.callerCount}{symEntry.callersWalkIncomplete ? "+" : ""}
+                        </span>
+                        <span
+                          class="gp-chip px-1.5! py-0! text-micro!"
+                          data-tone="neutral"
+                          title={symEntry.sampleCallees.length > 0
+                            ? `Callees:\n${symEntry.sampleCallees.map((c) => `• ${c.target_symbol} (${c.target_file})`).join("\n")}`
+                            : "No known callees"}
+                        >
+                          <ArrowUpRight size={9} />{symEntry.calleeCount}{symEntry.calleesWalkIncomplete ? "+" : ""}
+                        </span>
                       </span>
-                    {/each}
-                  {:else}
-                    {#each tokens as token, tokIdx}
-                      <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without altering keyboard tab order on thousands of inline tokens. -->
-                      <!-- svelte-ignore a11y_no_static_element_interactions -->
-                      <!-- svelte-ignore a11y_click_events_have_key_events -->
-                      <span
-                        class="{tokenClass(token.type)} {token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-                        title={token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? `${shortcutTextLabel('⌘', $hostPlatform.os)}-click or F12 / gd for definition` : undefined}
-                        onclick={(e) => handleTokenClick(e, lineText, token.text, tokenOffsetInLine(tokens, tokIdx))}
-                      >
-                        {#if showWhitespace}
-                          {token.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
-                        {:else}
-                          {token.text}
-                        {/if}
-                      </span>
-                    {/each}
-                  {/if}
-                  {#if symEntry}
-                    <span
-                      class="ml-3 inline-flex items-center gap-1 select-none font-sans text-micro"
-                      data-testid="code-symbol-pills"
-                    >
-                      <span
-                        class="gp-chip px-1.5! py-0! text-micro!"
-                        data-tone={symEntry.callerCount > 0 ? "accent" : "neutral"}
-                        title={symEntry.sampleCallers.length > 0
-                          ? `Callers:\n${symEntry.sampleCallers.map((c) => `• ${c.source_symbol} (${c.source_file})`).join("\n")}`
-                          : "No known callers"}
-                      >
-                        <ArrowDownLeft size={9} />{symEntry.callerCount}{symEntry.callersWalkIncomplete ? "+" : ""}
-                      </span>
-                      <span
-                        class="gp-chip px-1.5! py-0! text-micro!"
-                        data-tone="neutral"
-                        title={symEntry.sampleCallees.length > 0
-                          ? `Callees:\n${symEntry.sampleCallees.map((c) => `• ${c.target_symbol} (${c.target_file})`).join("\n")}`
-                          : "No known callees"}
-                      >
-                        <ArrowUpRight size={9} />{symEntry.calleeCount}{symEntry.calleesWalkIncomplete ? "+" : ""}
-                      </span>
-                    </span>
-                  {/if}
+                    {/if}
+                  </div>
                 </div>
               </div>
             {/snippet}
           </VirtualList>
         </div>
+
+        {#if isEditing}
+          <!-- Synchronized transparent textarea over the syntax-highlighted line layer -->
+          <textarea
+            bind:this={editorTextareaEl}
+            value={editDraft}
+            oninput={onEditInput}
+            onscroll={handleEditorScroll}
+            disabled={isSaving}
+            spellcheck="false"
+            aria-label="Edit {filePath}"
+            data-testid="code-editor-overlay"
+            class="absolute top-0 right-0 bottom-0 pl-2 pr-4 py-0 bg-transparent font-mono text-xs text-transparent caret-textPrimary selection:bg-accent/30 focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-auto'}"
+            style="left: {gutterWidthPx}px; font-size: {0.75 * (zoomPercent / 100)}rem; line-height: {rowPx}px;"
+          ></textarea>
+        {/if}
+
         {#if matchTicks.length > 0}
           <div class="pointer-events-none absolute inset-y-1 right-0.5 w-1.5" aria-hidden="true" data-find-overview>
             {#each matchTicks as tick}
@@ -1337,55 +1716,173 @@
             {/each}
           </div>
         {/if}
-        </div>
-        {#if outlineOpen}
-          <aside
-            data-testid="code-symbol-outline"
-            aria-label="Symbol outline"
-            class="w-60 shrink-0 bg-surface/60 flex flex-col min-h-0 overflow-hidden select-none"
-          >
-            <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/80">
-              <span class="gp-label">Symbols ({symbolIntel?.entries.length ?? 0})</span>
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Close symbol outline"
-                onclick={() => (outlineOpen = false)}
-              >
-                <X size={12} />
-              </button>
-            </div>
-            <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-              {#if !symbolIntel || !symbolIntel.available}
-                <p class="px-2 py-2 text-micro text-textMuted">
-                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
-                </p>
-              {:else if symbolIntel.entries.length === 0}
-                <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
-              {:else}
-                {#each symbolIntel.entries as entry (`${entry.symbol.qualified_name}:${entry.symbol.span_start_line}`)}
-                  <button
-                    type="button"
-                    class="w-full text-left px-2 py-1 rounded-lg hover:bg-surfaceHover flex items-center gap-1.5 text-meta {selectedLine === entry.symbol.span_start_line ? 'bg-accent/15 text-accent' : 'text-textPrimary'}"
-                    onclick={() => handleGoToLine(entry.symbol.span_start_line, 1)}
-                    title={`${entry.symbol.qualified_name} · line ${entry.symbol.span_start_line} (${entry.callerCount} callers, ${entry.calleeCount} callees)`}
-                  >
-                    <span class="font-mono text-micro text-textMuted shrink-0 w-7 truncate">{entry.symbol.kind.slice(0, 3)}</span>
-                    <span class="truncate font-mono text-micro flex-1">{entry.symbol.symbol_name}</span>
-                    <span class="font-mono text-micro text-textMuted shrink-0">:{entry.symbol.span_start_line}</span>
-                    {#if entry.callerCount > 0 || entry.calleeCount > 0}
-                      <span class="font-mono text-micro text-accent shrink-0">↓{entry.callerCount}↑{entry.calleeCount}</span>
-                    {/if}
-                  </button>
-                {/each}
-              {/if}
-            </div>
-          </aside>
-        {/if}
       </div>
-    {/if}
+
+      {#if outlineOpen}
+        <aside
+          data-testid="code-symbol-outline"
+          aria-label="Symbol outline"
+          class="w-60 shrink-0 bg-surface/60 flex flex-col min-h-0 overflow-hidden select-none"
+        >
+          <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/80">
+            <span class="gp-label">Symbols ({symbolIntel?.entries.length ?? 0})</span>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Close symbol outline"
+              onclick={() => (outlineOpen = false)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+            {#if !symbolIntel || !symbolIntel.available}
+              <p class="px-2 py-2 text-micro text-textMuted">
+                {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+              </p>
+            {:else if symbolIntel.entries.length === 0}
+              <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
+            {:else}
+              {#each symbolIntel.entries as entry (`${entry.symbol.qualified_name}:${entry.symbol.span_start_line}`)}
+                <button
+                  type="button"
+                  class="w-full text-left px-2 py-1 rounded-lg hover:bg-surfaceHover flex items-center gap-1.5 text-meta {selectedLine === entry.symbol.span_start_line ? 'bg-accent/15 text-accent' : 'text-textPrimary'}"
+                  onclick={() => handleGoToLine(entry.symbol.span_start_line, 1)}
+                  title={`${entry.symbol.qualified_name} · line ${entry.symbol.span_start_line} (${entry.callerCount} callers, ${entry.calleeCount} callees)`}
+                >
+                  <span class="font-mono text-micro text-textMuted shrink-0 w-7 truncate">{entry.symbol.kind.slice(0, 3)}</span>
+                  <span class="truncate font-mono text-micro flex-1">{entry.symbol.symbol_name}</span>
+                  <span class="font-mono text-micro text-textMuted shrink-0">:{entry.symbol.span_start_line}</span>
+                  {#if entry.callerCount > 0 || entry.calleeCount > 0}
+                    <span class="font-mono text-micro text-accent shrink-0">↓{entry.callerCount}↑{entry.calleeCount}</span>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </aside>
+      {/if}
+    </div>
   </div>
+
+  <!-- Anchored Hunk Peek Popover -->
+  {#if activeHunk && hunkAnchorEl}
+    <div
+      use:portal={"body"}
+      use:popover={hunkPopoverOptions}
+      out:popoverExit
+      data-hunk-peek-popover
+      data-testid="hunk-peek-popover"
+      class="fixed gp-menu gp-pop w-[min(520px,calc(100vw-16px))] max-h-80 flex flex-col overflow-hidden font-sans"
+      style="z-index: {LAYERS.MENU}"
+      role="dialog"
+      aria-label="Hunk diff peek"
+    >
+      <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-surface/80 gp-section-edge select-none">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span
+            class="gp-chip px-1.5! py-0! text-micro!"
+            data-tone={activeHunk.source === "staged" ? "ok" : "warn"}
+          >{activeHunk.source === "staged" ? "Staged" : "Unstaged"}</span>
+          <span class="font-mono text-micro text-textMuted truncate">{activeHunk.header}</span>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <span class="font-mono text-micro text-textMuted">{activeHunkIndex + 1}/{diffModel.hunks.length}</span>
+          <button
+            type="button"
+            onclick={() => navigateHunk(-1)}
+            disabled={diffModel.hunks.length <= 1}
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            aria-label="Previous change"
+            title="Previous change"
+          >
+            <ChevronUp size={12} />
+          </button>
+          <button
+            type="button"
+            onclick={() => navigateHunk(1)}
+            disabled={diffModel.hunks.length <= 1}
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            aria-label="Next change"
+            title="Next change"
+          >
+            <ChevronDown size={12} />
+          </button>
+          <button
+            type="button"
+            onclick={() => (activeHunkId = null)}
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            aria-label="Close hunk peek"
+            title="Close"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-auto gp-scroll font-mono text-micro bg-background py-1">
+        {#each activeHunk.lines as hline, idx (idx)}
+          <div
+            class="flex items-start px-2 whitespace-pre {hline.type === 'add'
+              ? 'bg-ok/15 text-textPrimary'
+              : hline.type === 'del'
+                ? 'bg-danger/15 text-textPrimary'
+                : 'text-textMuted'}"
+          >
+            <span class="w-8 shrink-0 text-right pr-2 text-faint select-none">{hline.oldNo ?? ""}</span>
+            <span class="w-8 shrink-0 text-right pr-2 text-faint select-none">{hline.newNo ?? ""}</span>
+            <span class="flex-1">{hline.content}</span>
+          </div>
+        {/each}
+      </div>
+
+      <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-surface/80 gp-section-edge select-none">
+        <div class="flex items-center gap-2 font-mono text-micro">
+          <span class="text-ok">+{activeHunk.addedCount}</span>
+          <span class="text-danger">-{activeHunk.deletedCount}</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          {#if activeHunk.source === "unstaged"}
+            <button
+              type="button"
+              disabled={hunkActionPending}
+              onclick={() => void runHunkAction(activeHunk, "stage")}
+              data-testid="hunk-peek-stage"
+              class="gp-btn px-2! py-0.5! text-micro flex items-center gap-1 text-ok border-ok/35"
+            >
+              <Plus size={11} />
+              <span>Stage hunk</span>
+            </button>
+            <button
+              type="button"
+              disabled={hunkActionPending}
+              onclick={() => void runHunkAction(activeHunk, "revert")}
+              data-testid="hunk-peek-revert"
+              class="gp-btn px-2! py-0.5! text-micro flex items-center gap-1 text-danger border-danger/35"
+            >
+              <Undo2 size={11} />
+              <span>Revert hunk</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              disabled={hunkActionPending}
+              onclick={() => void runHunkAction(activeHunk, "unstage")}
+              data-testid="hunk-peek-unstage"
+              class="gp-btn px-2! py-0.5! text-micro flex items-center gap-1 text-warn border-warn/35"
+            >
+              <Minus size={11} />
+              <span>Unstage hunk</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <!-- Bottom Status Bar -->
   <div class="relative shrink-0 gp-section-edge text-micro font-mono text-textMuted select-none">

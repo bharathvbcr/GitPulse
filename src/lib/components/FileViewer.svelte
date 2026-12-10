@@ -138,6 +138,8 @@
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
   let compactPane = $state<FileSidePane | null>(null);
+  let inlineDiffLens = $state(false);
+  let fullBlameOpen = $state(false);
 
   /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
   const HOLDER = "code-page";
@@ -1060,7 +1062,13 @@
           {/if}
         {/each}
 
-        {#if activeKind !== "clean"}
+        {#if activeKind === "partial"}
+          <span
+            class="ml-1.5 shrink-0 inline-flex items-center overflow-hidden rounded text-micro font-semibold"
+            data-status-badge="partial"
+            title="Staged and modified in working tree"
+          ><span class="px-1 py-0.2 bg-ok/15 text-ok">S</span><span class="px-0.5 py-0.2 bg-surface text-textMuted">·</span><span class="px-1 py-0.2 bg-warn/15 text-warn">M</span></span>
+        {:else if activeKind !== "clean"}
           <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
             {statusBadgeLabel(activeKind, true)}
           </span>
@@ -1112,31 +1120,60 @@
 
         <button
           type="button"
-          onclick={inspectInDiff}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info" data-size="sm"
-          title="View in Diff Tab"
+          onclick={() => (inlineDiffLens = !inlineDiffLens)}
+          aria-pressed={inlineDiffLens}
+          data-diff-lens
+          data-testid="file-inline-diff-lens"
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 {inlineDiffLens ? 'text-info bg-info/15 border-info!' : 'text-info'}" data-size="sm"
+          title={inlineDiffLens ? "Hide inline diff lens" : "Toggle inline diff lens"}
         >
           <Layers size={11} />
           <span>Diff</span>
+        </button>
+
+        <button
+          type="button"
+          onclick={inspectInDiff}
+          data-testid="file-open-history-diff"
+          class="gp-icon-btn text-textMuted hover:text-info" data-size="sm"
+          aria-label="Open full diff in History tab"
+          title="Open full diff in History tab"
+        >
+          <Columns2 size={12} />
         </button>
 
         <!-- Diff is this file's uncommitted change; History is the way back
              through the commits before it, each opening on the Diff page. -->
         <FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />
 
-        <!-- A toggle, not a destination: the open file reads as its blame
-             in place, and the tabs, tree and selection stay where they are. -->
+        <!-- A toggle, not a destination: the open file keeps CodeViewer mounted
+             and shows blame as a synchronized inline gutter lens. -->
         <button
           type="button"
-          onclick={toggleBlameLens}
+          onclick={() => {
+            toggleBlameLens();
+            if ($explorerLens.lens !== "blame") fullBlameOpen = false;
+          }}
           aria-pressed={$explorerLens.lens === "blame"}
           data-blame-lens
           class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame' ? 'text-accent bg-accent/15 border-accent!' : 'text-accent'}" data-size="sm"
-          title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
+          title={$explorerLens.lens === "blame" ? "Hide inline Git blame" : "Show inline Git blame for this file"}
         >
           <GitCommit size={11} />
           <span>Blame</span>
         </button>
+        {#if $explorerLens.lens === "blame"}
+          <button
+            type="button"
+            onclick={() => (fullBlameOpen = !fullBlameOpen)}
+            aria-pressed={fullBlameOpen}
+            data-testid="file-full-blame-timeline"
+            class="gp-btn px-1.5! text-micro flex items-center gap-1 {fullBlameOpen ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted hover:text-textPrimary'}" data-size="sm"
+            title={fullBlameOpen ? "Back to inline blame" : "Open full blame timeline"}
+          >
+            <span>Timeline</span>
+          </button>
+        {/if}
         {:else}
         <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
           Read-only folder
@@ -1178,21 +1215,23 @@
         role="tabpanel"
         class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
       >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
-          <!-- Blame reads the same selection the tabs drive, so it follows
-               the active tab. It does not wait for the editor's read. -->
-          <LazyView load={loadBlame} name="Blame" />
-        {:else if isLoadingFile && !activeBlob}
-          <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
+        {#if fullBlameOpen && $explorerLens.lens === "blame" && activeTabPath}
+          <div class="flex-1 flex flex-col min-h-0">
+            <LazyView load={loadBlame} name="Blame" />
+          </div>
+        {/if}
+        {#if isLoadingFile && !activeBlob}
+          <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2" class:hidden={fullBlameOpen && $explorerLens.lens === "blame"}>
             <span>Loading file contents…</span>
           </div>
         {:else if fileError}
-          <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
+          <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center" class:hidden={fullBlameOpen && $explorerLens.lens === "blame"}>
             <ShieldAlert size={28} class="mb-2 text-danger" />
             <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
             <span class="max-w-md font-mono text-meta">{fileError}</span>
           </div>
         {:else if activeBlob && activeTabPath}
+          <div class="flex-1 flex flex-col min-h-0" class:hidden={fullBlameOpen && $explorerLens.lens === "blame"}>
           {#if activeConflict && activeDraft}
             <EditorConflictBanner
               path={activeTabPath}
@@ -1211,12 +1250,20 @@
             readOnly={isBrowseFolder}
             draftContent={activeDraft?.content ?? null}
             dirty={activeTabDirty}
+            blameLens={$explorerLens.lens === "blame" && !isBrowseFolder}
+            diffLens={inlineDiffLens && !isBrowseFolder}
+            onRefreshFile={() => {
+              if (activeRoot && activeTabPath) {
+                return loadDocument(activeRoot, activeTabPath, { force: true }).then(() => {});
+              }
+            }}
             onSave={(newContent) => saveDraft(activeTabPath, newContent)}
             onDraftChange={(newContent, sourceContent) =>
               handleDraftChange(activeTabPath, newContent, sourceContent)}
             onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
             onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
           />
+          </div>
         {:else}
           <EmptyState
             icon={FileText}
