@@ -33,6 +33,14 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum `GPTF` outer frame ciphertext payload for `pty` frames (16 KiB).
 pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 
+/// Maximum `GPTF` outer frame ciphertext payload for `workspace` stream frames (64 KiB).
+pub const MAX_WORKSPACE_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum raw payload bytes carried in a single [`WorkspaceStreamChunk`] before
+/// base64 encoding and JSON framing, ensuring every serialized chunk stays well
+/// below `MAX_TUNNEL_PLAINTEXT_BYTES` (65,500 B) and `MAX_WORKSPACE_FRAME_BYTES` (64 KiB).
+pub const MAX_WORKSPACE_CHUNK_RAW_BYTES: usize = 36 * 1024;
+
 /// Maximum total size of an encrypted `preview_ct` blob for APNs/FCM NSE wake pushes (2 KiB, Opus R8).
 pub const MAX_PREVIEW_CT_BYTES: usize = 2048;
 
@@ -54,8 +62,8 @@ pub const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES: usize = 60 * 1024;
 /// Traffic class carried by an opaque `GPTF` v1 [`OuterFrame`].
 ///
 /// Visible to `gitpulse-relay` strictly for ring-buffer retention and rate-limiting:
-/// `pty` frames are never buffered; `control` and `approval` frames may be buffered
-/// in memory with bounded TTL.
+/// `pty` frames are never buffered; `control`, `approval`, and `workspace` frames
+/// may be buffered in memory with bounded TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameClass {
@@ -65,6 +73,8 @@ pub enum FrameClass {
     Approval,
     /// Lossy terminal screen/input frames (never buffered in relay ring).
     Pty,
+    /// Resumable, chunked workspace inspection payloads (large diffs, DevMap impact).
+    Workspace,
 }
 
 /// Zero-knowledge `GPTF` v1 outer routing envelope visible to `gitpulse-relay`.
@@ -941,6 +951,368 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Stream & Transaction Broker wire types (`FrameClass::Workspace`)
+// ---------------------------------------------------------------------------
+
+// `DiffHunkFile` and `BlastRadiusSummary` (defined above for `SessionDiffResp` /
+// `WorkspaceSummary`) are reused by the workspace stream payloads below.
+
+/// Payload category transferred over a resumable [`FrameClass::Workspace`] stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStreamKind {
+    /// Uncommitted unified diffs only.
+    Diff,
+    /// DevMap blast-radius summary only.
+    BlastRadius,
+    /// Combined uncommitted diffs and DevMap blast-radius summary.
+    WorkspaceBundle,
+}
+
+/// Complete JSON payload carried across one or more [`WorkspaceStreamChunk`] frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInspectionPayload {
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Absolute repository path on the host desktop.
+    pub repo_path: String,
+    /// Current branch name, if on a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Dirty file count measured on the host.
+    pub dirty_files: u32,
+    /// Full list of uncommitted file diffs.
+    #[serde(default)]
+    pub diff_files: Vec<DiffHunkFile>,
+    /// Optional DevMap blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadiusSummary>,
+    /// Unix epoch milliseconds when inspected on the host.
+    pub generated_at_ms: i64,
+}
+
+/// Client request to stream workspace diff / DevMap impact payloads from the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInspectReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Requested payload kind.
+    pub kind: WorkspaceStreamKind,
+    /// Optional prior stream ID when resuming an interrupted chunked transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_stream_id: Option<String>,
+    /// Optional last successfully received 0-based chunk index to resume after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_chunk: Option<u32>,
+}
+
+/// Single chunk of a resumable [`FrameClass::Workspace`] payload transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStreamChunk {
+    /// Unique stream identifier minted by the host for this transfer.
+    pub stream_id: String,
+    /// Correlation identifier echoing [`WorkspaceInspectReq::request_id`].
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Payload kind carried by this stream.
+    pub kind: WorkspaceStreamKind,
+    /// Zero-based chunk index (`0..total_chunks`).
+    pub chunk_index: u32,
+    /// Total number of chunks in this stream (`>= 1`).
+    pub total_chunks: u32,
+    /// Total uncompressed UTF-8 JSON byte length of the full payload.
+    pub total_bytes: u64,
+    /// Lowercase 64-char hex SHA-256 of the full reassembled payload bytes.
+    pub payload_sha256: String,
+    /// Lowercase 64-char hex SHA-256 of this chunk's raw bytes.
+    pub chunk_sha256: String,
+    /// Standard base64-encoded chunk bytes (`<= MAX_WORKSPACE_CHUNK_RAW_BYTES` raw).
+    pub data_b64: String,
+}
+
+/// Client acknowledgement for received [`WorkspaceStreamChunk`] progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStreamAck {
+    /// Stream identifier being acknowledged.
+    pub stream_id: String,
+    /// Correlation identifier.
+    pub request_id: String,
+    /// Highest contiguous 0-based chunk index received and verified.
+    pub last_chunk_index: u32,
+    /// True once all chunks have been reassembled and `payload_sha256` verified.
+    pub complete: bool,
+}
+
+/// Named host workspace recipe combining agent lifecycle and Git mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRecipeKind {
+    /// Stop the running agent, stash uncommitted edits, and verify clean worktree.
+    SafeStopAndStash,
+    /// Stage all changes, commit with message, and switch to target branch.
+    CommitAndSwitchBranch,
+    /// Stash uncommitted edits and switch to target branch.
+    StashAndSwitchBranch,
+    /// Stop the running agent without modifying Git state.
+    AgentStop,
+    /// Restart the agent session cleanly on the host.
+    AgentRestart,
+}
+
+impl WorkspaceRecipeKind {
+    /// Canonical lowercase snake_case wire representation used in plan hashing.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::SafeStopAndStash => "safe_stop_and_stash",
+            Self::CommitAndSwitchBranch => "commit_and_switch_branch",
+            Self::StashAndSwitchBranch => "stash_and_switch_branch",
+            Self::AgentStop => "agent_stop",
+            Self::AgentRestart => "agent_restart",
+        }
+    }
+}
+
+/// Individual atomic step inside a host workspace transaction plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStepKind {
+    /// Stop active coding-agent / runner session.
+    AgentStop,
+    /// Restart coding-agent / runner session.
+    AgentRestart,
+    /// Stage all tracked and untracked worktree changes.
+    GitStageAll,
+    /// Create a Git commit with the requested message.
+    GitCommit,
+    /// Save worktree changes to the Git stash stack.
+    GitStashSave,
+    /// Switch to (or create and switch to) the target Git branch.
+    GitCheckoutBranch,
+    /// Verify the Git worktree has zero dirty files remaining.
+    GitVerifyClean,
+}
+
+impl WorkspaceStepKind {
+    /// Canonical lowercase snake_case wire representation used in plan hashing.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::AgentStop => "agent_stop",
+            Self::AgentRestart => "agent_restart",
+            Self::GitStageAll => "git_stage_all",
+            Self::GitCommit => "git_commit",
+            Self::GitStashSave => "git_stash_save",
+            Self::GitCheckoutBranch => "git_checkout_branch",
+            Self::GitVerifyClean => "git_verify_clean",
+        }
+    }
+}
+
+/// Single step in a dry-run [`WorkspaceTxPlan`] shown to the user before biometric signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePlannedStep {
+    /// Zero-based execution order index.
+    pub step_index: u32,
+    /// Step action kind.
+    pub kind: WorkspaceStepKind,
+    /// Short human-readable title.
+    pub label: String,
+    /// Exact host command / action preview.
+    pub command_preview: String,
+    /// Description of automatic rollback or recovery behavior if a later step fails.
+    pub rollback_hint: String,
+}
+
+/// Mobile request for a host-computed dry-run [`WorkspaceTxPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxPlanReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Recipe to plan.
+    pub recipe: WorkspaceRecipeKind,
+    /// Commit message (required for `commit_and_switch_branch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
+    /// Target branch name (required for branch-switching recipes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// When true, create `target_branch` if it does not yet exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_branch: Option<bool>,
+    /// Optional stash message for stash recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_message: Option<String>,
+    /// Whether `git stash push` should include untracked files (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_untracked: Option<bool>,
+}
+
+/// Host-computed dry-run transaction plan bound by `plan_sha256` prior to P-256 signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxPlan {
+    /// Unique transaction identifier minted by the host broker.
+    pub tx_id: String,
+    /// Correlation identifier echoing [`WorkspaceTxPlanReq::request_id`].
+    pub request_id: String,
+    /// Host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Absolute repository root on the host desktop.
+    pub repo_path: String,
+    /// Active worktree path on the host desktop.
+    pub worktree_path: String,
+    /// Selected recipe kind.
+    pub recipe: WorkspaceRecipeKind,
+    /// Observed branch prior to execution (`None` if detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_branch: Option<String>,
+    /// Observed `HEAD` commit OID prior to execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_head_oid: Option<String>,
+    /// Observed dirty file count prior to execution.
+    pub pre_dirty_files: u32,
+    /// Ordered steps that will execute atomically on the host.
+    pub steps: Vec<WorkspacePlannedStep>,
+    /// Lowercase 64-char hex SHA-256 of the canonical dry-run plan bytes.
+    pub plan_sha256: String,
+    /// Unix epoch seconds when the plan was minted.
+    pub created_at: i64,
+    /// Unix epoch seconds after which the plan cannot be committed.
+    pub expires_at: i64,
+    /// Human-readable pre-flight warnings (e.g., dirty files or detached HEAD).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Single hardware P-256 signature over a canonical [`WorkspaceTxPlan`].
+///
+/// Uses `#[serde(deny_unknown_fields)]` so extra keys fail closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedWorkspaceTxCommit {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Transaction identifier matching [`WorkspaceTxPlan::tx_id`].
+    pub tx_id: String,
+    /// Target session key matching [`WorkspaceTxPlan::session_key`].
+    pub session_key: String,
+    /// Lowercase 64-char hex SHA-256 matching [`WorkspaceTxPlan::plan_sha256`].
+    pub plan_sha256: String,
+    /// Fresh per-commit nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the signature expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Execution state of a single step inside a workspace transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStepStatus {
+    /// Step has not yet started.
+    Pending,
+    /// Step is currently running on the host.
+    Running,
+    /// Step completed successfully.
+    Succeeded,
+    /// Step failed on the host.
+    Failed,
+    /// Step was aborted because an earlier step failed.
+    Skipped,
+    /// Step's mutation was safely rolled back after a later step failed.
+    RolledBack,
+    /// Automatic rollback could not safely complete; manual host recovery required.
+    ManualRecoveryRequired,
+}
+
+/// Live per-step execution receipt streamed from the host broker to mobile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStepReceipt {
+    /// Transaction identifier.
+    pub tx_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Zero-based step index matching [`WorkspacePlannedStep::step_index`].
+    pub step_index: u32,
+    /// Step kind.
+    pub kind: WorkspaceStepKind,
+    /// Current step status.
+    pub status: WorkspaceStepStatus,
+    /// Short human-readable summary of what happened.
+    pub summary: String,
+    /// Optional command stdout/result excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Optional exact error reason when `status == Failed` or `ManualRecoveryRequired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Unix epoch milliseconds when recorded on the host.
+    pub recorded_at_ms: i64,
+}
+
+/// Terminal outcome of a host workspace transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTxOutcome {
+    /// Every planned step succeeded.
+    Committed,
+    /// A step failed and prior mutations were safely rolled back.
+    RolledBack,
+    /// A step failed and automatic rollback could not safely restore all state.
+    ManualRecoveryRequired,
+    /// Signature, revocation, nonce, or pre-condition check failed before execution.
+    Rejected,
+    /// Plan expired before a valid commit arrived.
+    Expired,
+}
+
+/// Terminal audit record and result emitted by the host broker when a transaction finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxResult {
+    /// Transaction identifier.
+    pub tx_id: String,
+    /// Original plan request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Terminal transaction outcome.
+    pub outcome: WorkspaceTxOutcome,
+    /// Zero-based index of the step that failed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step_index: Option<u32>,
+    /// Exact host failure reason, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// Summary of automatic rollback actions taken, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_summary: Option<String>,
+    /// Explicit host recovery steps when `outcome == ManualRecoveryRequired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_recovery_instructions: Option<String>,
+    /// Complete ordered list of step receipts emitted during execution and rollback.
+    #[serde(default)]
+    pub step_receipts: Vec<WorkspaceStepReceipt>,
+    /// Observed branch after execution/rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_branch: Option<String>,
+    /// Observed dirty file count after execution/rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_dirty_files: Option<u32>,
+    /// Unix epoch milliseconds when completed on the host.
+    pub completed_at_ms: i64,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1131,6 +1503,46 @@ pub enum ControlPlaneEvent {
     Pong {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
+    },
+    /// Request a resumable chunked workspace inspection stream (diffs + DevMap impact).
+    WorkspaceInspectReq {
+        /// Inspection request parameters.
+        req: WorkspaceInspectReq,
+    },
+    /// Single chunk of a [`FrameClass::Workspace`] inspection stream.
+    WorkspaceStreamChunk {
+        /// Chunk payload and integrity hashes.
+        chunk: WorkspaceStreamChunk,
+    },
+    /// Client acknowledgement for received workspace stream chunks.
+    WorkspaceStreamAck {
+        /// Stream acknowledgement.
+        ack: WorkspaceStreamAck,
+    },
+    /// Request a host dry-run plan for a multi-step workspace recipe.
+    WorkspaceTxPlanReq {
+        /// Plan request parameters.
+        req: WorkspaceTxPlanReq,
+    },
+    /// Host dry-run transaction plan response bound by `plan_sha256`.
+    WorkspaceTxPlanResp {
+        /// Computed dry-run plan.
+        plan: WorkspaceTxPlan,
+    },
+    /// Hardware P-256 signed commitment authorizing host execution of a planned recipe.
+    WorkspaceTxCommitReq {
+        /// Hardware-signed transaction commit envelope.
+        commit: SignedWorkspaceTxCommit,
+    },
+    /// Live per-step execution or rollback receipt streamed from the host broker.
+    WorkspaceTxStepReceipt {
+        /// Step receipt.
+        receipt: WorkspaceStepReceipt,
+    },
+    /// Terminal workspace transaction outcome and rollback/recovery report.
+    WorkspaceTxResult {
+        /// Terminal transaction result.
+        result: WorkspaceTxResult,
     },
 }
 

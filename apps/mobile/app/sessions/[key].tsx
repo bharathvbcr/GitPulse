@@ -9,8 +9,10 @@ import {
   RelativeUpdateStamp,
   TicketExpiryBadge,
 } from "@/components/FreshnessBanner";
+import { HostActionsPanel } from "@/components/HostActionsPanel";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
+import { formatDirtyFilesBadge } from "@/inbox/filterSessions";
 import { deriveCapabilityBadges, getSessionDirtyFileCount } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
@@ -19,7 +21,7 @@ import { Button, MonoText, ScreenLayout } from "@/ui";
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
   const router = useRouter();
-  const { state } = useControlPlane();
+  const { state, requestWorkspaceInspection } = useControlPlane();
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
@@ -50,8 +52,18 @@ export default function SessionDetailScreen() {
   );
   const workspaceSummary = session.workspace_summary;
   const dirtyCount = getSessionDirtyFileCount(session);
+  const dirtyBadge = formatDirtyFilesBadge(dirtyCount);
   const branchLabel = session.branch ?? "detached";
   const blastRadius = workspaceSummary?.blast_radius ?? session.blast_radius;
+  const streamProgress = state.workspaceStreams[session.session_key];
+
+  const handleRefreshWorkspaceDiff = () => {
+    requestWorkspaceInspection({
+      request_id: `ws-inspect-${Date.now()}`,
+      session_key: session.session_key,
+      kind: "workspace_bundle",
+    });
+  };
 
   const openDiffViewer = (filePath?: string) => {
     router.push({
@@ -77,14 +89,17 @@ export default function SessionDetailScreen() {
             {session.repo_label}
           </Text>
           <View style={styles.harnessPill}>
-            <MonoText style={styles.harness}>{session.harness.toUpperCase()}</MonoText>
+            <MonoText style={styles.harness}>
+              {session.harness.toUpperCase()} • {session.presence}
+            </MonoText>
           </View>
         </View>
         <Text style={styles.title}>{session.title}</Text>
-        <View style={styles.metaBox}>
-          <MonoText style={styles.meta}>
+        <View style={[styles.metaBox, styles.rowBetween]}>
+          <MonoText style={[styles.meta, styles.metaFlex]} numberOfLines={1}>
             {branchLabel} • {session.worktree_path}
           </MonoText>
+          <Text style={styles.dirtyMeta}>{dirtyBadge.label}</Text>
         </View>
 
         <View style={styles.badgesWrap}>
@@ -208,6 +223,23 @@ export default function SessionDetailScreen() {
         </Pressable>
       </View>
 
+      {/* Workspace diff stream over FrameClass::Workspace */}
+      <View style={[styles.streamBar, isReadOnly && styles.cachedCard]}>
+        <View style={styles.streamMetaWrap}>
+          <Text style={styles.streamTitle}>Workspace Diff Stream</Text>
+          <Text style={styles.streamSub}>
+            {streamProgress
+              ? streamProgress.complete
+                ? `Complete • ${streamProgress.received_chunks}/${streamProgress.total_chunks} chunks (${Math.round(streamProgress.received_bytes / 1024)} KiB)`
+                : `Streaming ${streamProgress.received_chunks}/${streamProgress.total_chunks} chunks…`
+              : `${(session.diff_files ?? []).length} files loaded`}
+          </Text>
+        </View>
+        <Pressable style={styles.streamBtn} onPress={handleRefreshWorkspaceDiff}>
+          <Text style={styles.streamBtnText}>Stream Diff</Text>
+        </Pressable>
+      </View>
+
       <View style={isReadOnly ? styles.cachedCard : undefined}>
         <DiffSummaryCard
           files={session.diff_files ?? []}
@@ -225,6 +257,11 @@ export default function SessionDetailScreen() {
           <BlastRadiusCard summary={blastRadius} />
         </View>
       )}
+
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Host Actions</Text>
+        <HostActionsPanel session={session} />
+      </View>
 
       <SteeringBar session={session} />
     </ScreenLayout>
@@ -273,6 +310,32 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
   },
   meta: { color: colors.textMuted, fontSize: 12 },
+  metaFlex: { flex: 1 },
+  dirtyMeta: { color: colors.warning, fontSize: 11, fontWeight: "700" },
+  streamBar: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    gap: spacing.sm,
+    marginBottom: spacing.md,
+  },
+  streamMetaWrap: { flex: 1 },
+  streamTitle: { color: colors.text, fontSize: 13, fontWeight: "800" },
+  streamSub: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  streamBtn: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+  },
+  streamBtnText: { color: colors.accent, fontSize: 12, fontWeight: "700" },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   ptyBtn: { marginTop: spacing.md },
   section: { marginBottom: spacing.md },

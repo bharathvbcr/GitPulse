@@ -13,6 +13,7 @@ pub mod ptyd_handoff;
 pub mod revocations;
 pub mod session_ops;
 pub mod tunnel;
+pub mod workspace_broker;
 
 #[cfg(test)]
 mod tests;

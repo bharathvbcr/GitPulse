@@ -10,10 +10,13 @@ import {
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
-  deriveCapabilityBadges,
   filterInboxSessions,
-  getSessionDirtyFileCount,
+  formatDirtyFilesBadge,
   type InboxFilter,
+} from "@/inbox/filterSessions";
+import {
+  deriveCapabilityBadges,
+  getSessionDirtyFileCount,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
@@ -179,6 +182,7 @@ export default function UnifiedInboxScreen() {
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
             const dirtyCount = getSessionDirtyFileCount(session);
+            const dirtyBadge = formatDirtyFilesBadge(dirtyCount);
             return (
               <Pressable
                 key={session.session_key}
@@ -211,27 +215,27 @@ export default function UnifiedInboxScreen() {
                 </MonoText>
 
                 <View style={styles.badgesWrap}>
-                  {dirtyCount !== undefined && (
-                    <View
+                  <View
+                    style={[
+                      styles.dirtyBadge,
+                      dirtyBadge.tone === "dirty"
+                        ? styles.dirtyBadgeWarn
+                        : dirtyBadge.tone === "clean"
+                          ? styles.dirtyBadgeClean
+                          : styles.dirtyBadgeUnknown,
+                    ]}
+                  >
+                    <Text
                       style={[
-                        styles.dirtyBadge,
-                        dirtyCount > 0 ? styles.dirtyBadgeWarn : styles.dirtyBadgeClean,
+                        styles.dirtyBadgeText,
+                        dirtyBadge.tone === "dirty"
+                          ? styles.dirtyBadgeTextWarn
+                          : styles.dirtyBadgeTextClean,
                       ]}
                     >
-                      <Text
-                        style={[
-                          styles.dirtyBadgeText,
-                          dirtyCount > 0
-                            ? styles.dirtyBadgeTextWarn
-                            : styles.dirtyBadgeTextClean,
-                        ]}
-                      >
-                        {dirtyCount > 0
-                          ? `${dirtyCount} dirty ${dirtyCount === 1 ? "file" : "files"}`
-                          : "Clean tree"}
-                      </Text>
-                    </View>
-                  )}
+                      {dirtyBadge.label}
+                    </Text>
+                  </View>
                   {badges.map((badge) => (
                     <CapabilityBadge key={badge.label} badge={badge} />
                   ))}
@@ -345,6 +349,11 @@ const styles = StyleSheet.create({
   dirtyBadgeClean: {
     backgroundColor: colors.surfaceElevated,
     borderColor: colors.border,
+  },
+  dirtyBadgeUnknown: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderStyle: "dashed",
   },
   dirtyBadgeText: {
     fontSize: 11,

@@ -187,6 +187,42 @@ export interface NativeLifecycleSheetOutcome {
   readonly error_message?: string;
 }
 
+/**
+ * Hardware P-256 signed workspace transaction commit.
+ * Domain: `gitpulse-workspace-tx/v1\n` + canonical sorted JSON.
+ * One hardware P-256 signature authorizes the entire host-planned multi-step recipe
+ * bound to its canonical `plan_sha256`.
+ */
+export interface SignedWorkspaceTxCommit {
+  readonly host_id: string;
+  readonly tx_id: string;
+  readonly session_key: string;
+  readonly plan_sha256: string;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeWorkspaceTxSheetRequest {
+  readonly host_id: string;
+  readonly tx_id: string;
+  readonly session_key: string;
+  readonly recipe: string;
+  readonly plan_sha256: string;
+  readonly repo_label: string;
+  readonly step_summaries: readonly string[];
+  readonly warnings: readonly string[];
+  readonly expires_at: number;
+}
+
+export interface NativeWorkspaceTxSheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "expired" | "error";
+  readonly signed_commit?: SignedWorkspaceTxCommit;
+  readonly error_message?: string;
+}
+
 export interface VerifyApprovalDecisionParams {
   readonly decision_json: string;
   readonly cert_json: string;
@@ -250,6 +286,9 @@ export interface NativeWaylodeCryptoBinding {
   presentLifecycleConfirmSheet?(
     request: NativeLifecycleSheetRequest,
   ): Promise<NativeLifecycleSheetOutcome>;
+  presentWorkspaceTxSheet?(
+    request: NativeWorkspaceTxSheetRequest,
+  ): Promise<NativeWorkspaceTxSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
@@ -500,4 +539,62 @@ export function assertValidSignedAgentLifecycle(
   }
 
   assertNoRawKeyMaterial(record, "SignedAgentLifecycle");
+}
+
+const ALLOWED_SIGNED_WORKSPACE_TX_KEYS = new Set([
+  "host_id",
+  "tx_id",
+  "session_key",
+  "plan_sha256",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+/**
+ * Strictly validates a hardware-signed `SignedWorkspaceTxCommit`
+ * (`#[serde(deny_unknown_fields)]` parity) before sending over the tunnel.
+ */
+export function assertValidSignedWorkspaceTxCommit(
+  candidate: unknown,
+): asserts candidate is SignedWorkspaceTxCommit {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedWorkspaceTxCommit must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_WORKSPACE_TX_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected in SignedWorkspaceTxCommit.`,
+      );
+    }
+  }
+  const requiredStringFields = [
+    "host_id",
+    "tx_id",
+    "session_key",
+    "plan_sha256",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStringFields) {
+    if (typeof record[field] !== "string" || (record[field] as string).length === 0) {
+      throw new Error(`Invalid SignedWorkspaceTxCommit: missing non-empty "${field}".`);
+    }
+  }
+  if (!/^[0-9a-f]{64}$/.test(record.plan_sha256 as string)) {
+    throw new Error(
+      "Invalid SignedWorkspaceTxCommit: plan_sha256 must be a 64-char lowercase hex SHA-256.",
+    );
+  }
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error("Invalid SignedWorkspaceTxCommit: issued_at and expires_at must be numbers.");
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedWorkspaceTxCommit: expires_at must be after issued_at.");
+  }
+  assertNoRawKeyMaterial(record, "SignedWorkspaceTxCommit");
 }

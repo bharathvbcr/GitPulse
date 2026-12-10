@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactElement } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
@@ -10,7 +10,17 @@ import type { DiffHunkFile } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 import { MonoText } from "../ui";
 
-export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
+export interface DiffHunkListProps {
+  readonly files: readonly DiffHunkFile[];
+  readonly ListHeaderComponent?: ReactElement | null;
+  readonly emptyMessage?: string;
+}
+
+export function DiffHunkList({
+  files,
+  ListHeaderComponent = null,
+  emptyMessage = "No uncommitted diff hunks in this session.",
+}: DiffHunkListProps) {
   const insets = useSafeAreaInsets();
 
   const rows = useMemo<AnnotatedDiffLine[]>(() => {
@@ -26,14 +36,6 @@ export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
     return flattened;
   }, [files]);
 
-  if (rows.length === 0) {
-    return (
-      <View style={[styles.empty, { marginBottom: Math.max(spacing.lg, insets.bottom) }]}>
-        <Text style={styles.emptyText}>No uncommitted diff hunks in this session.</Text>
-      </View>
-    );
-  }
-
   return (
     <View style={styles.container}>
       <FlashList
@@ -43,6 +45,12 @@ export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
           paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm),
         }}
         renderItem={({ item }: { item: AnnotatedDiffLine }) => <DiffLineRow line={item} />}
+        ListHeaderComponent={ListHeaderComponent}
+        ListEmptyComponent={
+          <View style={[styles.empty, { marginBottom: Math.max(spacing.lg, insets.bottom) }]}>
+            <Text style={styles.emptyText}>{emptyMessage}</Text>
+          </View>
+        }
       />
     </View>
   );

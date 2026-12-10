@@ -16,6 +16,7 @@ import {
   assertCleanSignedAgentLifecycle,
   assertCleanSignedApprovalDecision,
   assertCleanSignedSteeringConfirm,
+  assertCleanSignedWorkspaceTxCommit,
   type AgentLifecycleReq,
   type AgentLifecycleResp,
   type ApprovalResolvedEvent,
@@ -25,6 +26,7 @@ import {
   type SessionDiffResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedWorkspaceTxCommit,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -286,7 +288,16 @@ export class ControlPlaneClient {
     if (event.type === "agent_lifecycle_req") {
       assertCleanSignedAgentLifecycle(event.req.signed);
     }
+    if (event.type === "workspace_tx_commit_req") {
+      assertCleanSignedWorkspaceTxCommit(event.commit);
+    }
     this.ws.send(JSON.stringify(event));
+  }
+
+  /** Submits a hardware-signed P-256 `SignedWorkspaceTxCommit` for a dry-run recipe plan. */
+  public sendWorkspaceTxCommit(commit: SignedWorkspaceTxCommit): void {
+    assertCleanSignedWorkspaceTxCommit(commit);
+    this.sendEvent({ type: "workspace_tx_commit_req", commit });
   }
 
   /** Submits a hardware-signed P-256 `SignedApprovalDecision` (enforces Opus P0-4). */

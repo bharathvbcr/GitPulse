@@ -15,7 +15,9 @@
 //!   mobile than the harness executes.
 
 use crate::error::{ProtocolError, Result};
-use crate::wire::{AgentLifecycleAction, ApprovalDecisionKind};
+use crate::wire::{
+    AgentLifecycleAction, ApprovalDecisionKind, WorkspacePlannedStep, WorkspaceRecipeKind,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -69,6 +71,10 @@ pub fn derive_pairing_safety_code_b64(host_id: &str, host_x25519_pub_b64: &str) 
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
 /// every `SignedAgentLifecycle`.
 pub const AGENT_LIFECYCLE_SIGNING_DOMAIN: &[u8] = b"gitpulse-lifecycle/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedWorkspaceTxCommit`.
+pub const WORKSPACE_TX_SIGNING_DOMAIN: &[u8] = b"gitpulse-workspace-tx/v1\n";
 
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
@@ -524,6 +530,134 @@ pub fn lifecycle_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(AGENT_LIFECYCLE_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(AGENT_LIFECYCLE_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Computes canonical lowercase hex SHA-256 of a dry-run [`crate::wire::WorkspaceTxPlan`],
+/// binding `(host_id, tx_id, session_key, repo_path, worktree_path, recipe, pre_branch,
+/// pre_head_oid, steps)` so any modification invalidates the hardware P-256 signature.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_tx_plan_sha256_hex(
+    host_id: &str,
+    tx_id: &str,
+    session_key: &str,
+    repo_path: &str,
+    worktree_path: &str,
+    recipe: WorkspaceRecipeKind,
+    pre_branch: Option<&str>,
+    pre_head_oid: Option<&str>,
+    steps: &[WorkspacePlannedStep],
+) -> Result<String> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(tx_id, "tx_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    if steps.is_empty() {
+        return Err(ProtocolError::InvalidInput(
+            "workspace transaction plan must contain at least one step".to_string(),
+        ));
+    }
+
+    let step_values: Vec<Value> = steps
+        .iter()
+        .map(|s| {
+            let mut sm = serde_json::Map::with_capacity(5);
+            sm.insert(
+                "command_preview".to_string(),
+                Value::String(s.command_preview.clone()),
+            );
+            sm.insert(
+                "kind".to_string(),
+                Value::String(s.kind.as_wire_str().to_string()),
+            );
+            sm.insert("label".to_string(), Value::String(s.label.clone()));
+            sm.insert(
+                "rollback_hint".to_string(),
+                Value::String(s.rollback_hint.clone()),
+            );
+            sm.insert("step_index".to_string(), Value::from(s.step_index));
+            Value::Object(sm)
+        })
+        .collect();
+
+    let mut map = serde_json::Map::with_capacity(9);
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert(
+        "pre_branch".to_string(),
+        pre_branch.map_or(Value::Null, |v| Value::String(v.to_string())),
+    );
+    map.insert(
+        "pre_head_oid".to_string(),
+        pre_head_oid.map_or(Value::Null, |v| Value::String(v.to_string())),
+    );
+    map.insert(
+        "recipe".to_string(),
+        Value::String(recipe.as_wire_str().to_string()),
+    );
+    map.insert(
+        "repo_path".to_string(),
+        Value::String(repo_path.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+    map.insert("steps".to_string(), Value::Array(step_values));
+    map.insert("tx_id".to_string(), Value::String(tx_id.to_string()));
+    map.insert(
+        "worktree_path".to_string(),
+        Value::String(worktree_path.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    Ok(hex_encode(&Sha256::digest(&canonical)))
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedWorkspaceTxCommit`]:
+///
+/// ```text
+/// gitpulse-workspace-tx/v1\n{"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"plan_sha256":...,"session_key":...,"tx_id":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_tx_signing_bytes(
+    host_id: &str,
+    tx_id: &str,
+    session_key: &str,
+    plan_sha256_hex_str: &str,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(tx_id, "tx_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_sha256_hex(plan_sha256_hex_str)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(7);
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "plan_sha256".to_string(),
+        Value::String(plan_sha256_hex_str.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+    map.insert("tx_id".to_string(), Value::String(tx_id.to_string()));
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(WORKSPACE_TX_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(WORKSPACE_TX_SIGNING_DOMAIN);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

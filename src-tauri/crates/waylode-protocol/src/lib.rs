@@ -13,6 +13,7 @@ pub mod oidc;
 pub mod secret_bundle;
 pub mod uniffi_api;
 pub mod wire;
+pub mod workspace_stream;
 
 pub use error::{ProtocolError, Result};
 

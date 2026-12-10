@@ -1088,7 +1088,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                     label: Some("protocol-builder".to_string()),
                     started_at_ms: 1_800_000_000_000,
                     updated_at_ms: 1_800_000_005_000,
-                    attention_observed: None,
+                    attention_observed: Some(true),
                 }],
                 pending_approval_ids: vec![],
                 dirty_files: Some(3),

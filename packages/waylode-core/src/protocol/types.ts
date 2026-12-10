@@ -8,6 +8,8 @@ export const GPTF_VERSION = 1 as const;
 export const MAX_CERT_TTL_SECS = 30 * 24 * 60 * 60;
 export const MAX_CONTROL_FRAME_BYTES = 64 * 1024;
 export const MAX_PTY_FRAME_BYTES = 16 * 1024;
+export const MAX_WORKSPACE_FRAME_BYTES = 64 * 1024;
+export const MAX_WORKSPACE_CHUNK_RAW_BYTES = 36 * 1024;
 export const MAX_PREVIEW_CT_BYTES = 2048;
 export const MAX_WORKSPACE_SUMMARY_BYTES = 4 * 1024;
 export const MAX_WORKSPACE_TOP_FILES = 12;
@@ -15,7 +17,7 @@ export const MAX_BLAST_RADIUS_ITEMS = 8;
 export const MAX_SESSION_DIFF_RESP_BYTES = 48 * 1024;
 export const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES = 60 * 1024;
 
-export type FrameClass = "control" | "approval" | "pty";
+export type FrameClass = "control" | "approval" | "pty" | "workspace";
 
 export interface OuterFrame {
   v: 1;
@@ -103,8 +105,41 @@ export interface WorkspaceSummary {
   blast_radius?: BlastRadiusSummary;
 }
 
+export type ProbeGapKind = "failed" | "skipped" | "truncated" | "stale";
+
+export interface ProbeGap {
+  id: string;
+  repo_path: string;
+  label: string;
+  kind: ProbeGapKind;
+  reason: string;
+}
+
+export interface PtyConsentGrant {
+  session_key: string;
+  host_id: string;
+  device_id: string;
+  scope: "pty.input";
+  granted_at_ms: number;
+  expires_at_ms: number;
+  audit_id: string;
+  /** Canonical Desktop consent grant token ID (defaults to `audit_id` when omitted). */
+  consent_grant_id?: string;
+}
+
+export interface PairedDeviceInfo {
+  device_id: string;
+  name: string;
+  kind: DeviceKind;
+  approval_pub_p256_b64?: string;
+  hardware_backed: boolean;
+  expires_at: number;
+  revoked: boolean;
+}
+
 export interface SessionSnapshot {
   session_key: string;
+  host_id?: string;
   repo_path: string;
   repo_label: string;
   worktree_path: string;
@@ -117,11 +152,15 @@ export interface SessionSnapshot {
   attention?: string;
   attention_detail?: string;
   capabilities: CapabilitySet;
-  active_subagents: SubagentSummary[];
-  pending_approval_ids: string[];
+  active_subagents: readonly SubagentSummary[];
+  pending_approval_ids: readonly string[];
   dirty_files?: number;
   workspace_summary?: WorkspaceSummary;
   updated_at_ms: number;
+  /** Hydrated via `FrameClass::Workspace` inspection stream. */
+  blast_radius?: BlastRadiusSummary;
+  /** Hydrated via `FrameClass::Workspace` inspection stream. */
+  diff_files?: readonly DiffHunkFile[];
 }
 
 export interface ApprovalTicket {
@@ -452,8 +491,217 @@ export interface SignedRevocationList {
   version: number;
   issued_at: number;
   expires_at: number;
-  revoked_device_ids: string[];
+  revoked_device_ids: readonly string[];
   identity_sig_b64: string;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Stream & Transaction Broker wire types (`FrameClass::Workspace`)
+// ---------------------------------------------------------------------------
+
+export type WorkspaceStreamKind = "diff" | "blast_radius" | "workspace_bundle";
+
+export interface WorkspaceInspectionPayload {
+  session_key: string;
+  repo_path: string;
+  branch?: string;
+  dirty_files: number;
+  diff_files: readonly DiffHunkFile[];
+  blast_radius?: BlastRadiusSummary;
+  generated_at_ms: number;
+}
+
+export interface WorkspaceInspectReq {
+  request_id: string;
+  session_key: string;
+  kind: WorkspaceStreamKind;
+  resume_stream_id?: string;
+  resume_after_chunk?: number;
+}
+
+export interface WorkspaceStreamChunk {
+  stream_id: string;
+  request_id: string;
+  session_key: string;
+  kind: WorkspaceStreamKind;
+  chunk_index: number;
+  total_chunks: number;
+  total_bytes: number;
+  payload_sha256: string;
+  chunk_sha256: string;
+  data_b64: string;
+}
+
+export interface WorkspaceStreamAck {
+  stream_id: string;
+  request_id: string;
+  last_chunk_index: number;
+  complete: boolean;
+}
+
+export type WorkspaceRecipeKind =
+  | "safe_stop_and_stash"
+  | "commit_and_switch_branch"
+  | "stash_and_switch_branch"
+  | "agent_stop"
+  | "agent_restart";
+
+export type WorkspaceStepKind =
+  | "agent_stop"
+  | "agent_restart"
+  | "git_stage_all"
+  | "git_commit"
+  | "git_stash_save"
+  | "git_checkout_branch"
+  | "git_verify_clean";
+
+export interface WorkspacePlannedStep {
+  step_index: number;
+  kind: WorkspaceStepKind;
+  label: string;
+  command_preview: string;
+  rollback_hint: string;
+}
+
+export interface WorkspaceTxPlanReq {
+  request_id: string;
+  session_key: string;
+  recipe: WorkspaceRecipeKind;
+  commit_message?: string;
+  target_branch?: string;
+  create_branch?: boolean;
+  stash_message?: string;
+  include_untracked?: boolean;
+}
+
+export interface WorkspaceTxPlan {
+  tx_id: string;
+  request_id: string;
+  host_id: string;
+  session_key: string;
+  repo_path: string;
+  worktree_path: string;
+  recipe: WorkspaceRecipeKind;
+  pre_branch?: string;
+  pre_head_oid?: string;
+  pre_dirty_files: number;
+  steps: readonly WorkspacePlannedStep[];
+  plan_sha256: string;
+  created_at: number;
+  expires_at: number;
+  warnings?: readonly string[];
+}
+
+export interface SignedWorkspaceTxCommit {
+  host_id: string;
+  tx_id: string;
+  session_key: string;
+  plan_sha256: string;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+const ALLOWED_WORKSPACE_TX_COMMIT_KEYS = new Set<string>([
+  "host_id",
+  "tx_id",
+  "session_key",
+  "plan_sha256",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+/**
+ * Defense-in-depth boundary check rejecting unexpected keys or malformed plan hashes
+ * on `SignedWorkspaceTxCommit` before transmission.
+ */
+export function assertCleanSignedWorkspaceTxCommit(
+  candidate: unknown,
+): asserts candidate is SignedWorkspaceTxCommit {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedWorkspaceTxCommit must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_WORKSPACE_TX_COMMIT_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedWorkspaceTxCommit: ${key}`);
+    }
+  }
+  const requiredStrings = [
+    "host_id",
+    "tx_id",
+    "session_key",
+    "plan_sha256",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStrings) {
+    if (typeof obj[field] !== "string" || (obj[field] as string).length === 0) {
+      throw new Error(`SignedWorkspaceTxCommit.${field} must be non-empty`);
+    }
+  }
+  if (!/^[0-9a-f]{64}$/.test(obj.plan_sha256 as string)) {
+    throw new Error(
+      "SignedWorkspaceTxCommit.plan_sha256 must be 64 lowercase hex chars",
+    );
+  }
+  if (typeof obj.issued_at !== "number" || typeof obj.expires_at !== "number") {
+    throw new Error(
+      "SignedWorkspaceTxCommit.issued_at and expires_at must be numbers",
+    );
+  }
+  if (obj.expires_at <= obj.issued_at) {
+    throw new Error("SignedWorkspaceTxCommit.expires_at must be after issued_at");
+  }
+}
+
+export type WorkspaceStepStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "rolled_back"
+  | "manual_recovery_required";
+
+export interface WorkspaceStepReceipt {
+  tx_id: string;
+  session_key: string;
+  step_index: number;
+  kind: WorkspaceStepKind;
+  status: WorkspaceStepStatus;
+  summary: string;
+  output?: string;
+  error?: string;
+  recorded_at_ms: number;
+}
+
+export type WorkspaceTxOutcome =
+  | "committed"
+  | "rolled_back"
+  | "manual_recovery_required"
+  | "rejected"
+  | "expired";
+
+export interface WorkspaceTxResult {
+  tx_id: string;
+  request_id: string;
+  session_key: string;
+  outcome: WorkspaceTxOutcome;
+  failed_step_index?: number;
+  failure_reason?: string;
+  rollback_summary?: string;
+  manual_recovery_instructions?: string;
+  step_receipts: readonly WorkspaceStepReceipt[];
+  post_branch?: string;
+  post_dirty_files?: number;
+  completed_at_ms: number;
 }
 
 export type ControlPlaneEvent =
@@ -580,4 +828,36 @@ export type ControlPlaneEvent =
   | {
       type: "pong";
       ts_ms: number;
+    }
+  | {
+      type: "workspace_inspect_req";
+      req: WorkspaceInspectReq;
+    }
+  | {
+      type: "workspace_stream_chunk";
+      chunk: WorkspaceStreamChunk;
+    }
+  | {
+      type: "workspace_stream_ack";
+      ack: WorkspaceStreamAck;
+    }
+  | {
+      type: "workspace_tx_plan_req";
+      req: WorkspaceTxPlanReq;
+    }
+  | {
+      type: "workspace_tx_plan_resp";
+      plan: WorkspaceTxPlan;
+    }
+  | {
+      type: "workspace_tx_commit_req";
+      commit: SignedWorkspaceTxCommit;
+    }
+  | {
+      type: "workspace_tx_step_receipt";
+      receipt: WorkspaceStepReceipt;
+    }
+  | {
+      type: "workspace_tx_result";
+      result: WorkspaceTxResult;
     };

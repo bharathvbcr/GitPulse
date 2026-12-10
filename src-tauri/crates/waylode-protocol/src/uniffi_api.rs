@@ -18,12 +18,13 @@
 use crate::canonical::{
     approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex, lifecycle_signing_bytes,
     parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
+    workspace_tx_signing_bytes,
 };
 use crate::crypto::{self, RelayAuthHeaders, RevocationPolicy};
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
     AgentLifecycleAction, ApprovalDecisionKind, DeviceCertificate, SignedAgentLifecycle,
-    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm,
+    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm, SignedWorkspaceTxCommit,
 };
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
@@ -380,6 +381,69 @@ pub fn verify_agent_lifecycle(
         expected_session_key,
         expected_request_id,
         expected_action,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the exact domain-separated bytes (`gitpulse-workspace-tx/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key before executing a host workspace recipe.
+#[allow(clippy::too_many_arguments)]
+pub fn build_workspace_tx_signing_bytes(
+    host_id: &str,
+    tx_id: &str,
+    session_key: &str,
+    plan_sha256: &str,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    workspace_tx_signing_bytes(
+        host_id,
+        tx_id,
+        session_key,
+        plan_sha256,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedWorkspaceTxCommit`] against a JSON-encoded
+/// [`DeviceCertificate`], a Keychain-pinned 32-byte Account `IdentityKey` Ed25519
+/// public key, expected `(host_id, tx_id, session_key, plan_sha256)`, and a mandatory
+/// JSON-encoded [`SignedRevocationList`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_workspace_tx_commit(
+    commit_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    expected_tx_id: &str,
+    expected_session_key: &str,
+    expected_plan_sha256: &str,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let commit: SignedWorkspaceTxCommit = serde_json::from_str(commit_json)
+        .map_err(|e| ProtocolError::Json(format!("commit_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_workspace_tx_commit(
+        &commit,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        expected_tx_id,
+        expected_session_key,
+        expected_plan_sha256,
         RevocationPolicy::Enforced {
             list: &revocations,
             min_version: min_revocation_version,

@@ -25,9 +25,9 @@ pub use waylode_protocol::canonical::{
 };
 pub use waylode_protocol::crypto::{
     seal_preview, sign_relay_request, verify_agent_lifecycle, verify_approval_decision,
-    verify_steering_confirm,
-    EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
-    DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    verify_steering_confirm, verify_workspace_tx_commit, EpochHandshakeReplayGuard,
+    NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession, DEVICE_HEADER,
+    NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     bound_inbox_snapshot_sessions, AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp,
@@ -35,8 +35,12 @@ pub use waylode_protocol::wire::{
     ApprovalResolvedEvent, ApprovalTicket, BlastRadiusSummary, CapabilitySet, ControlPlaneEvent,
     DeviceCertificate, DiffHunkFile, FrameClass, OuterFrame, SessionDiffReq, SessionDiffResp,
     SessionSnapshot, SignedAgentLifecycle, SignedApprovalDecision, SignedSteeringConfirm,
-    SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary, WorkspaceSummary,
-    GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES,
+    SignedWorkspaceTxCommit, SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary,
+    WorkspaceInspectReq, WorkspaceInspectionPayload, WorkspacePlannedStep, WorkspaceRecipeKind,
+    WorkspaceStepKind, WorkspaceStepReceipt, WorkspaceStepStatus, WorkspaceStreamAck,
+    WorkspaceStreamChunk, WorkspaceStreamKind, WorkspaceSummary, WorkspaceTxOutcome,
+    WorkspaceTxPlan, WorkspaceTxPlanReq, WorkspaceTxResult, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES,
+    MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES, MAX_WORKSPACE_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -577,6 +581,7 @@ impl HostNoiseManager {
         let max_wire = match class {
             FrameClass::Pty => MAX_PTY_FRAME_BYTES,
             FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
         };
         if wire_ct.len() > max_wire {
             return Err(ProtocolError::TooLarge(format!(
@@ -615,6 +620,7 @@ impl HostNoiseManager {
             let max_wire = match class {
                 FrameClass::Pty => MAX_PTY_FRAME_BYTES,
                 FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+                FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
             };
             if wire_ct.len() > max_wire {
                 return Err(ProtocolError::TooLarge(format!(
@@ -636,6 +642,25 @@ impl HostNoiseManager {
             });
         }
         Ok(frames)
+    }
+
+    /// Encrypts a sequence of [`WorkspaceStreamChunk`]s as [`FrameClass::Workspace`]
+    /// outer frames for every active paired mobile session, enforcing per-frame
+    /// `MAX_WORKSPACE_FRAME_BYTES` and replay-protected Noise transport sequences.
+    pub fn broadcast_workspace_chunks(
+        &mut self,
+        ttl_sec: u32,
+        chunks: &[WorkspaceStreamChunk],
+    ) -> Result<Vec<OuterFrame>, ProtocolError> {
+        let mut out = Vec::with_capacity(chunks.len() * self.sessions.len());
+        for chunk in chunks {
+            let event = ControlPlaneEvent::WorkspaceStreamChunk {
+                chunk: chunk.clone(),
+            };
+            let frames = self.broadcast_event(FrameClass::Workspace, ttl_sec, &event)?;
+            out.extend(frames);
+        }
+        Ok(out)
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
@@ -689,6 +714,7 @@ impl HostNoiseManager {
         let max_wire = match frame.class {
             FrameClass::Pty => MAX_PTY_FRAME_BYTES,
             FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
         };
         if wire_ct.len() > max_wire {
             return Err(ProtocolError::TooLarge(format!(

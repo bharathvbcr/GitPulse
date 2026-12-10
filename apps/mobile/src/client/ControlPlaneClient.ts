@@ -5,6 +5,11 @@ import {
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
 import {
+  WorkspaceStreamAssembler,
+  type WorkspaceStreamProgress,
+} from "@waylode/core/workspace-stream";
+import {
+  assertCleanSignedWorkspaceTxCommit,
   assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
@@ -12,6 +17,7 @@ import {
   type ApprovalResolvedEvent,
   type AgentLifecycleReq,
   type AgentLifecycleResp,
+  assertValidSignedWorkspaceTxCommit,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
@@ -27,10 +33,16 @@ import {
   type SessionDiffResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedWorkspaceTxCommit,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
+  type WorkspaceInspectReq,
+  type WorkspaceStepReceipt,
+  type WorkspaceTxPlan,
+  type WorkspaceTxPlanReq,
+  type WorkspaceTxResult,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
@@ -95,6 +107,10 @@ export interface ControlPlaneState {
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  readonly workspaceStreams: Readonly<Record<string, WorkspaceStreamProgress>>;
+  readonly workspacePlans: Readonly<Record<string, WorkspaceTxPlan>>;
+  readonly workspaceReceipts: Readonly<Record<string, readonly WorkspaceStepReceipt[]>>;
+  readonly workspaceResults: Readonly<Record<string, WorkspaceTxResult>>;
 }
 
 export interface EncryptedTunnelSocket {
@@ -208,6 +224,10 @@ export class ControlPlaneClient {
     ptyGrants: {},
     pairedDevices: [],
     banners: [],
+    workspaceStreams: {},
+    workspacePlans: {},
+    workspaceReceipts: {},
+    workspaceResults: {},
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
@@ -222,6 +242,7 @@ export class ControlPlaneClient {
   >();
   private pendingDiffRequests = new Map<string, (resp: SessionDiffResp) => void>();
   private pendingLifecycleRequests = new Map<string, (resp: AgentLifecycleResp) => void>();
+  private workspaceAssemblers = new Map<string, WorkspaceStreamAssembler>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -493,6 +514,41 @@ export class ControlPlaneClient {
       if (this.tunnel && this.state.connectionState === "connected") {
         this.requestInboxSnapshot();
       }
+    });
+  }
+
+  /**
+   * Requests a resumable chunked `FrameClass::Workspace` inspection stream (unified diffs +
+   * DevMap blast radius) from the host daemon.
+   */
+  requestWorkspaceInspection(req: WorkspaceInspectReq): void {
+    this.sendControlFrame({
+      type: "workspace_inspect_req",
+      req,
+    });
+  }
+
+  /**
+   * Requests a dry-run host workspace transaction plan for a multi-step Git/agent recipe.
+   * Mutating commands are NEVER executed until the user signs the returned `plan_sha256`.
+   */
+  requestWorkspaceTxPlan(req: WorkspaceTxPlanReq): void {
+    this.sendControlFrame({
+      type: "workspace_tx_plan_req",
+      req,
+    });
+  }
+
+  /**
+   * Submits a single hardware P-256 `SignedWorkspaceTxCommit` authorizing the host broker
+   * to execute the exact dry-run plan bound by `plan_sha256`.
+   */
+  commitWorkspaceTx(commit: SignedWorkspaceTxCommit): void {
+    assertCleanSignedWorkspaceTxCommit(commit);
+    assertValidSignedWorkspaceTxCommit(commit);
+    this.sendControlFrame({
+      type: "workspace_tx_commit_req",
+      commit,
     });
   }
 
@@ -1304,6 +1360,137 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "workspace_stream_chunk": {
+        const { chunk } = event;
+        let assembler = this.workspaceAssemblers.get(chunk.stream_id);
+        if (!assembler) {
+          assembler = new WorkspaceStreamAssembler(chunk);
+          this.workspaceAssemblers.set(chunk.stream_id, assembler);
+        } else {
+          assembler.pushChunk(chunk);
+        }
+        const progress = assembler.getProgress();
+        const highestContiguous = assembler.highestContiguousChunk();
+        if (highestContiguous !== undefined) {
+          this.sendControlFrame({
+            type: "workspace_stream_ack",
+            ack: {
+              stream_id: chunk.stream_id,
+              request_id: chunk.request_id,
+              last_chunk_index: highestContiguous,
+              complete: progress.complete,
+            },
+          });
+        }
+        if (progress.complete) {
+          const payload = assembler.finishPayload();
+          this.workspaceAssemblers.delete(chunk.stream_id);
+          const nextSessions = this.state.sessions.map((s) =>
+            s.session_key === payload.session_key
+              ? {
+                  ...s,
+                  branch: payload.branch ?? s.branch,
+                  dirty_files: payload.dirty_files,
+                  diff_files: payload.diff_files,
+                  blast_radius: payload.blast_radius ?? s.blast_radius,
+                }
+              : s,
+          );
+          this.setState({
+            sessions: nextSessions,
+            workspaceStreams: {
+              ...this.state.workspaceStreams,
+              [chunk.session_key]: progress,
+            },
+          });
+        } else {
+          this.setState({
+            workspaceStreams: {
+              ...this.state.workspaceStreams,
+              [chunk.session_key]: progress,
+            },
+          });
+        }
+        break;
+      }
+
+      case "workspace_tx_plan_resp": {
+        this.setState({
+          workspacePlans: {
+            ...this.state.workspacePlans,
+            [event.plan.session_key]: event.plan,
+          },
+        });
+        break;
+      }
+
+      case "workspace_tx_step_receipt": {
+        const existing = this.state.workspaceReceipts[event.receipt.session_key] ?? [];
+        const filtered = existing.filter(
+          (r) =>
+            !(r.tx_id === event.receipt.tx_id && r.step_index === event.receipt.step_index),
+        );
+        const nextReceipts = [...filtered, event.receipt].sort(
+          (a, b) => a.step_index - b.step_index,
+        );
+        this.setState({
+          workspaceReceipts: {
+            ...this.state.workspaceReceipts,
+            [event.receipt.session_key]: nextReceipts,
+          },
+        });
+        break;
+      }
+
+      case "workspace_tx_result": {
+        const { result } = event;
+        const nextSessions = this.state.sessions.map((s) =>
+          s.session_key === result.session_key
+            ? {
+                ...s,
+                branch: result.post_branch ?? s.branch,
+                dirty_files:
+                  result.post_dirty_files !== undefined ? result.post_dirty_files : s.dirty_files,
+              }
+            : s,
+        );
+        this.setState({
+          sessions: nextSessions,
+          workspaceReceipts: {
+            ...this.state.workspaceReceipts,
+            [result.session_key]: result.step_receipts,
+          },
+          workspaceResults: {
+            ...this.state.workspaceResults,
+            [result.session_key]: result,
+          },
+        });
+        if (result.outcome === "rolled_back") {
+          this.pushBanner({
+            severity: "warning",
+            kind: "tx_rollback",
+            title: "Workspace Transaction Rolled Back",
+            message:
+              result.rollback_summary ??
+              result.failure_reason ??
+              `Transaction ${result.tx_id} failed and was rolled back on host.`,
+            session_key: result.session_key,
+          });
+        } else if (result.outcome === "manual_recovery_required") {
+          this.pushBanner({
+            severity: "error",
+            kind: "tx_manual_recovery",
+            title: "Manual Recovery Required on Host",
+            message:
+              result.manual_recovery_instructions ??
+              result.failure_reason ??
+              `Transaction ${result.tx_id} requires manual recovery on desktop.`,
+            session_key: result.session_key,
+          });
+        }
+        break;
+      }
+
       case "approval_decide":
       case "snapshot_resync_req":
       case "session_diff_req":
@@ -1312,6 +1499,10 @@ export class ControlPlaneClient {
       case "pty_unlock_session":
       case "pty_input":
       case "pty_resize":
+      case "workspace_inspect_req":
+      case "workspace_stream_ack":
+      case "workspace_tx_plan_req":
+      case "workspace_tx_commit_req":
         break;
     }
   }
