@@ -8,11 +8,17 @@
    * and the activity journal are about what happened, so they sit with the
    * repository on Work → Overview.
    */
-  import { harnessStore } from "../stores/harnessStore";
+  import { activeGovernance, harnessStore } from "../stores/harnessStore";
   import { repoStore } from "../stores/repoStore";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviSectionId } from "../ui/manviFocus";
-  import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "../harness/availability";
+  import {
+    formatNonStrictBanner,
+    governancePostureTier,
+    harnessPermissionMode,
+    harnessPermissionSummary,
+    harnessPostureLabel,
+  } from "../harness/availability";
   import { NOTICE_TONE, scopedRunnerPresentation } from "../harness/policyPresentation";
   import {
     RefreshCw,
@@ -37,9 +43,12 @@
   } = $props();
 
   let harness = $derived($harnessStore.harness);
+  let governance = $derived($activeGovernance);
   let harnessError = $derived($harnessStore.error);
   let permissionMode = $derived(harnessPermissionMode(harness));
-  let postureLabel = $derived(harnessPostureLabel(harness?.posture));
+  let postureTier = $derived(governancePostureTier(governance, harness?.posture));
+  let postureLabel = $derived(harnessPostureLabel(postureTier ?? harness?.posture));
+  let nonStrictBanner = $derived(formatNonStrictBanner(governance));
   let runnerPresentation = $derived(scopedRunnerPresentation(permissionMode, harnessError));
 
   /**
@@ -110,6 +119,33 @@
         <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1 space-y-1.5">
           <div class="font-medium">Connected · protocol {harness.protocol}{#if postureLabel}, {postureLabel}{/if}</div>
+          {#if governance}
+            <div class="flex flex-wrap items-center gap-1.5 text-micro" data-testid="manvi-connection-governance">
+              <span class="gp-chip font-mono" data-kind="label" data-tone={governance.posture_tier === "yolo" ? "danger" : governance.strict_run ? "ok" : "warn"}>
+                {governance.posture_tier}
+              </span>
+              {#if governance.serve_posture}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="neutral">serve: {governance.serve_posture}</span>
+              {/if}
+              {#if governance.active_grant_count > 0}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="accent">{governance.active_grant_count} granted</span>
+              {/if}
+              {#if governance.degraded_checks.length > 0}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="warn">{governance.degraded_checks.length} degraded</span>
+              {/if}
+            </div>
+            {#if nonStrictBanner}
+              <p class="text-meta font-medium {governance.posture_tier === 'yolo' ? 'text-danger' : 'text-warning'}" data-testid="manvi-connection-non-strict">
+                {nonStrictBanner}
+              </p>
+            {/if}
+            {#if governance.weakened_flags.length > 0}
+              <p class="text-micro text-textMuted font-mono">Weakened flags: {governance.weakened_flags.join(", ")}</p>
+            {/if}
+            {#if governance.degraded_checks.length > 0}
+              <p class="text-micro text-textMuted font-mono">Degraded checks: {governance.degraded_checks.join(", ")}</p>
+            {/if}
+          {/if}
           <div class="font-mono text-meta text-textMuted break-all">{harness.binary}</div>
           <p class="text-textMuted leading-relaxed">
             Commits, pushes, merges, rebases, branch deletions, discards and conflict-editor

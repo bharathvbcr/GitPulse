@@ -14,10 +14,14 @@
   import { LAYERS } from "../ui/layers";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { harnessStore, verdictDetail, verdictLabel } from "../stores/harnessStore";
+  import { activeGovernance, harnessStore, verdictDetail, verdictLabel } from "../stores/harnessStore";
   import {
+    formatNonStrictBanner,
+    governancePostureTier,
+    governanceReasonText,
     harnessPermissionMode,
     harnessPermissionSummary,
+    harnessPostureLabel,
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
@@ -144,6 +148,10 @@
   let unreachableHint = "Open a repository to see its policy activity.";
 
   let harness = $derived($harnessStore.harness);
+  let governance = $derived($activeGovernance);
+  let postureTier = $derived(governancePostureTier(governance, harness?.posture));
+  let nonStrictBanner = $derived(formatNonStrictBanner(governance));
+  let governanceReasons = $derived(governanceReasonText(governance));
   let ai = $derived($harnessStore.ai);
   let preferred = $derived($harnessStore.preferred);
   let endpoints = $derived(ai?.endpoints.filter((endpoint) => endpoint.reachable) ?? []);
@@ -209,7 +217,12 @@
   let permissionMode = $derived(harnessPermissionMode(harness));
   /** Not probed yet is unknown, never a neutral that reads as "fine". */
   let harnessTone = $derived(
-    permissionMode === "connected" ? "ok"
+    permissionMode === "connected"
+      ? governance && !governance.strict_run
+        ? governance.posture_tier === "yolo"
+          ? "danger"
+          : "warn"
+        : "ok"
       : permissionMode === "blocked" ? "danger"
         : permissionMode === "unguarded" ? "warn"
           : "unknown",
@@ -232,7 +245,9 @@
   let verdictInline = $derived(verdict?.status === "blocked" || verdict?.status === "unchecked");
 
   let chipTitle = $derived(
-    `${harnessPermissionSummary(harness)}${harness?.binary ? `\n${harness.binary}` : ""}\n${manviModelStatus}`,
+    `${harnessPermissionSummary(harness)}${
+      postureTier ? `\nPosture: ${harnessPostureLabel(postureTier)}` : ""
+    }${nonStrictBanner ? `\n${nonStrictBanner}` : ""}${harness?.binary ? `\n${harness.binary}` : ""}\n${manviModelStatus}`,
   );
   let openManviTitle = $derived(reachableFor("harness") ? manviFocusHint("harness") : unreachableHint);
 
@@ -313,6 +328,12 @@
       <ShieldAlert size={12} />
     {/if}
     <span class={variant === "full" ? "font-medium max-[1099px]:sr-only" : "sr-only"}>Manvi</span>
+    {#if variant === "full" && postureTier}
+      <span
+        class="font-mono text-micro max-[1099px]:sr-only {postureTier === 'yolo' ? 'text-danger font-semibold' : postureTier === 'dev' ? 'text-warning' : 'text-textMuted'}"
+        data-manvi-posture={postureTier}
+      >{postureTier}</span>
+    {/if}
     {#if modelAttention}
       <CircleAlert size={12} class="shrink-0 text-danger" aria-hidden="true" />
     {/if}
@@ -437,6 +458,32 @@
         {/if}
         {#if verdict && !verdictInline}
           {@render verdictButton(false)}
+        {/if}
+        {#if governance}
+          <div role="none" class="px-1 py-1 space-y-1 text-micro" data-testid="manvi-governance-summary">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-textMuted">Posture</span>
+              <span class="gp-chip font-mono" data-kind="label" data-tone={governance.posture_tier === "yolo" ? "danger" : governance.strict_run ? "ok" : "warn"}>
+                {governance.posture_tier}
+              </span>
+            </div>
+            {#if !governance.strict_run}
+              <div class="rounded-md px-1.5 py-1 leading-snug {governance.posture_tier === 'yolo' ? 'bg-danger/10 text-danger' : 'bg-warning/10 text-warning'}">
+                <strong class="font-semibold">not a strict run:</strong> {governanceReasons}
+              </div>
+            {/if}
+            {#if governance.degraded_checks.length > 0 || governance.active_grant_count > 0}
+              <div class="flex flex-wrap gap-1.5 text-textMuted">
+                {#if governance.degraded_checks.length > 0}
+                  <span>{governance.degraded_checks.length} degraded</span>
+                {/if}
+                {#if governance.active_grant_count > 0}
+                  <span>{governance.active_grant_count} granted</span>
+                {/if}
+              </div>
+            {/if}
+          </div>
+          <span class="gp-menu-sep" role="separator"></span>
         {/if}
         <button
           type="button"

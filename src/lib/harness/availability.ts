@@ -1,4 +1,4 @@
-import type { HarnessStatus } from "../stores/harnessStore";
+import type { GovernanceSummary, HarnessStatus } from "../stores/harnessStore";
 
 export type HarnessPermissionMode =
   | "not-probed"
@@ -34,24 +34,62 @@ export function harnessPermissionSummary(status: HarnessStatus | null): string {
 }
 
 /**
- * What Manvi reports as its `posture`, said as what it means for the user.
- * `host` and `devcouncil` are the two values `manvi serve --posture` takes
- * (Manvi's serve.go and serve/policy.go define them): under `host` hard rules
- * are enforced and a denial that only says no task authorizes the action is
- * demoted to an allow that records why; under `devcouncil` a task is required
- * and its absence is a denial. Any other value is shown as Manvi sent it, with
- * underscores and hyphens as spaces, rather than guessed at; an empty one says
- * nothing.
+ * Maps canonical posture tiers (`strict`, `dev`, `yolo`) and `manvi serve`
+ * postures (`devcouncil`, `host`) explicitly onto the documented enforcement
+ * matrix in `docs/04-visual-architecture-guide.html`.
  */
 export function harnessPostureLabel(posture: string | null | undefined): string | null {
   const value = (posture ?? "").trim();
   if (!value) return null;
   switch (value.toLowerCase()) {
+    case "strict":
+      return "strict (all rules enforced)";
+    case "dev":
+      return "dev (scope rules demoted, hard rules enforced)";
+    case "yolo":
+      return "yolo (all gates off, nothing contained)";
     case "host":
-      return "No task required (hard rules still apply)";
+      return "dev (host: taskless scope rules demoted, hard rules enforced)";
     case "devcouncil":
-      return "Task required";
+      return "strict (devcouncil: task required, all rules enforced)";
     default:
       return value.replace(/[_-]+/g, " ").toLowerCase();
   }
+}
+
+/** Canonical posture tier name (`strict`, `dev`, or `yolo`) from the shared contract. */
+export function governancePostureTier(
+  governance: GovernanceSummary | null | undefined,
+  fallbackPosture?: string | null,
+): string | null {
+  const tier = governance?.posture_tier?.trim().toLowerCase();
+  if (tier) return tier;
+  const fallback = (fallbackPosture ?? "").trim().toLowerCase();
+  if (!fallback) return null;
+  if (fallback === "devcouncil" || fallback === "strict") return "strict";
+  if (fallback === "host" || fallback === "dev") return "dev";
+  if (fallback === "yolo") return "yolo";
+  return fallback;
+}
+
+/** Joined non-strict reason string matching `tui.Status.StrictSummary` verbatim. */
+export function governanceReasonText(
+  governance: GovernanceSummary | null | undefined,
+): string {
+  if (!governance || governance.strict_run || governance.non_strict_reasons.length === 0) {
+    return "";
+  }
+  return governance.non_strict_reasons.join("; ");
+}
+
+/**
+ * Exact warning banner string mirroring `DrawStrictBanner` in
+ * `manvi/ui/tui/statusbar.go:L353-L355`, or `null` when strict.
+ */
+export function formatNonStrictBanner(
+  governance: GovernanceSummary | null | undefined,
+): string | null {
+  if (!governance || governance.strict_run) return null;
+  const reasons = governanceReasonText(governance);
+  return reasons ? `not a strict run: ${reasons}` : "not a strict run";
 }

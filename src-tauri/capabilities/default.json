@@ -214,6 +214,7 @@
     "allow-cmd-github-runs",
     "allow-cmd-github-trigger-workflow",
     "allow-cmd-github-workflows",
+    "allow-cmd-governance-status",
     "allow-cmd-grant-repository-trust",
     "allow-cmd-grants-view",
     "allow-cmd-harness-reconnect",

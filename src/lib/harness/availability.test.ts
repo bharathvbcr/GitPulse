@@ -53,10 +53,13 @@ describe("harness permission availability", () => {
     expect(summary).not.toContain("unchecked mode");
   });
 
-  it("shows Manvi's posture as words, never the raw value, and nothing when there is none", () => {
-    expect(harnessPostureLabel("host")).toBe("No task required (hard rules still apply)");
-    expect(harnessPostureLabel("Host ")).toBe("No task required (hard rules still apply)");
-    expect(harnessPostureLabel("devcouncil")).toBe("Task required");
+  it("maps serve postures and canonical tiers onto strict/dev/yolo, and nothing when absent", () => {
+    expect(harnessPostureLabel("strict")).toBe("strict (all rules enforced)");
+    expect(harnessPostureLabel("dev")).toBe("dev (scope rules demoted, hard rules enforced)");
+    expect(harnessPostureLabel("yolo")).toBe("yolo (all gates off, nothing contained)");
+    expect(harnessPostureLabel("host")).toBe("dev (host: taskless scope rules demoted, hard rules enforced)");
+    expect(harnessPostureLabel("Host ")).toBe("dev (host: taskless scope rules demoted, hard rules enforced)");
+    expect(harnessPostureLabel("devcouncil")).toBe("strict (devcouncil: task required, all rules enforced)");
     expect(harnessPostureLabel("strict_write")).toBe("strict write");
     expect(harnessPostureLabel("")).toBeNull();
     expect(harnessPostureLabel("   ")).toBeNull();

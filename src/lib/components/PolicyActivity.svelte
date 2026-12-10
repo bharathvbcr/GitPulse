@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { harnessStore, verdictLabel } from "../stores/harnessStore";
+  import { activeGovernance, harnessStore, verdictLabel } from "../stores/harnessStore";
+  import { formatNonStrictBanner, governancePostureTier } from "../harness/availability";
   import { currentRepoPath } from "../stores/repoStore";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
@@ -53,6 +54,9 @@
   let adoptError = $state<string | null>(null);
 
   let harnessError = $derived($harnessStore.error);
+  let governance = $derived($activeGovernance);
+  let postureTier = $derived(governancePostureTier(governance, $harnessStore.harness?.posture));
+  let nonStrictBanner = $derived(formatNonStrictBanner(governance));
   // Newest first: the question the journal answers is "what just happened".
   let recentActions = $derived($harnessStore.actions.slice().reverse());
   let activityHistory = $derived(
@@ -345,11 +349,44 @@
     aria-controls="policy-activity-body"
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
-    Policy activity
+    <span>Policy activity</span>
+    {#if postureTier}
+      <span
+        class="gp-chip font-mono text-micro"
+        data-kind="label"
+        data-tone={postureTier === "yolo" ? "danger" : governance && !governance.strict_run ? "warn" : "ok"}
+        data-testid="policy-activity-posture"
+      >
+        {postureTier}
+      </span>
+    {/if}
+    {#if nonStrictBanner}
+      <span class="truncate text-micro {postureTier === 'yolo' ? 'text-danger' : 'text-warning'}" data-testid="policy-activity-non-strict">
+        {nonStrictBanner}
+      </span>
+    {/if}
   </button>
 
   {#if open}
     <div id="policy-activity-body" class="mt-2 space-y-4 text-xs text-textPrimary">
+      {#if governance && !governance.strict_run}
+        <div
+          class="gp-notice"
+          data-tone={governance.posture_tier === "yolo" ? "danger" : "warn"}
+          data-testid="policy-activity-governance-notice"
+        >
+          <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="font-medium">{nonStrictBanner}</div>
+            <div class="flex flex-wrap gap-2 text-micro text-textMuted font-mono">
+              <span>posture: {governance.posture_tier}</span>
+              {#if governance.serve_posture}<span>serve: {governance.serve_posture}</span>{/if}
+              {#if governance.degraded_checks.length > 0}<span>degraded: {governance.degraded_checks.join(", ")}</span>{/if}
+              {#if governance.active_grant_count > 0}<span>grants: {governance.active_grant_count}</span>{/if}
+            </div>
+          </div>
+        </div>
+      {/if}
       <!-- Policy dry-run simulator & 1-click scoped capability grant -->
       <section class="gp-card p-4 space-y-3" data-testid="policy-simulator-card">
         <div class="flex items-center justify-between gap-2 flex-wrap">

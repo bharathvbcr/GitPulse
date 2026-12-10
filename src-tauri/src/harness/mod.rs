@@ -36,7 +36,8 @@ pub use policy::{
     PolicyVerdict,
 };
 pub use protocol::{
-    HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer, SettleResult,
+    GovernanceSummary, HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer,
+    SettleResult,
 };
 pub(crate) use sidecar::Lane;
 pub use sidecar::{HarnessError, DEFAULT_CALL_TIMEOUT};
@@ -49,6 +50,10 @@ pub struct HarnessStatus {
     pub binary: String,
     pub protocol: i64,
     pub posture: String,
+    /// Authoritative governance summary from `manvi serve` (or protocol v1
+    /// fallback derived from `posture`). `None` when the sidecar is unavailable.
+    #[serde(default)]
+    pub governance: Option<GovernanceSummary>,
     pub ops: Vec<String>,
     /// Empty when available; otherwise why not.
     pub error: String,
@@ -58,20 +63,30 @@ pub struct HarnessStatus {
 impl HarnessStatus {
     pub fn probe() -> Self {
         match sidecar::handshake() {
-            Ok((binary, hello)) => HarnessStatus {
-                available: true,
-                binary,
-                protocol: hello.protocol,
-                posture: hello.posture,
-                ops: hello.ops,
-                error: String::new(),
-                error_code: String::new(),
-            },
+            Ok((binary, hello)) => {
+                let governance = Some(
+                    hello
+                        .governance
+                        .clone()
+                        .unwrap_or_else(|| GovernanceSummary::from_legacy(&hello.posture, 0)),
+                );
+                HarnessStatus {
+                    available: true,
+                    binary,
+                    protocol: hello.protocol,
+                    posture: hello.posture,
+                    governance,
+                    ops: hello.ops,
+                    error: String::new(),
+                    error_code: String::new(),
+                }
+            }
             Err(e) => HarnessStatus {
                 available: false,
                 binary: sidecar::resolve_binary().unwrap_or_default(),
                 protocol: 0,
                 posture: String::new(),
+                governance: None,
                 ops: Vec::new(),
                 error: e.message(),
                 error_code: e.code().to_string(),

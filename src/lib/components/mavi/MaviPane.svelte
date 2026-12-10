@@ -41,6 +41,8 @@
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
+  import { activeGovernance, harnessStore } from "../../stores/harnessStore";
+  import { formatNonStrictBanner, governancePostureTier } from "../../harness/availability";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
@@ -119,6 +121,9 @@
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
+  let governance = $derived($activeGovernance);
+  let manviPostureTier = $derived(governancePostureTier(governance, $harnessStore.harness?.posture));
+  let manviNonStrict = $derived(formatNonStrictBanner(governance));
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
@@ -619,6 +624,17 @@
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if manviPostureTier}
+              <span
+                class="gp-chip font-mono text-micro"
+                data-kind="label"
+                data-tone={manviPostureTier === "yolo" ? "danger" : manviNonStrict ? "warn" : "ok"}
+                data-testid="mavi-pane-governance-chip"
+                title={manviNonStrict ?? `Manvi posture: ${manviPostureTier}`}
+              >
+                Manvi: {manviPostureTier}
+              </span>
+            {/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">

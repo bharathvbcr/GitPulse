@@ -7,6 +7,7 @@
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
       "hello",
       "local.scan",
       "policy.check.command",
@@ -417,6 +418,62 @@
         }
       }
     },
+    "GovernanceStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "root": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "GovernanceSummary": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_grant_count": {
+          "type": "integer",
+          "required": true
+        },
+        "degraded_checks": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "non_strict_reasons": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "posture_tier": {
+          "type": "string",
+          "required": true
+        },
+        "serve_posture": {
+          "type": "string",
+          "required": true
+        },
+        "strict_run": {
+          "type": "boolean",
+          "required": true
+        },
+        "weakened_flags": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        }
+      }
+    },
     "HarnessResolveParams": {
       "type": "object",
       "required": false,
@@ -581,6 +638,53 @@
       "type": "object",
       "required": false,
       "fields": {
+        "governance": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "active_grant_count": {
+              "type": "integer",
+              "required": true
+            },
+            "degraded_checks": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "non_strict_reasons": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "posture_tier": {
+              "type": "string",
+              "required": true
+            },
+            "serve_posture": {
+              "type": "string",
+              "required": true
+            },
+            "strict_run": {
+              "type": "boolean",
+              "required": true
+            },
+            "weakened_flags": {
+              "type": "array",
+              "required": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
         "managed_providers": {
           "type": "array",
           "required": false,
