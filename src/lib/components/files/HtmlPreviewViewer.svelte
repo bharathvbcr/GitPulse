@@ -2,7 +2,6 @@
   import { tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import {
-    Eye,
     Code,
     Columns,
     Rows2,
@@ -63,7 +62,11 @@
     type InlinedAssetResult,
     type PreparedHtmlDocument,
   } from "../../files/htmlPreview";
+  import { formatBytes } from "../../files/previewState";
   import CodeViewer from "./CodeViewer.svelte";
+  import PreviewModeSwitch from "./PreviewModeSwitch.svelte";
+  import PreviewSplitPane from "./PreviewSplitPane.svelte";
+  import "./previewGrid.css";
   import ScrollCue from "../ScrollCue.svelte";
 
   let {
@@ -158,11 +161,9 @@
   let htmlBar: HTMLDivElement | undefined = $state();
   let subBar: HTMLDivElement | undefined = $state();
   let viewportEl: HTMLDivElement | undefined = $state();
-  let splitHostEl: HTMLDivElement | undefined = $state();
   let viewportWidth = $state(0);
   let viewportHeight = $state(0);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  let stopSplitDrag: (() => void) | null = null;
 
   let previewedContent = $state(untrack(() => rawContent));
   let inlinedAssets = $state<InlinedAssetResult>(EMPTY_ASSETS);
@@ -381,12 +382,6 @@
   const splitChoice = $derived(resolveHtmlSplitDirection(viewportWidth, preferredSplitDirection));
   const effectiveSplitDirection = $derived(splitChoice.direction);
   const canToggleSplitDirection = $derived(splitChoice.canToggle);
-  const modeButtonClass = $derived(
-    layout.toolbar === "stacked"
-      ? "gp-seg-btn flex flex-1 min-w-0 items-center justify-center gap-1 px-2!"
-      : "gp-seg-btn flex items-center gap-1 @md/htmlview:gap-1.5 px-2! @md/htmlview:px-2.5!",
-  );
-  const modeLabelClass = $derived(layout.toolbar === "stacked" ? "hidden @3xs/htmlview:inline truncate" : "");
 
   const activePresetSpec = $derived(
     HTML_VIEWPORT_PRESETS.find((preset) => preset.id === viewportPreset) ?? HTML_VIEWPORT_PRESETS[0],
@@ -475,133 +470,27 @@
     }
   }
 
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    return `${(bytes / 1024).toFixed(1)} KiB`;
-  }
-
-  function startSplitDrag(event: PointerEvent, axis: "horizontal" | "vertical") {
-    if (event.button !== 0 || !splitHostEl) return;
-    event.preventDefault();
-    stopSplitDrag?.();
-    const host = splitHostEl;
-    isDraggingSplit = true;
-    const onMove = (moveEvent: PointerEvent) => {
-      const rect = host.getBoundingClientRect();
-      if (axis === "horizontal") {
-        if (rect.width <= 0) return;
-        const pct = ((moveEvent.clientX - rect.left) / rect.width) * 100;
-        splitRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      } else {
-        if (rect.height <= 0) return;
-        const pct = ((moveEvent.clientY - rect.top) / rect.height) * 100;
-        splitVerticalRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      }
-    };
-    const cleanup = () => {
-      isDraggingSplit = false;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      if (stopSplitDrag === cleanup) stopSplitDrag = null;
-    };
-    stopSplitDrag = cleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
-  }
-
   $effect(() => {
     return () => {
       assetGuard?.cancel();
-      stopSplitDrag?.();
       if (copiedTimer) clearTimeout(copiedTimer);
     };
   });
-
-  function handleSplitSashKeydown(event: KeyboardEvent, axis: "horizontal" | "vertical") {
-    if (axis === "horizontal") {
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        splitRatio = Math.max(25, splitRatio - 5);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        splitRatio = Math.min(75, splitRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitRatio = 75;
-      }
-    } else {
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        splitVerticalRatio = Math.max(25, splitVerticalRatio - 5);
-      } else if (event.key === "ArrowDown") {
-        event.preventDefault();
-        splitVerticalRatio = Math.min(75, splitVerticalRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitVerticalRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitVerticalRatio = 75;
-      }
-    }
-  }
 </script>
 
 {#snippet modeSwitch()}
-  <div class="gp-segmented" role="group" aria-label="HTML view mode" data-html-modes={layout.toolbar}>
-    <button
-      type="button"
-      onclick={() => setMode("preview")}
-      aria-pressed={viewMode === "preview"}
-      aria-label="Preview"
-      class={modeButtonClass}
-      data-active={viewMode === "preview"}
-      data-testid="html-mode-preview"
-      title="Live HTML preview"
-    >
-      <Eye size={12} />
-      <span class={modeLabelClass}>Preview</span>
-    </button>
-
-    <button
-      type="button"
-      onclick={() => setMode("split")}
-      aria-pressed={viewMode === "split"}
-      aria-label="Code and Preview"
-      class={modeButtonClass}
-      data-active={viewMode === "split"}
-      data-testid="html-mode-split"
-      title={effectiveSplitDirection === "vertical"
-        ? "Split view: HTML code above live preview"
-        : "Split view: HTML code and live preview side by side"}
-    >
-      {#if effectiveSplitDirection === "vertical"}
-        <Rows2 size={12} />
-      {:else}
-        <Columns size={12} />
-      {/if}
-      <span class={modeLabelClass}>Split</span>
-    </button>
-
-    <button
-      type="button"
-      onclick={() => setMode("code")}
-      aria-pressed={viewMode === "code"}
-      aria-label="Code"
-      class={modeButtonClass}
-      data-active={viewMode === "code"}
-      data-testid="html-mode-code"
-      title="HTML source editor with line numbers and find"
-    >
-      <Code size={12} />
-      <span class={modeLabelClass}>Code</span>
-    </button>
-  </div>
+  <PreviewModeSwitch
+    prefix="html"
+    {viewMode}
+    toolbarLayout={layout.toolbar}
+    {effectiveSplitDirection}
+    onSelect={(mode) => setMode(mode)}
+    groupAriaLabel="HTML view mode"
+    previewTitle="Live HTML preview"
+    splitVerticalTitle="Split view: HTML code above live preview"
+    splitHorizontalTitle="Split view: HTML code and live preview side by side"
+    codeTitle="HTML source editor with line numbers and find"
+  />
 {/snippet}
 
 {#snippet previewFrame()}
@@ -810,7 +699,7 @@
       >
         <div
           class="flex-1 min-h-0 min-w-0 rounded-xl border border-edgeStrong shadow-card overflow-hidden {canvasSurface === 'grid'
-            ? 'html-grid-surface'
+            ? 'preview-grid-surface html-grid-surface'
             : ''}"
           data-html-canvas={canvasSurface}
         >
@@ -846,7 +735,7 @@
             <span class="tabular-nums">{targetW} × {targetH} px · {zoom}%</span>
           </div>
           <div
-            class="overflow-hidden {canvasSurface === 'grid' ? 'html-grid-surface' : ''}"
+            class="overflow-hidden {canvasSurface === 'grid' ? 'preview-grid-surface html-grid-surface' : ''}"
             style="width: {Math.round(targetW * scale)}px; height: {Math.round(targetH * scale)}px;"
             data-html-canvas={canvasSurface}
           >
@@ -1110,23 +999,15 @@
         />
       </div>
     {:else}
-      <!-- Split View: Side-by-side or stacked (user-toggleable when wide, stacked when narrow) — both with draggable split sash -->
-      <div
-        bind:this={splitHostEl}
-        class="flex-1 flex {effectiveSplitDirection === 'vertical'
-          ? 'flex-col overflow-hidden'
-          : 'flex-row overflow-hidden'} min-h-0 min-w-0"
-        data-html-split={effectiveSplitDirection}
+      <PreviewSplitPane
+        prefix="html"
+        direction={effectiveSplitDirection}
+        bind:splitRatio
+        bind:splitVerticalRatio
+        bind:isDragging={isDraggingSplit}
+        previewPane={previewFrame}
       >
-        <div
-          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] overflow-hidden {effectiveSplitDirection === 'vertical'
-            ? 'w-full min-w-0 min-h-0 shrink-0'
-            : 'h-full min-h-0 min-w-0 shrink-0'}"
-          style={effectiveSplitDirection === "horizontal"
-            ? `width: ${splitRatio}%;`
-            : `height: ${splitVerticalRatio}%;`}
-          data-html-split-code
-        >
+        {#snippet codePane()}
           <CodeViewer
             {filePath}
             content={sourceContent}
@@ -1142,59 +1023,8 @@
             {revealTarget}
             {onSendSelectionToAgent}
           />
-        </div>
-
-        {#if effectiveSplitDirection === "horizontal"}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="vertical"
-            aria-label="Resize HTML code and preview panes (double-click to reset)"
-            aria-valuenow={Math.round(splitRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
-            class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
-            onpointerdown={(e) => startSplitDrag(e, "horizontal")}
-            ondblclick={() => (splitRatio = 50)}
-            onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
-          >
-            <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
-          </div>
-        {:else}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="horizontal"
-            aria-label="Resize HTML code and preview panes vertically (double-click to reset)"
-            aria-valuenow={Math.round(splitVerticalRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
-            class="h-1.5 shrink-0 flex items-center justify-center cursor-row-resize select-none group"
-            onpointerdown={(e) => startSplitDrag(e, "vertical")}
-            ondblclick={() => (splitVerticalRatio = 50)}
-            onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
-          >
-            <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
-          </div>
-        {/if}
-
-        <div
-          class="flex flex-col overflow-hidden {effectiveSplitDirection === 'vertical'
-            ? 'flex-1 w-full min-w-0 min-h-0'
-            : 'flex-1 h-full min-h-0 min-w-0'}"
-          data-html-split-preview
-        >
-          {@render previewFrame()}
-        </div>
-      </div>
+        {/snippet}
+      </PreviewSplitPane>
     {/if}
   </div>
 </div>
@@ -1213,18 +1043,7 @@
     background-color: transparent;
   }
   .html-grid-surface {
-    background-color: Canvas;
     color-scheme: light;
-    background-image:
-      linear-gradient(45deg, rgb(var(--c-border) / 0.25) 25%, transparent 25%),
-      linear-gradient(-45deg, rgb(var(--c-border) / 0.25) 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, rgb(var(--c-border) / 0.25) 75%),
-      linear-gradient(-45deg, transparent 75%, rgb(var(--c-border) / 0.25) 75%);
-    background-size: 16px 16px;
-    background-position:
-      0 0,
-      0 8px,
-      8px -8px,
-      -8px 0;
+    --preview-grid-tile: rgb(var(--c-border) / 0.25);
   }
 </style>
