@@ -134,17 +134,17 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
 });
 
 describe("Launch at login row (SO-5)", () => {
-  const settings = read("SettingsModal.svelte");
+  const workspace = read("settings/WorkspaceSettingsPanel.svelte");
 
   it("is seeded as loading, not as an unreadable plugin", () => {
-    expect(settings).toContain('$state<LaunchAtLogin>({ state: "loading" })');
-    expect(settings).not.toContain("still reading");
+    expect(workspace).toContain('$state<LaunchAtLogin>({ state: "loading" })');
+    expect(workspace).not.toContain("still reading");
   });
 
   it("renders from describeLaunchAtLogin and does not re-seed on open", () => {
-    expect(settings).toContain("describeLaunchAtLogin(launchAtLogin)");
-    expect(settings).toContain("disabled={launchRow.disabled}");
-    expect(settings.match(/state: "loading"/g)).toHaveLength(1);
+    expect(workspace).toContain("describeLaunchAtLogin(launchAtLogin)");
+    expect(workspace).toContain("disabled={launchRow.disabled}");
+    expect(workspace.match(/state: "loading"/g)).toHaveLength(1);
   });
 });
 

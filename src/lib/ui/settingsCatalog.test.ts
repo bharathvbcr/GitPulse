@@ -72,12 +72,33 @@ describe("matchSettings", () => {
   });
 
   it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
+    // Searching "code" should hand back the Code & Git panel intact, not just the
     // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
+    const code = SETTINGS_CATALOG.filter((entry) => entry.section === "code");
+    expect(matchSettings("code").settings).toEqual(
+      expect.arrayContaining(code.map((entry) => entry.id)),
     );
+  });
+
+  it("keeps terminal search on the Terminal section with no duplicate Appearance terminal ids", () => {
+    const ids = new Set(SETTINGS_CATALOG.map((entry) => entry.id));
+    for (const removed of [
+      "terminal-font-size",
+      "terminal-line-height",
+      "terminal-scrollback",
+      "terminal-agent-scrollback",
+      "terminal-ligatures",
+      "terminal-copy-on-select",
+      "terminal-screen-reader",
+    ]) {
+      expect(ids.has(removed), `${removed} should be removed`).toBe(false);
+    }
+    expect(matchSettings("scrollback").sections).toContain("terminal");
+    expect(matchSettings("scrollback").sections).not.toContain("appearance");
+    expect(matchSettings("scrollback").settings).toContain("terminal-type");
+    expect(matchSettings("ligatures").settings).toContain("terminal-type");
+    expect(matchSettings("copy on select").settings).toContain("terminal-input");
+    expect(matchSettings("screen reader").settings).toContain("terminal-input");
   });
 
   it("returns nothing, and no sections, when nothing matches", () => {
@@ -238,13 +259,13 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
+    // "workspace" matches the section by name, which keeps all of its controls —
     // that shortcut must still not resurrect a gated one.
-    const result = matchSettings("layout", WITHOUT_DOCK);
+    const result = matchSettings("workspace", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
   });
 
