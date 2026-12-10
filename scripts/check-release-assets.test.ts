@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
+import { expectedMacOSBundleVersion } from "./check-release-version.mjs";
 import {
   BudgetExhausted,
   PLATFORM_INSTALLERS,
@@ -187,9 +188,12 @@ describe("installer manifest follows the release matrix", () => {
     // not a leg, under a name written out in full.
     const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
     const builds = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-    const legs = [...builds.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
+    const releaseJob = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  windows-arch:"));
+    const winBundleJob = workflow.slice(workflow.indexOf("\n  windows-bundle:"), workflow.indexOf("\n  macos-frontend:"));
+    const legs = [...`${releaseJob}\n${winBundleJob}`.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
     const named = [...builds.matchAll(/^ {10}name: release-assets-([a-z0-9-]+)$/gm)].map((match) => match[1]);
-    expect(builds).toContain("          name: release-assets-${{ matrix.platform }}\n");
+    expect(releaseJob).toContain("          name: release-assets-${{ matrix.platform }}\n");
+    expect(winBundleJob).toContain("          name: release-assets-${{ matrix.platform }}\n");
     expect(legs).toHaveLength(4);
     expect(named).toEqual(["macos-latest"]);
     expect([...legs, ...named].sort()).toEqual(Object.keys(PLATFORM_INSTALLERS).sort());
@@ -492,7 +496,7 @@ function arMember(name: string, data: Buffer): Buffer {
 const infoPlist = (
   version = VERSION,
   identifier = "dev.vbcr.waylode",
-  bundleVersion = version,
+  bundleVersion = expectedMacOSBundleVersion(version),
 ) =>
   Buffer.from(
     `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n  <key>CFBundleShortVersionString</key>\n  <string>${version}</string>\n  <key>CFBundleVersion</key>\n  <string>${bundleVersion}</string>\n  <key>CFBundleIdentifier</key>\n  <string>${identifier}</string>\n</dict></plist>\n`,
@@ -1283,24 +1287,22 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
       invalid: false,
       violations: [
         "plist-version: expected 1.2.3-beta.1, found 9.9.9",
-        "plist-bundle-version: expected 1.2.3-beta.1, found 8.8.8",
+        "plist-bundle-version: expected 1.2.3.1, found 8.8.8",
         "plist-identifier: expected dev.vbcr.waylode, found com.legacy.app",
       ],
     });
 
     const betaApp = makeApp((appDir) => {
-      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1"));
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1", "dev.vbcr.waylode", "1.2.3.1"));
     });
     expect(
       inspectAppBundle({ appPath: betaApp, binaries: BINS, expectedVersion: "1.2.3-beta.1", expectedIdentifier: "dev.vbcr.waylode" }),
     ).toEqual({ ok: true, invalid: false, violations: [] });
   });
 
-  // Info.plist of the real 0.2.0-beta.2 universal bundle (built from e7354a5d1 with
-  // @tauri-apps/cli 2.13.0), trimmed to the keys that matter plus the nested document
-  // types the parser must step over. The bundler wrote the suffixed version to BOTH keys;
-  // an earlier expectation that CFBundleVersion is "0.2.0" refused this very bundle.
-  const REAL_BETA2_PLIST = [
+  // Info.plist for a 0.2.0-beta.2 universal bundle with numeric CFBundleVersion
+  // set via bundle.macOS.bundleVersion = "0.2.0.2" for Apple notarization.
+  const NUMERIC_BETA2_PLIST = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<plist version="1.0">',
     "<dict>",
@@ -1316,21 +1318,21 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     "\t<key>CFBundleShortVersionString</key>",
     "\t<string>0.2.0-beta.2</string>",
     "\t<key>CFBundleVersion</key>",
-    "\t<string>0.2.0-beta.2</string>",
+    "\t<string>0.2.0.2</string>",
     "</dict>",
     "</plist>",
   ].join("\n");
 
-  it("accepts the real prerelease bundle plist, which carries the full suffixed version in both keys", () => {
+  it("accepts a prerelease bundle plist carrying period-separated integers in CFBundleVersion", () => {
     const real = makeApp((appDir) => {
-      writeFileSync(path.join(appDir, "Contents", "Info.plist"), REAL_BETA2_PLIST);
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), NUMERIC_BETA2_PLIST);
     });
     expect(
       inspectAppBundle({ appPath: real, binaries: BINS, expectedVersion: "0.2.0-beta.2", expectedIdentifier: "dev.vbcr.waylode" }),
     ).toEqual({ ok: true, invalid: false, violations: [] });
   });
 
-  it("still refuses a genuinely wrong version: a stable release carrying a beta, or a beta carrying the wrong number", () => {
+  it("refuses a prerelease suffix in CFBundleVersion and any genuinely wrong version", () => {
     const check = (plist: string, expectedVersion: string) =>
       inspectAppBundle({
         appPath: makeApp((appDir) => writeFileSync(path.join(appDir, "Contents", "Info.plist"), plist)),
@@ -1338,16 +1340,19 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
         expectedVersion,
         expectedIdentifier: "dev.vbcr.waylode",
       }).violations;
-    expect(check(REAL_BETA2_PLIST, "0.2.0")).toEqual([
+    expect(check(NUMERIC_BETA2_PLIST, "0.2.0")).toEqual([
       "plist-version: expected 0.2.0, found 0.2.0-beta.2",
-      "plist-bundle-version: expected 0.2.0, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0, found 0.2.0.2",
     ]);
-    expect(check(REAL_BETA2_PLIST, "0.2.0-beta.3")).toEqual([
+    expect(check(NUMERIC_BETA2_PLIST, "0.2.0-beta.3")).toEqual([
       "plist-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
-      "plist-bundle-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0.3, found 0.2.0.2",
     ]);
-    expect(check(REAL_BETA2_PLIST.replace("<string>0.2.0-beta.2</string>\n</dict>", "<string>0.2.0</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
-      "plist-bundle-version: expected 0.2.0-beta.2, found 0.2.0",
+    expect(check(NUMERIC_BETA2_PLIST.replace("<string>0.2.0.2</string>\n</dict>", "<string>0.2.0-beta.2</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
+      "plist-bundle-version: expected 0.2.0.2, found 0.2.0-beta.2",
+    ]);
+    expect(check(NUMERIC_BETA2_PLIST.replace("<string>0.2.0.2</string>\n</dict>", "<string>0.2.0</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
+      "plist-bundle-version: expected 0.2.0.2, found 0.2.0",
     ]);
   });
 

@@ -131,6 +131,36 @@ export function msiVersion(version) {
 }
 
 /**
+ * The numeric `CFBundleVersion` a beta must carry in tauri.conf.json's
+ * `bundle.macOS.bundleVersion`, or null for a stable release, which needs none.
+ *
+ * Apple's notarization and Info.plist rules require period-separated integers
+ * in `CFBundleVersion`, whereas a beta's `version` carries `-beta.N`. Mapping
+ * `X.Y.Z-beta.N` to `X.Y.Z.N` keeps `CFBundleVersion` strictly numeric and
+ * aligned with `msiVersion`; stable `X.Y.Z` is already period-separated
+ * integers and Tauri uses `version` as the default `CFBundleVersion`.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function macosBundleVersion(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed || parsed.beta === null) return null;
+  return `${parsed.major}.${parsed.minor}.${parsed.patch}.${parsed.beta}`;
+}
+
+/**
+ * The expected numeric `CFBundleVersion` written into `Info.plist` for any
+ * release version: `X.Y.Z.N` for `X.Y.Z-beta.N`, and `X.Y.Z` for stable `X.Y.Z`.
+ *
+ * @param {string} version
+ * @returns {string}
+ */
+export function expectedMacOSBundleVersion(version) {
+  return macosBundleVersion(version) ?? version;
+}
+
+/**
  * A tag this repo's release workflow can trigger on (`tags: ['v*']`), carrying
  * a stable `X.Y.Z` or beta `X.Y.Z-beta.N` version. Any other suffix is
  * rejected rather than guessed at.
@@ -241,6 +271,40 @@ export function checkMsiVersion(version, tauriConfPath) {
     violations.push(`beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`);
   }
   return violations;
+}
+
+/**
+ * The macOS bundleVersion rules the app version and `bundle.macOS.bundleVersion`
+ * must meet together. Checked on every run so a beta cannot ship with a
+ * non-numeric `-beta.N` suffix in `CFBundleVersion`, and a stable release
+ * cannot carry a stale beta override.
+ *
+ * @param {string} version the agreed app version
+ * @param {string} tauriConfPath
+ * @returns {string[]} violations
+ */
+export function checkMacOSBundleVersion(version, tauriConfPath) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return [];
+  let bundleVersion;
+  try {
+    const conf = /** @type {{ bundle?: { macOS?: { bundleVersion?: unknown } | null } }} */ (readJson(tauriConfPath));
+    bundleVersion = conf.bundle?.macOS?.bundleVersion ?? null;
+  } catch {
+    return [];
+  }
+  const expected = macosBundleVersion(version);
+  if (expected === null && bundleVersion !== null) {
+    return [
+      `stable ${version} must not set bundle.macOS.bundleVersion (found ${JSON.stringify(bundleVersion)}); macOS takes the app version`,
+    ];
+  }
+  if (expected !== null && bundleVersion !== expected) {
+    return [
+      `beta ${version} needs bundle.macOS.bundleVersion = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(bundleVersion)}): Apple CFBundleVersion requires period-separated integers`,
+    ];
+  }
+  return [];
 }
 
 /**
@@ -683,6 +747,7 @@ export function runVersionCheck({ sources, tag }) {
         : null;
   if (msiTargetVersion !== null) {
     violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
+    violations.push(...checkMacOSBundleVersion(msiTargetVersion, sources.tauriConfPath));
     violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
   }
 

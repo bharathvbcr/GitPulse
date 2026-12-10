@@ -9,6 +9,8 @@ import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
   discoverPluginPackages,
+  expectedMacOSBundleVersion,
+  macosBundleVersion,
   msiVersion,
   parseCargoLockVersion,
   parseCargoTomlVersion,
@@ -55,6 +57,8 @@ async function scratchTree(
     pluginCodex: string;
     /** `bundle.windows.wix.version`; omitted when undefined. */
     wix: string;
+    /** `bundle.macOS.bundleVersion`; omitted when undefined. */
+    bundleVersion: string;
     /** `bundle.targets`; omitted when undefined unless defaulted for a beta. */
     targets: "all" | readonly string[];
   }> = {},
@@ -81,6 +85,7 @@ async function scratchTree(
     JSON.stringify({ name: CRATE_NAME, version: v.pkg }, null, 2),
   );
   const bundle: Record<string, unknown> = {};
+  if (v.bundleVersion !== undefined) bundle.macOS = { signingIdentity: "-", bundleVersion: v.bundleVersion };
   if (v.wix !== undefined) bundle.windows = { wix: { version: v.wix } };
   if (v.targets !== undefined) bundle.targets = v.targets;
   await writeFile(
@@ -398,7 +403,7 @@ describe("release version gate", () => {
     expect(suffixed.stdout).toMatch(/must be v<major>\.<minor>\.<patch> or v<major>\.<minor>\.<patch>-beta\.<n>/);
   });
 
-  it("passes a beta tree whose MSI version and bundle targets match the beta rules", async () => {
+  it("passes a beta tree whose MSI version, macOS bundleVersion, and bundle targets match the beta rules", async () => {
     const beta = "0.2.0-beta.3";
     const dir = await scratchTree("beta", {
       pkg: beta,
@@ -409,11 +414,36 @@ describe("release version gate", () => {
       pluginClaude: beta,
       pluginCodex: beta,
       wix: "0.2.0.3",
+      bundleVersion: "0.2.0.3",
       targets: BETA_BUNDLE_TARGETS,
     });
     const { code, stdout } = await runScript(["--root", dir, "--tag", "v0.2.0-beta.3"]);
     expect(code).toBe(0);
     expect(stdout).toMatch(/agree on 0\.2\.0-beta\.3 and match tag v0\.2\.0-beta\.3/);
+  });
+
+  it("fails a beta whose macOS bundleVersion is missing or stale, and a stable carrying one", async () => {
+    const beta = "0.2.0-beta.3";
+    const all = {
+      pkg: beta,
+      tauri: beta,
+      cargoToml: beta,
+      cargoLock: beta,
+      plugin: beta,
+      pluginClaude: beta,
+      pluginCodex: beta,
+      wix: "0.2.0.3",
+      targets: BETA_BUNDLE_TARGETS,
+    };
+    const missing = await runScript(["--root", await scratchTree("beta-no-bundlever", all)]);
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.macOS\.bundleVersion = "0\.2\.0\.3".*found null/);
+    const stale = await runScript(["--root", await scratchTree("beta-stale-bundlever", { ...all, bundleVersion: "0.2.0.2" })]);
+    expect(stale.code).toBe(1);
+    expect(stale.stdout).toMatch(/found "0\.2\.0\.2"/);
+    const stableWithBundleVer = await runScript(["--root", await scratchTree("stable-bundlever", { bundleVersion: "0.4.2.1", targets: "all" })]);
+    expect(stableWithBundleVer.code).toBe(1);
+    expect(stableWithBundleVer.stdout).toMatch(/stable 0\.4\.2 must not set bundle\.macOS\.bundleVersion/);
   });
 
   it("fails a beta whose MSI version is missing or names another beta", async () => {
@@ -610,11 +640,15 @@ describe("manifest parsers", () => {
 });
 
 
-it("maps a beta to its MSI version and a stable to none", () => {
+it("maps a beta to its MSI and macOS bundle versions and a stable to none", () => {
   expect(msiVersion("0.2.0-beta.1")).toBe("0.2.0.1");
   expect(msiVersion("1.4.12-beta.65535")).toBe("1.4.12.65535");
   expect(msiVersion("0.2.0")).toBeNull();
   expect(msiVersion("0.2.0-rc.1")).toBeNull();
+  expect(macosBundleVersion("0.2.0-beta.2")).toBe("0.2.0.2");
+  expect(macosBundleVersion("0.2.0")).toBeNull();
+  expect(expectedMacOSBundleVersion("0.2.0-beta.2")).toBe("0.2.0.2");
+  expect(expectedMacOSBundleVersion("0.2.0")).toBe("0.2.0");
 });
 
 it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])("rejects noncanonical or unsafe release tag %s", tag => {
