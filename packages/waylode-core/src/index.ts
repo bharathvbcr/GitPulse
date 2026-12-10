@@ -5,3 +5,4 @@ export * from "./agents/capabilities";
 export * from "./agents/plane";
 export * from "./diff/wordDiff";
 export * from "./client/ControlPlaneClient";
+export * from "./client/TunnelSessionSupervisor";

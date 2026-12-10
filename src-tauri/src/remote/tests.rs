@@ -33,12 +33,14 @@ use super::revocations::{
     TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
+    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once,
+    run_host_tunnel_once_with_timeouts, sign_relay_request, ApprovalChannel, ApprovalDecisionKind,
+    ApprovalTicket, ControlPlaneEvent, FrameClass, HostEpochAnnounce, HostNoiseManager,
+    HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff, RelayWireMessage,
     SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, HOST_EPOCH_HEADER,
+    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 use super::{run_relay_mode, run_relay_with_trust_anchor};
 use crate::daemon_lock;
@@ -854,6 +856,11 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     .await;
     srv.await.unwrap();
     assert!(matches!(end2, TunnelSessionEnd::GoingAway(_)));
+    let released_after_1001 = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        released_after_1001.is_released(),
+        "GoingAway (1001) must release remote-approval.state to native: {released_after_1001:?}"
+    );
 
     let (full, uri) = build_host_tunnel_url("wss://relay.gitpulse.dev/", 9, 42).unwrap();
     assert_eq!(
@@ -864,6 +871,176 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn tunnel_advertises_host_epoch_on_connect_and_on_advance_epoch() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x46u8; 32];
+    let host_x_secret = [0x56u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let seen_epoch_hdr = Arc::new(Mutex::new(String::new()));
+    let seen_epoch_hdr_srv = Arc::clone(&seen_epoch_hdr);
+    let (announce_tx, mut announce_rx) = mpsc::channel::<HostEpochAnnounce>(4);
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                  resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let epoch_hdr = req
+                    .headers()
+                    .get(HOST_EPOCH_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *seen_epoch_hdr_srv.lock().unwrap() = epoch_hdr;
+                Ok(resp)
+            },
+        )
+        .await
+        .unwrap();
+
+        let (_sink, mut src) = ws.split();
+        while let Some(Ok(msg)) = src.next().await {
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(RelayWireMessage::HostEpochAnnounce(ann)) =
+                        serde_json::from_str::<RelayWireMessage>(&text)
+                    {
+                        let _ = announce_tx.send(ann).await;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-5", 5)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-5".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 5,
+        after_seq: 0,
+    };
+
+    let mgr_bumper = Arc::clone(&mgr_arc);
+    let bumper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let next = mgr_bumper.lock().unwrap().advance_epoch();
+        assert_eq!(next, 6);
+        let ann = tokio::time::timeout(Duration::from_secs(2), announce_rx.recv())
+            .await
+            .expect("must receive HostEpochAnnounce")
+            .expect("channel open");
+        assert_eq!(ann.host_device, "host-mac-5");
+        assert_eq!(ann.host_epoch, 6);
+        assert_eq!(ann.msg_type, "host_epoch_announce");
+        let _ = shutdown_tx.send(true);
+    });
+
+    let end = run_host_tunnel_once_with_timeouts(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        None,
+        shutdown_rx,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .await;
+
+    bumper.await.unwrap();
+    srv.await.unwrap();
+    assert_eq!(end, TunnelSessionEnd::Shutdown);
+    assert_eq!(seen_epoch_hdr.lock().unwrap().as_str(), "5");
+}
+
+#[tokio::test]
+async fn tunnel_watchdog_detects_missing_pong_and_releases_approval_state() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x47u8; 32];
+    let host_x_secret = [0x57u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (hold_tx, mut hold_rx) = watch::channel(false);
+
+    // True half-open peer: completes WS handshake, then stops reading/writing so
+    // tungstenite never auto-replies with Message::Pong until the test releases it.
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = hold_rx.changed().await;
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-watchdog", 3)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-watchdog".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 3,
+        after_seq: 0,
+    };
+
+    let end = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_host_tunnel_once_with_timeouts(
+            &params,
+            &trust,
+            &rev_arc,
+            &mgr_arc,
+            &snap,
+            None,
+            None,
+            shutdown_rx,
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+        ),
+    )
+    .await
+    .expect("watchdog must exit promptly on half-open socket");
+
+    let _ = hold_tx.send(true);
+    srv.await.unwrap();
+
+    match end {
+        TunnelSessionEnd::TransportError(msg) => {
+            assert!(msg.contains("heartbeat timeout"), "unexpected msg: {msg}");
+        }
+        other => panic!("expected TransportError(heartbeat timeout), got {other:?}"),
+    }
+
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        persisted.is_released(),
+        "half-open timeout must release remote-approval.state to ReleasedToNative: {persisted:?}"
+    );
+    let json = serde_json::to_string(&persisted).unwrap();
+    assert!(json.contains("heartbeat_timeout"), "{json}");
 }
 
 // ---------------------------------------------------------------------------

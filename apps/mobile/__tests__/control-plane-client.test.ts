@@ -110,8 +110,8 @@ function createHarness() {
 }
 
 describe("ControlPlaneClient state machine", () => {
-  it("handles cursor_gap by requesting snapshot_resync_req and replacing state on inbox_snapshot", () => {
-    const { client, sent, getSocket } = createHarness();
+  it("handles cursor_gap with newer current_epoch by resetting lastSeq, re-handshaking, and replacing state on inbox_snapshot", () => {
+    const { client, sent, urls, getSocket } = createHarness();
     client.connect();
     getSocket().onopen?.();
 
@@ -119,7 +119,7 @@ describe("ControlPlaneClient state machine", () => {
     expect(sent.some((m) => m.type === "snapshot_resync_req")).toBe(true);
     sent.length = 0;
 
-    // Seed a stale ticket
+    // Seed a stale ticket at epoch 1, seq 5
     client.applyEvent({
       type: "approval_created",
       host_epoch: 1,
@@ -127,8 +127,10 @@ describe("ControlPlaneClient state machine", () => {
       ticket: makeTicket("tkt-stale"),
     });
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-stale"]);
+    expect(client.getState().lastSeq).toBe(5);
 
-    // Relay reports cursor_gap
+    const prevGen = client.getConnectionGeneration();
+    // Relay reports cursor_gap with newer epoch -> resets lastSeq to 0 & re-handshakes Noise IK
     client.applyEvent({
       type: "cursor_gap",
       current_epoch: 2,
@@ -136,14 +138,20 @@ describe("ControlPlaneClient state machine", () => {
       latest_seq: 55,
     });
 
+    expect(client.getConnectionGeneration()).toBe(prevGen + 1);
     expect(client.getState().resyncing).toBe(true);
     expect(client.getState().hostEpoch).toBe(2);
+    expect(client.getState().lastSeq).toBe(0);
+    expect(urls[urls.length - 1]).toContain("after_epoch=2&after_seq=0");
+    expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
+
+    // New generation socket completes Noise IK handshake and requests snapshot at epoch 2, seq 0
+    getSocket().onopen?.();
     expect(sent).toContainEqual({
       type: "snapshot_resync_req",
       after_epoch: 2,
-      after_seq: 5,
+      after_seq: 0,
     });
-    expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
 
     // Authoritative host inbox_snapshot arrives with current open ticket
     client.applyEvent({
@@ -158,6 +166,36 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().resyncing).toBe(false);
     expect(client.getState().lastSeq).toBe(55);
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-fresh"]);
+  });
+
+  it("handles same-epoch cursor_gap on the existing socket without re-handshaking", () => {
+    const { client, sent, urls, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 2,
+      seq: 10,
+      ticket: makeTicket("tkt-1"),
+    });
+    const genBefore = client.getConnectionGeneration();
+
+    client.applyEvent({
+      type: "cursor_gap",
+      current_epoch: 2,
+      oldest_available_seq: 40,
+      latest_seq: 55,
+    });
+
+    expect(client.getConnectionGeneration()).toBe(genBefore);
+    expect(urls).toHaveLength(1);
+    expect(sent).toContainEqual({
+      type: "snapshot_resync_req",
+      after_epoch: 2,
+      after_seq: 10,
+    });
   });
 
   it("emits a not_applied banner when an approval decision arrives late (Opus P0-1)", () => {
@@ -574,5 +612,296 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+
+  it("discovers host_epoch=5 on cold start via signed relay query and binds first noise_ik_init to <host_id>:5", async () => {
+    const signedPaths: string[] = [];
+    const capturedUrls: string[] = [];
+    const rawSent: string[] = [];
+    const initStreamIds: string[] = [];
+    let rawSocket: RawCarrierSocketLike | null = null;
+    let trackedEpoch = 0;
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-cold",
+      getHostEpoch: () => trackedEpoch,
+      getPairedHost: () => ({
+        hostId: "mac-studio-5",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-5"}',
+      }),
+      fetchImpl: async (url) => {
+        if (url.includes("/v1/tunnel/epoch")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { host_id: "mac-studio-5", host_epoch: 5 };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return validRevocationsResp;
+          },
+        };
+      },
+      createRawSocket: (url) => {
+        capturedUrls.push(url);
+        const sock: RawCarrierSocketLike = {
+          send(data) {
+            rawSent.push(data);
+          },
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest(method, requestUri) {
+          signedPaths.push(`${method} ${requestUri}`);
+          return {
+            "X-GitPulse-Device": "ios-dev-cold",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519Sig==",
+          };
+        },
+        async tunnelInitiatorNew(params) {
+          initStreamIds.push(params.stream_id);
+          expect(params.host_epoch).toBe(5);
+          return { session_id: "noise-cold-5", handshake_init_b64: "initMsg5==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash5==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return `enc(${pt})`;
+        },
+        async tunnelDecrypt(_s, ct) {
+          return ct.replace(/^enc\(/, "").replace(/\)$/, "");
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-cold",
+      transport,
+    });
+    client.subscribe((next) => {
+      trackedEpoch = next.hostEpoch;
+    });
+
+    client.connect();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(signedPaths[0]).toBe("GET /v1/tunnel/epoch?host_id=mac-studio-5");
+    expect(client.getState().hostEpoch).toBe(5);
+    expect(client.getState().lastSeq).toBe(0);
+    expect(capturedUrls[0]).toBe(
+      "wss://relay.gitpulse.dev/v1/tunnel/ws?role=client&after_epoch=5&after_seq=0",
+    );
+
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(initStreamIds).toEqual(["mac-studio-5:5"]);
+    const initFrame = JSON.parse(rawSent[0]!) as Record<string, unknown>;
+    expect(initFrame.type).toBe("noise_ik_init");
+    expect(initFrame.stream_id).toBe("mac-studio-5:5");
+  });
+
+  it("falls back to cursor_gap-triggered Noise IK re-handshake when epoch discovery returns 404", async () => {
+    const rawSockets: RawCarrierSocketLike[] = [];
+    const initStreamIds: string[] = [];
+    let trackedEpoch = 0;
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-legacy",
+      getHostEpoch: () => trackedEpoch,
+      getPairedHost: () => ({
+        hostId: "mac-legacy-1",
+        remoteCertJson: '{"version":2,"device_id":"mac-legacy-1"}',
+      }),
+      fetchImpl: async (url) => {
+        if (url.includes("/v1/tunnel/epoch")) {
+          return {
+            ok: false,
+            status: 404,
+            async json() {
+              return { error: "not_found" };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return validRevocationsResp;
+          },
+        };
+      },
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSockets.push(sock);
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-legacy",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519Sig==",
+          };
+        },
+        async tunnelInitiatorNew(params) {
+          initStreamIds.push(params.stream_id);
+          return { session_id: `sess-${params.host_epoch}`, handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return `enc(${pt})`;
+        },
+        async tunnelDecrypt(_s, ct) {
+          return ct.replace(/^enc\(/, "").replace(/\)$/, "");
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-legacy",
+      transport,
+    });
+    client.subscribe((next) => {
+      trackedEpoch = next.hostEpoch;
+    });
+
+    client.connect();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rawSockets).toHaveLength(1);
+    rawSockets[0]!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(initStreamIds).toEqual(["mac-legacy-1:0"]);
+
+    // Older relay delivers cursor_gap reporting host is at epoch 5 -> triggers Noise IK re-handshake!
+    rawSockets[0]!.onmessage?.({
+      data: JSON.stringify({
+        type: "cursor_gap",
+        current_epoch: 5,
+        oldest_available_seq: 1,
+        latest_seq: 12,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rawSockets).toHaveLength(2);
+    expect(client.getState().hostEpoch).toBe(5);
+    expect(client.getState().lastSeq).toBe(0);
+
+    rawSockets[1]!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(initStreamIds).toEqual(["mac-legacy-1:0", "mac-legacy-1:5"]);
+  });
+
+  it("guards overlapping connect, AppState resume, and network transitions with generation IDs and heartbeat watchdogs", () => {
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    const sockets: Array<EncryptedTunnelSocket & { closedWith: number | null }> = [];
+    const sent: Array<Record<string, unknown>> = [];
+    let nowMs = 10_000;
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-lifecycle",
+      now: () => nowMs,
+      random: () => 0,
+      handshakeTimeoutMs: 4_000,
+      heartbeatIntervalMs: 5_000,
+      heartbeatTimeoutMs: 2_000,
+      scheduleTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number);
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          const sock: EncryptedTunnelSocket & { closedWith: number | null } = {
+            closedWith: null,
+            sendEncryptedEvent(payload) {
+              sent.push(payload);
+            },
+            close(code) {
+              this.closedWith = code ?? 1000;
+            },
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          sockets.push(sock);
+          return sock;
+        },
+      },
+    });
+
+    client.connect();
+    client.handleAppStateChange("active");
+    client.handleNetworkChange(true);
+
+    expect(client.getConnectionGeneration()).toBe(3);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[0]!.closedWith).toBe(1000);
+    expect(sockets[1]!.closedWith).toBe(1000);
+    expect(timers.size).toBe(1);
+
+    // Stale close from socket 0 must not disconnect or spawn duplicate timers
+    sockets[0]!.onclose?.({ code: 1006, reason: "stale" });
+    expect(timers.size).toBe(1);
+
+    // Active socket opens -> replies pong to inbound ping & runs heartbeat watchdog
+    sockets[2]!.onopen?.();
+    expect(client.getState().connectionState).toBe("connected");
+    sent.length = 0;
+
+    sockets[2]!.onmessage?.({ data: JSON.stringify({ type: "ping", ts_ms: 9999 }) });
+    expect(sent).toContainEqual({ type: "pong", ts_ms: 9999 });
+    sent.length = 0;
+
+    // Fire heartbeat interval (5000ms) -> sends encrypted ping, arms pong timeout (2000ms)
+    const firstTimer = timers.entries().next().value!;
+    timers.delete(firstTimer[0]);
+    expect(firstTimer[1].ms).toBe(5_000);
+    firstTimer[1].fn();
+    expect(sent).toContainEqual({ type: "ping", ts_ms: 10_000 });
+
+    // Fire pong timeout (2000ms) without pong -> recycles half-open socket & schedules single reconnect
+    const pongTimer = timers.entries().next().value!;
+    timers.delete(pongTimer[0]);
+    expect(pongTimer[1].ms).toBe(2_000);
+    pongTimer[1].fn();
+    expect(sockets[2]!.closedWith).toBe(4000);
+    expect(client.getState().connectionState).toBe("disconnected");
+    expect(timers.size).toBe(1);
   });
 });

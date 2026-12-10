@@ -77,6 +77,15 @@ pub const WS_CLOSE_REVOKED_OR_DOWNGRADED: u16 = 4003;
 /// WS close code sent by `gitpulse-relay` on graceful server drain/restart.
 pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 
+/// HTTP header advertising the host's authoritative `host_epoch` on WS upgrade.
+pub const HOST_EPOCH_HEADER: &str = "X-GitPulse-Host-Epoch";
+
+/// Default interval between outbound host WebSocket `Message::Ping` frames.
+pub const HOST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default deadline to receive `Message::Pong` (or inbound traffic) after a ping.
+pub const HOST_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Minimum reconnect backoff delay (`250ms`).
 pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
 
@@ -86,12 +95,25 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Zero-knowledge host epoch metadata advertisement emitted when
+/// [`HostNoiseManager::advance_epoch`] increments the host epoch mid-session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEpochAnnounce {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub host_device: String,
+    pub host_epoch: u64,
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
+    /// Host epoch advertisement (`{v: 1, type: "host_epoch_announce", host_device, host_epoch}`).
+    HostEpochAnnounce(HostEpochAnnounce),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
     WakePush(WakePushFrame),
     /// Zero-knowledge encrypted GPTF v1 outer frame (`{v: 1, frame_id, stream_id, ...}`).
@@ -327,15 +349,18 @@ pub struct HostNoiseManager {
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
     msg1_guard: EpochHandshakeReplayGuard,
+    epoch_tx: watch::Sender<u64>,
 }
 
 impl HostNoiseManager {
     pub fn new(host_device_id: impl Into<String>, host_epoch: u64) -> Self {
+        let (epoch_tx, _rx) = watch::channel(host_epoch);
         Self {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
+            epoch_tx,
         }
     }
 
@@ -345,6 +370,11 @@ impl HostNoiseManager {
 
     pub fn host_epoch(&self) -> u64 {
         self.host_epoch
+    }
+
+    /// Subscribes to `host_epoch` updates emitted by [`Self::advance_epoch`].
+    pub fn subscribe_epoch(&self) -> watch::Receiver<u64> {
+        self.epoch_tx.subscribe()
     }
 
     pub fn stream_id(&self) -> String {
@@ -359,6 +389,7 @@ impl HostNoiseManager {
         self.sessions.clear();
         self.msg1_guard =
             EpochHandshakeReplayGuard::new(self.host_epoch, MSG1_REPLAY_GUARD_CAPACITY);
+        let _ = self.epoch_tx.send(self.host_epoch);
         self.host_epoch
     }
 
@@ -443,6 +474,46 @@ impl HostNoiseManager {
             });
         }
         Ok(frames)
+    }
+
+    /// Encrypts a [`ControlPlaneEvent`] for a single active mobile peer.
+    pub fn send_to_mobile(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self
+            .sessions
+            .get_mut(peer_id)
+            .ok_or_else(|| ProtocolError::Noise(format!("no Noise session for '{peer_id}'")))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
@@ -659,28 +730,60 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_timeouts(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+        HOST_HEARTBEAT_INTERVAL,
+        HOST_PONG_TIMEOUT,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection with configurable heartbeat ping interval
+/// and pong/read timeout deadline.
+///
+/// Guarantees that every non-shutdown exit path after marking `Active` writes
+/// [`RemoteApprovalState::ReleasedToNative`] before returning so away-from-desk
+/// approval holds never hang on half-open sockets.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_timeouts(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
+    heartbeat_interval: Duration,
+    pong_timeout: Duration,
 ) -> TunnelSessionEnd {
+    let release_to_native = |reason: String| {
+        let _ = write_remote_approval_state(
+            &params.state_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason,
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+    };
+
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
-            let _ = write_remote_approval_state(
-                &params.state_dir,
-                &RemoteApprovalState::ReleasedToNative {
-                    reason: format!("keychain_locked: {reason}"),
-                    updated_at_ms: now_unix_ms(),
-                },
-            );
+            release_to_native(format!("keychain_locked: {reason}"));
             return TunnelSessionEnd::KeychainLocked(reason);
         }
         KeychainStatus::Unavailable { reason } => {
-            let _ = write_remote_approval_state(
-                &params.state_dir,
-                &RemoteApprovalState::ReleasedToNative {
-                    reason: format!("trust_anchor_unavailable: {reason}"),
-                    updated_at_ms: now_unix_ms(),
-                },
-            );
+            release_to_native(format!("trust_anchor_unavailable: {reason}"));
             return TunnelSessionEnd::KeychainLocked(reason);
         }
         KeychainStatus::Unlocked { .. } => {}
@@ -693,13 +796,7 @@ pub async fn run_host_tunnel_once(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.should_bypass_remote_holds(now_secs) {
             drop(guard);
-            let _ = write_remote_approval_state(
-                &params.state_dir,
-                &RemoteApprovalState::ReleasedToNative {
-                    reason: "revocation_list_stale".into(),
-                    updated_at_ms: now_unix_ms(),
-                },
-            );
+            release_to_native("revocation_list_stale".into());
             return TunnelSessionEnd::RevocationStale;
         }
         guard.current_version()
@@ -709,16 +806,17 @@ pub async fn run_host_tunnel_once(
         Ok(seed) => seed,
         Err(TrustAnchorError::KeychainLocked(reason))
         | Err(TrustAnchorError::Unavailable(reason)) => {
-            let _ = write_remote_approval_state(
-                &params.state_dir,
-                &RemoteApprovalState::ReleasedToNative {
-                    reason: format!("keychain_locked: {reason}"),
-                    updated_at_ms: now_unix_ms(),
-                },
-            );
+            release_to_native(format!("keychain_locked: {reason}"));
             return TunnelSessionEnd::KeychainLocked(reason);
         }
         Err(err) => return TunnelSessionEnd::TransportError(err.to_string()),
+    };
+
+    let (initial_host_epoch, mut epoch_rx) = {
+        let mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (mgr.host_epoch(), mgr.subscribe_epoch())
     };
 
     let (full_url, request_uri) =
@@ -752,6 +850,12 @@ pub async fn run_host_tunnel_once(
             hmap.insert(hname, hval);
         }
     }
+    if let (Ok(hname), Ok(hval)) = (
+        http::header::HeaderName::from_bytes(HOST_EPOCH_HEADER.as_bytes()),
+        initial_host_epoch.to_string().parse(),
+    ) {
+        hmap.insert(hname, hval);
+    }
 
     let connector = match relay_tls_client_config() {
         Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
@@ -765,16 +869,11 @@ pub async fn run_host_tunnel_once(
             Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
         };
 
-    let host_epoch = noise_mgr
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .host_epoch();
-
     let _ = write_remote_approval_state(
         &params.state_dir,
         &RemoteApprovalState::Active {
             host_device: params.host_device_id.clone(),
-            host_epoch,
+            host_epoch: initial_host_epoch,
             revocation_version: rev_version,
             updated_at_ms: now_unix_ms(),
         },
@@ -795,23 +894,72 @@ pub async fn run_host_tunnel_once(
     )
     .await
     {
+        release_to_native(format!("initial_snapshot_failed: {err}"));
         return TunnelSessionEnd::TransportError(err);
     }
+
+    let safe_ping_interval = heartbeat_interval.max(Duration::from_millis(1));
+    let safe_pong_timeout = pong_timeout.max(Duration::from_millis(1));
+    let mut ping_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + safe_ping_interval,
+        safe_ping_interval,
+    );
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pong_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
+                    release_to_native("daemon_shutdown".into());
+                    return TunnelSessionEnd::Shutdown;
+                }
+            }
+            epoch_changed = epoch_rx.changed() => {
+                if epoch_changed.is_ok() {
+                    let new_epoch = *epoch_rx.borrow();
                     let _ = write_remote_approval_state(
                         &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "daemon_shutdown".into(),
+                        &RemoteApprovalState::Active {
+                            host_device: params.host_device_id.clone(),
+                            host_epoch: new_epoch,
+                            revocation_version: rev_version,
                             updated_at_ms: now_unix_ms(),
                         },
                     );
-                    return TunnelSessionEnd::Shutdown;
+                    let announce = RelayWireMessage::HostEpochAnnounce(HostEpochAnnounce {
+                        v: GPTF_VERSION,
+                        msg_type: "host_epoch_announce".into(),
+                        host_device: params.host_device_id.clone(),
+                        host_epoch: new_epoch,
+                    });
+                    if let Ok(json) = serde_json::to_string(&announce) {
+                        if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                            release_to_native(format!("ws_send_epoch_announce: {e}"));
+                            return TunnelSessionEnd::TransportError(format!("ws send epoch announce: {e}"));
+                        }
+                    }
                 }
+            }
+            _ = ping_ticker.tick() => {
+                if let Err(e) = ws_sink.send(Message::Ping(Vec::new().into())).await {
+                    release_to_native(format!("ws_ping_failed: {e}"));
+                    return TunnelSessionEnd::TransportError(format!("ws ping: {e}"));
+                }
+                pong_deadline.get_or_insert_with(|| tokio::time::Instant::now() + safe_pong_timeout);
+            }
+            _ = async {
+                match pong_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let _ = ws_sink.send(Message::Close(None)).await;
+                release_to_native("heartbeat_timeout".into());
+                return TunnelSessionEnd::TransportError(
+                    "ws heartbeat timeout: missing pong".into(),
+                );
             }
             maybe_out = async {
                 match outbound_rx.as_mut() {
@@ -822,6 +970,7 @@ pub async fn run_host_tunnel_once(
                 if let Some(msg) = maybe_out {
                     if let Ok(json) = serde_json::to_string(&msg) {
                         if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                            release_to_native(format!("ws_send_failed: {e}"));
                             return TunnelSessionEnd::TransportError(format!("ws send: {e}"));
                         }
                     }
@@ -830,13 +979,20 @@ pub async fn run_host_tunnel_once(
             maybe_in = ws_source.next() => {
                 match maybe_in {
                     None => {
+                        release_to_native("ws_stream_closed".into());
                         return TunnelSessionEnd::TransportError("ws stream closed".into());
                     }
                     Some(Err(e)) => {
+                        release_to_native(format!("ws_read_error: {e}"));
                         return TunnelSessionEnd::TransportError(format!("ws read: {e}"));
                     }
+                    Some(Ok(Message::Pong(_))) => {
+                        pong_deadline = None;
+                    }
                     Some(Ok(Message::Ping(payload))) => {
+                        pong_deadline = None;
                         if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
+                            release_to_native(format!("ws_pong_failed: {e}"));
                             return TunnelSessionEnd::TransportError(format!("ws pong: {e}"));
                         }
                     }
@@ -845,27 +1001,28 @@ pub async fn run_host_tunnel_once(
                             .map(|f| (u16::from(f.code), f.reason.to_string()))
                             .unwrap_or((u16::from(CloseCode::Normal), String::new()));
                         if code == WS_CLOSE_REVOKED_OR_DOWNGRADED {
-                            let _ = write_remote_approval_state(
-                                &params.state_dir,
-                                &RemoteApprovalState::ReleasedToNative {
-                                    reason: if reason.is_empty() {
-                                        "relay_close_4003".into()
-                                    } else {
-                                        format!("relay_close_4003: {reason}")
-                                    },
-                                    updated_at_ms: now_unix_ms(),
-                                },
-                            );
+                            release_to_native(if reason.is_empty() {
+                                "relay_close_4003".into()
+                            } else {
+                                format!("relay_close_4003: {reason}")
+                            });
                             return TunnelSessionEnd::RevokedOrDowngraded(reason);
                         }
                         if code == WS_CLOSE_GOING_AWAY {
+                            release_to_native(if reason.is_empty() {
+                                "relay_going_away_1001".into()
+                            } else {
+                                format!("relay_going_away_1001: {reason}")
+                            });
                             return TunnelSessionEnd::GoingAway(reason);
                         }
+                        release_to_native(format!("ws_closed_{code}"));
                         return TunnelSessionEnd::TransportError(format!(
                             "ws closed ({code}): {reason}"
                         ));
                     }
                     Some(Ok(Message::Text(text))) => {
+                        pong_deadline = None;
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
                                 RelayWireMessage::CursorGap(event)
@@ -881,6 +1038,7 @@ pub async fn run_host_tunnel_once(
                                     )
                                     .await
                                     {
+                                        release_to_native(format!("cursor_gap_snapshot_failed: {err}"));
                                         return TunnelSessionEnd::TransportError(err);
                                     }
                                 }
@@ -895,6 +1053,27 @@ pub async fn run_host_tunnel_once(
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
                                     if let Ok(event) = opened {
+                                        if let ControlPlaneEvent::Ping { ts_ms } = &event {
+                                            let pong_frame = {
+                                                let mut mgr = noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                mgr.send_to_mobile(
+                                                    &outer.from_device,
+                                                    FrameClass::Control,
+                                                    60,
+                                                    &ControlPlaneEvent::Pong { ts_ms: *ts_ms },
+                                                )
+                                            };
+                                            if let Ok(frame) = pong_frame {
+                                                if let Ok(json) = serde_json::to_string(&frame) {
+                                                    if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                                        release_to_native(format!("ws_send_pong_failed: {e}"));
+                                                        return TunnelSessionEnd::TransportError(format!("ws send pong: {e}"));
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
                                             let _ = emit_inbox_snapshot(
@@ -911,11 +1090,15 @@ pub async fn run_host_tunnel_once(
                                         }
                                     }
                                 }
-                                RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}
+                                RelayWireMessage::CursorGap(_)
+                                | RelayWireMessage::HostEpochAnnounce(_)
+                                | RelayWireMessage::WakePush(_) => {}
                             }
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        pong_deadline = None;
+                    }
                 }
             }
         }

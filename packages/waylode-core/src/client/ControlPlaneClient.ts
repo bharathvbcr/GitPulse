@@ -487,3 +487,14 @@ export class ControlPlaneClient {
 }
 
 export type { SteeringPreviewResp, SteeringConfirmResp };
+export {
+  DEFAULT_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  TunnelSessionSupervisor,
+  WS_CLOSE_HANDSHAKE_TIMEOUT,
+  WS_CLOSE_HEARTBEAT_TIMEOUT,
+  type SupervisedSocket,
+  type SupervisedSocketCallbacks,
+  type TunnelSessionSupervisorOptions,
+} from "./TunnelSessionSupervisor";

@@ -42,6 +42,13 @@ export type RelayFetchImpl = (
   init: { method: string; headers: Record<string, string>; body?: string },
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
+export const DEFAULT_NOISE_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export interface HostEpochMetadata {
+  readonly host_id?: string;
+  readonly host_epoch: number;
+}
+
 export interface NoiseRelayTransportOptions {
   readonly relayBaseUrl: string;
   readonly getDeviceId: () => string;
@@ -54,6 +61,10 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  /** Bounded Noise IK handshake timeout in ms (`0` disables; defaults to `10_000`). */
+  readonly handshakeTimeoutMs?: number;
+  readonly scheduleTimer?: (fn: () => void, ms: number) => unknown;
+  readonly clearTimer?: (id: unknown) => void;
 }
 
 export class RelayHttpError extends Error {
@@ -262,12 +273,55 @@ function normalizeRequestUri(urlOrPath: string): string {
  *   and a 1024-bit sliding replay window in Rust `TunnelSession`.
  * - Never sends or accepts unencrypted `ControlPlaneEvent` JSON on the wire.
  */
+function parseAfterEpochFromUri(requestUri: string): number | null {
+  try {
+    const parsed = new URL(requestUri, "https://relay.invalid");
+    const raw = parsed.searchParams.get("after_epoch");
+    if (raw === null || raw.trim() === "") return null;
+    const num = Number(raw);
+    if (Number.isSafeInteger(num) && num >= 0) {
+      return num;
+    }
+  } catch {
+    // Ignore malformed query string
+  }
+  return null;
+}
+
+function isValidHostEpochMetadata(
+  candidate: unknown,
+  expectedHostId: string,
+): candidate is HostEpochMetadata {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return false;
+  }
+  const obj = candidate as Partial<HostEpochMetadata>;
+  if (
+    typeof obj.host_epoch !== "number" ||
+    !Number.isSafeInteger(obj.host_epoch) ||
+    obj.host_epoch < 0
+  ) {
+    return false;
+  }
+  if (obj.host_id !== undefined && obj.host_id !== expectedHostId) {
+    return false;
+  }
+  return true;
+}
+
 export function createNoiseRelayTransport(
   options: NoiseRelayTransportOptions,
 ): ControlPlaneTransport {
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const handshakeTimeoutMs =
+    options.handshakeTimeoutMs ?? DEFAULT_NOISE_HANDSHAKE_TIMEOUT_MS;
+  const scheduleTimer =
+    options.scheduleTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimer =
+    options.clearTimer ??
+    ((id: unknown) => clearTimeout(id as ReturnType<typeof setTimeout>));
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -323,9 +377,38 @@ export function createNoiseRelayTransport(
     return (await resp.json()) as TResponse;
   }
 
+  /**
+   * Ed25519-signed zero-knowledge metadata lookup for the paired host's current
+   * `host_epoch`. Returns `null` on older relays that do not serve the endpoint
+   * or on transient errors so callers can gracefully fall back to `cursor_gap`.
+   */
+  async function discoverHostEpoch(): Promise<number | null> {
+    const pairedHost = options.getPairedHost();
+    if (!pairedHost?.hostId) {
+      return null;
+    }
+    const deviceId = options.getDeviceId();
+    if (!deviceId || deviceId === "mobile-pending") {
+      return null;
+    }
+    try {
+      const meta = await fetchJson<HostEpochMetadata>(
+        "GET",
+        `/v1/tunnel/epoch?host_id=${encodeURIComponent(pairedHost.hostId)}`,
+      );
+      if (!isValidHostEpochMetadata(meta, pairedHost.hostId)) {
+        return null;
+      }
+      return meta.host_epoch;
+    } catch {
+      return null;
+    }
+  }
+
   return {
     protocol: "noise_ik_gptf_v1",
     fetchJson,
+    discoverHostEpoch,
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
@@ -341,7 +424,32 @@ export function createNoiseRelayTransport(
       let tunnelReady = false;
       let flushing = false;
       let outSeq = 0;
+      let handshakeTimer: unknown | null = null;
       const pendingOutbound: string[] = [];
+
+      const clearHandshakeTimer = () => {
+        if (handshakeTimer !== null) {
+          clearTimer(handshakeTimer);
+          handshakeTimer = null;
+        }
+      };
+
+      const armHandshakeTimer = () => {
+        clearHandshakeTimer();
+        if (handshakeTimeoutMs <= 0) return;
+        handshakeTimer = scheduleTimer(() => {
+          handshakeTimer = null;
+          if (!closed && !tunnelReady) {
+            failClosedClose(
+              4000,
+              "noise_ik_handshake_timeout",
+              new Error(
+                `Fail-closed: Noise IK handshake did not complete within ${handshakeTimeoutMs}ms.`,
+              ),
+            );
+          }
+        }, handshakeTimeoutMs);
+      };
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -349,6 +457,7 @@ export function createNoiseRelayTransport(
         }
         if (closed) return;
         closed = true;
+        clearHandshakeTimer();
         const activeTunnel = tunnelSessionId;
         tunnelSessionId = null;
         tunnelReady = false;
@@ -443,6 +552,8 @@ export function createNoiseRelayTransport(
 
         if (closed) return;
 
+        const uriAfterEpoch = parseAfterEpochFromUri(requestUri);
+
         let socket: RawCarrierSocketLike;
         try {
           socket = createRawSocket(fullUrl, authHeaders);
@@ -451,6 +562,7 @@ export function createNoiseRelayTransport(
           return;
         }
         rawWs = socket;
+        armHandshakeTimer();
 
         socket.onopen = () => {
           if (closed) return;
@@ -472,7 +584,11 @@ export function createNoiseRelayTransport(
               );
             }
 
-            const hostEpoch = options.getHostEpoch();
+            const configuredEpoch = options.getHostEpoch();
+            const hostEpoch =
+              uriAfterEpoch !== null
+                ? Math.max(configuredEpoch, uriAfterEpoch)
+                : configuredEpoch;
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
@@ -547,6 +663,7 @@ export function createNoiseRelayTransport(
               .then(async (res) => {
                 assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
                 if (closed) return;
+                clearHandshakeTimer();
                 tunnelReady = true;
                 openHandler?.();
                 await flushOutbound();
@@ -613,6 +730,7 @@ export function createNoiseRelayTransport(
         };
 
         socket.onclose = (ev) => {
+          clearHandshakeTimer();
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
@@ -642,6 +760,7 @@ export function createNoiseRelayTransport(
         },
         close(code?: number, reason?: string) {
           closed = true;
+          clearHandshakeTimer();
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;

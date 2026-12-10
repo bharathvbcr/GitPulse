@@ -109,6 +109,79 @@ export function ControlPlaneProvider({
     return unsub;
   }, [client]);
 
+  // Subscribe to OS foreground/background (`AppState`) and network transitions so the
+  // shared `TunnelSessionSupervisor` recycles stale sockets and re-discovers host_epoch.
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const rn = require("react-native") as {
+        AppState?: {
+          addEventListener?: (
+            type: "change",
+            listener: (nextState: string) => void,
+          ) => { remove: () => void };
+        };
+      };
+      const appStateSub = rn.AppState?.addEventListener?.("change", (nextState) => {
+        client.handleAppStateChange(nextState);
+      });
+      if (appStateSub) {
+        cleanups.push(() => appStateSub.remove());
+      }
+    } catch {
+      // react-native unavailable outside mobile runtime
+    }
+
+    let netSubscribed = false;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const netInfo = require("@react-native-community/netinfo") as {
+        addEventListener?: (
+          listener: (state: {
+            isConnected?: boolean | null;
+            isInternetReachable?: boolean | null;
+          }) => void,
+        ) => () => void;
+      };
+      if (typeof netInfo.addEventListener === "function") {
+        const unsubNet = netInfo.addEventListener((netState) => {
+          const online =
+            Boolean(netState.isConnected) && netState.isInternetReachable !== false;
+          client.handleNetworkChange(online);
+        });
+        cleanups.push(unsubNet);
+        netSubscribed = true;
+      }
+    } catch {
+      // Optional native NetInfo module not installed; fall back to global online/offline events.
+    }
+
+    if (!netSubscribed) {
+      const g = globalThis as unknown as {
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+      if (typeof g.addEventListener === "function" && typeof g.removeEventListener === "function") {
+        const onOnline = () => client.handleNetworkChange(true);
+        const onOffline = () => client.handleNetworkChange(false);
+        g.addEventListener("online", onOnline);
+        g.addEventListener("offline", onOffline);
+        cleanups.push(() => {
+          g.removeEventListener?.("online", onOnline);
+          g.removeEventListener?.("offline", onOffline);
+        });
+      }
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  }, [client]);
+
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
   useEffect(() => {
     let active = true;

@@ -1,7 +1,11 @@
 import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
+  DEFAULT_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
+  TunnelSessionSupervisor,
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
 import {
@@ -57,6 +61,8 @@ export interface EncryptedTunnelSocket {
 export interface ControlPlaneTransport {
   readonly protocol: "noise_ik_gptf_v1";
   connectEncrypted(requestUri: string): EncryptedTunnelSocket;
+  /** Optional Ed25519-signed pre-handshake host_epoch lookup. */
+  discoverHostEpoch?(): Promise<number | null>;
   fetchJson?<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
@@ -76,6 +82,9 @@ export interface ControlPlaneClientOptions {
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly handshakeTimeoutMs?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly heartbeatTimeoutMs?: number;
 }
 
 /**
@@ -140,12 +149,9 @@ export class ControlPlaneClient {
     banners: [],
   };
 
-  private tunnel: EncryptedTunnelSocket | null = null;
+  private readonly supervisor: TunnelSessionSupervisor<EncryptedTunnelSocket>;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
-  private reconnectAttempt = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private closedByUser = false;
   private bannerCounter = 0;
 
   private readonly now: () => number;
@@ -168,10 +174,74 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+
+    const discoverEpoch =
+      typeof options.transport.discoverHostEpoch === "function"
+        ? () => options.transport.discoverHostEpoch!()
+        : undefined;
+
+    this.supervisor = new TunnelSessionSupervisor<EncryptedTunnelSocket>({
+      discoverEpoch,
+      onEpochDiscovered: (epoch) => {
+        this.advanceHostEpoch(epoch);
+      },
+      openSocket: (epoch, callbacks) => {
+        if (epoch !== undefined) {
+          this.advanceHostEpoch(epoch);
+        }
+        const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
+        const basePath =
+          parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
+        const existingQuery = parsed.search ? parsed.search.slice(1) : "";
+        const queryPrefix = existingQuery ? `${existingQuery}&` : "";
+        const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
+
+        this.setState({ connectionState: "connecting" });
+        const socket = this.options.transport.connectEncrypted(requestUri);
+        socket.onopen = () => callbacks.onOpen();
+        socket.onmessage = (event) => callbacks.onMessage(event.data);
+        socket.onclose = (event) => callbacks.onClose(event.code, event.reason ?? "");
+        socket.onerror = (event) => callbacks.onError(event);
+        return socket;
+      },
+      onOpen: () => {
+        this.setState({ connectionState: "connected" });
+        // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
+        this.requestInboxSnapshot();
+      },
+      onMessage: (raw) => {
+        this.handleRawMessage(raw);
+      },
+      onClose: () => {
+        if (this.state.connectionState !== "revoked") {
+          this.setState({ connectionState: "disconnected", resyncing: false });
+        }
+      },
+      onRevoked: (reason) => {
+        this.handleRevocationOrDowngrade(reason);
+      },
+      sendPing: (socket, tsMs) => {
+        socket.sendEncryptedEvent({ type: "ping", ts_ms: tsMs });
+      },
+      handshakeTimeoutMs: options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS,
+      now: this.now,
+      random: this.random,
+      timers: {
+        setTimeout: (fn, ms) => this.scheduleTimer(fn, ms),
+        clearTimeout: (handle) =>
+          this.clearTimer(handle as ReturnType<typeof setTimeout>),
+      },
+    });
   }
 
   getState(): ControlPlaneState {
     return this.state;
+  }
+
+  getConnectionGeneration(): number {
+    return this.supervisor.getGeneration();
   }
 
   subscribe(listener: (state: ControlPlaneState) => void): () => void {
@@ -193,57 +263,24 @@ export class ControlPlaneClient {
       return;
     }
     assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    this.closedByUser = false;
-    this.clearReconnectTimer();
-
-    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
-    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
-    const queryPrefix = existingQuery ? `${existingQuery}&` : "";
-    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
-
-    this.setState({ connectionState: "connecting" });
-    const socket = this.options.transport.connectEncrypted(requestUri);
-    this.tunnel = socket;
-
-    socket.onopen = () => {
-      this.reconnectAttempt = 0;
-      this.setState({ connectionState: "connected" });
-      // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
-      this.requestInboxSnapshot();
-    };
-
-    socket.onmessage = (event) => {
-      this.handleRawMessage(event.data);
-    };
-
-    socket.onclose = (event) => {
-      this.tunnel = null;
-      if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
-        this.handleRevocationOrDowngrade(
-          event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
-        );
-        return;
-      }
-      this.setState({ connectionState: "disconnected", resyncing: false });
-      if (!this.closedByUser) {
-        this.scheduleReconnect();
-      }
-    };
-
-    socket.onerror = () => {
-      // onclose handles backoff & resync
-    };
+    this.supervisor.connect();
   }
 
   disconnect(): void {
-    this.closedByUser = true;
-    this.clearReconnectTimer();
-    this.tunnel?.close(1000, "client_disconnect");
-    this.tunnel = null;
+    this.supervisor.disconnect("client_disconnect");
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
+  }
+
+  /** Forwards OS foreground/background transitions (`AppState`) to the session supervisor. */
+  handleAppStateChange(nextState: string): void {
+    this.supervisor.handleAppStateChange(nextState);
+  }
+
+  /** Forwards network reachability/interface changes to the session supervisor. */
+  handleNetworkChange(connected: boolean): void {
+    this.supervisor.handleNetworkChange(connected);
   }
 
   requestInboxSnapshot(): void {
@@ -446,8 +483,7 @@ export class ControlPlaneClient {
           nextSessions.push(event.session);
         }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.nextCursorState(event.host_epoch, event.seq),
           sessions: nextSessions,
         });
         break;
@@ -458,8 +494,7 @@ export class ControlPlaneClient {
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.nextCursorState(event.host_epoch, event.seq),
           openTickets: [event.ticket, ...filtered],
         });
         break;
@@ -468,8 +503,7 @@ export class ControlPlaneClient {
       case "approval_resolved": {
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          ...this.nextCursorState(event.host_epoch, event.seq),
           openTickets: remaining,
         });
         if (event.outcome === "not_applied") {
@@ -487,10 +521,7 @@ export class ControlPlaneClient {
       }
 
       case "steering_expired": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-        });
+        this.setState(this.nextCursorState(event.host_epoch, event.seq));
         this.pushBanner({
           severity: "warning",
           kind: "steering_expired",
@@ -503,8 +534,7 @@ export class ControlPlaneClient {
 
       case "pty_consent_granted": {
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.nextCursorState(event.host_epoch, event.seq),
           ptyGrants: {
             ...this.state.ptyGrants,
             [event.grant.session_key]: event.grant,
@@ -517,8 +547,7 @@ export class ControlPlaneClient {
         const nextGrants = { ...this.state.ptyGrants };
         delete nextGrants[event.session_key];
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.nextCursorState(event.host_epoch, event.seq),
           ptyGrants: nextGrants,
         });
         this.pushBanner({
@@ -539,9 +568,13 @@ export class ControlPlaneClient {
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
+        // Opus R6: Relay ring dropped frames or host advanced epoch.
+        // If `current_epoch` advanced, reset `lastSeq` to 0 and trigger a fresh
+        // Noise IK handshake bound to `<host_id>:<current_epoch>`.
+        const epochAdvanced = event.current_epoch > this.state.hostEpoch;
         this.setState({
           hostEpoch: event.current_epoch,
+          lastSeq: epochAdvanced ? 0 : this.state.lastSeq,
           resyncing: true,
         });
         this.pushBanner({
@@ -550,7 +583,11 @@ export class ControlPlaneClient {
           title: "Resyncing Control Plane",
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
-        this.requestInboxSnapshot();
+        if (epochAdvanced) {
+          this.supervisor.reconnectForEpoch(event.current_epoch);
+        } else {
+          this.requestInboxSnapshot();
+        }
         break;
       }
 
@@ -570,12 +607,21 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "ping": {
+        this.supervisor.recordInboundActivity();
+        this.sendControlFrame({ type: "pong", ts_ms: event.ts_ms });
+        break;
+      }
+
+      case "pong": {
+        this.supervisor.recordInboundActivity();
+        break;
+      }
+
       case "approval_decide":
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
-      case "ping":
-      case "pong":
         break;
     }
   }
@@ -592,11 +638,33 @@ export class ControlPlaneClient {
     }
   }
 
+  private advanceHostEpoch(nextEpoch: number): void {
+    if (nextEpoch > this.state.hostEpoch) {
+      this.setState({ hostEpoch: nextEpoch, lastSeq: 0 });
+    }
+  }
+
+  private nextCursorState(
+    eventEpoch: number | undefined,
+    eventSeq: number | undefined,
+  ): Pick<ControlPlaneState, "hostEpoch" | "lastSeq"> {
+    if (eventEpoch !== undefined && eventEpoch > this.state.hostEpoch) {
+      return {
+        hostEpoch: eventEpoch,
+        lastSeq: eventSeq ?? 0,
+      };
+    }
+    return {
+      hostEpoch: eventEpoch ?? this.state.hostEpoch,
+      lastSeq:
+        eventSeq !== undefined
+          ? Math.max(this.state.lastSeq, eventSeq)
+          : this.state.lastSeq,
+    };
+  }
+
   private handleRevocationOrDowngrade(reason: string): void {
-    this.closedByUser = true;
-    this.clearReconnectTimer();
-    this.tunnel?.close(1000, "revoked");
-    this.tunnel = null;
+    this.supervisor.markRevoked("revoked");
     this.setState({
       connectionState: "revoked",
       resyncing: false,
@@ -612,26 +680,11 @@ export class ControlPlaneClient {
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
+    const active = this.supervisor.getActiveSocket();
+    if (!active) {
       return;
     }
-    this.tunnel.sendEncryptedEvent(payload);
-  }
-
-  private scheduleReconnect(): void {
-    const delay = computeReconnectDelayMs(this.reconnectAttempt, this.random);
-    this.reconnectAttempt += 1;
-    this.reconnectTimer = this.scheduleTimer(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delay);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      this.clearTimer(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    active.sendEncryptedEvent(payload);
   }
 
   private pushBanner(input: Omit<BannerAlert, "id" | "created_at_ms">): void {
