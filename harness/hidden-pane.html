@@ -37,14 +37,17 @@
     cmd_get_language_stats: () => ({ stats: [], truncated: false }),
     // Enough branches and changed files that the sidebar's body scrolls inside
     // the 520 px shell, and a dirty repository so the rail shows its Ask agent.
-    cmd_list_branches: () => [
-      { name: "main", is_current: true, is_default: true },
-      ...Array.from({ length: 10 }, (_, i) => ({ name: `feat/branch-${i}`, is_current: false, is_default: false })),
-    ].map((b) => ({
-      is_remote: false, remote_name: null, tip_commit_id: `${b.name.length}`.padEnd(12, "a"), ahead_count: 0, behind_count: 0, upstream: null,
-      is_gone: false, last_commit_timestamp: Math.floor(Date.now() / 1000) - 3600, last_author: "Alex", last_summary: "Work",
-      commits_ahead_of_base: 0, commits_behind_base: 0, additions: 0, deletions: 0, files_changed: 0, compared_to: "main", ...b,
-    })),
+    cmd_list_branches: () => {
+      const list = [
+        { name: "main", is_current: true, is_default: true },
+        ...Array.from({ length: 10 }, (_, i) => ({ name: `feat/branch-${i}`, is_current: false, is_default: false })),
+      ].map((b) => ({
+        is_remote: false, remote_name: null, tip_commit_id: `${b.name.length}`.padEnd(12, "a"), ahead_count: 0, behind_count: 0, upstream: null,
+        is_gone: false, last_commit_timestamp: Math.floor(Date.now() / 1000) - 3600, last_author: "Alex", last_summary: "Work",
+        commits_ahead_of_base: 0, commits_behind_base: 0, additions: 0, deletions: 0, files_changed: 0, compared_to: "main", ...b,
+      }));
+      return { branches: list, local_total: list.length, remote_total: 0, remote_totals_by_remote: {}, truncated: false };
+    },
     cmd_get_status: () => Array.from({ length: 12 }, (_, i) => ({ path: `src/file-${String(i).padStart(2, "0")}.ts`, old_path: null, status_code: "M", is_staged: false, is_conflicted: false, additions: 3, deletions: 1 })),
     cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
     cmd_last_fetch_at: () => null,

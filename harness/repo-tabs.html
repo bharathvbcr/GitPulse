@@ -98,7 +98,7 @@
         cmd_resolve_repo: (a) => ({
           path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: COMMON[a.repoPath] ?? null,
         }),
-        cmd_list_branches: (a) => [branch(BRANCH[a.repoPath] ?? "main")],
+        cmd_list_branches: (a) => ({ branches: [branch(BRANCH[a.repoPath] ?? "main")], local_total: 1, remote_total: 0, remote_totals_by_remote: {}, truncated: false }),
         cmd_list_repo_files: (a) => { listings.push(a.repoPath); return LOGO_FILES[a.repoPath] ?? []; },
         cmd_get_file_blob: (a) => {
           const blob = LOGO_BLOBS[a.filePath];

@@ -13,6 +13,7 @@ import { repoStore } from "../src/lib/stores/repoStore";
 import { filterStore } from "../src/lib/stores/filterStore";
 import { toastStore } from "../src/lib/stores/toastStore";
 import BranchList from "../src/lib/components/BranchList.svelte";
+import { branchListEnvelope } from "../src/lib/branches/types";
 import WorktreesPanel from "../src/lib/components/WorktreesPanel.svelte";
 import { sidebarRowHeight } from "../src/lib/sidebar/metrics";
 import { interfaceStore } from "../src/lib/stores/interfaceStore";
@@ -69,10 +70,18 @@ const manyBranches = () => {
   return list;
 };
 const MANY_CURRENT = "team-05/topic-1";
+const remote533Branches = () => [
+  { ...branch("main"), tip_commit_id: "feedfacemain" },
+  ...Array.from({ length: 533 }, (_, i) => ({
+    ...branch(`origin/feature-${String(i + 1).padStart(3, "0")}`, true),
+    tip_commit_id: `feedface${String(i + 1).padStart(4, "0")}`,
+  })),
+];
 if(params.has("many")) {current = MANY_CURRENT;branches = manyBranches();}
+if(params.has("remote533")) {current = "main";branches = remote533Branches();}
 const fixture = {
   cmd_resolve_repo: a => ({path:a.path,name:"GitPulse",is_bare:false}),
-  cmd_list_branches: () => branches.map(b => ({...b,is_current:!b.is_remote&&b.name===current})),
+  cmd_list_branches: () => branchListEnvelope(branches.map(b => ({...b,is_current:!b.is_remote&&b.name===current}))),
   cmd_get_status: () => operation ? [{path:"conflict.txt",status_code:"UU",is_staged:false,is_conflicted:true,additions:0,deletions:0}] : [],
   cmd_last_fetch_at: () => null, cmd_note_tab_activated: () => null, cmd_list_tags: () => {if(failTags)throw Error("Fixture tag read failed");return {tags,truncated:tagsTruncated};},
   // A non-forced delete of an unmerged branch is refused with git's own words.
@@ -131,6 +140,14 @@ if(params.has("width"))document.getElementById("sidebar").style.width=`${params.
 mount(BranchList,{target:document.getElementById("sidebar")});
 mount(ToastContainer,{target:document.getElementById("toasts")});
 await settle();
+if(!params.has("check")&&params.has("remote533")) {
+  const remoteChip=[...document.querySelectorAll("button")].find(b=>/Remote\s*\(533\)/.test(b.textContent));
+  remoteChip?.click();await settle();
+  const originHeader=[...document.querySelectorAll('#sidebar button[aria-expanded]')].find(b=>b.textContent.includes("origin"));
+  if(originHeader?.getAttribute("aria-expanded")==="false"){originHeader.click();await settle();}
+  const scroller=document.querySelector('[role="tree"] .will-change-scroll');
+  if(scroller){scroller.scrollTop=scroller.scrollHeight;scroller.dispatchEvent(new Event("scroll"));await settle();}
+}
 if(params.has("check")) {
   try {
     // --- two-line branch rows -------------------------------------------
@@ -868,6 +885,30 @@ if(params.has("check")) {
     check("show selected reaches a branch beyond the cap",button("Select local branch topic/104").getAttribute("aria-checked")==="true"&&document.activeElement===button("Select local branch topic/104"));
     await dismiss("Cancel");
     check("dismissal restores the merge opener",document.activeElement===button("Merge branches"));
+    // --- 533-remote-branch envelope & bounded preview --------------------
+    current="main";branches=remote533Branches();await repoStore.refresh();await settle();
+    const remoteChip=[...document.querySelectorAll("button")].find(b=>/Remote\s*\(533\)/.test(b.textContent));
+    check("Remote chip displays true total 533 from BranchList envelope",Boolean(remoteChip));
+    remoteChip?.click();await settle();
+    check("origin section header displays true total 533",document.getElementById("sidebar").textContent.includes("origin")&&document.getElementById("sidebar").textContent.includes("533"));
+    const originHeader=[...document.querySelectorAll('#sidebar button[aria-expanded]')].find(b=>b.textContent.includes("origin"));
+    if(originHeader?.getAttribute("aria-expanded")==="false"){originHeader.click();await settle();}
+    const scroller533=document.querySelector('[role="tree"] .will-change-scroll');
+    scroller533.scrollTop=scroller533.scrollHeight;scroller533.dispatchEvent(new Event("scroll"));await settle();
+    const expandBtn=[...document.querySelectorAll("button")].find(b=>b.textContent.includes("Show all 533 branches"));
+    check("remote preview renders Show all 533 branches expand row",Boolean(expandBtn));
+    // Search bypasses the 50-row preview immediately without manual expansion.
+    const filterInput=document.querySelector('input[placeholder="Filter branches…"]');
+    filterInput.value="feature-533";filterInput.dispatchEvent(new Event("input",{bubbles:true}));
+    await new Promise(r=>setTimeout(r,260));await settle();
+    check("search finds branch 533 immediately without expanding preview",document.getElementById("sidebar").textContent.includes("feature-533"));
+    filterInput.value="";filterInput.dispatchEvent(new Event("input",{bubbles:true}));
+    await new Promise(r=>setTimeout(r,260));await settle();
+    scroller533.scrollTop=scroller533.scrollHeight;scroller533.dispatchEvent(new Event("scroll"));await settle();
+    const expandBtn2=[...document.querySelectorAll("button")].find(b=>b.textContent.includes("Show all 533 branches"));
+    const heightBeforeExpand=scroller533.scrollHeight;
+    expandBtn2?.click();await settle();
+    check("clicking Show all 533 branches expands virtual list to all 533 rows",scroller533.scrollHeight>heightBeforeExpand*5&&![...document.querySelectorAll("button")].some(b=>b.textContent.includes("Show all 533 branches")));
     check("no uncaught runtime errors",crashes.length===0);
     check("all IPC calls have explicit fixtures",unexpected.length===0);
   } catch(error) { results.push({name:String(error),pass:false}); }

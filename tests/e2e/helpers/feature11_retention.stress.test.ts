@@ -36,8 +36,9 @@ function createTestRepoStore() {
           common_dir: `${repoPath}/.git`,
         };
       case "cmd_get_status":
-      case "cmd_list_branches":
         return [];
+      case "cmd_list_branches":
+        return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false };
       case "cmd_list_tags":
         return { tags: [], truncated: false };
       case "cmd_stash_list":

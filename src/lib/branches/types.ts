@@ -22,6 +22,154 @@ export interface BranchInfo {
   compared_to?: string | null;
 }
 
+/**
+ * Wire shape of `cmd_list_branches`. Carries exact local and remote ref totals
+ * alongside the branch rows so UI headers and filter chips never derive totals
+ * from a bounded preview or partial slice.
+ */
+export interface BranchList {
+  branches: BranchInfo[];
+  local_total: number;
+  remote_total: number;
+  remote_totals_by_remote: Record<string, number>;
+  truncated: boolean;
+}
+
+/** Authoritative branch totals projected onto RepoSession / RepoState. */
+export interface BranchCounts {
+  localTotal: number;
+  remoteTotal: number;
+  remoteTotalsByRemote: Record<string, number>;
+  branchesTruncated: boolean;
+}
+
+export function branchCountsEqual(a: BranchCounts, b: BranchCounts): boolean {
+  if (a === b) return true;
+  if (
+    a.localTotal !== b.localTotal ||
+    a.remoteTotal !== b.remoteTotal ||
+    a.branchesTruncated !== b.branchesTruncated
+  ) {
+    return false;
+  }
+  const aKeys = Object.keys(a.remoteTotalsByRemote);
+  const bKeys = Object.keys(b.remoteTotalsByRemote);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a.remoteTotalsByRemote[key] !== b.remoteTotalsByRemote[key]) return false;
+  }
+  return true;
+}
+
+/**
+ * Wraps a list of branches in a valid `BranchList` envelope with exact local
+ * and per-remote totals. Useful in tests and browser harnesses.
+ */
+export function branchListEnvelope(
+  branches: BranchInfo[],
+  overrides: Partial<Omit<BranchList, "branches">> = {},
+): BranchList {
+  let local_total = 0;
+  let remote_total = 0;
+  const remote_totals_by_remote: Record<string, number> = {};
+  for (const branch of branches) {
+    if (branch.is_remote) {
+      remote_total += 1;
+      const remote = branch.remote_name || "origin";
+      remote_totals_by_remote[remote] = (remote_totals_by_remote[remote] ?? 0) + 1;
+    } else {
+      local_total += 1;
+    }
+  }
+  return {
+    branches,
+    local_total: overrides.local_total ?? local_total,
+    remote_total: overrides.remote_total ?? remote_total,
+    remote_totals_by_remote: overrides.remote_totals_by_remote ?? remote_totals_by_remote,
+    truncated: overrides.truncated ?? false,
+  };
+}
+
+function isNonNegativeFiniteInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && Math.floor(value) === value;
+}
+
+/**
+ * Strictly unwraps a `cmd_list_branches` envelope payload.
+ *
+ * A bare array, missing count/truncation fields, or malformed branch entry is
+ * flagged explicitly (`failed: true`) so callers never silently treat a broken
+ * payload as an empty branch list.
+ */
+export function parseBranchList(value: unknown): {
+  branches: BranchInfo[];
+  localTotal: number;
+  remoteTotal: number;
+  remoteTotalsByRemote: Record<string, number>;
+  truncated: boolean;
+  failed: boolean;
+} {
+  const empty = {
+    branches: [] as BranchInfo[],
+    localTotal: 0,
+    remoteTotal: 0,
+    remoteTotalsByRemote: {} as Record<string, number>,
+    truncated: false,
+    failed: true,
+  };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return empty;
+  }
+  const rec = value as {
+    branches?: unknown;
+    local_total?: unknown;
+    remote_total?: unknown;
+    remote_totals_by_remote?: unknown;
+    truncated?: unknown;
+  };
+  if (
+    !Array.isArray(rec.branches) ||
+    !isNonNegativeFiniteInt(rec.local_total) ||
+    !isNonNegativeFiniteInt(rec.remote_total) ||
+    typeof rec.truncated !== "boolean" ||
+    rec.remote_totals_by_remote === null ||
+    typeof rec.remote_totals_by_remote !== "object" ||
+    Array.isArray(rec.remote_totals_by_remote)
+  ) {
+    return empty;
+  }
+  const remoteTotalsByRemote: Record<string, number> = {};
+  for (const [remote, count] of Object.entries(rec.remote_totals_by_remote as Record<string, unknown>)) {
+    if (!isNonNegativeFiniteInt(count)) {
+      return empty;
+    }
+    remoteTotalsByRemote[remote] = count;
+  }
+  const branches: BranchInfo[] = [];
+  for (const item of rec.branches) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return empty;
+    }
+    const b = item as Partial<BranchInfo>;
+    if (
+      typeof b.name !== "string" ||
+      typeof b.is_remote !== "boolean" ||
+      typeof b.tip_commit_id !== "string"
+    ) {
+      return empty;
+    }
+    branches.push(item as BranchInfo);
+  }
+  return {
+    branches,
+    localTotal: rec.local_total,
+    remoteTotal: rec.remote_total,
+    remoteTotalsByRemote,
+    truncated: rec.truncated,
+    failed: false,
+  };
+}
+
 export interface DeadbranchConfig {
   days_threshold?: number;
   protected_branches?: string[];
@@ -183,6 +331,11 @@ export interface BranchSection {
   branches: BranchInfo[];
   tags: TagInfo[];
   branchCount: number;
+  /**
+   * Authoritative total ref count for this section when no text filter is
+   * active; may exceed loaded `branchCount` if a future listing is truncated.
+   */
+  totalCount?: number;
 }
 
 export type BranchFilterTab = "all" | "local" | "remote" | "active" | "stale" | "tags" | "pinned";

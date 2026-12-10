@@ -366,7 +366,7 @@
         cmd_codeintel_status: codeintelStatus,
         cmd_manvi_run_action: terminalRun,
         cmd_terminal_run: terminalRun,
-        cmd_list_branches: () => [],
+        cmd_list_branches: () => ({ branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false }),
         // Same array every call: a repository whose changed files did not
         // change must read as unchanged, as it does from the real backend.
         cmd_get_status: () => statusFixture,

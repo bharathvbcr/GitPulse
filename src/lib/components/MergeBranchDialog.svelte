@@ -24,8 +24,18 @@
   let choicesEl: HTMLDivElement | undefined = $state();
   const MAX_VISIBLE = 100;
   let candidates = $derived(mergeCandidates($repoStore.branches, request.targetBranch));
-  let localCount = $derived(candidates.filter(branch => !branch.is_remote).length);
-  let remoteCount = $derived(candidates.length - localCount);
+  let loadedLocalCandidates = $derived(candidates.filter(branch => !branch.is_remote).length);
+  let loadedRemoteCandidates = $derived(candidates.length - loadedLocalCandidates);
+  let excludedLocalTarget = $derived(
+    $repoStore.branches.some(branch => !branch.is_remote && (branch.is_current || branch.name === request.targetBranch)) ? 1 : 0
+  );
+  let localCount = $derived(
+    Math.max(loadedLocalCandidates, ($repoStore.branchCounts?.localTotal ?? 0) - excludedLocalTarget)
+  );
+  let remoteCount = $derived(
+    Math.max(loadedRemoteCandidates, $repoStore.branchCounts?.remoteTotal ?? 0)
+  );
+  let allCount = $derived(localCount + remoteCount);
   let scopedCandidates = $derived(scope === "all" ? candidates : candidates.filter(branch => branch.is_remote === (scope === "remote")));
   let matches = $derived(query.trim() ? mergeCandidates(scopedCandidates, request.targetBranch, query) : scopedCandidates);
   let visible = $derived(matches.slice(0, MAX_VISIBLE));
@@ -159,7 +169,7 @@
         {#if query}<button type="button" class="gp-icon-btn" data-size="sm" aria-label="Clear merge search" disabled={busy} onclick={() => { query = ""; searchInput?.focus(); }}><X size={13} /></button>{/if}
       </div>
       <div class="gp-segmented mt-3" role="group" aria-label="Branch origin">
-        {#each [{ id: "all", label: "All", count: candidates.length }, { id: "local", label: "Local", count: localCount }, { id: "remote", label: "Remote", count: remoteCount }] as tab (tab.id)}
+        {#each [{ id: "all", label: "All", count: allCount }, { id: "local", label: "Local", count: localCount }, { id: "remote", label: "Remote", count: remoteCount }] as tab (tab.id)}
           <button type="button" aria-label="{tab.label} branches" aria-pressed={scope === tab.id} data-active={scope === tab.id ? "true" : "false"} disabled={busy}
             class="gp-seg-btn"
             onclick={() => { if (tab.id === "all" || tab.id === "local" || tab.id === "remote") scope = tab.id; }}>

@@ -162,7 +162,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       case "cmd_terminal_ack":case "cmd_terminal_set_title":case "cmd_workspace_sync":return null;
       // One uncommitted file, so the pane has a real status reading to show.
       case "cmd_get_status":return [{path:"src/reconnect.ts",status_code:"M",is_staged:false,is_conflicted:false,additions:3,deletions:1}];
-      case "cmd_list_branches":case "cmd_list_remotes":case "cmd_list_submodules":return [];
+      case "cmd_list_branches": return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false }; case "cmd_list_remotes":case "cmd_list_submodules":return [];
       // The rows a run left, as the command filters them: the newest `limit`
       // of the requested sessions, oldest first.
       case "cmd_ledger_tail":{ledgerCalls.push(args);const wanted=args.sessionIds??[];return ledgerRows.filter(row=>wanted.includes(row.session_id)).slice(-args.limit);}

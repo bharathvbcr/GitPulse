@@ -34,7 +34,7 @@ function backend() {
         reads.push(path);
         return [] as never;
       case "cmd_list_branches":
-        return [] as never;
+        return { branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false } as never;
       case "cmd_list_tags":
         return { tags: [], truncated: false } as never;
       case "cmd_repo_operation":

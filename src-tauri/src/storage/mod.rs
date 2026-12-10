@@ -1999,13 +1999,14 @@ fn collect_worktree_usage(
 
 fn branch_summary(repo_path: &str) -> BranchStorageSummary {
     let mut summary = BranchStorageSummary::default();
-    let branches = match crate::engine::GitReader::list_branches(repo_path) {
+    let listed = match crate::engine::GitReader::list_branches(repo_path) {
         Ok(b) => b,
         Err(e) => {
             summary.error = Some(e.into_message());
             return summary;
         }
     };
+    let branches = &listed.branches;
     // `is_gone` is list_branches' own upstream-vanished signal — the same
     // source every other view uses, so this panel cannot disagree with them.
     let gone_upstreams = || -> Vec<&crate::engine::BranchInfo> {
@@ -2014,8 +2015,8 @@ fn branch_summary(repo_path: &str) -> BranchStorageSummary {
             .filter(|b| !b.is_remote && b.is_gone)
             .collect()
     };
-    summary.local_count = branches.iter().filter(|b| !b.is_remote).count();
-    summary.remote_tracking_count = branches.iter().filter(|b| b.is_remote).count();
+    summary.local_count = listed.local_total;
+    summary.remote_tracking_count = listed.remote_total;
     summary.gone_upstream_count = gone_upstreams().len();
     summary.sample_gone_upstream = gone_upstreams()
         .into_iter()

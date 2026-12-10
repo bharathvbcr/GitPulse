@@ -159,7 +159,7 @@
 
       const fixtures = {
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
-        cmd_list_branches: (a) => branches(a.repoPath),
+        cmd_list_branches: (a) => { const list = branches(a.repoPath); return { branches: list, local_total: list.filter(b => !b.is_remote).length, remote_total: list.filter(b => b.is_remote).length, remote_totals_by_remote: list.reduce((m, b) => { if (b.is_remote) { const r = b.remote_name || b.name.split("/")[0]; m[r] = (m[r] || 0) + 1; } return m; }, {}), truncated: false }; },
         // The panel asks which forge the origin remote names, to offer GitLab or Bitbucket
         // imports; every fixture repository is on github.com, so it names GitHub.
         cmd_forge_discover: (a) => {

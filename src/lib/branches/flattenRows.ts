@@ -33,7 +33,32 @@ export interface TagRow {
   key: string;
 }
 
-export type FlatRow = SectionHeaderRow | FolderHeaderRow | BranchRow | TagRow;
+export interface SectionExpandRow {
+  kind: "section-expand";
+  depth: 0;
+  sectionId: string;
+  section: BranchSection;
+  shownCount: number;
+  totalCount: number;
+  hiddenCount: number;
+  key: string;
+}
+
+export type FlatRow = SectionHeaderRow | FolderHeaderRow | BranchRow | TagRow | SectionExpandRow;
+
+/** Default maximum branch rows emitted for an expanded remote section before showing an expansion footer. */
+export const REMOTE_PREVIEW_LIMIT = 50;
+
+export interface FlattenRowsOptions {
+  /**
+   * Maximum branch rows emitted for an expanded remote section before emitting
+   * a `section-expand` row. Pass `null` or `Infinity` to bypass the preview cap
+   * (e.g. while a text search filter is active). Defaults to `REMOTE_PREVIEW_LIMIT` (50).
+   */
+  remotePreviewLimit?: number | null;
+  /** Remote section IDs explicitly expanded by the user beyond the preview cap. */
+  expandedRemoteSections?: ReadonlySet<string>;
+}
 
 /** Mirrors BranchList's collapsed-state lookup (folders pass kind "local"). */
 export type CollapsedLookup = (id: string, kind: BranchSection["kind"]) => boolean;
@@ -80,14 +105,31 @@ export function folderToggleAction(
  * row. Keys are deterministic section/folder/name prefixes; uniqueness within
  * a section is usually unique from git; collisions are suffix-disambiguated.
  */
-export function flattenRows(sections: BranchSection[], isCollapsed: CollapsedLookup): FlatRow[] {
+export function flattenRows(
+  sections: BranchSection[],
+  isCollapsed: CollapsedLookup,
+  options: FlattenRowsOptions = {}
+): FlatRow[] {
   const rows: FlatRow[] = [];
   // Git names are unique within a section in healthy data; synthetic or buggy
   // listings still used to emit duplicate keys and crash BranchList's each.
   const key = uniqueKeyAllocator();
+  const rawLimit = options.remotePreviewLimit;
+  const previewLimit =
+    rawLimit === null ? Infinity : rawLimit === undefined ? REMOTE_PREVIEW_LIMIT : rawLimit;
+  const expandedRemoteSections = options.expandedRemoteSections;
 
-  const pushFolders = (folders: BranchFolder[], depth: number, sectionId: string): void => {
+  const pushFolders = (
+    folders: BranchFolder[],
+    depth: number,
+    sectionId: string,
+    budget: { remaining: number; capped: boolean; emitted: number }
+  ): void => {
     for (const folder of folders) {
+      if (budget.remaining <= 0) {
+        budget.capped = true;
+        return;
+      }
       rows.push({
         kind: "folder-header",
         depth,
@@ -97,14 +139,21 @@ export function flattenRows(sections: BranchSection[], isCollapsed: CollapsedLoo
         key: key(`f:${folder.id}`),
       });
       if (isCollapsed(folder.id, "local")) continue;
-      pushFolders(folder.folders, depth + 1, sectionId);
+      pushFolders(folder.folders, depth + 1, sectionId, budget);
+      if (budget.capped) return;
       for (const branch of folder.branches) {
+        if (budget.remaining <= 0) {
+          budget.capped = true;
+          return;
+        }
         rows.push({
           kind: "branch",
           depth: depth + 1,
           branch,
           key: key(`b:${sectionId}:${branch.name}`),
         });
+        budget.remaining -= 1;
+        budget.emitted += 1;
       }
     }
   };
@@ -124,9 +173,40 @@ export function flattenRows(sections: BranchSection[], isCollapsed: CollapsedLoo
       }
       continue;
     }
-    pushFolders(section.folders, 0, section.id);
-    for (const branch of section.branches) {
-      rows.push({ kind: "branch", depth: 0, branch, key: key(`b:${section.id}:${branch.name}`) });
+    const isBoundedRemote =
+      section.kind === "remote" &&
+      Number.isFinite(previewLimit) &&
+      previewLimit >= 0 &&
+      !expandedRemoteSections?.has(section.id);
+    const budget = {
+      remaining: isBoundedRemote ? previewLimit : Infinity,
+      capped: false,
+      emitted: 0,
+    };
+    pushFolders(section.folders, 0, section.id, budget);
+    if (!budget.capped) {
+      for (const branch of section.branches) {
+        if (budget.remaining <= 0) {
+          budget.capped = true;
+          break;
+        }
+        rows.push({ kind: "branch", depth: 0, branch, key: key(`b:${section.id}:${branch.name}`) });
+        budget.remaining -= 1;
+        budget.emitted += 1;
+      }
+    }
+    if (budget.capped) {
+      const totalCount = section.totalCount ?? section.branchCount;
+      rows.push({
+        kind: "section-expand",
+        depth: 0,
+        sectionId: section.id,
+        section,
+        shownCount: budget.emitted,
+        totalCount,
+        hiddenCount: Math.max(0, totalCount - budget.emitted),
+        key: key(`e:${section.id}`),
+      });
     }
   }
   return rows;

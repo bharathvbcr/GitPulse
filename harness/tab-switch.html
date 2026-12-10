@@ -137,7 +137,7 @@
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
         // The missing-tool notice: no code index (the tool calls are in QUIET).
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
-        cmd_list_branches: (a) => DATA[a.repoPath]?.branches ?? [],
+        cmd_list_branches: (a) => { const list = DATA[a.repoPath]?.branches ?? []; return { branches: list, local_total: list.filter(b => !b.is_remote).length, remote_total: list.filter(b => b.is_remote).length, remote_totals_by_remote: list.reduce((m, b) => { if (b.is_remote) { const r = b.remote_name || b.name.split("/")[0]; m[r] = (m[r] || 0) + 1; } return m; }, {}), truncated: false }; },
         cmd_get_accessibility_display: () => ({ reduceTransparency: "standard", reason: null, seq: 1 }),
         cmd_get_status: (a) => DATA[a.repoPath]?.statuses ?? [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),

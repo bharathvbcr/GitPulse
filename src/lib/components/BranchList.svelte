@@ -27,7 +27,9 @@
   import {
     flattenRows,
     folderToggleAction,
+    REMOTE_PREVIEW_LIMIT,
     type FolderHeaderRow,
+    type SectionExpandRow,
     type SectionHeaderRow,
     type TagRow,
   } from "../branches/flattenRows";
@@ -174,6 +176,7 @@
   let createName = $state("");
   let suggesting = $state(false);
   let collapsed = $state<Record<string, boolean>>({});
+  let expandedRemoteSections = $state<Set<string>>(new Set());
   let selectedIndex = $state<number>(-1);
   let locateName = $state<string | null>(null);
   let menu = $state<{ x: number; y: number; branch?: BranchInfo; tag?: TagInfo } | null>(null);
@@ -199,9 +202,16 @@
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(
+    groupBranches($repoStore.branches, $repoStore.tags, pinnedNames, $repoStore.branchCounts)
+  );
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
-  let allRows = $derived(flattenRows(filteredSections, isCollapsed));
+  let allRows = $derived(
+    flattenRows(filteredSections, isCollapsed, {
+      remotePreviewLimit: debouncedQuery.trim() ? null : REMOTE_PREVIEW_LIMIT,
+      expandedRemoteSections,
+    })
+  );
 
   // Virtual windowing over rows of DIFFERENT heights: a multi-line branch row
   // is taller than the headers around it, so `index * one height` is no
@@ -235,11 +245,16 @@
   let totalHeight = $derived(totalRowHeight(rowOffsets));
   let offsetY = $derived(rowTop(rowOffsets, win.start));
 
-  // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
-  // which only lists names that still resolve to live branches — counting the
-  // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  // Counts for quick filter tabs. Header, Local, and Remote read authoritative
+  // totals from `branchCounts` (floored at loaded counts for synthetic states).
+  // The pinned chip mirrors the Pinned SECTION, which only lists names that
+  // still resolve to live branches — counting the stored set would advertise
+  // pins whose branches were deleted elsewhere.
+  let loadedLocalCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
+  let loadedRemoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  let localCount = $derived(Math.max(loadedLocalCount, $repoStore.branchCounts?.localTotal ?? 0));
+  let remoteCount = $derived(Math.max(loadedRemoteCount, $repoStore.branchCounts?.remoteTotal ?? 0));
+  let totalBranchCount = $derived(localCount + remoteCount);
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
@@ -247,6 +262,13 @@
     $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
   let activeCount = $derived($repoStore.branches.length - staleCount);
+
+  function expandRemoteSection(sectionId: string) {
+    if (expandedRemoteSections.has(sectionId)) return;
+    const next = new Set(expandedRemoteSections);
+    next.add(sectionId);
+    expandedRemoteSections = next;
+  }
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -419,9 +441,14 @@
 
   $effect(() => {
     // A repository switch must not leave the previous repository's
-    // verifications painted onto this one's branches. Idempotent, so it
-    // cannot drop a load already made for this repository.
+    // verifications painted onto this one's branches, nor carry over remote
+    // section preview expansion from another repo.
     freshnessStore.forRepo($currentRepoPath);
+    untrack(() => {
+      if (expandedRemoteSections.size > 0) {
+        expandedRemoteSections = new Set();
+      }
+    });
   });
 
   function selectRef(name: string) {
@@ -465,6 +492,8 @@
           toggle(row.sectionId, row.section.kind);
         } else if (row.kind === "folder-header") {
           toggle(row.folderId, "local");
+        } else if (row.kind === "section-expand") {
+          expandRemoteSection(row.sectionId);
         } else if (row.kind === "branch") {
           if (e.metaKey || e.ctrlKey) {
             checkoutName(checkoutNameFor(row.branch));
@@ -1249,7 +1278,20 @@
       <GitBranch size={11} class="shrink-0" />
     {/if}
     <span class="truncate">{row.section.label}</span>
-    <span class="font-normal text-faint">({row.section.branchCount})</span>
+    <span class="font-normal text-faint">({row.section.totalCount ?? row.section.branchCount})</span>
+  </button>
+{/snippet}
+
+{#snippet sectionExpand(row: SectionExpandRow, isRowSelected: boolean)}
+  <button
+    type="button"
+    data-section-expand={row.sectionId}
+    onclick={() => expandRemoteSection(row.sectionId)}
+    class="w-full flex items-center gap-1.5 px-3 py-1 text-left text-meta font-medium text-accent hover:bg-surfaceHover select-none {ROW_MOTION} {isRowSelected ? 'bg-surfaceHover ring-1 ring-inset ring-accent/30' : ''}"
+    style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
+  >
+    <ChevronDown size={11} class="shrink-0" aria-hidden="true" />
+    <span class="truncate">Show all {row.totalCount} branches</span>
   </button>
 {/snippet}
 
@@ -1274,7 +1316,7 @@
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
     <div class="gp-label">
-      Branches ({$repoStore.branches.length})
+      Branches ({totalBranchCount})
     </div>
     <div class="flex flex-nowrap gap-1 min-w-0">
       <button
@@ -1490,6 +1532,8 @@
               {@render folderHeader(row, isRowSelected)}
             {:else if row.kind === "branch"}
               {@render branchRow(row.branch, row.depth, isRowSelected)}
+            {:else if row.kind === "section-expand"}
+              {@render sectionExpand(row, isRowSelected)}
             {:else}
               {@render tagRow(row, isRowSelected)}
             {/if}

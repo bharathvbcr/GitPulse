@@ -92,18 +92,24 @@ mockIPCWithEvents((cmd, args) => {
     return { path: String(payload.repoPath ?? MAIN), name: "GitPulse", is_bare: false, common_dir: `${MAIN}/.git` };
   }
   if (cmd === "cmd_list_branches") {
-    return [{
-      name: "main",
-      is_current: true,
-      is_remote: false,
-      remote_name: null,
-      tip_commit_id: "abc123456789",
-      is_default: true,
-      is_gone: false,
-      last_commit_timestamp: 1700000000,
-      last_author: "Alex",
-      last_summary: "Work",
-    }];
+    return {
+      branches: [{
+        name: "main",
+        is_current: true,
+        is_remote: false,
+        remote_name: null,
+        tip_commit_id: "abc123456789",
+        is_default: true,
+        is_gone: false,
+        last_commit_timestamp: 1700000000,
+        last_author: "Alex",
+        last_summary: "Work",
+      }],
+      local_total: 1,
+      remote_total: 0,
+      remote_totals_by_remote: {},
+      truncated: false,
+    };
   }
   if (cmd === "cmd_get_status") return [];
   if (cmd === "cmd_list_tags") return { tags: [], truncated: false };

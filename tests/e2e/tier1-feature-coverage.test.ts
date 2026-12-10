@@ -11,6 +11,7 @@ import {
   closeSync,
 } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { branchListEnvelope } from "../../src/lib/branches/types";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   createTempManager,
@@ -489,7 +490,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           case "cmd_get_status":
             return statuses as never;
           case "cmd_list_branches":
-            return branches as never;
+            return branchListEnvelope(branches) as never;
           case "cmd_list_tags":
             if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_list_tags error");
             return { tags, truncated: false } as never;
@@ -1015,8 +1016,9 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
               common_dir: `${repoPath}/.git`,
             } as never;
           case "cmd_get_status":
-          case "cmd_list_branches":
             return [] as never;
+          case "cmd_list_branches":
+            return branchListEnvelope([]) as never;
           case "cmd_list_tags":
             return { tags: [], truncated: false } as never;
           case "cmd_stash_list":

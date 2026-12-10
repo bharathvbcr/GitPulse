@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
+import { branchListEnvelope } from "../../branches/types";
 import { memoryStorage } from "../../repos/persist";
 import type { FilterState } from "../filterStore";
 
@@ -27,7 +28,7 @@ function makeStore(extra: (cmd: string, args?: Record<string, unknown>) => unkno
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo": return { path, name: "r", is_bare: false } as never;
-      case "cmd_list_branches": return state.listed as never;
+      case "cmd_list_branches": return branchListEnvelope(state.listed) as never;
       case "cmd_get_status": return [] as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
       case "cmd_repo_operation": return null as never;
@@ -140,7 +141,7 @@ describe("tab switching clears stale background hydration errors", () => {
         if (failA && args?.repoPath === "/r/tab-a") {
           throw new Error("git status timed out after 90s");
         }
-        return [branch("main", "m1", { is_current: true, is_default: true })];
+        return branchListEnvelope([branch("main", "m1", { is_current: true, is_default: true })]);
       }
       throw new Error(`unexpected ${cmd}`);
     });

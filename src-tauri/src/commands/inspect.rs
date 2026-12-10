@@ -19,7 +19,7 @@ pub fn cmd_pick_folder() -> Option<String> {
 /// so an agent hammering status/fetch/graph in parallel keeps the runtime
 /// responsive.
 #[tauri::command(async)]
-pub async fn cmd_list_branches(repo_path: String) -> Result<Vec<BranchInfo>, IpcError> {
+pub async fn cmd_list_branches(repo_path: String) -> Result<BranchList, IpcError> {
     off_thread(move || GitReader::list_branches(&repo_path)).await
 }
 

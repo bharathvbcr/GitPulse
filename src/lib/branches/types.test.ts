@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { parseTagList } from "./types";
+import {
+  branchCountsEqual,
+  branchListEnvelope,
+  parseBranchList,
+  parseTagList,
+  type BranchInfo,
+} from "./types";
 
 describe("parseTagList", () => {
   it("unwraps a complete listing", () => {
@@ -86,5 +92,73 @@ describe("parseTagList", () => {
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(true);
     expect(parsed.tags[0].message).toBeNull();
+  });
+});
+
+function sampleBranch(overrides: Partial<BranchInfo> = {}): BranchInfo {
+  return {
+    name: "main",
+    is_current: true,
+    is_remote: false,
+    remote_name: null,
+    tip_commit_id: "abc123",
+    ahead_count: 0,
+    behind_count: 0,
+    is_default: true,
+    is_gone: false,
+    last_commit_timestamp: 1_700_000_000,
+    last_author: "Alice",
+    last_summary: "init",
+    ...overrides,
+  };
+}
+
+describe("parseBranchList", () => {
+  it("unwraps a valid BranchList envelope with exact local and per-remote totals", () => {
+    const payload = {
+      branches: [
+        sampleBranch({ name: "main", is_current: true }),
+        sampleBranch({ name: "origin/feat", is_current: false, is_remote: true, remote_name: "origin" }),
+      ],
+      local_total: 1,
+      remote_total: 533,
+      remote_totals_by_remote: { origin: 533 },
+      truncated: false,
+    };
+    const parsed = parseBranchList(payload);
+    expect(parsed.failed).toBe(false);
+    expect(parsed.branches).toHaveLength(2);
+    expect(parsed.localTotal).toBe(1);
+    expect(parsed.remoteTotal).toBe(533);
+    expect(parsed.remoteTotalsByRemote).toEqual({ origin: 533 });
+    expect(parsed.truncated).toBe(false);
+  });
+
+  it("treats a bare array as a failed read", () => {
+    const parsed = parseBranchList([sampleBranch()]);
+    expect(parsed.failed).toBe(true);
+    expect(parsed.branches).toEqual([]);
+    expect(parsed.localTotal).toBe(0);
+    expect(parsed.remoteTotal).toBe(0);
+  });
+
+  it("fails closed when required envelope fields are missing or malformed", () => {
+    const base = branchListEnvelope([sampleBranch()]);
+    expect(parseBranchList(null).failed).toBe(true);
+    expect(parseBranchList({ ...base, local_total: -1 }).failed).toBe(true);
+    expect(parseBranchList({ ...base, local_total: "1" }).failed).toBe(true);
+    expect(parseBranchList({ ...base, remote_total: 1.5 }).failed).toBe(true);
+    expect(parseBranchList({ ...base, truncated: "no" }).failed).toBe(true);
+    expect(parseBranchList({ ...base, remote_totals_by_remote: [] }).failed).toBe(true);
+    expect(parseBranchList({ ...base, remote_totals_by_remote: { origin: -2 } }).failed).toBe(true);
+    expect(parseBranchList({ ...base, branches: [{ name: 42 }] }).failed).toBe(true);
+  });
+
+  it("compares BranchCounts structurally via branchCountsEqual", () => {
+    const a = { localTotal: 2, remoteTotal: 533, remoteTotalsByRemote: { origin: 533 }, branchesTruncated: false };
+    const b = { localTotal: 2, remoteTotal: 533, remoteTotalsByRemote: { origin: 533 }, branchesTruncated: false };
+    const c = { localTotal: 2, remoteTotal: 534, remoteTotalsByRemote: { origin: 534 }, branchesTruncated: false };
+    expect(branchCountsEqual(a, b)).toBe(true);
+    expect(branchCountsEqual(a, c)).toBe(false);
   });
 });

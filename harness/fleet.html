@@ -74,10 +74,13 @@
 
       const fixtures = {
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
-        cmd_list_branches: () => [{
-          name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: "abc123456789",
-          is_default: true, is_gone: false, last_commit_timestamp: 1700000000, last_author: "Ada", last_summary: "Work",
-        }],
+        cmd_list_branches: () => ({
+          branches: [{
+            name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: "abc123456789",
+            is_default: true, is_gone: false, last_commit_timestamp: 1700000000, last_author: "Ada", last_summary: "Work",
+          }],
+          local_total: 1, remote_total: 0, remote_totals_by_remote: {}, truncated: false,
+        }),
         // Beta has uncommitted work, so exactly one repository needs attention.
         cmd_get_status: (a) => a.repoPath === BETA
           ? [{ path: "src/a.ts", is_staged: false, status_code: "M", is_conflicted: false, additions: 1, deletions: 1 }]

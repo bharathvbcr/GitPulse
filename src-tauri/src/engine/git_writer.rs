@@ -12666,7 +12666,9 @@ mod bound_to_checked_state {
         git_in(p, &["commit", "--amend", "-q", "-m", "amended parent"]);
         git_in(p, &["checkout", "-q", "main"]);
 
-        let branches = crate::engine::GitReader::list_branches(path_str).unwrap();
+        let branches = crate::engine::GitReader::list_branches(path_str)
+            .unwrap()
+            .branches;
         let mut branch_tips = HashMap::new();
         for b in branches.iter().filter(|b| !b.is_remote) {
             branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());

@@ -478,4 +478,12 @@ describe("window math over mixed three-line rows", () => {
     // Row 4 starts at 184; a 90px viewport puts it 30px down, so scrollTop 154.
     expect(scrollOffsetToCenter(offsets, 4, 90)).toBe(154);
   });
+
+  it("registers section-expand with single-line sidebar row height across layouts", () => {
+    expect(sidebarRowHeight("section-expand", "spacious", "three-line")).toBe(30);
+    expect(sidebarRowHeight("section-expand", "spacious", "two-line")).toBe(30);
+    expect(sidebarRowHeight("section-expand", "compact", "three-line")).toBe(
+      sidebarRowHeight("section-header", "compact", "three-line"),
+    );
+  });
 });

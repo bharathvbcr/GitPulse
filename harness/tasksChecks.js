@@ -146,7 +146,7 @@ const fixtureRepoCommands = {
     return a.path;
   },
   cmd_watch_repo: () => null, cmd_unwatch_repo: () => null, cmd_set_recent_menu: () => null,
-  cmd_list_branches: () => [], cmd_get_status: () => [], cmd_list_tags: () => ({ tags: [], truncated: false }),
+  cmd_list_branches: () => ({ branches: [], local_total: 0, remote_total: 0, remote_totals_by_remote: {}, truncated: false }), cmd_get_status: () => [], cmd_list_tags: () => ({ tags: [], truncated: false }),
   cmd_stash_list: () => ({ entries: [], truncated: false }),
   cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
   cmd_workspace_sync: () => ({ repos: [] }),

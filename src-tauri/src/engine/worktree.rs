@@ -12803,7 +12803,8 @@ some-future-field whatever
         }
 
         let branches = crate::engine::git_reader::GitReader::list_branches(root.to_str().unwrap())
-            .expect("branches");
+            .expect("branches")
+            .branches;
         let lane = branches
             .iter()
             .find(|b| b.name == "agent/00")
@@ -17336,7 +17337,9 @@ some-future-field whatever
         let walked =
             crate::engine::process::with_forced_spawn_failure_of(&format, || list_worktrees(repo))
                 .expect("list");
-        let branches = crate::engine::git_reader::GitReader::list_branches(repo).expect("branches");
+        let branches = crate::engine::git_reader::GitReader::list_branches(repo)
+            .expect("branches")
+            .branches;
         for name in ["main", "master", "feat/x"] {
             let b = branches
                 .iter()
@@ -17409,7 +17412,9 @@ some-future-field whatever
         let walked =
             crate::engine::process::with_forced_spawn_failure_of(&format, || list_worktrees(repo))
                 .expect("list");
-        let branches = crate::engine::git_reader::GitReader::list_branches(repo).expect("branches");
+        let branches = crate::engine::git_reader::GitReader::list_branches(repo)
+            .expect("branches")
+            .branches;
         let b = branches.iter().find(|b| b.name == "unrelated").unwrap();
         let expected = Some((b.commits_ahead_of_base, b.commits_behind_base));
         assert_eq!(adv_measured(&batched, "unrelated"), expected, "batched");

@@ -8376,7 +8376,8 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+        .map_err(CommandError::into_message)?
+        .branches;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
     let default_branch = locals
         .iter()

@@ -765,7 +765,7 @@ fn test_open_repo_history_status_and_details() {
     assert!(history[0].summary.contains("second"));
     assert_eq!(history[0].author_name, "Test User");
 
-    let branches = GitReader::list_branches(&path).expect("branches");
+    let branches = GitReader::list_branches(&path).expect("branches").branches;
     assert!(branches
         .iter()
         .any(|b| b.is_current && (b.name == "main" || b.name == "master")));
@@ -917,7 +917,7 @@ fn test_branch_create_checkout_and_stack() {
     repo.write("a.txt", "oauth\n");
     repo.commit_all("feat: oauth");
 
-    let branches = GitReader::list_branches(&path).unwrap();
+    let branches = GitReader::list_branches(&path).unwrap().branches;
     assert!(branches
         .iter()
         .any(|b| b.name == "feat-oauth" && b.is_current));
@@ -939,7 +939,7 @@ fn test_branch_line_changes_rename_and_revision_history() {
     repo.write("main-only.txt", "only on main\n");
     repo.commit_all("chore: main only");
 
-    let branches = GitReader::list_branches(&path).expect("branches");
+    let branches = GitReader::list_branches(&path).expect("branches").branches;
     let main = branches.iter().find(|b| b.name == "main").expect("main");
     assert!(main.is_default);
 
@@ -972,7 +972,9 @@ fn test_branch_line_changes_rename_and_revision_history() {
     assert!(feature_stats.commits_ahead_of_base >= 1);
 
     GitWriter::rename_branch(&path, "feat/lines", "feat/renamed").expect("rename");
-    let renamed = GitReader::list_branches(&path).expect("after rename");
+    let renamed = GitReader::list_branches(&path)
+        .expect("after rename")
+        .branches;
     assert!(renamed.iter().any(|b| b.name == "feat/renamed"));
     assert!(!renamed.iter().any(|b| b.name == "feat/lines"));
 
@@ -1199,7 +1201,7 @@ fn test_rebase_restores_branch_and_can_drop_a_commit() {
     )
     .expect("rebase");
 
-    let branches = GitReader::list_branches(&path).unwrap();
+    let branches = GitReader::list_branches(&path).unwrap().branches;
     let current = branches.iter().find(|b| b.is_current).expect("current");
     assert_eq!(current.name, "feat-rebase");
 
@@ -1230,7 +1232,7 @@ fn test_rebase_failed_step_restores_original_branch() {
         }],
     );
     assert!(err.is_err());
-    let branches = GitReader::list_branches(&path).unwrap();
+    let branches = GitReader::list_branches(&path).unwrap().branches;
     assert!(branches
         .iter()
         .any(|b| b.is_current && b.name == "feat-keep"));
