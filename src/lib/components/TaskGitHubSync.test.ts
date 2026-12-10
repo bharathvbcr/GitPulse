@@ -29,6 +29,8 @@ const sampleTask: Task = {
   primary_repository_id: "repo-1",
   home_workspace_id: null,
   position: 1,
+  archived: false,
+  completed_at: null,
   locked_fields: ["description"],
   logs: "",
   checklist: [],

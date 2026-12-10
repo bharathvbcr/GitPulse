@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TerminalPillMenu from "./TerminalPillMenu.svelte";
-import type { TerminalPillView } from "../terminal/terminalPill";
+import type { TerminalPillView } from "../terminal/statusPill";
 
 const source = readFileSync(new URL("./TerminalPillMenu.svelte", import.meta.url), "utf8");
 

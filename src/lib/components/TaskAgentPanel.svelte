@@ -71,7 +71,7 @@
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
+  import { bindForegroundChanges } from "../runtime/foreground";
   import { handoffTaskToMavi } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 

@@ -653,7 +653,7 @@ async function startMavi(
     deps.toast.success("Mavi thread started.", openAction);
     return { ok: true, run: bound };
   } catch (cause) {
-    const error = startFailure("Mavi thread", explainError(cause));
+    const error = describeFailureText({ verb: "start", object: "Mavi thread" }, explainError(cause));
     noteAttempt(run.id, "failed", error, deps.now());
     deps.toast.error(error);
     return { ok: false, run, error };

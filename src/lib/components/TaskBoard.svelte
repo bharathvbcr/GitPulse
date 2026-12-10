@@ -1115,7 +1115,6 @@
           // Only over the set it read from: a reload or a Load more that replaced it wins.
           if (!live() || candidates !== shown) return false;
           candidates = shown = next; columns = bucketByStatus(next.cards);
-          grew = true;
           return true;
         });
         if (live() && candidates === shown && shown && candidatesComplete(shown)) {
@@ -1911,10 +1910,9 @@
     const stale = () => generation !== revision || disposed || key !== boardKey;
     interactions++; loading = true; paging = true; loadingAll = all ? "search" : null; stopLoadingAll = false; error = ""; refreshError = false;
     const read: CandidateRead = (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
-    let grew = false;
     const show = (next: CandidateSet) => {
       if (stale()) return false;
-      candidates = next; columns = bucketByStatus(next.cards); grew = true;
+      candidates = next; columns = bucketByStatus(next.cards);
       announce = `Searched ${next.broad.loaded} of ${next.broad.total} tasks.`;
       return !stopLoadingAll;
     };

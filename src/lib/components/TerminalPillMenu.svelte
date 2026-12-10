@@ -1,5 +1,6 @@
 <script lang="ts">
   import { maviStore } from "../mavi/store.svelte";
+  import { showMaviThread } from "../mavi/navigate";
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { describeError } from "../ui/copy/describeFailure";
