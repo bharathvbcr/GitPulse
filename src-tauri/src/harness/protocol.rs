@@ -85,6 +85,17 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Structured server capabilities advertised by this Manvi build.
+    /// `None` means a build that predates the field.
+    #[serde(default)]
+    pub capabilities: Option<ServeCapabilities>,
+}
+
+/// Structured server capabilities advertised in `hello` and `manvi version --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServeCapabilities {
+    #[serde(default)]
+    pub socket_listen: bool,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
