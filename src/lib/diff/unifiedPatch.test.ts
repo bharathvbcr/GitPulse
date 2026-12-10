@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { splitUnifiedPatch } from "./unifiedPatch";
+import {
+  applyPatchToUnifiedFile,
+  splitUnifiedPatch,
+  unifiedPatchFileFromPrEntry,
+} from "./unifiedPatch";
 
 describe("splitUnifiedPatch", () => {
   it("returns empty array for blank patches", () => {
@@ -144,5 +148,65 @@ describe("splitUnifiedPatch", () => {
     ]);
     expect(parsed[1]).toMatchObject({ path: "plain-one.txt", status: "deleted", deletions: 1 });
     expect(parsed[2]).toMatchObject({ path: "plain-two.txt", status: "added", additions: 2 });
+  });
+
+  it("populates startLineOffset per hunk and totalLines per file in a single pass", () => {
+    const patch = [
+      "diff --git a/multi.ts b/multi.ts",
+      "--- a/multi.ts",
+      "+++ b/multi.ts",
+      "@@ -1,2 +1,3 @@",
+      " a",
+      "+b",
+      " c",
+      "@@ -20,2 +21,2 @@",
+      "-old",
+      "+new",
+      "@@ -50,1 +51,2 @@",
+      " keep",
+      "+tail",
+    ].join("\n");
+
+    const [file] = splitUnifiedPatch(patch);
+    expect(file.totalLines).toBe(7);
+    expect(file.hunks.map((h) => h.startLineOffset)).toEqual([0, 3, 5]);
+  });
+
+  it("converts paginated GitHub PR file entries and applies on-demand patches", () => {
+    const inline = unifiedPatchFileFromPrEntry({
+      filename: "src/app.ts",
+      previous_filename: null,
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      changes: 2,
+      patch: "@@ -1,2 +1,2 @@\n-old\n+new\n ctx",
+    });
+    expect(inline.patchLoaded).toBe(true);
+    expect(inline.totalLines).toBe(3);
+    expect(inline.hunks).toHaveLength(1);
+    expect(inline.hunks[0].startLineOffset).toBe(0);
+
+    const omitted = unifiedPatchFileFromPrEntry({
+      filename: "src/huge.ts",
+      previous_filename: null,
+      status: "modified",
+      additions: 2500,
+      deletions: 0,
+      changes: 2500,
+      patch: null,
+    });
+    expect(omitted.patchLoaded).toBe(false);
+    expect(omitted.hunks).toHaveLength(0);
+
+    const hydrated = applyPatchToUnifiedFile(
+      omitted,
+      "diff --git a/src/huge.ts b/src/huge.ts\n--- a/src/huge.ts\n+++ b/src/huge.ts\n@@ -1 +1,2 @@\n a\n+b\n",
+      { truncated: true, totalBytes: 5 * 1024 * 1024 },
+    );
+    expect(hydrated.patchLoaded).toBe(true);
+    expect(hydrated.patchTruncated).toBe(true);
+    expect(hydrated.totalLines).toBe(2);
+    expect(hydrated.additions).toBe(2500);
   });
 });
