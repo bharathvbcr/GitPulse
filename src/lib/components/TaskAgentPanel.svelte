@@ -221,7 +221,12 @@
     records: $terminalSessions,
     requests: $taskTerminalRequests,
     capacityFull,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
+    activity: (sessionId) => {
+      const entry = $sessionActivity.get(sessionId);
+      const lastOutputAt = sessionActivity.getLastOutputAt(sessionId);
+      if (!entry) return lastOutputAt === null ? undefined : { lastOutputAt, title: null, attention: null };
+      return entry.lastOutputAt === lastOutputAt ? entry : { ...entry, lastOutputAt };
+    },
     pending: (runId) => pending.get(runId),
     now,
     clock,

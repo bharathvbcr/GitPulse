@@ -410,7 +410,8 @@
   function attentionTimestamp(row: AgentRow): number | null {
     if (row.attentionAt !== null && row.attentionAt > 0) return row.attentionAt;
     if (!row.sessionId) return null;
-    const outputAt = $sessionActivity.get(row.sessionId)?.lastOutputAt ?? null;
+    void now;
+    const outputAt = sessionActivity.getLastOutputAt(row.sessionId);
     return outputAt !== null && outputAt > 0 ? outputAt : null;
   }
 
