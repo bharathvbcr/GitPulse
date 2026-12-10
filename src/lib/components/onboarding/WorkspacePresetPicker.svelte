@@ -18,18 +18,22 @@
   }
 </script>
 
-<div class="mt-2 pt-2 space-y-1.5">
-  <div class="text-micro font-medium text-textPrimary">Choose what you use:</div>
-  <div class="flex flex-wrap gap-1.5">
+<div class="w-full flex flex-col items-center gap-2.5" data-testid="workspace-preset-picker">
+  <span class="gp-label">Workspace preset</span>
+  <div role="radiogroup" aria-label="Workspace preset" class="flex flex-wrap items-center justify-center gap-2">
     {#each WORKSPACE_PRESETS as preset (preset.id)}
       {@const active = $interfaceStore.activeProfileId === preset.id}
       <button
         type="button"
-        class="gp-btn text-micro px-2 py-0.5 flex items-center gap-1 {active ? 'border-accent text-accent' : ''}"
+        role="radio"
+        aria-checked={active}
+        class="px-3 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1 border transition-colors cursor-pointer {active
+          ? 'text-accent bg-accent/10 border-accent/65'
+          : 'text-textMuted bg-surface/50 border-edge hover:text-textPrimary hover:bg-surface'}"
         title={preset.summary}
         onclick={() => void choose(preset)}
       >
-        {#if active}<Check size={10} />{/if}
+        {#if active}<Check size={11} />{/if}
         <span>{preset.name}</span>
       </button>
     {/each}

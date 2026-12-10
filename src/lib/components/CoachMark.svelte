@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { Sparkles, X } from "@lucide/svelte";
   import { fade, scale } from "svelte/transition";
@@ -8,18 +9,21 @@
   // Floats over the shell: it is mounted after the status bar in the shell
   // column, so in flow it would push that bar up while it shows.
   import { LAYERS } from "../ui/layers";
+  import { onboardingCoordinator } from "../tools/onboardingCoordinator";
 
   let {
     id,
     title,
     description,
     shortcut,
+    active = true,
     class: extraClass = "",
   }: {
     id: string;
     title: string;
     description: string;
     shortcut?: string;
+    active?: boolean;
     class?: string;
   } = $props();
 
@@ -32,12 +36,35 @@
 
   let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
 
+  const isServer = typeof window === "undefined";
+  const hasSlot = $derived(
+    $onboardingCoordinator.active === "coach-mark" && $onboardingCoordinator.ownerId === id,
+  );
+  const canShow = $derived(
+    active && !isSeen && (hasSlot || (isServer && $onboardingCoordinator.active === null)),
+  );
+
+  $effect(() => {
+    if (!active || isSeen) {
+      onboardingCoordinator.release("coach-mark", id);
+      return;
+    }
+    if ($onboardingCoordinator.active === null) {
+      onboardingCoordinator.claim("coach-mark", id);
+    }
+  });
+
+  onDestroy(() => {
+    onboardingCoordinator.release("coach-mark", id);
+  });
+
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
+    onboardingCoordinator.release("coach-mark", id);
   }
 </script>
 
-{#if !isSeen}
+{#if canShow}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"

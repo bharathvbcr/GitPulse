@@ -83,6 +83,7 @@
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import { openSetupWizard } from "../tools/onboardingStore";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -1299,6 +1300,24 @@
           <div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div>
         {:else}
           <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
+          <div class="mt-3 flex flex-wrap items-center justify-center gap-2" data-testid="agents-empty-setup-actions">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => openSetupWizard("devmap", "connect")}
+            >
+              Connect agent
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => openSetupWizard("devmap", "explain")}
+            >
+              Set up DevCouncil &amp; Manvi
+            </button>
+          </div>
         {/if}
       </div>
     {:else if visible.length > 0}
