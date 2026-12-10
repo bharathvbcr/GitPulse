@@ -695,7 +695,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // runs with the terminal at full width as it did before the split.
           {
             const paneTab = document.getElementById(`terminal-tab-${filePane().dataset.terminalFilePane}`);
-            paneTab?.parentElement?.querySelector('button[aria-label^="Close "]')?.click();
+            paneTab?.click();
+            await wait(80);
+            document.querySelector('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')?.click();
             await wait(400);
           }
           check("closing the file pane's tab removes the pane", () => !visible("[data-terminal-file-pane]").length);
@@ -792,7 +794,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
             if (filePane()) {
               const svgPaneTab = document.getElementById(`terminal-tab-${filePane().dataset.terminalFilePane}`);
-              svgPaneTab?.parentElement?.querySelector('button[aria-label^="Close "]')?.click();
+              svgPaneTab?.click();
+              await wait(80);
+              document.querySelector('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')?.click();
               await wait(400);
             }
           }
@@ -2274,8 +2278,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         if (label("Close split view")) { button("Close split view").click(); await wait(); }
         button("Repository GitPulse").click(); await wait();
         if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
-        for (let guard = 0; guard < 40 && visible("[data-terminal-tab] button[aria-label^='Close ']").length > 3; guard++) {
-          visible("[data-terminal-tab] button[aria-label^='Close ']").at(-1).click(); await wait(150);
+        for (let guard = 0; guard < 40 && tabs().length > 3; guard++) {
+          tabs().at(-1).click(); await wait(80);
+          visible('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')[0]?.click(); await wait(150);
           if (get(promptState)) completePrompt(true);
           await wait(100);
         }
@@ -2491,7 +2496,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           let measured = 0, watched = null;
           window.getComputedStyle = (element, pseudo) => { if (watched && element === watched) measured++; return realComputedStyle(element, pseudo); };
           try {
-            if (tabs().length >= 6) { visible("[data-terminal-tab] button[aria-label^='Close ']").at(-1).click(); await wait(200); }
+            if (tabs().length >= 6) {
+              tabs().at(-1).click(); await wait(80);
+              visible('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')[0]?.click(); await wait(200);
+            }
             visible("[data-terminal-new]")[0].click(); await wait(600);
             check("a new session watches the display's pixel ratio", () => armed.length >= 1);
             watched = boxOf(shownPanels()[0]);
@@ -3338,7 +3346,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => document.getElementById(`terminal-tab-${tabA}`)?.getAttribute("aria-selected") === "true");
 
           const openSplitBtn = await waitFor(() =>
-            document.querySelector(`[data-terminal-tab="${tabB}"] [data-testid="terminal-tab-open-in-split"]`)
+            document.querySelector('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-tab-open-in-split"]')
           );
           if (!openSplitBtn) throw new Error(`Missing open-in-split button on ${tabB}`);
           openSplitBtn.click();
@@ -3653,7 +3661,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             );
           });
 
-          const pair2Badge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group2Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
+          const pair2Badge = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group2Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
           if (!pair2Badge) throw new Error("Missing Pair 2 badge for inline rename");
           pair2Badge.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
           const groupRenameInput = await waitFor(() => visible('input[data-testid="terminal-group-rename-input"]')[0]);
@@ -3665,7 +3673,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(80);
 
           check("F2: inline-renaming Pair 2 updates both its tab group badge and header switcher", () => {
-            const badgeText = visible(`[data-testid="terminal-tab-group"][data-group-id="${group2Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.textContent ?? "";
+            const badgeText = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group2Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.textContent ?? "";
             const switcherText = visible(`[data-testid="terminal-pair-switcher-btn"][data-group-id="${group2Id}"]`)[0]?.textContent ?? "";
             return badgeText.includes("Build Pair") && switcherText.includes("Build Pair");
           });
@@ -3677,8 +3685,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           check("F3a: blocked agent in background Pair 1 surfaces attention state on Pair 1 switcher and badge", () => {
             const switcherBtn = visible(`[data-testid="terminal-pair-switcher-btn"][data-group-id="${group1Id}"]`)[0];
-            const groupBadge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
-            const attDot = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-attention"]`)[0];
+            const groupBadge = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
+            const attDot = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-attention"]`)[0];
             return (
               switcherBtn?.getAttribute("data-group-attention") === "warn" &&
               groupBadge?.getAttribute("data-group-attention") === "warn" &&
@@ -3721,7 +3729,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return panes.length === 2 && active2 && indicator.includes("Build Pair");
           });
 
-          const ungroup2Btn = visible(`[data-testid="terminal-tab-group"][data-group-id="${group2Id}"] [data-testid="terminal-tab-group-unsplit"]`)[0];
+          const ungroup2Btn = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group2Id}"] [data-testid="terminal-tab-group-unsplit"]`)[0];
           if (!ungroup2Btn) throw new Error("Missing Build Pair ungroup button");
           ungroup2Btn.click();
           await waitFor(() => visible('[data-testid="terminal-tab-group"]').length === 1);
@@ -3739,7 +3747,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Activate Pair 1 so 2 split panes are visible, then verify the docked File Explorer sidebar
           // never forces a 3rd split pane.
-          visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
+          visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
           const explorerToggle = visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0];
           if (!explorerToggle) throw new Error("Missing terminal-explorer-sidebar-toggle");
@@ -3884,7 +3892,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           });
 
           // Pair badge & split pane header right-click menus
-          const g4Pair1Badge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
+          const g4Pair1Badge = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
           const g4Pair1BadgeRect = g4Pair1Badge?.getBoundingClientRect();
           if (!g4Pair1Badge || !g4Pair1BadgeRect) throw new Error("Missing Pair 1 badge for G4c");
           g4Pair1Badge.dispatchEvent(
@@ -3954,7 +3962,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const killedBeforeG7 = report.killed;
             const joinTabId = ungroupedTabEl.getAttribute("data-terminal-tab");
             const joinBtn = document.getElementById(`terminal-tab-${joinTabId}`);
-            const badgeDropTarget = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
+            const badgeDropTarget = visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
             if (!joinBtn || !badgeDropTarget) throw new Error("Missing joinBtn or badgeDropTarget for G7");
             let joinTransfer = null;
             try { joinTransfer = new DataTransfer(); } catch {}
@@ -3978,7 +3986,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(60);
 
             // Switch back to Pair 1 so its remaining 2 panes (including pinned tabB) are on screen
-            visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
+            visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
             await waitFor(() => visible('[role="tabpanel"]').length === 2);
             check("G7: dragging onto Pair badge joins 3-pane split and Detach dropzone cleanly detaches without killing sessions or unpinning", () => {
               const groupMemberIds = [...(visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"]`)[0]?.querySelectorAll("[data-terminal-tab]") ?? [])]
@@ -4368,9 +4376,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               }
               const mainTsTabWrap = visible("[data-terminal-tab]").find((el) => el.textContent?.includes("main.ts"));
-              mainTsTabWrap?.querySelector('button[aria-label^="Close "]')?.click();
+              mainTsTabWrap?.querySelector('[role="tab"]')?.click();
               await wait(40);
-              visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
+              document.querySelector('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')?.click();
+              await wait(40);
+              visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
               await waitFor(() => terminalPanels().length === 2);
 
               // G8b: a double-click keeps a file's terminal tab. The next single
@@ -4383,7 +4393,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 [...(root?.querySelectorAll('[role="treeitem"]') ?? [])].find((el) => el.textContent?.includes(name));
               const closeFileTab = async (name) => {
                 const wrap = visible("[data-terminal-tab]").find((el) => el.textContent?.includes(name));
-                wrap?.querySelector('button[aria-label^="Close "]')?.click();
+                wrap?.querySelector('[role="tab"]')?.click();
+                await wait(40);
+                document.querySelector('[data-testid="terminal-tab-actions-toolbar"] [data-testid="terminal-active-tab-close"]')?.click();
                 await waitFor(() => !hasTab(name));
               };
               sidebarHost.querySelector('[data-testid="sidebar-view-files"]')?.click();
@@ -4438,7 +4450,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const innerKeptBeside = hasTab("lib.ts") && hasTab("128x128.png");
               const innerTabsSeen = tabNames().join(" | ");
               for (const name of ["main.ts", "lib.ts", "128x128.png"]) if (hasTab(name)) await closeFileTab(name);
-              visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
+              visible(`[data-testid="terminal-tab-actions-toolbar"] [data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
               await waitFor(() => terminalPanels().length === 2);
               check(`G8b: double-click keeps a terminal file tab; the next click opens beside it, the one after reuses that preview (sidebar: ${sidebarTabsSeen}; docked: ${dockTabsSeen})`, () =>
                 sidebarKeptBeside && sidebarPreviewReused && dockKeptBeside,

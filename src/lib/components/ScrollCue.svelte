@@ -187,6 +187,7 @@
     ? (horizontal ? "Scroll left" : "Scroll up")
     : (horizontal ? "Scroll right" : named ? `Scroll down to ${endLabel}` : "Scroll down")}
   <div
+    aria-hidden="true"
     class={horizontal
       ? `gp-scroll-cue ${toward === "start" ? "gp-scroll-cue-start" : "gp-scroll-cue-end"}`
       : `gp-scroll-cue-y ${toward === "start" ? "gp-scroll-cue-top" : "gp-scroll-cue-bottom"}`}
