@@ -50,6 +50,8 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
+  import { densityStore } from "../stores/densityStore";
+  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
@@ -109,7 +111,7 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const rowHeightPx = $derived(rowHeight("diffFileRail", $densityStore));
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -175,7 +177,7 @@
     if (index < 0 || index === lastFollowed) return;
     lastFollowed = index;
     if (!virtualize) return;
-    listScroll = Math.max(0, index * ROW_HEIGHT - ROW_HEIGHT * 4);
+    listScroll = Math.max(0, index * rowHeightPx - rowHeightPx * 4);
   });
 
   function toggleDir(path: string): void {
@@ -483,8 +485,8 @@
     {#if row?.kind === "dir"}
       <button
         type="button"
-        class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+        class="flex min-h-6 w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
+        style="height: {rowHeightPx}px; padding-left: {8 + row.depth * 10}px"
         aria-expanded={!collapsed.has(row.path)}
         title={row.path}
         onclick={() => toggleDir(row.path)}
@@ -505,10 +507,10 @@
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
       <button
         type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
+        class="flex min-h-6 w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
           : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+        style="height: {rowHeightPx}px; padding-left: {8 + row.depth * 10}px"
         aria-current={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
         onclick={() => onOpen(row.entry)}
@@ -570,7 +572,7 @@
   {:else if virtualize}
     <VirtualList
       items={rows}
-      rowHeight={ROW_HEIGHT}
+      rowHeight={rowHeightPx}
       overscan={12}
       bind:scrollTop={listScroll}
       scrollCue
