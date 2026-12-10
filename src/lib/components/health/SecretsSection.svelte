@@ -385,8 +385,9 @@
         <button
           type="button"
           class="gp-btn"
+          data-variant="ghost"
           data-size="sm"
-          title="Choose a coding agent for these findings in the agent bar above"
+          title="Select Fix secrets in the header toolbar and preview the prompt"
           onclick={() => onagent?.()}
         >
           <Terminal size={13} />

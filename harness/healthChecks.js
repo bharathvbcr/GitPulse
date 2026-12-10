@@ -132,15 +132,17 @@ export async function runHealthChecks(ctx) {
     await rescan("findings");
 
     button("Fix with Manvi").click();
-    await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
+    await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
+    check("the plan card does not duplicate Scan local with a Rescan health button", () =>
+      !has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
     button("Terminal").click(); await tick();
     check("the plan opens the terminal beside it, not instead of it", () =>
       get(repoStore).terminalOpen === true && !!section("plan") && has(section("plan"), "Run all steps"));
     const scansBeforeRescan = scanCalls(REPO);
-    button("Rescan health").click();
+    button("Scan local").click();
     await settle();
-    check("the plan's Rescan health rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
+    check("Scan local rescans after a remediation plan", () => scanCalls(REPO) === scansBeforeRescan + 1);
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
