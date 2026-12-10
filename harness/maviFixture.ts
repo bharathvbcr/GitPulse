@@ -85,9 +85,12 @@ export function doneLines(): string[] {
 export function summary(idText: string, phase: string, extra: Record<string, unknown> = {}) {
   return {
     id: idText,
+    backend: "claude",
     target: { kind: "local", root: ROOT },
     mode: "ask",
-    model: null,
+    model: "claude-opus-5-5",
+    effort: null,
+    per_turn_effort_active: true,
     phase,
     conversation_id: "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21",
     pending: phase === "approval" ? 1 : 0,

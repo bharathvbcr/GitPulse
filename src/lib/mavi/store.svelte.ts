@@ -22,6 +22,7 @@ import {
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import {
   readThreadRecords,
   threadStatus,
@@ -190,6 +191,7 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: EffortLevel;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -440,6 +442,17 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (summary.phase !== "ended" && summary.model !== undefined && record.model !== summary.model) {
+        record.model = summary.model;
+        changed = true;
+      }
+      if (summary.phase !== "ended" && summary.effort !== undefined) {
+        const nextEffort = isEffortLevel(summary.effort) ? summary.effort : null;
+        if ((record.effort ?? null) !== nextEffort) {
+          record.effort = nextEffort;
+          changed = true;
+        }
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
@@ -580,6 +593,7 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.effort) request.effort = options.effort;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -593,6 +607,7 @@ class MaviStore {
       target,
       mode: options.mode,
       model: options.model ?? null,
+      ...(options.effort ? { effort: options.effort } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -630,6 +645,7 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.effort) base.effort = record.effort;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
@@ -894,6 +910,53 @@ class MaviStore {
       return;
     }
     record.mode = mode;
+    this.#persist();
+  }
+
+  async setModel(key: string, model: string | null): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const normalized = model?.trim() ? model.trim() : null;
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if (record.model === normalized && (!live || summary?.model === normalized)) return;
+    if (live && record.sessionId) {
+      const updated = await maviClient.setModel(record.sessionId, normalized);
+      const existing = this.summaries[updated.id];
+      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+        this.summaries[updated.id] = updated;
+      }
+      const current = this.record(key);
+      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
+        current.model = updated.model;
+        this.#persist();
+      }
+      return;
+    }
+    record.model = normalized;
+    this.#persist();
+  }
+
+  async setEffort(key: string, effort: EffortLevel): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if ((record.effort ?? null) === effort && (!live || (summary?.effort ?? null) === effort)) return;
+    if (live && record.sessionId) {
+      const updated = await maviClient.setEffort(record.sessionId, effort);
+      const existing = this.summaries[updated.id];
+      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+        this.summaries[updated.id] = updated;
+      }
+      const current = this.record(key);
+      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
+        current.effort = isEffortLevel(updated.effort) ? updated.effort : effort;
+        this.#persist();
+      }
+      return;
+    }
+    record.effort = effort;
     this.#persist();
   }
 

@@ -4,6 +4,7 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { EffortLevel } from "../terminal/agentDefaults";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
@@ -56,6 +57,7 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: EffortLevel;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
@@ -75,6 +77,10 @@ export const maviClient = {
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  setModel: (id: string, model: string | null) =>
+    invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
+  setEffort: (id: string, effort: EffortLevel) =>
+    invoke<MaviSummary>("cmd_mavi_set_effort", { id, effort }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),

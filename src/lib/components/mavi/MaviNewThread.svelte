@@ -49,7 +49,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles } from "../../files/repoListing";
@@ -116,9 +116,30 @@
       return "";
     }
   }
+  function seededEffortFor(kind: "claude" | "agy"): EffortLevel | "" {
+    try {
+      return modelChoiceOf(agentDefaults().defaults, kind).effort ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  const EFFORT_SHORT_LABELS: Record<EffortLevel, string> = {
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
+  let defaultClaudeEffort = $derived<EffortLevel | "">(
+    modelChoiceOf($agentDefaultsStore.defaults, "claude").effort ?? "",
+  );
+  let defaultAgyEffort = $derived<EffortLevel | "">(
+    modelChoiceOf($agentDefaultsStore.defaults, "agy").effort ?? "",
+  );
 
   let agentChosen = false;
   let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
@@ -152,6 +173,9 @@
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state<EffortLevel | "">(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
@@ -452,6 +476,7 @@
     agentChosen = true;
     agent = nextAgent;
     model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
+    effort = nextAgent === "claude" ? defaultClaudeEffort : defaultAgyEffort;
     if (nextAgent === "agy") {
       where = "local";
       acknowledged = false;
@@ -661,6 +686,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: effort || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -844,6 +870,9 @@
             <LauncherIcon kind={agent} size={13} />
             <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted">· {EFFORT_SHORT_LABELS[effort]}</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -854,7 +883,7 @@
               in:popupEnter
               out:popoverExit
               data-mavi-start-pop={`${uid}-agent`}
-              class="mavi-start-popover fixed gp-menu w-72"
+              class="mavi-start-popover fixed gp-menu w-80"
               style:z-index={LAYERS.MENU}
               role="dialog"
               aria-label="Agent and model"
@@ -965,6 +994,43 @@
                     </button>
                   {/if}
                 </div>
+
+                {#if agent === "claude"}
+                  <div class="flex flex-col gap-1.5 pt-2">
+                    <span class="gp-label px-1">Reasoning effort</span>
+                    <div
+                      class="gp-segmented w-full"
+                      data-size="sm"
+                      role="group"
+                      aria-label="Reasoning effort"
+                      data-testid="mavi-start-effort-selector"
+                    >
+                      <button
+                        type="button"
+                        class="gp-seg-btn flex-1 px-1 text-micro"
+                        data-active={effort === ""}
+                        aria-pressed={effort === ""}
+                        title="CLI default reasoning effort"
+                        onclick={() => (effort = "")}
+                      >
+                        Auto
+                      </button>
+                      {#each EFFORT_LEVELS as level (level)}
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1 px-1 text-micro"
+                          data-active={effort === level}
+                          aria-pressed={effort === level}
+                          data-effort={level}
+                          title={`Reasoning effort: ${level}`}
+                          onclick={() => (effort = level)}
+                        >
+                          {EFFORT_SHORT_LABELS[level]}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
           {/if}

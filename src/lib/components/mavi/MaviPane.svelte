@@ -56,6 +56,7 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { isEffortLevel } from "../../terminal/agentDefaults";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -281,7 +282,17 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null): void | Promise<void> {
+    const isLiveClaude = Boolean(
+      record &&
+        summary &&
+        summary.phase !== "ended" &&
+        (summary.backend ?? "claude") === "claude",
+    );
+    if (nextAgent === "claude" && isLiveClaude && record) {
+      pendingHandoff = null;
+      return maviStore.setModel(record.key, nextModel);
+    }
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -791,8 +802,14 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            model={summary?.model ?? record.model}
+            effort={isEffortLevel(summary?.effort) ? summary.effort : (record.effort ?? null)}
+            backend={summary?.backend ?? "claude"}
+            perTurnEffortActive={summary?.per_turn_effort_active ?? null}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeModel={(next) => maviStore.setModel(record.key, next)}
+            onChangeEffort={(next) => maviStore.setEffort(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
