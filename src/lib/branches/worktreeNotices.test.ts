@@ -62,4 +62,13 @@ describe("what a worktree operation left undone", () => {
     expect(worktreeSetupNotices({ clone_budget: budget }, "create")).toEqual([budget]);
     expect(worktreeSetupNotices({ clone_budget: budget }, "merge")).toEqual([]);
   });
+
+  it("after a remove, reports pre-remove hook failure and unapproved hook notice", () => {
+    const notice = "Hooks in .gitpulse/hooks.json have not been approved for this repository; skipped pre_remove.";
+    expect(worktreeSetupNotices({ hook_error: "exit 2", hook_notice: notice }, "remove")).toEqual([
+      "The worktree was removed, but its pre-remove hook did not finish: exit 2",
+      notice,
+    ]);
+    expect(worktreeSetupNotices({ hook_error: null, hook_notice: null }, "remove")).toEqual([]);
+  });
 });

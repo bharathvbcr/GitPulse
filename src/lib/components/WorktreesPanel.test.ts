@@ -456,3 +456,29 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+describe("Worktree lifecycle hooks and Worktree Setup modal", () => {
+  it("auto-previews hooks on add form open, defaults runHooks only when approved, and wires Setup modal + Run action", () => {
+    expect(source).toContain("void readHooksPreview(true)");
+    expect(source).toContain("runHooks = preview?.approved === true;");
+    expect(source).toContain('data-testid="worktree-setup-open"');
+    expect(source).toContain('data-testid="worktree-run"');
+    expect(source).toContain("launchWorktreeRunAction");
+    expect(source).toContain("worktreeSetupRequests");
+    expect(source).toContain("WorktreeSetupModal.svelte");
+  });
+
+  it("enables runHooks: true for agent worktrees in MaviNewThread and TerminalDock", () => {
+    const maviSource = readFileSync(
+      new URL("./mavi/MaviNewThread.svelte", import.meta.url),
+      "utf8",
+    );
+    const dockSource = readFileSync(
+      new URL("./TerminalDock.svelte", import.meta.url),
+      "utf8",
+    );
+    expect(maviSource).toContain("runHooks: true");
+    expect(dockSource).toContain("runHooks: true");
+    expect(dockSource).toContain("launchWorktreeRunAction");
+  });
+});

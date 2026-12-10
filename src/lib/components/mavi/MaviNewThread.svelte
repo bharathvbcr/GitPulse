@@ -55,7 +55,7 @@
   import { listRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { worktreeSetupNotices } from "../../branches/types";
+  import { notifyWorktreeSetupNotices } from "../../worktrees/setupRequests";
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -686,7 +686,7 @@
         startPoint: null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -699,7 +699,7 @@
       else error = `Couldn't create the worktree: ${outcome.error ?? "it did not complete."}`;
       return null;
     }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+    notifyWorktreeSetupNotices(outcome.output ?? {}, "create", repo);
     return outcome.output?.path ?? plan.path;
   }
 

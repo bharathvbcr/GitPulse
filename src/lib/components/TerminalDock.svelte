@@ -57,7 +57,7 @@
   import { formatError } from "../ui/formatError";
   import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "../files/explorerFolder";
   import { listFolderFiles } from "../files/repoListing";
-  import { worktreeSetupNotices } from "../branches/types";
+  import { launchWorktreeRunAction, notifyWorktreeSetupNotices } from "../worktrees/setupRequests";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import {
     TERMINAL_DOCK_BOUNDS,
@@ -394,7 +394,7 @@
         startPoint: null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -409,9 +409,7 @@
       }
       return { ok: false, error: outcome.error ?? "it did not complete." };
     }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) {
-      toastStore.warning(notice);
-    }
+    notifyWorktreeSetupNotices(outcome.output ?? {}, "create", target.path);
     return { ok: true, path: outcome.output?.path ?? targetPath };
   }
 
@@ -619,6 +617,8 @@
               onOpenExplorerPage: openExplorerPage,
               onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
                 addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
+              onRunWorktreeAction: (worktreePath: string) =>
+                launchWorktreeRunAction(tab.path, worktreePath),
               checkouts: $repoStore.openTabs,
             }}
           />

@@ -49,8 +49,9 @@ pub use agent_bus::{
 pub use cow_clone::{reflink_copy_dir, reflink_ignored_caches, ReflinkResult};
 pub use portless::{detect_worktree_routes, hash_port, read_portless_routes, WorktreeRouteInfo};
 pub use worktree_hooks::{
-    approve_worktree_hooks, preview_worktree_hooks, run_repo_hooks, HookExecutionResult,
-    HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
+    approve_worktree_hooks, prepare_worktree_run_action, preview_worktree_hooks, run_repo_hooks,
+    save_worktree_hooks, HookExecutionResult, HookOutcome, WorktreeHooksConfig,
+    WorktreeHooksPreview, WorktreeRunPlan,
 };
 
 pub use commit_signature::{CommitSignature, CommitSignatureCheck, SignatureStatus};
