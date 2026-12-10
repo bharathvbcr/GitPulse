@@ -51,7 +51,10 @@
 //! holds. Missing objects are not fetched from a promisor remote: a commit
 //! whose objects are not all here fails the scan.
 
-use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
+use super::staged::{
+    record_override_event, refusal_with_approval, scan_blobs, Gate, OverrideApproval, Policy,
+    ScanFailure,
+};
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
     Tally, ENGINE,
@@ -715,6 +718,21 @@ pub fn guard_push(
     guard_push_within(repo, remote, refs, policy, RangeLimits::DEFAULT)
 }
 
+fn push_target_ref(repo: &Path, range: &PushRange, refs: PushRefs<'_>) -> String {
+    match refs {
+        PushRefs::Tag(tag) => format!("{}:refs/tags/{tag}", range.remote),
+        PushRefs::Branch(Some(branch)) => format!("{}:refs/heads/{branch}", range.remote),
+        PushRefs::Branch(None) => {
+            let head = git(repo, &["rev-parse", "--symbolic-full-name", "HEAD"])
+                .ok()
+                .map(|bytes| text(&bytes))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HEAD".to_string());
+            format!("{}:{head}", range.remote)
+        }
+    }
+}
+
 /// [`guard_push`] within `limits` rather than the default ones.
 pub fn guard_push_within(
     repo: &Path,
@@ -723,29 +741,113 @@ pub fn guard_push_within(
     policy: Policy,
     limits: RangeLimits,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "push proceeds past the secret scan on a person's explicit override"
-        );
-        return Ok(());
-    }
-    let scan = resolve_push(repo, remote, refs).and_then(|range| scan_range(repo, &range, limits));
-    match scan {
-        Ok(scan) if scan.tally.is_clean() => {
-            log::info!(
-                target: "leak_scan",
-                "push scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
-                scan.commits_scanned,
-                scan.tally.inputs_scanned,
-                scan.tally.lines_scanned,
-                scan.tally.bytes_scanned,
-                scan.duration_ms
-            );
-            Ok(())
-        }
-        Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
-        Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    let resolved = resolve_push(repo, remote, refs)
+        .and_then(|range| scan_range(repo, &range, limits).map(|scan| (range, scan)));
+    match policy {
+        Policy::Enforce => match resolved {
+            Ok((_range, scan)) if scan.tally.is_clean() => {
+                log::info!(
+                    target: "leak_scan",
+                    "push scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                    scan.commits_scanned,
+                    scan.tally.inputs_scanned,
+                    scan.tally.lines_scanned,
+                    scan.tally.bytes_scanned,
+                    scan.duration_ms
+                );
+                Ok(())
+            }
+            Ok((range, scan)) => {
+                let target_ref = push_target_ref(repo, &range, refs);
+                let live = OverrideApproval::for_push(
+                    target_ref,
+                    range.include,
+                    &range.non_commits,
+                    &scan.tally,
+                );
+                Err(refusal_with_approval(
+                    Gate::Push,
+                    Some(&scan.tally),
+                    None,
+                    Some(&live),
+                    None,
+                ))
+            }
+            Err(failure) => Err(refusal_with_approval(
+                Gate::Push,
+                None,
+                Some(&failure),
+                None,
+                None,
+            )),
+        },
+        Policy::HumanOverride(approval) => match resolved {
+            Ok((range, scan)) => {
+                let target_ref = push_target_ref(repo, &range, refs);
+                let live = OverrideApproval::for_push(
+                    target_ref,
+                    range.include,
+                    &range.non_commits,
+                    &scan.tally,
+                );
+                match approval.matches(&live) {
+                    Ok(()) => {
+                        record_override_event(
+                            repo,
+                            Gate::Push,
+                            true,
+                            Some(&live),
+                            &approval,
+                            Some(&scan.tally),
+                            None,
+                        );
+                        log::warn!(
+                            target: "leak_scan",
+                            "push proceeds past the secret scan on a person's verified override for {}",
+                            live.object_digest
+                        );
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        record_override_event(
+                            repo,
+                            Gate::Push,
+                            false,
+                            Some(&live),
+                            &approval,
+                            Some(&scan.tally),
+                            Some(reason),
+                        );
+                        let fresh_approval = (!scan.tally.is_clean()).then_some(&live);
+                        Err(refusal_with_approval(
+                            Gate::Push,
+                            Some(&scan.tally),
+                            None,
+                            fresh_approval,
+                            Some(reason),
+                        ))
+                    }
+                }
+            }
+            Err(failure) => {
+                record_override_event(
+                    repo,
+                    Gate::Push,
+                    false,
+                    None,
+                    &approval,
+                    None,
+                    Some("scan_failed"),
+                );
+                Err(refusal_with_approval(
+                    Gate::Push,
+                    None,
+                    Some(&failure),
+                    None,
+                    Some("scan_failed"),
+                ))
+            }
+        },
     }
 }
 

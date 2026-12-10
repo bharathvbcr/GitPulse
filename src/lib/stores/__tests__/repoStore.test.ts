@@ -5676,16 +5676,26 @@ describe("a push the secret scan refused", () => {
   afterEach(() => toastStore.clear());
 
   it("offers Push anyway, which alone sends the override, to the repository that was refused", async () => {
+    const approval = {
+      gate: "push",
+      object_digest: "deadbeef",
+      target_ref: "origin:refs/heads/main",
+      commit_oids: ["0123456789abcdef0123456789abcdef01234567"],
+      hit_fingerprints: ["fp-1"],
+      skip_fingerprints: [],
+      hits_total: 1,
+      skipped_total: 0,
+    };
     const pushes: Record<string, unknown>[] = [];
     const { store } = makeStore(
       makeInvoke({
         cmd_push: async (_cmd, args) => {
           pushes.push({ ...(args ?? {}) });
-          if (!args?.allowSecrets) {
+          if (!args?.overrideApproval) {
             throw new IpcError(
               "secret_scan_blocked",
               "Push blocked by the secret scan. Nothing was pushed.\n1 added line looks like a credential:\n  aws access key id at 0123456789ab:k.env:1",
-              { gate: "push" },
+              { gate: "push", override_approval: approval },
             );
           }
           return { policy: null, output: "pushed" } as never;
@@ -5704,7 +5714,13 @@ describe("a push the secret scan refused", () => {
     // The person moves to another repository before pressing the button.
     await store.openRepo("/r/b");
     expect(await toast!.action!.onClick()).toBe(true);
-    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, allowSecrets: true });
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: undefined,
+      force: false,
+      overrideApproval: approval,
+    });
     expect(pushes).toHaveLength(2);
   });
 
@@ -5726,12 +5742,11 @@ describe("a push the secret scan refused", () => {
     const source = readFileSync(new URL("../repoStore.ts", import.meta.url), "utf8");
     const push = source.slice(source.indexOf("    push: async ("), source.indexOf("    reportIssue: async ("));
     const signature = push.slice(0, push.indexOf("=> {"));
+    expect(signature).not.toContain("overrideApproval");
     expect(signature).not.toContain("allowSecrets");
-    // `run(true, …)` is the override; it is reached only through the toast's button.
-    expect(push.match(/run\(true/g)).toHaveLength(1);
-    expect(push).toContain("offerPushPastSecretScan(await run(false, target), () => run(true, refused))");
+    expect(push).toContain("return attempt(undefined, target);");
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
-    expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+    expect(offer).toContain('approval ? { label: "Push anyway", onClick: async () => (await again(approval)).ok } : undefined');
   });
 });

@@ -1,7 +1,7 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
-use crate::engine::git_writer::SecretPolicy;
+use crate::engine::git_writer::{OverrideApproval, SecretPolicy};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -99,15 +99,14 @@ pub async fn cmd_unstage_selective_patch(
 }
 
 /// The secret gate's policy for a commit or push the webview asked for.
-/// `allow_secrets` is sent only by the commit view's "Commit anyway" button
-/// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
-/// a person sees after the scan refused; it is no MCP tool's argument, so an
-/// agent cannot set it.
-pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
-    if allow_secrets == Some(true) {
-        SecretPolicy::HumanOverride
-    } else {
-        SecretPolicy::Enforce
+/// `override_approval` is extracted from a prior `secret_scan_blocked` refusal
+/// and sent only by the desktop UI's "Commit anyway", "Push anyway", and
+/// "Publish anyway" actions; it is no MCP tool's argument, so an agent cannot
+/// supply it.
+pub(super) fn secret_policy(override_approval: Option<OverrideApproval>) -> SecretPolicy {
+    match override_approval {
+        Some(approval) => SecretPolicy::HumanOverride(approval),
+        None => SecretPolicy::Enforce,
     }
 }
 
@@ -118,7 +117,7 @@ pub async fn cmd_commit(
     repo_path: String,
     message: String,
     amend: bool,
-    allow_secrets: Option<bool>,
+    override_approval: Option<OverrideApproval>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // Mirror GitWriter::commit_inner's branching exactly so the judged
@@ -138,7 +137,7 @@ pub async fn cmd_commit(
             &repo_path,
             &message,
             amend,
-            secret_policy(allow_secrets),
+            secret_policy(override_approval),
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -159,7 +158,7 @@ pub async fn cmd_commit(
 pub async fn cmd_quick_commit(
     repo_path: String,
     message: String,
-    allow_secrets: Option<bool>,
+    override_approval: Option<OverrideApproval>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let add_argv: Vec<&str> = std::iter::once("git")
@@ -173,7 +172,7 @@ pub async fn cmd_quick_commit(
         let output = GitWriter::quick_commit_with_policy(
             &repo_path,
             &message,
-            secret_policy(allow_secrets),
+            secret_policy(override_approval),
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })

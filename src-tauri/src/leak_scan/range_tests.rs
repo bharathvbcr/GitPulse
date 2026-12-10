@@ -2,18 +2,48 @@
 //! push is refused for, what it is let through with, and that a scan which
 //! could not read everything the push sends never reads as clean.
 
-use super::super::staged::Policy;
+use super::super::staged::{OverrideApproval, Policy};
 use super::super::tests::{aws_key_id, github_pat};
 use super::super::{scans_completed, SkipReason};
 use super::{guard_push_within, resolve_push, scan_range, PushRefs, RangeLimits};
 use crate::engine::git_writer::GitWriter;
-use crate::ipc_error::IpcErrorKind;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::procguard::LockedSpawn;
 use crate::test_support::{git_in, git_repo, write};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
+
+fn approval_from(err: CommandError) -> OverrideApproval {
+    let ipc = crate::ipc_error::run_command(|| Err::<(), _>(err)).expect_err("refused");
+    assert_eq!(ipc.kind, IpcErrorKind::SecretScanBlocked);
+    let detail = ipc.detail.expect("secret scan refusal detail");
+    serde_json::from_value(detail["override_approval"].clone())
+        .expect("override_approval in refusal detail")
+}
+
+fn override_ledger_rows(repo: &Path) -> Vec<(String, String, Option<String>, String)> {
+    let db_path = repo.join(".devcouncil").join("ledger.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).expect("ledger sqlite exists");
+    let mut stmt = conn
+        .prepare(
+            "SELECT actor_kind, outcome, object, COALESCE(detail_json, '') \
+             FROM events WHERE action = 'secret_scan.override' ORDER BY id ASC",
+        )
+        .expect("prepare");
+    stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })
+    .expect("query")
+    .map(|r| r.expect("row"))
+    .collect()
+}
 
 /// A working repository with one pushed commit on `main`, and its bare
 /// remote `origin`.
@@ -366,13 +396,24 @@ fn a_binary_file_in_range_is_read_whole() {
 #[test]
 fn only_the_human_override_pushes_past_a_refusal() {
     let pair = Pair::new();
-    let tip = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let key = aws_key_id();
+    let tip = pair.commit("k.env", &format!("AWS={key}\n"), "key");
     let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+    let err = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
         .expect_err("enforced");
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::HumanOverride)
+    let approval = approval_from(err);
+    assert_eq!(approval.gate, "push");
+    assert_eq!(approval.commit_oids, vec![tip.clone()]);
+    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::HumanOverride(approval))
         .expect("a person chose to push anyway");
     assert_eq!(pair.remote_main(), tip);
+
+    let rows = override_ledger_rows(pair.work.path());
+    assert_eq!(rows.len(), 1, "one accepted push override logged");
+    assert_eq!(rows[0].0, "human");
+    assert_eq!(rows[0].1, "ok");
+    assert!(rows[0].3.contains("k.env"), "{}", rows[0].3);
+    assert!(!rows[0].3.contains(&key), "raw secret must not be logged");
 }
 
 #[test]
@@ -687,4 +728,93 @@ fn a_merge_conflict_note_with_no_change_pairs_and_scans_clean() {
     let scan = scan_range(pair.work.path(), &range, RangeLimits::DEFAULT).expect("scans");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
     assert_eq!(scan.commits_scanned, 2, "the topic commit and the merge");
+}
+
+#[test]
+fn moving_a_branch_after_push_refusal_rejects_stale_override_and_logs() {
+    let pair = Pair::new();
+    let key = aws_key_id();
+    let remote_before = pair.remote_main();
+    let first = pair.commit("k.env", &format!("AWS={key}\n"), "key");
+    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let err = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+        .expect_err("refused");
+    let stale_approval = approval_from(err);
+    assert_eq!(stale_approval.commit_oids, vec![first]);
+
+    // Move the branch with a new commit after the refusal.
+    let second = pair.commit("more.txt", "extra\n", "second commit");
+    let err2 = GitWriter::push_planned_with_policy(
+        &pair.path(),
+        &args,
+        Policy::HumanOverride(stale_approval.clone()),
+    )
+    .expect_err("moved branch must reject stale approval");
+    assert_eq!(err2.kind(), IpcErrorKind::SecretScanBlocked);
+    assert_eq!(pair.remote_main(), remote_before, "nothing was pushed");
+    let fresh_approval = approval_from(err2);
+    assert_eq!(fresh_approval.commit_oids, vec![second]);
+    assert_ne!(fresh_approval.object_digest, stale_approval.object_digest);
+
+    let rows = override_ledger_rows(pair.work.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "human");
+    assert_eq!(rows[0].1, "blocked");
+    assert!(rows[0].3.contains("object_oid_mismatch"), "{}", rows[0].3);
+    assert!(!rows[0].3.contains(&key), "raw secret must not be logged");
+}
+
+#[test]
+fn moving_a_release_tag_after_refusal_rejects_stale_override() {
+    let pair = Pair::new();
+    let key = aws_key_id();
+    let first = pair.commit("k.env", &format!("AWS={key}\n"), "key");
+    git_in(pair.work.path(), &["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
+    let err = GitWriter::push_tag(&pair.path(), "origin", "v1.0.0").expect_err("refused");
+    let stale_approval = approval_from(err);
+    assert_eq!(stale_approval.commit_oids, vec![first]);
+    assert_eq!(
+        stale_approval.target_ref.as_deref(),
+        Some("origin:refs/tags/v1.0.0")
+    );
+
+    // Retag onto a newer commit after the refusal.
+    let second = pair.commit("extra.txt", "added\n", "after tag");
+    git_in(
+        pair.work.path(),
+        &["tag", "-f", "-a", "v1.0.0", "-m", "v1.0.0 moved"],
+    );
+
+    let err2 = GitWriter::push_tag_with_policy(
+        &pair.path(),
+        "origin",
+        "v1.0.0",
+        Policy::HumanOverride(stale_approval.clone()),
+    )
+    .expect_err("moved release tag must reject stale approval");
+    assert_eq!(err2.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(
+        out(pair.origin.path(), &["tag", "--list"]).is_empty(),
+        "tag must not be pushed"
+    );
+    let fresh_approval = approval_from(err2);
+    assert_eq!(fresh_approval.commit_oids, vec![second]);
+
+    // Using the fresh approval succeeds and logs ok.
+    GitWriter::push_tag_with_policy(
+        &pair.path(),
+        "origin",
+        "v1.0.0",
+        Policy::HumanOverride(fresh_approval),
+    )
+    .expect("fresh tag approval pushes");
+    assert_eq!(out(pair.origin.path(), &["tag", "--list"]), "v1.0.0");
+
+    let rows = override_ledger_rows(pair.work.path());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "blocked");
+    assert_eq!(rows[1].1, "ok");
+    for row in &rows {
+        assert!(!row.3.contains(&key), "raw secret must not be logged");
+    }
 }

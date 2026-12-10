@@ -1,7 +1,11 @@
 <script lang="ts">
   import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { ipcErrorKind } from "../ipc/invoke";
+  import {
+    ipcErrorKind,
+    readSecretOverrideApproval,
+    type SecretOverrideApproval,
+  } from "../ipc/invoke";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { verdictLabel } from "../stores/harnessStore";
   import { toastStore } from "../stores/toastStore";
@@ -42,6 +46,8 @@
   let error = $state<string | null>(null);
   /** The error is the secret scan refusing the tag's push, which a person may publish past. */
   let secretScanBlocked = $state(false);
+  /** Reviewed override approval bound to the refused tag push. */
+  let secretScanApproval = $state<SecretOverrideApproval | null>(null);
 
   const repoTags = $derived($repoStore.tags);
   const suggestion = $derived(releaseTagSuggestion(repoTags.map((tag) => tag.name)));
@@ -87,19 +93,21 @@
   }
 
   /**
-   * `allowSecrets` only from the "Publish anyway" button under a
+   * `overrideApproval` only from the "Publish anyway" button under a
    * `secret_scan_blocked` refusal: the person has read what the scan found
-   * (or could not read) in the commits the tag sends, and publishes past it.
+   * (or could not read) in the commits the tag sends, and publishes past
+   * those exact reviewed findings.
    */
-  async function publishRelease(allowSecrets = false) {
+  async function publishRelease(overrideApproval?: SecretOverrideApproval) {
     if (!canPush) return;
     const repo = $repoStore.currentPath;
     const tag = releaseTag.trim();
     publishing = true;
     error = null;
     secretScanBlocked = false;
+    secretScanApproval = null;
     try {
-      const outcome = await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets);
+      const outcome = await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, overrideApproval);
       if ($repoStore.currentPath !== repo) {
         // The push ran in the repository it was asked for; the reader moved on.
         // A pushed tag is not undone by switching tabs, so say what happened
@@ -111,6 +119,7 @@
       if (!outcome.ok) {
         error = outcome.error ?? "Couldn't publish the release.";
         secretScanBlocked = ipcErrorKind(outcome.cause) === "secret_scan_blocked";
+        secretScanApproval = secretScanBlocked ? readSecretOverrideApproval(outcome.cause) : null;
         return;
       }
       releaseConfirmed = false;
@@ -193,14 +202,15 @@
           <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
           <span class="min-w-0 flex-1 {secretScanBlocked ? 'whitespace-pre-wrap font-mono text-micro' : ''}">{error}</span>
         </div>
-        {#if secretScanBlocked}
+        {#if secretScanBlocked && secretScanApproval}
+          {@const approval = secretScanApproval}
           <button
             type="button"
             class="gp-btn w-full justify-center"
             data-size="sm"
             data-variant="danger"
             title="Push the tag without the secret scan's approval. Anything credential-shaped in the commits it sends becomes public history."
-            onclick={() => void publishRelease(true)}
+            onclick={() => void publishRelease(approval)}
             disabled={!canPush}
           >
             Publish anyway
