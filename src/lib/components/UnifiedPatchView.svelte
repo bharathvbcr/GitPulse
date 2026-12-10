@@ -1,7 +1,9 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { splitUnifiedPatch, type UnifiedDiffLine, type UnifiedFileStatus, type UnifiedPatchFile } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestReviewThread } from "../github/types";
+  import { formatRelativeTime } from "../format";
 
   interface Props {
     patch: string;
@@ -13,6 +15,11 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    threads?: readonly PullRequestReviewThread[];
+    threadFilter?: "all" | "unresolved";
+    busyThreadIds?: ReadonlySet<string>;
+    onReplyThread?: (thread: PullRequestReviewThread, body: string) => void | boolean | Promise<void | boolean>;
+    onToggleResolveThread?: (thread: PullRequestReviewThread) => void | Promise<void>;
   }
 
   let {
@@ -25,6 +32,11 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    threads = [],
+    threadFilter = "all",
+    busyThreadIds = new Set<string>(),
+    onReplyThread,
+    onToggleResolveThread,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -58,6 +70,71 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  const visibleThreads = $derived(
+    threadFilter === "unresolved" ? threads.filter((t) => !t.is_resolved) : threads,
+  );
+
+  let replyDrafts = $state<Record<string, string>>({});
+  let outdatedOpenMap = $state<Record<string, boolean>>({});
+
+  function formatIsoRelative(iso: string): string {
+    if (!iso) return "";
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return "";
+    return formatRelativeTime(Math.floor(ms / 1000));
+  }
+
+  function fileThreadCount(filePath: string): number {
+    return visibleThreads.filter((t) => t.path === filePath).length;
+  }
+
+  function anchoredLineSet(file: UnifiedPatchFile): Set<string> {
+    const keys = new Set<string>();
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.kind === "meta") continue;
+        if (line.oldLine !== null && (line.kind === "del" || line.kind === "ctx")) {
+          keys.add(`LEFT:${line.oldLine}`);
+        }
+        if (line.newLine !== null && (line.kind === "add" || line.kind === "ctx")) {
+          keys.add(`RIGHT:${line.newLine}`);
+        }
+      }
+    }
+    return keys;
+  }
+
+  function threadsForLine(filePath: string, line: UnifiedDiffLine): PullRequestReviewThread[] {
+    if (line.kind === "meta") return [];
+    return visibleThreads.filter((t) => {
+      if (t.path !== filePath || t.is_outdated || t.line === null) return false;
+      if (t.diff_side === "LEFT") {
+        return (line.kind === "del" || line.kind === "ctx") && line.oldLine === t.line;
+      }
+      return (line.kind === "add" || line.kind === "ctx") && line.newLine === t.line;
+    });
+  }
+
+  function outdatedThreadsForFile(file: UnifiedPatchFile): PullRequestReviewThread[] {
+    const anchored = anchoredLineSet(file);
+    return visibleThreads.filter((t) => {
+      if (t.path !== file.path) return false;
+      if (t.is_outdated || t.line === null) return true;
+      const side = t.diff_side === "LEFT" ? "LEFT" : "RIGHT";
+      return !anchored.has(`${side}:${t.line}`);
+    });
+  }
+
+  async function submitThreadReply(thread: PullRequestReviewThread) {
+    if (!onReplyThread || busyThreadIds.has(thread.id)) return;
+    const body = (replyDrafts[thread.id] ?? "").trim();
+    if (!body) return;
+    const outcome = await onReplyThread(thread, body);
+    if (outcome !== false) {
+      replyDrafts = { ...replyDrafts, [thread.id]: "" };
+    }
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -142,6 +219,103 @@
   }
 </script>
 
+{#snippet reviewThreadCard(thread: PullRequestReviewThread)}
+  {@const rootComment = thread.comments[0]}
+  {@const replies = thread.comments.slice(1)}
+  {@const isBusy = busyThreadIds.has(thread.id)}
+  {@const replyValue = replyDrafts[thread.id] ?? ""}
+  <div
+    class="mx-4 my-1.5 rounded-lg border border-border bg-surface overflow-hidden font-sans text-micro text-textPrimary"
+    data-testid="unified-review-thread"
+    data-thread-id={thread.id}
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2 bg-background/60 px-3 py-1.5">
+      <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+        <span class="font-medium text-textPrimary">{rootComment?.author || "reviewer"}</span>
+        {#if rootComment?.created_at}
+          <span class="text-textMuted">· {formatIsoRelative(rootComment.created_at)}</span>
+        {/if}
+        <span
+          class="gp-chip"
+          data-tone={thread.is_resolved ? "ok" : "danger"}
+          data-testid="unified-thread-status"
+        >
+          {thread.is_resolved ? "Resolved" : "Unresolved"}
+        </span>
+        {#if thread.is_outdated}
+          <span class="gp-chip" data-tone="neutral">Outdated</span>
+        {/if}
+        {#if thread.is_outdated && thread.original_line}
+          <span class="font-mono text-textMuted">line {thread.original_line}</span>
+        {/if}
+      </div>
+      {#if onToggleResolveThread}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={isBusy}
+          data-testid="unified-thread-resolve-btn"
+          onclick={() => void onToggleResolveThread(thread)}
+        >
+          {thread.is_resolved ? "Unresolve thread" : "Resolve thread"}
+        </button>
+      {/if}
+    </div>
+    <div class="p-3 space-y-2">
+      {#if rootComment}
+        <p class="whitespace-pre-wrap break-words text-textPrimary/95 leading-relaxed">{rootComment.body}</p>
+      {/if}
+      {#if replies.length > 0}
+        <div class="space-y-1.5 pl-2">
+          {#each replies as reply (reply.id)}
+            <div class="space-y-0.5 rounded bg-background/40 px-2.5 py-1.5" data-testid="unified-thread-reply">
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium text-textPrimary">{reply.author || "reviewer"}</span>
+                {#if reply.created_at}
+                  <span class="text-textMuted">· {formatIsoRelative(reply.created_at)}</span>
+                {/if}
+              </div>
+              <p class="whitespace-pre-wrap break-words text-textPrimary/85 leading-relaxed">{reply.body}</p>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if onReplyThread}
+        <div class="flex items-center gap-1.5 pt-0.5">
+          <input
+            type="text"
+            class="gp-field flex-1 min-w-0 text-micro"
+            placeholder="Reply to thread…"
+            aria-label={`Reply to thread on ${thread.path}`}
+            value={replyValue}
+            disabled={isBusy}
+            oninput={(e) => {
+              replyDrafts = { ...replyDrafts, [thread.id]: e.currentTarget.value };
+            }}
+            onkeydown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void submitThreadReply(thread);
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={isBusy || !replyValue.trim()}
+            data-testid="unified-thread-reply-btn"
+            onclick={() => void submitThreadReply(thread)}
+          >
+            Reply
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 <div class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
@@ -223,6 +397,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileThreadCount(file.path) > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-thread-count">
+                  {fileThreadCount(file.path)} thread{fileThreadCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -239,6 +418,37 @@
           </button>
 
           {#if open}
+            {@const outdatedThreads = outdatedThreadsForFile(file)}
+            {#if outdatedThreads.length > 0}
+              {@const outdatedOpen = outdatedOpenMap[key] ?? false}
+              <div class="bg-surface/60" data-testid="unified-outdated-threads-banner">
+                <button
+                  type="button"
+                  class="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-left text-micro text-textMuted hover:text-textPrimary transition-colors"
+                  aria-expanded={outdatedOpen}
+                  onclick={() => {
+                    outdatedOpenMap = { ...outdatedOpenMap, [key]: !outdatedOpen };
+                  }}
+                >
+                  <span class="flex items-center gap-1.5">
+                    {#if outdatedOpen}
+                      <ChevronDown size={12} class="shrink-0" />
+                    {:else}
+                      <ChevronRight size={12} class="shrink-0" />
+                    {/if}
+                    <span>{outdatedThreads.length} outdated or unanchored thread{outdatedThreads.length === 1 ? "" : "s"}</span>
+                  </span>
+                  <span class="gp-chip" data-tone="neutral">{outdatedOpen ? "Hide" : "Show"}</span>
+                </button>
+                {#if outdatedOpen}
+                  <div class="pb-2">
+                    {#each outdatedThreads as thread (thread.id)}
+                      {@render reviewThreadCard(thread)}
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
             {#if file.binary}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 Binary file differs.
@@ -267,6 +477,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = threadsForLine(file.path, line)}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,11 +513,17 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        {@render reviewThreadCard(thread)}
+                      {/each}
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div class="mx-4 my-1.5 flex items-start justify-between gap-2 rounded-lg border border-accent/35 bg-accent/10 px-3 py-2 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
-                            <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
+                            <div class="flex items-center gap-1.5">
+                              <span class="gp-chip" data-tone="accent">Draft</span>
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            </div>
+                            <p class="mt-1 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}
                             <button
@@ -322,14 +539,14 @@
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
-                        <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
+                        <div class="mx-4 my-1.5 rounded-lg border border-accent/35 bg-surface p-2.5 font-sans space-y-1.5" data-testid="unified-comment-composer">
                           <div class="text-micro font-mono text-textMuted">
                             Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
-                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                            placeholder="Write review comment…"
+                            aria-label={`Review comment for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
                               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {

@@ -83,5 +83,109 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-submit-batched-review"');
+    expect(prSource).toContain('data-testid="pr-batched-review-verdict"');
+    expect(prSource).toContain('data-testid="pr-threads-filter-all"');
+    expect(prSource).toContain('data-testid="pr-threads-filter-unresolved"');
+  });
+
+  it("renders GitHub inline review threads, respects unresolved filter, and collapses outdated threads", () => {
+    const threads = [
+      {
+        id: "PRRT_open",
+        path: "src/auth.ts",
+        line: 11,
+        original_line: 11,
+        diff_side: "RIGHT",
+        is_resolved: false,
+        is_outdated: false,
+        comments: [
+          {
+            id: "PRRC_1",
+            author: "maya-patel",
+            body: "Should we return a typed error here?",
+            created_at: "2026-12-09T10:00:00Z",
+            url: "https://github.com/acme/repo/pull/42#discussion_r1",
+          },
+          {
+            id: "PRRC_2",
+            author: "alex-chen",
+            body: "Good catch, updating.",
+            created_at: "2026-12-09T10:05:00Z",
+            url: "https://github.com/acme/repo/pull/42#discussion_r2",
+          },
+        ],
+      },
+      {
+        id: "PRRT_resolved",
+        path: "src/auth.ts",
+        line: 12,
+        original_line: 12,
+        diff_side: "RIGHT",
+        is_resolved: true,
+        is_outdated: false,
+        comments: [
+          {
+            id: "PRRC_3",
+            author: "sam-lee",
+            body: "Resolved nitpick.",
+            created_at: "2026-12-09T09:00:00Z",
+            url: "https://github.com/acme/repo/pull/42#discussion_r3",
+          },
+        ],
+      },
+      {
+        id: "PRRT_outdated",
+        path: "src/auth.ts",
+        line: null,
+        original_line: 4,
+        diff_side: "RIGHT",
+        is_resolved: false,
+        is_outdated: true,
+        comments: [
+          {
+            id: "PRRC_4",
+            author: "maya-patel",
+            body: "Old line comment.",
+            created_at: "2026-12-09T08:00:00Z",
+            url: "https://github.com/acme/repo/pull/42#discussion_r4",
+          },
+        ],
+      },
+    ];
+
+    const allRendered = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        threads,
+        threadFilter: "all",
+        onReplyThread: () => {},
+        onToggleResolveThread: () => {},
+      },
+    });
+    expect(allRendered.body).toContain('data-testid="unified-review-thread"');
+    expect(allRendered.body).toContain("maya-patel");
+    expect(allRendered.body).toContain("Should we return a typed error here?");
+    expect(allRendered.body).toContain("Good catch, updating.");
+    expect(allRendered.body).toContain("Resolved nitpick.");
+    expect(allRendered.body).toContain('data-testid="unified-outdated-threads-banner"');
+    expect(allRendered.body).toContain("1 outdated or unanchored thread");
+    expect(allRendered.body).toContain("Resolve thread");
+    expect(allRendered.body).toContain("Unresolve thread");
+
+    const unresolvedOnly = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        threads,
+        threadFilter: "unresolved",
+        onReplyThread: () => {},
+        onToggleResolveThread: () => {},
+      },
+    });
+    expect(unresolvedOnly.body).toContain("Should we return a typed error here?");
+    expect(unresolvedOnly.body).not.toContain("Resolved nitpick.");
+
+    const unifiedSource = readFileSync(new URL("../UnifiedPatchView.svelte", import.meta.url), "utf8");
+    expect(unifiedSource).toContain('placeholder="Write review comment…"');
   });
 });

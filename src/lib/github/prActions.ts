@@ -1,4 +1,10 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrBatchedReviewInput,
+  PrThreadAction,
+  PullRequestDetail,
+  PullRequestReviewThread,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -195,5 +201,159 @@ export function describePrAction(
         destructive: true,
       };
     }
+  }
+}
+
+/** Fetches inline GitHub review threads for a pull request. Read-only. */
+export async function fetchPullRequestReviewThreads(
+  repoPath: string,
+  number: number,
+): Promise<PullRequestReviewThread[]> {
+  return invoke<PullRequestReviewThread[]>("cmd_github_pr_review_threads", {
+    repoPath,
+    number,
+  });
+}
+
+/**
+ * Confirmation copy for replying to, resolving, or unresolving an inline
+ * GitHub pull request review thread.
+ */
+export function describePrThreadAction(
+  action: PrThreadAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null; path?: string; line?: number | null },
+): PrActionConfirmation {
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  const prLabel = context.pr ? `#${context.pr.number} ${context.pr.title}` : "this pull request";
+  const location = context.path
+    ? context.line
+      ? `${context.path}:${context.line}`
+      : context.path
+    : "the selected thread";
+
+  switch (action.kind) {
+    case "reply":
+      return {
+        title: "Post Thread Reply",
+        message: [
+          `Reply to review thread on ${location} (${prLabel})?`,
+          `Reply text:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    case "resolve":
+      return {
+        title: "Resolve Review Thread",
+        message: [
+          `Mark the review thread on ${location} (${prLabel}) as resolved?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Resolve Thread",
+        destructive: false,
+      };
+    case "unresolve":
+      return {
+        title: "Unresolve Review Thread",
+        message: [
+          `Reopen the review thread on ${location} (${prLabel}) as unresolved?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Unresolve Thread",
+        destructive: false,
+      };
+  }
+}
+
+/**
+ * Confirms, sends, and journals one inline review thread action (reply,
+ * resolve, or unresolve). Resolves `null` when the reviewer cancels.
+ */
+export async function confirmAndRunPrThreadAction(
+  repoPath: string,
+  action: PrThreadAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null; path?: string; line?: number | null },
+): Promise<Guarded<string> | null> {
+  const confirmation = describePrThreadAction(action, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const prTag = context.pr ? `#${context.pr.number}` : action.thread_id;
+  const label = `pr thread ${action.kind} ${prTag}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_thread_action", { repoPath, action });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Confirmation preview for submitting a batched GitHub review pinned to `head_oid`.
+ */
+export function describeBatchedReview(
+  review: PrBatchedReviewInput,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): PrActionConfirmation {
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  const subject = context.pr ? `#${review.number} ${context.pr.title}` : `#${review.number}`;
+  const count = review.comments.length;
+  const lines = [
+    `${VERDICT_LABEL[review.verdict]} ${subject} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+    `Pinned to head commit ${shortHash(review.head_oid)} so stale line positions fail safely if a new commit lands.`,
+  ];
+  if (review.body.trim()) {
+    lines.push(`Review summary:\n${review.body.trim()}`);
+  }
+  if (count > 0) {
+    const preview = review.comments
+      .slice(0, 5)
+      .map((c) => `• ${c.path}:${c.line} (${c.side}): ${c.body.trim()}`);
+    if (count > 5) {
+      preview.push(`…and ${count - 5} more comment${count - 5 === 1 ? "" : "s"}`);
+    }
+    lines.push(`Inline comments:\n${preview.join("\n")}`);
+  }
+  lines.push(published);
+  return {
+    title: review.verdict === "approve" ? "Approve Pull Request" : "Submit Review to GitHub",
+    message: lines.join("\n\n"),
+    confirmLabel: review.verdict === "approve" ? "Approve & Submit" : "Submit Review",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirms, submits, and journals a batched GitHub pull request review pinned
+ * to `head_oid`. Resolves `null` when the reviewer cancels.
+ */
+export async function confirmAndSubmitBatchedReview(
+  repoPath: string,
+  review: PrBatchedReviewInput,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): Promise<Guarded<string> | null> {
+  const confirmation = describeBatchedReview(review, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label = `pr review #${review.number} (${review.verdict}, ${review.comments.length} inline)`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_submit_review", { repoPath, review });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-batched-review", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-batched-review", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
   }
 }

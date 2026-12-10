@@ -198,6 +198,53 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Inline review threads for one pull request (`gh api graphql`). Read-only.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<Vec<crate::github::PullRequestReviewThread>, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_threads(&repo_path, number)).await
+}
+
+/// Submits a batched GitHub pull request review with anchored line comments
+/// pinned to `head_oid`, after judging the exact `gh api` argv through the gate.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_review(
+    repo_path: String,
+    review: crate::github::PrBatchedReviewInput,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let (argv, payload) = crate::github::pr_batched_review_argv(&remote, &review)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_batched_review(&repo_path, &argv, &payload)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Replies to, resolves, or unresolves an inline GitHub pull request review
+/// thread through GraphQL, after judging the exact `gh api` argv through the gate.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_thread_action(
+    repo_path: String,
+    action: crate::github::PrThreadAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_thread_action_argv(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_thread_action(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

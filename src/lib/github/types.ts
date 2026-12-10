@@ -235,8 +235,52 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
+
+/** Mirrors the `PrThreadAction` enum `cmd_github_pr_thread_action` takes. */
+export type PrThreadAction =
+  | { kind: "reply"; thread_id: string; body: string }
+  | { kind: "resolve"; thread_id: string }
+  | { kind: "unresolve"; thread_id: string };
+
+/** Mirrors `PrBatchedReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrBatchedReviewComment {
+  path: string;
+  line: number;
+  side: string;
+  body: string;
+}
+
+/** Mirrors `PrBatchedReviewInput` in src-tauri/src/github/mod.rs. */
+export interface PrBatchedReviewInput {
+  number: number;
+  verdict: PrReviewVerdict;
+  body: string;
+  head_oid: string;
+  comments: PrBatchedReviewComment[];
+}
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =

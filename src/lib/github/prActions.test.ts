@@ -1,15 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  confirmAndRunPrThreadAction,
+  confirmAndSubmitBatchedReview,
+  describeBatchedReview,
   describePrAction,
+  describePrThreadAction,
   describePrWorktree,
+  fetchPullRequestReviewThreads,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
+const askConfirm = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args) }));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -159,5 +166,123 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("inline review threads and batched review submission", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    askConfirm.mockReset();
+  });
+
+  it("describes thread reply, resolve, and unresolve confirmations with location and slug", () => {
+    const reply = describePrThreadAction(
+      { kind: "reply", thread_id: "PRRT_1", body: "Fixed in latest commit." },
+      "acme/gitpulse",
+      { pr, path: "src/auth.ts", line: 11 },
+    );
+    expect(reply.title).toBe("Post Thread Reply");
+    expect(reply.message).toContain("src/auth.ts:11");
+    expect(reply.message).toContain("Fixed in latest commit.");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const resolve = describePrThreadAction(
+      { kind: "resolve", thread_id: "PRRT_1" },
+      "acme/gitpulse",
+      { pr, path: "src/auth.ts", line: 11 },
+    );
+    expect(resolve.confirmLabel).toBe("Resolve Thread");
+    expect(resolve.message).toContain("marked" in resolve ? "" : "resolved");
+
+    const unresolve = describePrThreadAction(
+      { kind: "unresolve", thread_id: "PRRT_1" },
+      "acme/gitpulse",
+      { pr, path: "src/auth.ts", line: 11 },
+    );
+    expect(unresolve.confirmLabel).toBe("Unresolve Thread");
+    expect(unresolve.message).toContain("unresolved");
+  });
+
+  it("describes batched review with pinned head_oid, comment preview, and summary", () => {
+    const confirmation = describeBatchedReview(
+      {
+        number: 7,
+        verdict: "request_changes",
+        body: "Please tighten error handling.",
+        head_oid: pr.head_oid,
+        comments: [
+          { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use DomainError" },
+          { path: "src/auth.ts", line: 22, side: "LEFT", body: "Keep old check" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.title).toBe("Submit Review to GitHub");
+    expect(confirmation.message).toContain("Request changes on #7 Add search with 2 inline comments?");
+    expect(confirmation.message).toContain("Pinned to head commit ccccccc");
+    expect(confirmation.message).toContain("src/auth.ts:11 (RIGHT): Use DomainError");
+    expect(confirmation.message).toContain("Please tighten error handling.");
+    expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+  });
+
+  it("returns null when cancelled and invokes cmd_github_pr_thread_action when confirmed", async () => {
+    askConfirm.mockResolvedValueOnce(false);
+    const cancelled = await confirmAndRunPrThreadAction(
+      "/repo",
+      { kind: "resolve", thread_id: "PRRT_1" },
+      "acme/gitpulse",
+      { pr, path: "src/auth.ts", line: 11 },
+    );
+    expect(cancelled).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockResolvedValueOnce({ policy: null, output: '{"data":{}}' });
+    const confirmed = await confirmAndRunPrThreadAction(
+      "/repo",
+      { kind: "reply", thread_id: "PRRT_1", body: "Done" },
+      "acme/gitpulse",
+      { pr, path: "src/auth.ts", line: 11 },
+    );
+    expect(confirmed?.output).toBe('{"data":{}}');
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_thread_action", {
+      repoPath: "/repo",
+      action: { kind: "reply", thread_id: "PRRT_1", body: "Done" },
+    });
+  });
+
+  it("invokes cmd_github_pr_submit_review when confirmed and propagates 422 errors", async () => {
+    const review = {
+      number: 7,
+      verdict: "comment" as const,
+      body: "",
+      head_oid: pr.head_oid,
+      comments: [{ path: "src/auth.ts", line: 11, side: "RIGHT", body: "Note" }],
+    };
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockResolvedValueOnce({ policy: null, output: '{"id":99}' });
+    const ok = await confirmAndSubmitBatchedReview("/repo", review, "acme/gitpulse", { pr });
+    expect(ok?.output).toBe('{"id":99}');
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_submit_review", {
+      repoPath: "/repo",
+      review,
+    });
+
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockRejectedValueOnce(new Error("Unprocessable Entity (HTTP 422): Line could not be resolved"));
+    await expect(confirmAndSubmitBatchedReview("/repo", review, "acme/gitpulse", { pr })).rejects.toThrow(
+      "HTTP 422",
+    );
+  });
+
+  it("fetches PR review threads via cmd_github_pr_review_threads", async () => {
+    invoke.mockResolvedValueOnce([]);
+    const threads = await fetchPullRequestReviewThreads("/repo", 7);
+    expect(threads).toEqual([]);
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_review_threads", {
+      repoPath: "/repo",
+      number: 7,
+    });
   });
 });
