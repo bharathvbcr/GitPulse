@@ -77,6 +77,7 @@ describe.each(["dark", "light"] as const)("the shipped %s ladder", (appearance) 
     expect(triplet(tokens["--c-surface"])).toEqual(cssTriplet(selector, "c-surface"));
     expect(triplet(tokens["--c-surface-hover"])).toEqual(cssTriplet(selector, "c-surface-hover"));
     expect(triplet(tokens["--c-border"])).toEqual(cssTriplet(selector, "c-border"));
+    expect(triplet(tokens["--c-control-border"])).toEqual(cssTriplet(selector, "c-control-border"));
   });
 
   it("reproduces text and text-muted within 1 per channel (measured: exactly)", () => {
@@ -161,10 +162,13 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     }
   });
 
-  it("also clears the 3:1 non-text bar for the same roles", () => {
+  it("also clears the 3:1 non-text bar for the same roles and --c-control-border on all three surfaces", () => {
     const { tokens } = derive(appearance);
-    for (const key of ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const) {
-      expect(contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+    const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+    for (const key of ["--c-control-border", "--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const) {
+      for (const surface of surfaces) {
+        expect(contrastRatio(triplet(tokens[key]), surface), `${key} on ${surface}`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
     }
   });
 
