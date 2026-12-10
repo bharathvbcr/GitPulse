@@ -363,7 +363,6 @@
         repoPath: root,
         message,
         amend: false,
-        allowSecrets: false,
       });
       commitMessage = "";
       fetched = {};

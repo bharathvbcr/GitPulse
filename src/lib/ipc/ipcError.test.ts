@@ -11,7 +11,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
-import { IPC_ERROR_KINDS, IpcError, invoke, ipcErrorKind, readIpcError } from "./invoke";
+import {
+  IPC_ERROR_KINDS,
+  IpcError,
+  invoke,
+  ipcErrorKind,
+  readIpcError,
+  readSecretOverrideApproval,
+} from "./invoke";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -102,5 +109,35 @@ describe("a command's error shows the message it always showed", () => {
     expect(await rejectedWith(plain)).toBe(plain);
     const typed = { code: "refused", message: "Refused" };
     expect(await rejectedWith(typed)).toBe(typed);
+  });
+});
+
+describe("readSecretOverrideApproval", () => {
+  it("extracts a valid override_approval from secret_scan_blocked", () => {
+    const approval = {
+      gate: "commit",
+      object_digest: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      hit_fingerprints: ["abc"],
+      skip_fingerprints: [],
+      hits_total: 1,
+      skipped_total: 0,
+    };
+    const err = new IpcError("secret_scan_blocked", "blocked", {
+      gate: "commit",
+      override_approval: approval,
+    });
+    expect(readSecretOverrideApproval(err)).toEqual(approval);
+  });
+
+  it("returns null for non-secret-scan errors or malformed approvals", () => {
+    expect(readSecretOverrideApproval(new IpcError("unclassified", "nope"))).toBeNull();
+    expect(readSecretOverrideApproval(new IpcError("secret_scan_blocked", "blocked", {}))).toBeNull();
+    expect(
+      readSecretOverrideApproval(
+        new IpcError("secret_scan_blocked", "blocked", {
+          override_approval: { gate: "commit", object_digest: "" },
+        }),
+      ),
+    ).toBeNull();
   });
 });

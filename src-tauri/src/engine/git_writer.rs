@@ -12,7 +12,7 @@ use crate::engine::process::{
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
-pub use crate::leak_scan::staged::Policy as SecretPolicy;
+pub use crate::leak_scan::staged::{OverrideApproval, Policy as SecretPolicy};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -2229,6 +2229,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
+        // Stage working-tree changes under the mutation lock before running
+        // the secret gate. On `SecretPolicy::HumanOverride(approval)`,
+        // `guard_staged_secrets` re-scans the resulting index and verifies its
+        // live tree OID matches `approval.object_digest`; any file created or
+        // modified after the refusal produces a different tree OID and fails
+        // closed with a fresh refusal instead of committing unscanned bytes.
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
         Self::commit_inner(repo, message, false, options)
@@ -4048,8 +4054,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// [`Self::push_planned`], with the secret scan of the commits the push
     /// would send run under the repository lock just before it.
-    /// [`SecretPolicy::HumanOverride`] skips the scan, and only the "Push
-    /// anyway" button reaches it.
+    /// [`SecretPolicy::HumanOverride`] re-scans and verifies the reviewed
+    /// [`OverrideApproval`] before proceeding, and only the "Push anyway"
+    /// action reaches it.
     pub fn push_planned_with_policy(
         repo_path: &str,
         args: &[String],

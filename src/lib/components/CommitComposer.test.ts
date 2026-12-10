@@ -69,7 +69,7 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend choice through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, commitOptions)");
+    expect(source).toContain("repoStore.commit(message, isAmending, overrideApproval, commitOptions)");
   });
 
   it("allows submitting an amend with an empty message and labels it 'Amend (keep message)'", () => {
@@ -84,14 +84,14 @@ describe("CommitComposer", () => {
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, true)");
-    // Every other call leaves the override at its default, false.
+    expect(branch).toContain("handleCommit(lastAttemptQuick, approval)");
+    // Every other call leaves the override undefined.
     const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*true\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
+    const overriding = calls.filter((call) => /,\s*approval\)$/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, approval)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, commitOptions)");
+    expect(source).toContain("repoStore.quickCommit(message, overrideApproval, commitOptions)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
