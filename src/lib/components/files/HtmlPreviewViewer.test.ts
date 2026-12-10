@@ -176,8 +176,8 @@ describe("HtmlPreviewViewer contracts", () => {
   it("uses mx-auto framing without overflow-clipping items-center, skips digests on asset reads, and supports vertical split sashes", () => {
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
+    expect(source).toContain('orientation="horizontal"');
+    expect(source).toContain('orientation="vertical"');
     expect(source).toContain("use:fileSearchControl={previewSearchController}");
     expect(source).toContain("const iframeKey = $derived(`${repoPath ?? \"\"}\\0${filePath}\\0${refreshNonce}`);");
     expect(source).toContain("{#key iframeKey}");

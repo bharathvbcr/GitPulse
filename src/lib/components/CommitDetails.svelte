@@ -33,6 +33,7 @@
     hopsLabel,
   } from "../codeintel/suspectsQuery";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -400,26 +401,25 @@
     style="height: {paneHeight}px;"
     data-commit-pane
   >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, as TerminalDock's
-         separator — a focusable `separator` carrying aria-valuenow/min/max,
-         which the spec defines as interactive because it is focusable. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the commit details pane"
-      aria-valuenow={paneHeight}
-      aria-valuemin={COMMIT_PANE_BOUNDS.min}
-      aria-valuemax={paneCeiling}
+    <SplitHandle
+      orientation="horizontal"
+      label="Resize the commit details pane"
+      value={paneHeight}
+      min={COMMIT_PANE_BOUNDS.min}
+      max={paneCeiling}
+      defaultValue={COMMIT_PANE_BOUNDS.fallback}
+      step={COMMIT_PANE_RESIZE_STEP}
+      handleAlign="start"
+      {dragging}
       title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
+      onValueChange={(next) => interfaceStore.setCommitPaneHeight(next)}
+      onReset={() => interfaceStore.setCommitPaneHeight(COMMIT_PANE_BOUNDS.fallback)}
       onpointerdown={startResize}
       onkeydown={handleResizeKey}
       class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
         ? 'bg-accent/50'
         : ''}"
-    ></div>
+    />
     <div class="gp-header justify-between">
       <div class="flex items-center gap-3 min-w-0">
         <GitCommit size={16} class="text-accent shrink-0" />

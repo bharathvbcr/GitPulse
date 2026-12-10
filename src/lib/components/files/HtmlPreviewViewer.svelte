@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import SplitHandle from "../SplitHandle.svelte";
   import { get } from "svelte/store";
   import {
     Eye,
@@ -1145,45 +1146,47 @@
         </div>
 
         {#if effectiveSplitDirection === "horizontal"}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="vertical"
-            aria-label="Resize HTML code and preview panes (double-click to reset)"
-            aria-valuenow={Math.round(splitRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
+          <SplitHandle
+            orientation="vertical"
+            label="Resize HTML code and preview panes (double-click to reset)"
+            value={Math.round(splitRatio)}
+            min={25}
+            max={75}
+            defaultValue={50}
+            step={5}
+            unit="%"
+            dragging={isDraggingSplit}
+            dataTestId="html-split-sash"
             class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
+            onValueChange={(next) => (splitRatio = Math.max(25, Math.min(75, next)))}
+            onReset={() => (splitRatio = 50)}
             onpointerdown={(e) => startSplitDrag(e, "horizontal")}
             ondblclick={() => (splitRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
           >
             <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
-          </div>
+          </SplitHandle>
         {:else}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="horizontal"
-            aria-label="Resize HTML code and preview panes vertically (double-click to reset)"
-            aria-valuenow={Math.round(splitVerticalRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="html-split-sash"
+          <SplitHandle
+            orientation="horizontal"
+            label="Resize HTML code and preview panes vertically (double-click to reset)"
+            value={Math.round(splitVerticalRatio)}
+            min={25}
+            max={75}
+            defaultValue={50}
+            step={5}
+            unit="%"
+            dragging={isDraggingSplit}
+            dataTestId="html-split-sash"
             class="h-1.5 shrink-0 flex items-center justify-center cursor-row-resize select-none group"
+            onValueChange={(next) => (splitVerticalRatio = Math.max(25, Math.min(75, next)))}
+            onReset={() => (splitVerticalRatio = 50)}
             onpointerdown={(e) => startSplitDrag(e, "vertical")}
             ondblclick={() => (splitVerticalRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
           >
             <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
-          </div>
+          </SplitHandle>
         {/if}
 
         <div

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
+  import { Archive, ArrowDown, ArrowLeft, ArrowUp, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
   import { cycleFocus } from "../ui/focusTrap";
@@ -232,6 +232,8 @@
   {:else if name === "owner"}<User size={13} />
   {:else if name === "label"}<Tag size={13} />
   {:else if name === "move"}<span class="w-[13px] text-center" aria-hidden="true">→</span>
+  {:else if name === "moveUp"}<ArrowUp size={13} />
+  {:else if name === "moveDown"}<ArrowDown size={13} />
   {:else if name === "priority"}<span class="w-[13px] text-center" aria-hidden="true">!</span>
   {:else if name === "select"}<SquareCheck size={13} />
   {:else if name === "add"}<Plus size={13} />

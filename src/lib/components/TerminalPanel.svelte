@@ -3,6 +3,7 @@
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
@@ -7770,19 +7771,19 @@
             </ExplorerRail>
           </div>
         </aside>
-        <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          role="separator"
-          tabindex="0"
-          aria-orientation="vertical"
-          aria-label="Resize file explorer sidebar (double-click to reset)"
-          aria-valuenow={explorerSidebarWidth}
-          aria-valuemin={TERMINAL_EXPLORER_WIDTH_MIN}
-          aria-valuemax={TERMINAL_EXPLORER_WIDTH_MAX}
-          data-testid="terminal-explorer-sidebar-sash"
+        <SplitHandle
+          orientation="vertical"
+          label="Resize file explorer sidebar (double-click to reset)"
+          value={explorerSidebarWidth}
+          min={TERMINAL_EXPLORER_WIDTH_MIN}
+          max={TERMINAL_EXPLORER_WIDTH_MAX}
+          defaultValue={TERMINAL_EXPLORER_WIDTH_DEFAULT}
+          step={16}
+          dragging={explorerResizing}
+          dataTestId="terminal-explorer-sidebar-sash"
           class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
+          onValueChange={(next) => terminalExplorerSidebar.setWidth(clampExplorerSidebarWidth(next))}
+          onReset={() => terminalExplorerSidebar.setWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT)}
           onpointerdown={startExplorerResize}
           ondblclick={() => {
             terminalExplorerSidebar.setWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT);
@@ -7790,7 +7791,7 @@
           onkeydown={handleExplorerSashKeydown}
         >
           <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
-        </div>
+        </SplitHandle>
       {/if}
     <div class="terminal-panes flex-1 min-h-0 min-w-0 relative" data-split={splitRoot !== null ? "true" : "false"}>
       <!-- Pane boxes are fractions of this canvas, which is never shorter
@@ -8342,23 +8343,28 @@
           </div>
         {/each}
         {#each splitLayout.sashes as sash (sash.branchId)}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation={sash.direction === "row" ? "vertical" : "horizontal"}
-            aria-label={sash.direction === "row" ? "Resize split columns (double-click to equalize)" : "Resize split rows (double-click to equalize)"}
-            aria-valuenow={Math.round(sash.ratio * 100)}
-            aria-valuemin={15}
-            aria-valuemax={85}
-            data-split-sash={sash.branchId}
+          <SplitHandle
+            orientation={sash.direction === "row" ? "vertical" : "horizontal"}
+            label={sash.direction === "row" ? "Resize split columns (double-click to equalize)" : "Resize split rows (double-click to equalize)"}
+            value={Math.round(sash.ratio * 100)}
+            min={15}
+            max={85}
+            defaultValue={50}
+            step={5}
+            unit="%"
+            dragging={sashDragging}
+            dataSplitSash={sash.branchId}
+            zIndex={LAYERS.STICKY}
             class="terminal-split-sash absolute flex items-center justify-center select-none group {sash.direction === 'row' ? '-ml-[3px] w-1.5 cursor-col-resize' : '-mt-[3px] h-1.5 cursor-row-resize'}"
-            style:z-index={LAYERS.STICKY}
             style={sash.direction === "row"
               ? `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; height: ${(sash.box.height * 100).toFixed(4)}%;`
               : `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; width: ${(sash.box.width * 100).toFixed(4)}%;`}
+            onValueChange={(next) => {
+              if (splitRoot) setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, next / 100));
+            }}
+            onReset={() => {
+              if (splitRoot) setActiveSplitTree(equalizeSplits(splitRoot, sash.branchId));
+            }}
             onpointerdown={(event) => startSashDrag(event, sash)}
             ondblclick={() => { if (splitRoot) setActiveSplitTree(equalizeSplits(splitRoot, sash.branchId)); }}
             onkeydown={(event) => handleSashKeydown(event, sash)}
@@ -8366,7 +8372,7 @@
             <span
               class="pointer-events-none transition-colors bg-border group-hover:bg-accent/70 group-focus-visible:bg-accent {sash.direction === 'row' ? 'w-px h-full group-hover:w-0.5' : 'h-px w-full group-hover:h-0.5'}"
             ></span>
-          </div>
+          </SplitHandle>
         {/each}
       {/if}
       </div>

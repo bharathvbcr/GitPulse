@@ -1989,7 +1989,7 @@
     openCardMenu(card, status, e.clientX, e.clientY);
   }
   function onColumnContextMenu(e: MouseEvent, status: TaskStatus) {
-    if (e.target instanceof Element && e.target.closest("[data-task-card]")) return;
+    if (e.target instanceof Element && e.target.closest("[data-task-card], [data-task-card-menu]")) return;
     e.preventDefault();
     menu = { cards: [], column: status, x: e.clientX, y: e.clientY };
   }
@@ -2095,7 +2095,13 @@
     const items = displayColumns[card.status]?.items ?? [];
     const from = items.findIndex((item) => item.id === card.id);
     const to = from + delta;
-    if (from === -1 || to < 0 || to >= items.length) return;
+    if (from === -1) return;
+    if (to < 0 || to >= items.length) {
+      announce = delta < 0
+        ? `${card.title} is already at the top of ${STATUS_LABELS[card.status]}`
+        : `${card.title} is already at the bottom of ${STATUS_LABELS[card.status]}`;
+      return;
+    }
     await dropCard(card, card.status, to);
     if (disposed) return;
     announce = `${card.title} moved ${delta < 0 ? "up" : "down"} in ${STATUS_LABELS[card.status]}`;
@@ -2636,6 +2642,12 @@
       case "move":
         void patchCards(cards, { status: item.action.status });
         break;
+      case "moveUp":
+        if (cards[0]) void nudgeCard(cards[0], -1);
+        break;
+      case "moveDown":
+        if (cards[0]) void nudgeCard(cards[0], 1);
+        break;
       case "priority":
         void patchCards(cards, { priority: item.action.priority });
         break;
@@ -2714,47 +2726,70 @@
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
-  <button
-    type="button"
-    class="card bg-surface"
-    class:dragging={drag?.card.id === card.id}
-    class:selected={selected.has(card.id)}
-    class:open={openCardIds.has(card.id)}
-    data-testid="task-card"
-    data-task-card
-    data-card-id={card.id}
-    data-open-task={openCardIds.has(card.id) || undefined}
-    draggable="false"
-    aria-haspopup="menu"
-    aria-expanded={menu?.cards.some((item) => item.id === card.id) ?? false}
-    aria-keyshortcuts="ArrowUp ArrowDown Home End Shift+ArrowUp Shift+ArrowDown Alt+ArrowUp Alt+ArrowDown ArrowLeft ArrowRight X Delete ContextMenu"
-    aria-disabled={opening || undefined}
-    onpointerdown={(e) => onCardPointerDown(e, card)}
-    onclick={(e) => onCardClick(e, card)}
-    oncontextmenu={(e) => onCardContextMenu(e, card, status)}
-    onkeydown={(e) => onCardKeydown(e, card, status)}
-  >
-    <div class="card-meta">
-      {#if face.pip !== null}<span class="pip" data-priority={face.pip} role="img" aria-label={`${priorityLabel(face.pip)} priority`} title={`${priorityLabel(face.pip)} priority`}></span>{/if}
-      <h3>{face.title}{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}</h3>
-      {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
-    </div>
-    {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
-    {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
-    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
-    {@render lineageMarks(card)}
-    {@render readinessMark(card)}
-    {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
-    {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
-      <div class="card-extra">
-        {#if chrome.kind && cardFields.has("type")}<span class="muted">{chrome.kind}</span>{/if}
-        {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
-        {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
+  {@const cardMenuOpen = menu?.cards.some((item) => item.id === card.id) ?? false}
+  <div class="card-shell">
+    <button
+      type="button"
+      class="card bg-surface"
+      class:dragging={drag?.card.id === card.id}
+      class:selected={selected.has(card.id)}
+      class:open={openCardIds.has(card.id)}
+      data-testid="task-card"
+      data-task-card
+      data-card-id={card.id}
+      data-open-task={openCardIds.has(card.id) || undefined}
+      draggable="false"
+      aria-haspopup="menu"
+      aria-expanded={cardMenuOpen}
+      aria-keyshortcuts="ArrowUp ArrowDown Home End Shift+ArrowUp Shift+ArrowDown Alt+ArrowUp Alt+ArrowDown ArrowLeft ArrowRight X Delete ContextMenu"
+      aria-disabled={opening || undefined}
+      onpointerdown={(e) => onCardPointerDown(e, card)}
+      onclick={(e) => onCardClick(e, card)}
+      oncontextmenu={(e) => onCardContextMenu(e, card, status)}
+      onkeydown={(e) => onCardKeydown(e, card, status)}
+    >
+      <div class="card-meta">
+        {#if face.pip !== null}<span class="pip" data-priority={face.pip} role="img" aria-label={`${priorityLabel(face.pip)} priority`} title={`${priorityLabel(face.pip)} priority`}></span>{/if}
+        <h3>{face.title}{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}</h3>
+        {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
       </div>
-    {/if}
-    {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
-    {@render matchHint(card)}
-  </button>
+      {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
+      {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
+      {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+      {@render lineageMarks(card)}
+      {@render readinessMark(card)}
+      {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
+      {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
+        <div class="card-extra">
+          {#if chrome.kind && cardFields.has("type")}<span class="muted">{chrome.kind}</span>{/if}
+          {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
+          {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
+        </div>
+      {/if}
+      {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
+      {@render matchHint(card)}
+    </button>
+    <button
+      type="button"
+      class="card-menu-anchor gp-icon-btn"
+      data-testid="task-card-menu"
+      data-task-card-menu={card.id}
+      aria-label={`Task actions for ${face.title}`}
+      aria-haspopup="menu"
+      aria-expanded={cardMenuOpen}
+      title="Task actions"
+      disabled={opening}
+      onpointerdown={(e) => e.stopPropagation()}
+      onclick={(e) => {
+        e.stopPropagation();
+        if (opening) return;
+        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        openCardMenu(card, status, rect.left, rect.bottom + 4);
+      }}
+    >
+      <Ellipsis size={13} aria-hidden="true" />
+    </button>
+  </div>
 {/snippet}
 {#snippet listRow(card: TaskCard)}
   {@const face = cardFace(card, repoName)}
@@ -3512,6 +3547,9 @@
     <div use:portal={"body"} class="ghost gp-glass bg-surface shadow-float" style="z-index: {LAYERS.SCROLL_CUE}; width: {grab.width}px; height: {grab.height}px; transform: translate3d({drag.x - grab.dx}px, {drag.y - grab.dy}px, 0)" data-testid="task-drag-ghost">{drag.card.title}</div>
   {/if}
   {#if menu}
+    {@const singleCard = menu.cards.length === 1 ? menu.cards[0] : null}
+    {@const columnCards = singleCard ? (displayColumns[singleCard.status]?.items ?? []) : []}
+    {@const singleCardIndex = singleCard ? columnCards.findIndex((entry) => entry.id === singleCard.id) : -1}
     <TaskContextMenu
       items={taskMenuItems({
         cards: menu.cards,
@@ -3520,6 +3558,9 @@
         vocabulary: { owners: facetOptions.owners, labels: facetOptions.labels },
         canHandoff: repositories.length > 0,
         canFileIssue: repositories.length > 0,
+        reorderLocked,
+        canMoveUp: singleCardIndex > 0,
+        canMoveDown: singleCardIndex >= 0 && singleCardIndex < columnCards.length - 1,
       })}
       x={menu.x}
       y={menu.y}
@@ -3762,8 +3803,13 @@
   .column-title{display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:var(--text-xs);padding:8px 10px}
   .column-meta{display:flex;align-items:center;gap:4px;color:rgb(var(--c-text-muted));font-weight:400}
   .cards{padding:6px;overflow:auto;flex:1;min-height:80px}
+  .card-shell{position:relative;margin-bottom:6px}
   .card{border:1px solid rgb(var(--c-border) / 0.65);border-radius:var(--gp-r-md)}
   .card,.row{width:100%;display:block;text-align:left;padding:8px 9px;margin-bottom:6px;cursor:grab;touch-action:none;user-select:none}
+  .card-shell .card{margin-bottom:0}
+  .card-menu-anchor{position:absolute;top:4px;right:4px;opacity:.75}
+  .card-shell:hover .card-menu-anchor,.card-shell:focus-within .card-menu-anchor,.card-menu-anchor[aria-expanded="true"]{opacity:1}
+  @media (pointer: coarse){.card-menu-anchor{opacity:1}}
   .row{cursor:pointer;display:grid;grid-template-columns:7rem minmax(0,1fr) auto auto auto;gap:8px;align-items:center}
   .card:focus-visible,.row:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:2px}
   .card.dragging{opacity:.35;cursor:grabbing}
@@ -3796,7 +3842,7 @@
   .task-panel{flex:1;min-height:0;display:flex}
   .task-panel :global(.task-editor){flex:1}
   .card h3,.row-title{font-size:var(--text-xs);line-height:1.4;font-weight:500;margin:0;overflow-wrap:anywhere;min-width:0}
-  .card-meta{display:flex;align-items:flex-start;gap:6px}
+  .card-meta{display:flex;align-items:flex-start;gap:6px;padding-right:28px}
   .pip{width:7px;height:7px;margin-top:4px;border-radius:var(--gp-r-full);flex-shrink:0;background:rgb(var(--c-accent))}
   .pip[data-priority="0"]{background:rgb(var(--c-danger))}
   .insert{height:2px;margin:2px 4px;border-radius: calc(var(--gp-r-xs) / 2);background:rgb(var(--c-accent))}
@@ -3825,7 +3871,9 @@
   /* Compact trades the card's breathing room for roughly a third more cards
      on screen. Only padding and gaps change: nothing is dropped, so the same
      card reads the same way at either density. */
+  .is-compact .card-shell{margin-bottom:4px}
   .is-compact .card,.is-compact .row{padding:5px 7px;margin-bottom:4px}
+  .is-compact .card-shell .card{margin-bottom:0}
   .is-compact .card-repos,.is-compact .card-extra{margin-top:2px}
   .is-compact .labels{margin-top:3px}
   .is-compact .columns{gap:6px;padding:8px}

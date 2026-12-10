@@ -2191,8 +2191,34 @@
         }}
       />
       <span class="gp-menu-sep" aria-hidden="true"></span>
-      <!-- One step left or right is Ctrl+Shift+←/→, the palette, or a drag;
-           only the jumps to either end live here. -->
+      <!-- Single-step Move left/right alongside Move to start/end so single-pointer
+           users can reorder tabs without dragging or keyboard shortcuts. -->
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveLeft}
+        onclick={() => {
+          if (!canMoveLeft) return;
+          moveFocusedTabBy(tab.id, -1);
+          closeMenu();
+        }}
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 text-textMuted" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
+        <span>Move left</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveRight ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveRight}
+        onclick={() => {
+          if (!canMoveRight) return;
+          moveFocusedTabBy(tab.id, 1);
+          closeMenu();
+        }}
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 text-textMuted" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7" /></svg>
+        <span>Move right</span>
+      </button>
       <button
         role="menuitem"
         class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"

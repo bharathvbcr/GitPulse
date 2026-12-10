@@ -21,6 +21,7 @@
    * holds two scrollers competing for one wheel event.
    */
   import type { Snippet } from "svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import {
     Check,
     ChevronDown,
@@ -595,27 +596,23 @@
   {#if onResize}
     <!-- Sits on the border, so a 224px column stops being a fixed cost for
          every repository whose paths are longer than 224px. -->
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: a focusable `separator` IS the ARIA window-splitter
-         pattern — it takes focus, reports aria-valuenow/min/max, moves on the
-         arrow keys and jumps to its extremes on Home/End. svelte-check
-         classifies every separator as non-interactive, which is true only of
-         the decorative kind. -->
-    <div
+    <SplitHandle
+      orientation="vertical"
+      label="Resize the file list"
+      value={width}
+      min={MIN_WIDTH}
+      max={MAX_WIDTH}
+      defaultValue={224}
+      step={24}
+      zIndex={LAYERS.STICKY}
+      {dragging}
       class="absolute inset-y-0 -right-1 w-2 cursor-col-resize {dragging
         ? 'bg-accent/40'
         : 'hover:bg-accent/25'}"
-      style="z-index: {LAYERS.STICKY}"
-      role="separator"
-      aria-label="Resize the file list"
-      aria-orientation="vertical"
-      aria-valuenow={width}
-      aria-valuemin={MIN_WIDTH}
-      aria-valuemax={MAX_WIDTH}
-      tabindex="0"
+      onValueChange={(next) => onResize(Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, next)))}
+      onReset={() => onResize(224)}
       onpointerdown={startResize}
       onkeydown={resizeKey}
-    ></div>
+    />
   {/if}
 </aside>

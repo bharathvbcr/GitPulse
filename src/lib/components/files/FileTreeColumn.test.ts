@@ -5,12 +5,12 @@ const source = readFileSync(new URL("./FileTreeColumn.svelte", import.meta.url),
 
 describe("FileTreeColumn source contract", () => {
   it("is a keyboard splitter for the shared file-tree width", () => {
-    expect(source).toContain('aria-label="Resize file tree"');
-    expect(source).toContain('role="separator"');
-    expect(source).toContain('aria-orientation="vertical"');
-    expect(source).toContain("aria-valuemin={FILE_TREE_MIN_WIDTH}");
-    expect(source).toContain("aria-valuemax={maxWidth}");
-    expect(source).toContain("aria-valuenow={displayed}");
+    expect(source).toContain("<SplitHandle");
+    expect(source).toContain('label="Resize file tree"');
+    expect(source).toContain('orientation="vertical"');
+    expect(source).toContain("min={FILE_TREE_MIN_WIDTH}");
+    expect(source).toContain("max={maxWidth}");
+    expect(source).toContain("value={displayed}");
     expect(source).toContain('event.key === "ArrowLeft"');
     expect(source).toContain('event.key === "ArrowRight"');
     expect(source).toContain('event.key === "Home"');

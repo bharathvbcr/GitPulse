@@ -16,6 +16,8 @@ export type TaskMenuIcon =
   | "id"
   | "brief"
   | "move"
+  | "moveUp"
+  | "moveDown"
   | "priority"
   | "due"
   | "owner"
@@ -50,6 +52,8 @@ export type TaskMenuAction =
   | { kind: "copyBrief" }
   | { kind: "copyAgent" }
   | { kind: "move"; status: TaskStatus }
+  | { kind: "moveUp" }
+  | { kind: "moveDown" }
   | { kind: "priority"; priority: 0 | 1 | 2 | 3 }
   | { kind: "due"; choice: TaskDueChoice }
   | { kind: "owner"; owner: string | null }
@@ -328,6 +332,12 @@ export function taskMenuItems(options: {
   canHandoff?: boolean;
   /** False while no repository is registered, so there is no remote to file on. */
   canFileIssue?: boolean;
+  /** False when the card is already first in its column. */
+  canMoveUp?: boolean;
+  /** False when the card is already last in its column. */
+  canMoveDown?: boolean;
+  /** True when the current sort/search order locks manual reordering. */
+  reorderLocked?: boolean;
 }): TaskMenuItem[] {
   const cards = options.cards.filter((card) => isTaskId(card.id) && isRevision(card.revision));
   const busy = options.busy === true;
@@ -434,6 +444,25 @@ export function taskMenuItems(options: {
       group: "move",
       checked,
       disabled: busy || checked === true,
+    });
+  }
+  if (single) {
+    const locked = options.reorderLocked === true;
+    items.push({
+      id: "move-up",
+      label: "Move up",
+      action: { kind: "moveUp" },
+      icon: "moveUp",
+      hint: "⌥↑",
+      disabled: busy || locked || options.canMoveUp === false,
+    });
+    items.push({
+      id: "move-down",
+      label: "Move down",
+      action: { kind: "moveDown" },
+      icon: "moveDown",
+      hint: "⌥↓",
+      disabled: busy || locked || options.canMoveDown === false,
     });
   }
 

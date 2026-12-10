@@ -813,18 +813,39 @@
           check("Ctrl+Shift+→ shifts the tab one place and announces its position", () =>
             placeOf(WT_B) === startAt + 1 && /^Moved agent-models to position \d+ of \d+$/.test(announcement().textContent));
           m = await openTabMenu(WT_B);
-          check("the tab menu leaves single steps to the keyboard, palette and drag", () =>
-            !itemNamed(m, "Move left") && !itemNamed(m, "Move right"));
+          check("the tab menu offers single-step Move left and Move right actions", () =>
+            Boolean(itemNamed(m, "Move left")) && Boolean(itemNamed(m, "Move right")));
+          const beforeLeft = placeOf(WT_B);
+          itemNamed(m, "Move left").click();
+          await settle(); await wait(20);
+          check("Move left shifts the tab one slot left via single click", () =>
+            placeOf(WT_B) === beforeLeft - 1);
+          m = await openTabMenu(WT_B);
+          itemNamed(m, "Move right").click();
+          await settle(); await wait(20);
+          check("Move right shifts the tab one slot right via single click", () =>
+            placeOf(WT_B) === beforeLeft);
+          m = await openTabMenu(WT_B);
           itemNamed(m, "Move to start").click();
           await settle(); await wait(20);
           check("Move to start seats it first", () => placeOf(WT_B) === 0);
           m = await openTabMenu(WT_B);
-          check("a tab already first cannot be told to move to the start", () =>
+          check("a tab already first cannot be told to move left or to the start", () =>
+            itemNamed(m, "Move left").getAttribute("aria-disabled") === "true" &&
             itemNamed(m, "Move to start").getAttribute("aria-disabled") === "true" &&
+            itemNamed(m, "Move right").getAttribute("aria-disabled") === "false" &&
             itemNamed(m, "Move to end").getAttribute("aria-disabled") === "false");
           itemNamed(m, "Move to end").click();
           await settle(); await wait(20);
           check("Move to end seats it last", () => placeOf(WT_B) === order().length - 1);
+          m = await openTabMenu(WT_B);
+          check("a tab already last cannot be told to move right or to the end", () =>
+            itemNamed(m, "Move right").getAttribute("aria-disabled") === "true" &&
+            itemNamed(m, "Move to end").getAttribute("aria-disabled") === "true" &&
+            itemNamed(m, "Move left").getAttribute("aria-disabled") === "false" &&
+            itemNamed(m, "Move to start").getAttribute("aria-disabled") === "false");
+          key(m, { key: "Escape" });
+          await settle();
           const endAt = placeOf(WT_B);
           tabBtn(WT_B).focus();
           key(tabBtn(WT_B), { key: "ArrowLeft", ctrlKey: true, shiftKey: true });

@@ -343,6 +343,44 @@ describe("agent handoff entry", () => {
     const items = taskMenuItems({ cards: [card()], busy: true, canHandoff: true });
     expect(menuPageItems(items, "agent").every((item) => item.disabled)).toBe(true);
   });
+
+  it("offers single-step Move up and Move down on the root page for one card and disables at edges or when locked", () => {
+    const middle = taskMenuItems({
+      cards: [card()],
+      canMoveUp: true,
+      canMoveDown: true,
+      reorderLocked: false,
+    });
+    const rootIds = menuPageItems(middle, "root").map((i) => i.id);
+    expect(rootIds).toContain("move-up");
+    expect(rootIds).toContain("move-down");
+    expect(middle.find((i) => i.id === "move-up")).toMatchObject({
+      label: "Move up",
+      action: { kind: "moveUp" },
+      disabled: false,
+    });
+    expect(middle.find((i) => i.id === "move-down")).toMatchObject({
+      label: "Move down",
+      action: { kind: "moveDown" },
+      disabled: false,
+    });
+
+    const atTop = taskMenuItems({ cards: [card()], canMoveUp: false, canMoveDown: true });
+    expect(atTop.find((i) => i.id === "move-up")?.disabled).toBe(true);
+    expect(atTop.find((i) => i.id === "move-down")?.disabled).toBe(false);
+
+    const atBottom = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: false });
+    expect(atBottom.find((i) => i.id === "move-up")?.disabled).toBe(false);
+    expect(atBottom.find((i) => i.id === "move-down")?.disabled).toBe(true);
+
+    const locked = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: true, reorderLocked: true });
+    expect(locked.find((i) => i.id === "move-up")?.disabled).toBe(true);
+    expect(locked.find((i) => i.id === "move-down")?.disabled).toBe(true);
+
+    const multi = taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b" })] });
+    expect(multi.map((i) => i.id)).not.toContain("move-up");
+    expect(multi.map((i) => i.id)).not.toContain("move-down");
+  });
 });
 
 describe("typeAheadIndex", () => {

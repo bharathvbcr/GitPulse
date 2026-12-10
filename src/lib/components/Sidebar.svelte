@@ -61,6 +61,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
   import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
@@ -1062,25 +1063,22 @@
 {/snippet}
 
 {#snippet resizer()}
-    <!-- Resize handle: drag, double-click resets, arrow keys step.
-         WAI-ARIA adjustable separator: focusable + keyboard-operable by design,
-         so the div-with-role warnings are intentional. -->
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: this is the WAI-ARIA window-splitter pattern — a focusable
-         `separator` with aria-valuenow/min/max, which the spec defines as
-         interactive precisely when it is focusable. The rule treats every
-         `separator` as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize sidebar"
-      tabindex="0"
-      aria-valuemin={SIDEBAR_MIN_WIDTH}
-      aria-valuemax={SIDEBAR_MAX_WIDTH}
-      aria-valuenow={$layoutStore.width}
-      style:z-index={LAYERS.STICKY} class="absolute top-0 right-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+    <!-- Resize handle: drag, double-click resets, arrow keys step, single-click popover. -->
+    <SplitHandle
+      orientation="vertical"
+      label="Resize sidebar"
+      value={$layoutStore.width}
+      min={SIDEBAR_MIN_WIDTH}
+      max={SIDEBAR_MAX_WIDTH}
+      defaultValue={SIDEBAR_DEFAULT_WIDTH}
+      step={SIDEBAR_RESIZE_STEP}
+      handleAlign="end"
+      zIndex={LAYERS.STICKY}
+      {dragging}
+      class="absolute top-0 right-0 h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
       title="Drag to resize · double-click to reset · ←/→ to nudge"
+      onValueChange={(next) => layoutStore.setWidth(next)}
+      onReset={() => layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH)}
       onpointerdown={startResize}
       onpointermove={moveResize}
       onpointerup={endResize}
@@ -1089,8 +1087,7 @@
       ondblclick={() => {
         if (Date.now() - lastDragEndAt > 250) layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH);
       }}
-    >
-    </div>
+    />
 {/snippet}
 
 <!-- The window's one sidebar, in one of two modes (panelMode.ts).
