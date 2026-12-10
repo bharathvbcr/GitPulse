@@ -192,6 +192,74 @@
       check("a commit message's relative link is refused, with the reason", () => /nothing to resolve against/.test(notice(commit())));
       check("a commit message renders compact", () => commit().classList.contains("gp-markdown-compact") && px(commit().querySelector("h1"), "font-size") < px(h1, "font-size"));
 
+      // --- audio and video embeds ----------------------------------------
+      answer = () => ({
+        ...rendered,
+        headings: [],
+        frontmatter: [],
+        html: [
+          '<p><audio class="media-embed" controls src="#" data-withheld-src="https://media.example.com/clip.mp3"><source src="https://evil.example/leak.mp3" type="audio/mpeg"><track src="captions.vtt"></audio></p>',
+          '<p><video class="media-embed" controls src="#" data-withheld-src="https://video.example.com/demo.mp4" width="640"><source src="./local-fallback.mp4"><track kind="subtitles" src="sub.vtt"></video></p>',
+          '<p><audio class="media-embed" controls src="./voice-note.mp3"></audio></p>',
+          '<p><video class="media-embed" controls src="http://insecure.example.com/demo.mp4"></video></p>',
+          '<p><video class="media-embed" controls src="file:///etc/passwd"></video></p>',
+        ].join("\n"),
+      });
+      host.update({ text: "media embeds", commitBody: "media embeds" });
+      await until(() => page().querySelectorAll("button.gp-md-withheld-media").length === 2, 2000);
+      await settle();
+      check("no raw audio, video, source, or track elements remain before user activation", () =>
+        page().querySelectorAll("audio, video, source, track").length === 0);
+      check("withheld remote audio and video render as click-to-load cards with host and Load label", () => {
+        const cards = [...page().querySelectorAll("button.gp-md-withheld-media")];
+        return cards.length === 2 &&
+          cards[0].getAttribute("type") === "button" &&
+          cards[0].getAttribute("data-withheld-media-kind") === "audio" &&
+          cards[0].getAttribute("data-withheld-media-src") === "https://media.example.com/clip.mp3" &&
+          cards[0].textContent.includes("media.example.com") &&
+          cards[0].textContent.includes("Load") &&
+          cards[1].getAttribute("data-withheld-media-kind") === "video" &&
+          cards[1].getAttribute("data-withheld-media-src") === "https://video.example.com/demo.mp4" &&
+          cards[1].textContent.includes("video.example.com") &&
+          cards[1].textContent.includes("Load");
+      });
+      check("local, plain HTTP, and file: media render as muted placeholder pills with reasons", () => {
+        const pills = [...page().querySelectorAll(".gp-md-missing-media")];
+        return pills.length === 3 &&
+          /local file/i.test(pills[0].textContent) && /voice-note\.mp3/.test(pills[0].title) &&
+          /plain HTTP/i.test(pills[1].textContent) && /plain http/i.test(pills[1].title) &&
+          /local file/i.test(pills[2].textContent) && /file:\/\//.test(pills[2].title);
+      });
+      check("media placeholders stay inside the viewer without horizontal overflow", () =>
+        page().scrollWidth <= page().clientWidth + 1);
+      {
+        const audioCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="audio"]');
+        clickable(audioCard);
+        await settle();
+        const audio = page().querySelector("audio.media-embed");
+        check("clicking a withheld audio card loads an audio player with controls and no-referrer", () =>
+          audio !== null &&
+          audio.getAttribute("src") === "https://media.example.com/clip.mp3" &&
+          audio.hasAttribute("controls") &&
+          audio.getAttribute("referrerpolicy") === "no-referrer" &&
+          audio.getBoundingClientRect().height > 0);
+
+        const videoCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="video"]');
+        const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        videoCard.dispatchEvent(enter);
+        await settle();
+        const video = page().querySelector("video.media-embed");
+        check("pressing Enter on a withheld video card loads a video player with playsinline and no-referrer", () =>
+          enter.defaultPrevented &&
+          video !== null &&
+          video.getAttribute("src") === "https://video.example.com/demo.mp4" &&
+          video.hasAttribute("controls") &&
+          video.hasAttribute("playsinline") &&
+          video.getAttribute("referrerpolicy") === "no-referrer");
+        check("loaded media players do not overflow the viewer", () =>
+          page().scrollWidth <= page().clientWidth + 1);
+      }
+
       // --- a table wider than the page ------------------------------------
       // One prose column beside single-word ones, cells holding links, code
       // and emphasis, and one token longer than any pane: the table must keep

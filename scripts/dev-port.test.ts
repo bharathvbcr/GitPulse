@@ -287,13 +287,13 @@ describe("tauri config helpers", () => {
   });
 
   /**
-   * Rendered repository Markdown shows remote pictures (README badges), so
-   * images may come from any https origin — and only images, and never over
-   * plain http: a page could otherwise be watched or rewritten in transit.
-   * Scripts, styles and connections stay same-origin; media plays only from
-   * this origin or an object URL the page minted (a video wallpaper).
+   * Rendered repository Markdown shows remote pictures (README badges) and
+   * click-to-load remote audio/video over https — never over plain http: a
+   * page could otherwise be watched or rewritten in transit. Scripts, styles
+   * and connections stay same-origin; media omits `'self'` so relative paths
+   * cannot probe app-origin assets while keeping `blob:` for video wallpapers.
    */
-  it("admits remote https pictures and nothing else remote", () => {
+  it("admits remote https pictures and click-to-load media, and nothing else remote", () => {
     const conf = JSON.parse(
       readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
     ) as { app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } } };
@@ -301,11 +301,11 @@ describe("tauri config helpers", () => {
     for (const csp of policies) {
       const sources = (directive: string) => (csp[directive] ?? "").split(/\s+/).filter(Boolean);
       expect(sources("img-src")).toEqual(["'self'", "data:", "blob:", "https:"]);
-      // A video wallpaper plays from an object URL this page minted; media
-      // never comes from the network or a file path.
-      expect(sources("media-src")).toEqual(["'self'", "blob:"]);
+      // Video wallpapers play from blob: object URLs and user-activated
+      // Markdown media play over https:; 'self' is excluded.
+      expect(sources("media-src")).toEqual(["blob:", "https:"]);
       for (const [directive, value] of Object.entries(csp)) {
-        if (directive === "img-src") continue;
+        if (directive === "img-src" || directive === "media-src") continue;
         const tokens = value.split(/\s+/);
         expect(tokens, directive).not.toContain("https:");
         expect(tokens, directive).not.toContain("*");
