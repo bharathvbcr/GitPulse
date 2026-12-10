@@ -115,12 +115,30 @@ describe("planReloadRestore", () => {
     expect(p.dropped).toHaveLength(6);
   });
 
-  it("drops entries with no backend id or a non-terminal launcher", () => {
+  it("drops entries with no backend id for session launchers or unknown launchers, while keeping standalone file and browser tabs", () => {
     const s = strip([{ id: "tab-1", session: "a" }]);
-    (s.leaves as Record<string, unknown>)["tab-2"] = { launcher: "browser", slotIndex: 1, backendSessionId: "b" };
+    (s.leaves as Record<string, unknown>)["tab-2"] = { launcher: "browser", slotIndex: 1, url: "http://localhost:3000" };
     (s.leaves as Record<string, unknown>)["tab-3"] = { launcher: "shell", slotIndex: 2 };
-    const p = plan({ ...s, order: ["tab-1", "tab-2", "tab-3"] }, [fact("a"), fact("b")]);
-    expect(p.tabs.map((t) => t.sessionId)).toEqual(["a"]);
+    (s.leaves as Record<string, unknown>)["tab-4"] = { launcher: "file", slotIndex: 3, filePath: "README.md" };
+    (s.leaves as Record<string, unknown>)["tab-5"] = { launcher: "unknown", slotIndex: 4, backendSessionId: "u" };
+    const p = plan({ ...s, order: ["tab-1", "tab-2", "tab-3", "tab-4", "tab-5"] }, [fact("a"), fact("u")]);
+    expect(p.tabs.map((t) => [t.oldId, t.launcher, t.sessionId, t.eager])).toEqual([
+      ["tab-1", "shell", "a", true],
+      ["tab-2", "browser", null, true],
+      ["tab-4", "file", null, true],
+    ]);
+    expect(p.dropped).toEqual(["tab-3", "tab-5"]);
+
+    const noBrowser = planReloadRestore({
+      strip: { ...s, order: ["tab-1", "tab-2", "tab-4"] },
+      available: [fact("a")],
+      belongsHere,
+      splitLeafIds: new Set(),
+      maxTabs: 32,
+      allowBrowser: false,
+    });
+    expect(noBrowser.tabs.map((t) => t.oldId)).toEqual(["tab-1", "tab-4"]);
+    expect(noBrowser.dropped).toEqual(["tab-2"]);
   });
 });
 
@@ -139,6 +157,73 @@ describe("buildRestoredStrip", () => {
     const built = buildRestoredStrip(plan(null, []));
     expect(built.state.tabs).toEqual([]);
     expect(built.state.activeId).toBeNull();
+  });
+
+  it("preserves worktree checkout across two consecutive reload cycles", () => {
+    const wt = "/work/wt-feature";
+    const initial = createTab("claude");
+    initial.checkout = wt;
+    const available = [fact("s-wt", { repoPath: wt, launcher: "claude" })];
+
+    // Reload 1: persist -> plan -> restore
+    const saved1 = buildTabStrip([initial], initial.id, () => "s-wt", () => false)!;
+    expect(saved1.leaves[initial.id].checkout).toBe(wt);
+    const built1 = buildRestoredStrip(plan(saved1, available));
+    expect(built1.state.tabs).toHaveLength(1);
+    expect(built1.state.tabs[0].checkout).toBe(wt);
+
+    // Reload 2: persist restored tab -> plan -> restore again
+    const saved2 = buildTabStrip(
+      built1.state.tabs,
+      built1.state.activeId,
+      (t) => t.attachSessionId,
+      () => false,
+    )!;
+    expect(saved2.leaves[built1.state.tabs[0].id].checkout).toBe(wt);
+    const built2 = buildRestoredStrip(plan(saved2, available));
+    expect(built2.state.tabs).toHaveLength(1);
+    expect(built2.state.tabs[0].attachSessionId).toBe("s-wt");
+    expect(built2.state.tabs[0].checkout).toBe(wt);
+  });
+
+  it("reopens standalone file, snippet, and browser tabs in their saved positions without deferring them", () => {
+    const shell = createTab("shell");
+    const file = createTab("file");
+    file.filePath = "src/main.ts";
+    file.checkout = "/work/wt-a";
+    file.revealLine = 42;
+    file.revealColumn = 7;
+    const snippet = createTab("file");
+    snippet.snippet = { title: "git status", content: "On branch main\n" };
+    const browser = createTab("browser");
+    browser.url = "http://localhost:5173";
+
+    const saved = buildTabStrip(
+      [shell, file, snippet, browser],
+      file.id,
+      (t) => (t.id === shell.id ? "s-shell" : null),
+      () => false,
+    )!;
+    expect(saved.order).toEqual([shell.id, file.id, snippet.id, browser.id]);
+    expect(saved.activeId).toBe(file.id);
+
+    const built = buildRestoredStrip(plan(saved, [fact("s-shell")]));
+    expect(built.state.tabs.map((t) => t.launcher)).toEqual(["shell", "file", "file", "browser"]);
+    expect(built.state.activeId).toBe(built.idMap.get(file.id));
+    expect(built.state.tabs[1]).toMatchObject({
+      filePath: "src/main.ts",
+      checkout: "/work/wt-a",
+      revealLine: 42,
+      revealColumn: 7,
+    });
+    expect(built.state.tabs[2]).toMatchObject({
+      snippet: { title: "git status", content: "On branch main\n" },
+    });
+    expect(built.state.tabs[3]).toMatchObject({
+      url: "http://localhost:5173",
+    });
+    // Non-session tabs are never deferred; background shell tab is deferred because file tab is active.
+    expect([...built.deferred]).toEqual([built.idMap.get(shell.id)]);
   });
 });
 
@@ -201,13 +286,28 @@ describe("strip persistence", () => {
     return createTab(launcher);
   }
 
-  it("saves terminal tabs with a live backend id, in order, and skips ended, id-less and browser tabs", () => {
-    const [a, b, c, d, e] = [tab("shell"), tab("claude"), tab("shell"), tab("browser"), tab("shell")];
-    const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc", [d.id]: "sd" };
-    const saved = buildTabStrip([a, b, c, d, e], b.id, (t) => ids[t.id], (t) => t.id === c.id);
-    expect(saved?.order).toEqual([a.id, b.id]);
+  it("saves live terminal tabs plus standalone file, snippet, and browser tabs in order, and skips ended or id-less terminal tabs", () => {
+    const [a, b, c, d, e, f, g] = [
+      tab("shell"),
+      tab("claude"),
+      tab("shell"),
+      tab("browser"),
+      tab("shell"),
+      tab("file"),
+      tab("file"),
+    ];
+    d.url = "http://localhost:3000";
+    f.filePath = "src/app.ts";
+    g.snippet = { title: "Output", content: "ok" };
+    const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc" };
+    const saved = buildTabStrip([a, b, c, d, e, f, g], b.id, (t) => ids[t.id], (t) => t.id === c.id);
+    expect(saved?.order).toEqual([a.id, b.id, d.id, f.id, g.id]);
     expect(saved?.activeId).toBe(b.id);
     expect(saved?.leaves[b.id].backendSessionId).toBe("sb");
+    expect(saved?.leaves[d.id]).toMatchObject({ launcher: "browser", url: "http://localhost:3000" });
+    expect(saved?.leaves[d.id]).not.toHaveProperty("backendSessionId");
+    expect(saved?.leaves[f.id]).toMatchObject({ launcher: "file", filePath: "src/app.ts" });
+    expect(saved?.leaves[g.id]).toMatchObject({ launcher: "file", snippet: { title: "Output", content: "ok" } });
   });
 
   it("saves nothing, not an empty strip, when no tab has a session", () => {
@@ -253,9 +353,30 @@ describe("strip persistence", () => {
     expect(parsed.activeId).toBeNull();
   });
 
-  it("only holds the dock open for a strip that names a session", () => {
+  it("holds the dock open for a strip that names a session or standalone file/browser tab", () => {
     expect(stripWorthWaitingFor(null)).toBe(false);
     expect(stripWorthWaitingFor(strip([{ id: "tab-1", session: "a" }]))).toBe(true);
+    expect(
+      stripWorthWaitingFor({
+        activeId: "tab-f",
+        order: ["tab-f"],
+        leaves: { "tab-f": { launcher: "file", slotIndex: 0, filePath: "README.md" } },
+      }),
+    ).toBe(true);
+    expect(
+      stripWorthWaitingFor({
+        activeId: "tab-b",
+        order: ["tab-b"],
+        leaves: { "tab-b": { launcher: "browser", slotIndex: 0, url: "http://localhost:3000" } },
+      }),
+    ).toBe(true);
+    expect(
+      stripWorthWaitingFor({
+        activeId: "tab-s",
+        order: ["tab-s"],
+        leaves: { "tab-s": { launcher: "shell", slotIndex: 0 } },
+      }),
+    ).toBe(false);
   });
 });
 
