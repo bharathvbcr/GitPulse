@@ -375,6 +375,9 @@ pub(crate) fn check_command_on(
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
     };
+    if crate::policy_daemon::mdm::is_mdm_enrolled() {
+        return crate::policy_daemon::client::check_command(root, command, scope, allowed, timeout);
+    }
     let mut params = serde_json::json!({ "command": command, "root": root });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
@@ -425,6 +428,9 @@ pub(crate) fn apply_capability_grant(
 /// harness rather than guessed at here. Like [`check_command`], the verdict is
 /// retried once on a fresh connection before being reported unchecked.
 pub fn check_file(root: &str, path: &str, op: &str, scope: Option<&HostScope>) -> PolicyVerdict {
+    if crate::policy_daemon::mdm::is_mdm_enrolled() {
+        return crate::policy_daemon::client::check_file(root, path, op, scope, POLICY_TIMEOUT);
+    }
     let mut params = serde_json::json!({ "root": root, "path": path, "op": op });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);

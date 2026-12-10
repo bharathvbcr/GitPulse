@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Waylode / GitPulse Enterprise Policy</displayName>
+  <description>Configures OS-managed MDM organization policy bundles and pinned verifying keys.</description>
+  <resources>
+    <stringTable>
+      <string id="GitPulsePolicyCategory">Waylode / GitPulse Enterprise Policy</string>
+      <string id="OrgPolicyBundleDir">Organization Policy Trust Root and Bundle Directory</string>
+      <string id="OrgPolicyBundleDir_Help">Specifies the administrator-owned directory containing pinned-keys.json and org-policy-bundle.json enforced fail-closed by wayloded --policy-daemon.</string>
+    </stringTable>
+  </resources>
+</policyDefinitionResources>
