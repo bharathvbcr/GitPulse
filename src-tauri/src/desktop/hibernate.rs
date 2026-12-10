@@ -619,6 +619,38 @@ fn write_boot_tray_hint_to(path: &Path, hint: BootTrayHint) -> Result<(), String
     Ok(())
 }
 
+/// Startup strategy for `"main"` and the status icon during desktop setup.
+///
+/// Autostart always passes `--background`, so startup must distinguish between
+/// tray-enabled login launches (which can stay zero-WebView in the menu bar),
+/// tray-disabled login launches (which must open `"main"` visibly so the app is
+/// never stranded without a window or status icon), and unknown persisted state
+/// (which boots `"main"` hidden until frontend menu sync settles visibility).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundBootMode {
+    ShowMain,
+    LazyTray { hide_dock_when_closed: bool },
+    HiddenUntilMenuSync,
+}
+
+/// Resolves whether startup should show `"main"`, install the tray lazily with
+/// no WebView, or keep `"main"` hidden until frontend menu state sync arrives.
+pub fn resolve_background_boot_mode(
+    is_background: bool,
+    tray_hint: Option<(bool, bool)>,
+) -> BackgroundBootMode {
+    if !is_background {
+        return BackgroundBootMode::ShowMain;
+    }
+    match tray_hint {
+        Some((true, hide_dock_when_closed)) => BackgroundBootMode::LazyTray {
+            hide_dock_when_closed,
+        },
+        Some((false, _)) => BackgroundBootMode::ShowMain,
+        None => BackgroundBootMode::HiddenUntilMenuSync,
+    }
+}
+
 /// Reads the persisted tray visibility hint so `--background` login launches can
 /// install the tray and stay in the menu bar without booting `"main"`.
 pub fn read_boot_tray_hint() -> Option<(bool, bool)> {
@@ -1516,5 +1548,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
+    }
+
+    #[test]
+    fn resolve_background_boot_mode_covers_all_inputs() {
+        assert_eq!(
+            resolve_background_boot_mode(false, None),
+            BackgroundBootMode::ShowMain
+        );
+        assert_eq!(
+            resolve_background_boot_mode(false, Some((false, false))),
+            BackgroundBootMode::ShowMain
+        );
+        assert_eq!(
+            resolve_background_boot_mode(false, Some((true, true))),
+            BackgroundBootMode::ShowMain
+        );
+        assert_eq!(
+            resolve_background_boot_mode(true, Some((false, false))),
+            BackgroundBootMode::ShowMain
+        );
+        assert_eq!(
+            resolve_background_boot_mode(true, Some((false, true))),
+            BackgroundBootMode::ShowMain
+        );
+        assert_eq!(
+            resolve_background_boot_mode(true, Some((true, false))),
+            BackgroundBootMode::LazyTray {
+                hide_dock_when_closed: false,
+            }
+        );
+        assert_eq!(
+            resolve_background_boot_mode(true, Some((true, true))),
+            BackgroundBootMode::LazyTray {
+                hide_dock_when_closed: true,
+            }
+        );
+        assert_eq!(
+            resolve_background_boot_mode(true, None),
+            BackgroundBootMode::HiddenUntilMenuSync
+        );
     }
 }
