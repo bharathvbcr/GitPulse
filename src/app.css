@@ -3141,6 +3141,31 @@ html.light .gp-markdown {
 .gp-markdown.gp-markdown-compact :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, hr) {
   margin-bottom: 0.5em;
 }
+.gp-markdown.gp-markdown-compact > :last-child {
+  margin-bottom: 0;
+}
+/* Tight containers (prompts, option descriptions, rationales): omit outer margins. */
+.gp-markdown.gp-markdown-inline {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.gp-markdown.gp-markdown-inline :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.25em 0 0.15em;
+  font-size: inherit;
+  border: 0;
+  padding: 0;
+}
+.gp-markdown.gp-markdown-inline :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, hr) {
+  margin-top: 0;
+  margin-bottom: 0.25em;
+}
+.gp-markdown.gp-markdown-inline > :first-child {
+  margin-top: 0;
+}
+.gp-markdown.gp-markdown-inline > :last-child {
+  margin-bottom: 0;
+}
 .gp-md-notice {
   display: flex;
   align-items: flex-start;

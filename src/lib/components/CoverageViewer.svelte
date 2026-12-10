@@ -41,6 +41,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -2200,7 +2201,7 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">{aiGeneration.text}</div>
+            <MarkdownBody source={aiGeneration.text} class="text-meta leading-relaxed text-textSecondary select-text" />
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

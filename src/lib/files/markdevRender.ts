@@ -63,22 +63,60 @@ export interface FrontmatterField {
  */
 export const MAX_RENDER_BYTES = 128 * 1024;
 
+/** Maximum number of location-free rendered markdown bodies kept in memory. */
+export const MAX_RENDER_CACHE_ENTRIES = 256;
+
+const renderCache = new Map<string, RenderedMarkdown>();
+
+function readCache(key: string): RenderedMarkdown | undefined {
+  const hit = renderCache.get(key);
+  if (hit === undefined) return undefined;
+  // Promote to most-recently-used so frequently revisited messages stay warm.
+  renderCache.delete(key);
+  renderCache.set(key, hit);
+  return hit;
+}
+
+function writeCache(key: string, value: RenderedMarkdown): void {
+  if (renderCache.has(key)) {
+    renderCache.delete(key);
+  } else if (renderCache.size >= MAX_RENDER_CACHE_ENTRIES) {
+    const oldest = renderCache.keys().next().value;
+    if (oldest !== undefined) renderCache.delete(oldest);
+  }
+  renderCache.set(key, value);
+}
+
+/** Clears the in-memory markdown render cache (used by tests). */
+export function clearMarkdownRenderCache(): void {
+  renderCache.clear();
+}
+
 /**
  * Renders markdown to sanitized HTML with MarkDev's renderer.
  *
  * With a `location` the note's relative pictures are read from inside the
- * repository and embedded; without one (a commit message) nothing is read.
+ * repository and embedded; without one (a commit message) nothing is read and
+ * the pure text->HTML result is cached in memory to skip redundant IPC calls.
  */
 export async function renderMarkDevMarkdown(
   markdown: string,
   location: MarkdownLocation | null = null,
 ): Promise<RenderedMarkdown> {
   if (!markdown) return EMPTY_RENDER;
-  return invoke<RenderedMarkdown>("cmd_markdown_render", {
+  if (location === null) {
+    const cached = readCache(markdown);
+    if (cached !== undefined) return cached;
+  }
+  const rendered = await invoke<RenderedMarkdown>("cmd_markdown_render", {
     text: markdown,
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
   });
+  if (location === null) {
+    writeCache(markdown, rendered);
+  }
+  return rendered;
 }
 
 /** Calculates reading metrics and structural stats for a Markdown document. */

@@ -232,6 +232,7 @@
         cmd_github_runs: (a) => pollAnswers.shift() ?? { available: true, checked: false, cli_present: true, owner: "acme", repo: "app", runs: [], truncated: false, error: "no answer queued", went_red: [] },
         cmd_github_trigger_workflow: () => ({ policy: VERDICT, output: actionOutput }),
         cmd_github_rerun_run: () => ({ policy: null, output: "rerun queued by gh" }),
+        cmd_markdown_render: (a) => ({ html: `<p>${String(a.text ?? "").replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
         cmd_github_cancel_run: () => ({ policy: null, output: "" }),
         cmd_github_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
         cmd_github_open_pr_worktree: (a) => ({

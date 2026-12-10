@@ -6,9 +6,9 @@
    * pill brings them back. A smooth jump to the latest line is not mistaken
    * for the reader scrolling up while it is under way.
    *
-   * Assistant prose streams as plain text and is rendered as Markdown once
-   * its block is complete: rendering crosses IPC, and doing it per delta
-   * would re-parse the whole message on every token.
+   * Assistant prose renders through `MarkdownBody` with trailing-120ms
+   * streaming throttling so tokens format progressively without flashing back
+   * to raw Markdown syntax or sending an IPC call on every token.
    */
   import { onDestroy, tick, untrack } from "svelte";
   import {
@@ -363,7 +363,7 @@
               {/if}
               {@render sharedFrom()}
               {#if parts.body}
-                <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                <MarkdownBody source={parts.body} variant="compact" class="{textClass} text-textPrimary select-text" />
               {/if}
             </div>
           {:else}
@@ -374,17 +374,21 @@
                 {/if}
                 {@render sharedFrom()}
                 {#if parts.body}
-                  <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                  <MarkdownBody source={parts.body} variant="compact" class="{textClass} text-textPrimary select-text" />
                 {/if}
               </div>
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
+          {@const isStreaming = Boolean(row.item.streaming || !row.item.final)}
           <div class="mavi-row {textClass} text-textPrimary">
-            {#if row.item.final && !row.item.streaming}
-              <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
-            {:else}
-              <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
+            <MarkdownBody
+              source={row.item.text}
+              streaming={isStreaming}
+              class="{textClass} text-textPrimary select-text"
+            />
+            {#if isStreaming}
+              <span class="mavi-caret animate-pulse" aria-hidden="true"></span>
             {/if}
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
@@ -407,8 +411,8 @@
                 <span class="truncate">{firstThoughtLine(row.item.text)}</span>
               </button>
               {#if thoughtOpen}
-                <div class="mavi-thinking-body text-meta text-textMuted whitespace-pre-wrap select-text mt-1">
-                  {row.item.text}
+                <div class="mavi-thinking-body mt-1">
+                  <MarkdownBody source={row.item.text} variant="compact" class="text-meta text-textMuted select-text" />
                 </div>
               {/if}
             </div>

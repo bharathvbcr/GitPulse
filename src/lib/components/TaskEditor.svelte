@@ -9,6 +9,7 @@
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
   import TaskRefine from "./TaskRefine.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { repoStore } from "../stores/repoStore";
   import TaskRepositoryPicker from "./TaskRepositoryPicker.svelte";
   import TaskDuePicker from "./TaskDuePicker.svelte";
@@ -74,6 +75,8 @@
   const criteriaRows = $derived(criteria.split("\n").filter((s) => s.trim()));
   /** Off by default: one list to edit, with the raw lines a toggle away. */
   let rawCriteria = $state(false);
+  /** Description editor mode: Write shows the textarea, Preview renders Markdown. */
+  let descriptionMode = $state<"write" | "preview">("write");
   let labelChips = $state<string[]>(untrack(() => [...draft.labels]));
   let error = $state("");
   let note = $state("");
@@ -935,9 +938,42 @@
                   <label class:flash={flash.includes("title")}>Title
                     <input class="gp-field" name="task-title" bind:value={draft.title} disabled={enhancementBusy} required maxlength="300" placeholder={current ? "What needs doing" : `A short name, or paste notes above and let them fill it`} />
                   </label>
-                  <label class:flash={flash.includes("description")}>Description
-                    <textarea class="gp-field-multi" bind:value={draft.description} disabled={enhancementBusy} rows="6" maxlength="65536" placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."></textarea>
-                  </label>
+                  <div class="description-field" class:flash={flash.includes("description")}>
+                    <div class="description-head">
+                      <label class="description-label" for="task-description-input">Description</label>
+                      <div class="gp-segmented" role="tablist" aria-label="Description mode">
+                        <button
+                          type="button"
+                          role="tab"
+                          class="gp-seg-btn"
+                          data-testid="task-description-write-tab"
+                          aria-selected={descriptionMode === "write"}
+                          data-active={descriptionMode === "write" ? "true" : "false"}
+                          onclick={() => { descriptionMode = "write"; }}
+                        >Write</button>
+                        <button
+                          type="button"
+                          role="tab"
+                          class="gp-seg-btn"
+                          data-testid="task-description-preview-tab"
+                          aria-selected={descriptionMode === "preview"}
+                          data-active={descriptionMode === "preview" ? "true" : "false"}
+                          onclick={() => { descriptionMode = "preview"; }}
+                        >Preview</button>
+                      </div>
+                    </div>
+                    {#if descriptionMode === "write"}
+                      <textarea id="task-description-input" class="gp-field-multi" bind:value={draft.description} disabled={enhancementBusy} rows="6" maxlength="65536" placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."></textarea>
+                    {:else}
+                      <div class="description-preview" role="tabpanel" data-testid="task-description-preview">
+                        {#if draft.description.trim()}
+                          <MarkdownBody source={draft.description} class="text-xs text-textPrimary select-text" />
+                        {:else}
+                          <p class="meta">Nothing to preview.</p>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
                 </fieldset>
               {:else if section.id === "criteria"}
                 <fieldset disabled={enhancementBusy} class="criteria" data-testid="task-criteria-section">
@@ -1233,6 +1269,11 @@
   /* The last field in a section carries the section's own bottom gap, not a
      second one of its own. */
   .step fieldset > :last-child{margin-bottom:0}
+  .description-field{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;min-width:0}
+  .description-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .description-label{margin:0;flex:0 1 auto}
+  .description-preview{min-height:8.5rem;max-height:18rem;overflow:auto;padding:8px 10px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.6)}
+  .description-preview .meta{margin:0}
   .due-field{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;min-width:0;flex:1}
   .field-label{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
   header,footer,.pair,.header-actions{display:flex;gap:10px;align-items:center}header{padding:16px 18px;justify-content:space-between;flex-shrink:0;padding-bottom:10px;background:rgb(var(--c-surface) / 0.82)}h2{font-size:var(--text-base);font-weight:600;margin:0}small,.meta,.notifications-label{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}form{font-size:var(--text-xs);min-width:0}fieldset{border:0;padding:0;min-width:0}label{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;flex:1}.pair{align-items:flex-start}input,textarea,select{width:100%;min-width:0}textarea{resize:vertical}
