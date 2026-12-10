@@ -40,6 +40,8 @@ pub enum ExportKind {
     PulseCard,
     AuditExport,
     AuditExportCsv,
+    Patch,
+    Mailbox,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -83,6 +85,18 @@ impl ExportKind {
                 filter: "Audit log CSV",
                 extension: "csv",
                 default_stem: "gitpulse-audit-export",
+            },
+            ExportKind::Patch => ExportFormat {
+                title: "Export patch",
+                filter: "Git patch",
+                extension: "patch",
+                default_stem: "changes",
+            },
+            ExportKind::Mailbox => ExportFormat {
+                title: "Export patch mailbox",
+                filter: "Git mailbox",
+                extension: "mbox",
+                default_stem: "series",
             },
         }
     }
@@ -274,6 +288,12 @@ mod export_tests {
             plan_export(ExportKind::TerminalOutput, "terminal-output.txt", 10).expect("plan");
         assert_eq!(terminal.format.extension, "txt");
         assert_eq!(terminal.file_name, "terminal-output.txt");
+        let patch = plan_export(ExportKind::Patch, "fix.patch", 10).expect("plan");
+        assert_eq!(patch.format.extension, "patch");
+        assert_eq!(patch.file_name, "fix.patch");
+        let mbox = plan_export(ExportKind::Mailbox, "v2-series.mbox", 10).expect("plan");
+        assert_eq!(mbox.format.extension, "mbox");
+        assert_eq!(mbox.file_name, "v2-series.mbox");
     }
 
     #[test]
@@ -326,7 +346,7 @@ mod export_tests {
     #[test]
     fn the_kind_arrives_in_snake_case() {
         let kinds: Vec<ExportKind> = serde_json::from_str(
-            r#"["terminal_output","theme","pulse_card","audit_export","audit_export_csv"]"#,
+            r#"["terminal_output","theme","pulse_card","audit_export","audit_export_csv","patch","mailbox"]"#,
         )
         .expect("parse");
         assert_eq!(
@@ -337,6 +357,8 @@ mod export_tests {
                 ExportKind::PulseCard,
                 ExportKind::AuditExport,
                 ExportKind::AuditExportCsv,
+                ExportKind::Patch,
+                ExportKind::Mailbox,
             ]
         );
         let csv = plan_export(ExportKind::AuditExportCsv, "audit.csv", 10).expect("plan");

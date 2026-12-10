@@ -175,10 +175,16 @@ pub async fn cmd_watch_repo(
 #[tauri::command(async)]
 pub async fn cmd_unwatch_repo(
     state: State<'_, WatcherState>,
+    patch_sessions: State<'_, crate::engine::patch_session::PatchSessionStore>,
     repo_path: String,
 ) -> Result<(), IpcError> {
     let watcher_state = state.inner().clone();
-    off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
+    let patch_store = patch_sessions.inner().clone();
+    off_thread(move || {
+        patch_store.expire_for_repo(&repo_path);
+        unwatch(&watcher_state, repo_path).map_err(CommandError::from)
+    })
+    .await
 }
 
 #[cfg(test)]

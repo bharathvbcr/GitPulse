@@ -27,7 +27,9 @@ export type ExportKind =
   | "theme"
   | "pulse_card"
   | "audit_export"
-  | "audit_export_csv";
+  | "audit_export_csv"
+  | "patch"
+  | "mailbox";
 
 const MEDIA_TYPES: Record<ExportKind, string> = {
   terminal_output: "text/plain",
@@ -35,6 +37,8 @@ const MEDIA_TYPES: Record<ExportKind, string> = {
   pulse_card: "image/svg+xml",
   audit_export: "application/json",
   audit_export_csv: "text/csv;charset=utf-8",
+  patch: "text/x-patch",
+  mailbox: "application/mbox",
 };
 
 export interface SaveRequest {

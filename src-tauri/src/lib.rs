@@ -475,6 +475,7 @@ pub fn run() {
             crate::watcher::lifecycle::register(&watcher_state);
             watcher_state
         })
+        .manage(crate::engine::patch_session::PatchSessionStore::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(singleflight::IpcSingleFlight::default())
@@ -1033,6 +1034,11 @@ pub fn run() {
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_save_export,
+            cmd_patch_preview_export,
+            cmd_patch_export_folder,
+            cmd_patch_open_session,
+            cmd_patch_close_session,
+            cmd_patch_apply_session,
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,

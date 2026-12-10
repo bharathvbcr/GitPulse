@@ -74,7 +74,9 @@ describe("saveExport without a native shell", () => {
     const { downloads, download } = recorder();
     await saveExport({ kind: "pulse_card", fileName: "r-pulse-card.svg", data: "<svg/>" }, { native: false, download });
     await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" }, { native: false, download });
-    expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain"]);
+    await saveExport({ kind: "patch", fileName: "0001-fix.patch", data: "diff --git a/a b/a\n" }, { native: false, download });
+    await saveExport({ kind: "mailbox", fileName: "v2-series.mbox", data: "From 0000000 Mon Sep 17 00:00:00 2001\n" }, { native: false, download });
+    expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain", "text/x-patch", "application/mbox"]);
   });
 
   it("without a Tauri runtime the default is the browser path", async () => {

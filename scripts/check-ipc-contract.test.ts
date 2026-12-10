@@ -455,8 +455,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 555 with #964's cmd_spend_breaker_waive and cmd_spend_breaker_revoke_waiver.
     // 560 with #968's five Bisect workspace commands: cmd_bisect_start, _mark,
     // _run, _replay and _reset.
+    // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
+    // _export_folder, _open_session, _close_session and _apply_session.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(560);
+    expect(found.size).toBe(565);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
