@@ -1813,6 +1813,7 @@ function pickAppearancePrefs(prefs: InterfacePrefs): AppearancePrefs {
     fieldLevel: prefs.fieldLevel,
     fieldHue: prefs.fieldHue,
     reduceTransparency: prefs.reduceTransparency,
+    contrastPreference: prefs.contrastPreference,
     backdrop: prefs.backdrop,
     wallpaperIntensity: prefs.wallpaperIntensity,
     wallpaperMotion: prefs.wallpaperMotion,
@@ -1839,6 +1840,7 @@ function sameAppearancePrefs(a: AppearancePrefs, b: AppearancePrefs): boolean {
     Object.is(a.fieldLevel, b.fieldLevel) &&
     Object.is(a.fieldHue, b.fieldHue) &&
     Object.is(a.reduceTransparency, b.reduceTransparency) &&
+    Object.is(a.contrastPreference, b.contrastPreference) &&
     Object.is(a.backdrop, b.backdrop) &&
     Object.is(a.wallpaperIntensity, b.wallpaperIntensity) &&
     Object.is(a.wallpaperMotion, b.wallpaperMotion) &&
