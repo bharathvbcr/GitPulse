@@ -412,13 +412,18 @@ pub fn snapshot_png(
     }
 }
 
-/// Evaluates `script` inside `WKContentWorld.defaultClientWorld` (falling back to
-/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable).
+/// Evaluates a bounded one-shot JavaScript IIFE inside
+/// `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
+/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling
+/// back to `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is
+/// unavailable.
 ///
 /// Main thread only.
-fn eval_client_world_script(
+fn eval_client_world(
     id: &str,
     script: String,
+    action: &'static str,
+    empty_err: &'static str,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
     use block2::RcBlock;
@@ -451,19 +456,19 @@ fn eval_client_world_script(
             let parsed = catch(AssertUnwindSafe(|| -> Result<String, String> {
                 if !error.is_null() {
                     let desc = unsafe { (&*error).localizedDescription() }.to_string();
-                    return Err(format!("element inspection failed: {desc}"));
+                    return Err(format!("{action} failed: {desc}"));
                 }
                 if result.is_null() {
-                    return Err("no DOM element found at the selected point".into());
+                    return Err(empty_err.into());
                 }
                 unsafe {
                     let is_str: bool = msg_send![&*result, isKindOfClass: class!(NSString)];
                     if !is_str {
-                        return Err("no DOM element found at the selected point".into());
+                        return Err(empty_err.into());
                     }
                     let utf8: *const std::ffi::c_char = msg_send![&*result, UTF8String];
                     if utf8.is_null() {
-                        return Err("element inspection returned invalid UTF-8".into());
+                        return Err(format!("{action} returned invalid UTF-8"));
                     }
                     Ok(CStr::from_ptr(utf8).to_string_lossy().into_owned())
                 }
@@ -471,9 +476,11 @@ fn eval_client_world_script(
             let outcome = match parsed {
                 Ok(res) => res,
                 Err(Some(exc)) => Err(format!(
-                    "Objective-C exception reading inspected element: {exc:?}"
+                    "Objective-C exception reading {action} result: {exc:?}"
                 )),
-                Err(None) => Err("Unknown Objective-C exception reading inspected element".into()),
+                Err(None) => Err(format!(
+                    "Unknown Objective-C exception reading {action} result"
+                )),
             };
             deliver(outcome);
         });
@@ -498,11 +505,11 @@ fn eval_client_world_script(
             Ok(Ok(())) => Ok(()),
             Ok(Err(why)) => Err(BrowserError::Native(why)),
             Err(Some(exc)) => Err(BrowserError::Native(format!(
-                "Objective-C exception inspecting element: {exc:?}"
+                "Objective-C exception during {action}: {exc:?}"
             ))),
-            Err(None) => Err(BrowserError::Native(
-                "Unknown Objective-C exception inspecting element".into(),
-            )),
+            Err(None) => Err(BrowserError::Native(format!(
+                "Unknown Objective-C exception during {action}"
+            ))),
         };
     }
 
@@ -518,13 +525,11 @@ fn eval_client_world_script(
             }
         })
     })?
-    .map_err(|e| BrowserError::Native(format!("could not inspect element: {e}")))
+    .map_err(|e| BrowserError::Native(format!("could not run {action}: {e}")))
 }
 
 /// Evaluates [`super::inspect_point_script`] at normalized coordinates `(norm_x, norm_y)`
-/// inside `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
-/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling back to
-/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable.
+/// inside `WKContentWorld.defaultClientWorld`.
 ///
 /// Main thread only.
 pub fn inspect_point(
@@ -534,9 +539,50 @@ pub fn inspect_point(
     options: &super::InspectPointOptions,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
-    eval_client_world_script(
+    let script = super::inspect_point_script(norm_x, norm_y, options);
+    eval_client_world(
         id,
-        super::inspect_point_script(norm_x, norm_y, options),
+        script,
+        "element inspection",
+        "no DOM element found at the selected point",
+        done,
+    )
+}
+
+/// Evaluates [`super::apply_edit_batch_script`] inside
+/// `WKContentWorld.defaultClientWorld` to apply staged DOM edits cleanly.
+///
+/// Main thread only.
+pub fn apply_edit_batch(
+    id: &str,
+    edits: &[super::BrowserDomEdit],
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    let script = super::apply_edit_batch_script(edits);
+    eval_client_world(
+        id,
+        script,
+        "staged DOM edit",
+        "staged DOM edit returned no result",
+        done,
+    )
+}
+
+/// Evaluates [`super::reset_edits_script`] inside
+/// `WKContentWorld.defaultClientWorld` to restore all previously staged DOM
+/// edits back to their original baselines.
+///
+/// Main thread only.
+pub fn reset_edits(
+    id: &str,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    let script = super::reset_edits_script();
+    eval_client_world(
+        id,
+        script,
+        "staged DOM reset",
+        "staged DOM reset returned no result",
         done,
     )
 }
@@ -548,5 +594,11 @@ pub fn read_dom_revision(
     id: &str,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
-    eval_client_world_script(id, super::dom_revision_script(), done)
+    eval_client_world(
+        id,
+        super::dom_revision_script(),
+        "DOM revision read",
+        "DOM revision read returned no result",
+        done,
+    )
 }

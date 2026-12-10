@@ -419,10 +419,19 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 478 with the per-repository checkpoint policy and selective restore:
     // cmd_turn_checkpoint_policy, cmd_turn_checkpoint_policy_save and
     // cmd_restore_turn_checkpoint_files.
+    // 481 with the three staged browser live-preview editor commands:
+    // cmd_browser_apply_edit_batch, cmd_browser_reset_edits, cmd_browser_save_edit_manifest.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(478);
+    expect(found.size).toBe(481);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
+    for (const editCmd of [
+      "cmd_browser_apply_edit_batch",
+      "cmd_browser_reset_edits",
+      "cmd_browser_save_edit_manifest",
+    ]) {
+      expect(found.has(editCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

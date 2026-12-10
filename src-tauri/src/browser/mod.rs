@@ -55,6 +55,7 @@
 
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod edits;
 pub mod local_servers;
 pub mod policy;
 
@@ -63,9 +64,17 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, list_panes_for_repo, open, open_count, open_for_repo,
-    pane_owned_by, read_dom_revision, set_bounds, set_visible, snapshot_png, update_url,
-    with_webview, EventSink,
+    apply_edit_batch, close, close_all, inspect_point, is_open, list_panes_for_repo, open,
+    open_count, open_for_repo, pane_owned_by, read_dom_revision, reset_edits, set_bounds,
+    set_visible, snapshot_png, update_url, with_webview, EventSink,
+};
+
+pub use edits::{
+    apply_edit_batch_script, is_allowed_edit_attribute, is_allowed_style_property,
+    parse_edit_batch_eval_result, reset_edits_script, validate_edit_batch,
+    write_browser_snapshot_png, write_worktree_edit_manifest, BrowserDomEdit, BrowserDomEditKind,
+    BrowserEditBatchResult, BrowserEditManifest, BrowserEditManifestTarget, BrowserEditRejection,
+    ALLOWED_EDIT_ATTRIBUTES, ALLOWED_STYLE_PROPERTIES, MAX_EDIT_BATCH,
 };
 
 use serde::{Deserialize, Serialize};

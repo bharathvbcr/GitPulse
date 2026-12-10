@@ -8201,6 +8201,7 @@
             <BrowserSession
               bind:this={browsers[tab.id]}
               tabId={tab.id}
+              {repoPath}
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
               initialUrl={tab.url}
