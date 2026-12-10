@@ -765,6 +765,8 @@ async fn tunnel_emits_inbox_snapshot_on_connect_and_releases_state_on_4003() {
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 7,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
 
     let end = run_host_tunnel_once(
@@ -810,6 +812,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let end = run_host_tunnel_once(
         &params,
@@ -847,6 +851,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let end2 = run_host_tunnel_once(
         &params2, &unlocked, &rev_arc, &mgr_arc, &snap, None, None, rx2,
@@ -854,6 +860,11 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     .await;
     srv.await.unwrap();
     assert!(matches!(end2, TunnelSessionEnd::GoingAway(_)));
+    let released_after_going_away = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        released_after_going_away.is_released(),
+        "GoingAway must release remote approval holds to native: {released_after_going_away:?}"
+    );
 
     let (full, uri) = build_host_tunnel_url("wss://relay.gitpulse.dev/", 9, 42).unwrap();
     assert_eq!(
@@ -864,6 +875,168 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+async fn tunnel_heartbeat_timeout_exits_with_transport_error_and_releases_to_native() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x61u8; 32];
+    let host_x_secret = [0x62u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let saw_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_ping_srv = Arc::clone(&saw_ping);
+    let srv = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Drop down to the raw TCP stream so tungstenite never auto-replies to Ping with Pong,
+        // accurately simulating a silent half-open network peer.
+        let mut raw = ws.into_inner();
+        let mut buf = [0u8; 256];
+        loop {
+            match raw.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // RFC 6455: FIN=1 + opcode 0x9 (Ping) => first byte 0x89.
+                    if buf[..n].contains(&0x89) {
+                        saw_ping_srv.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: Some(Duration::from_millis(40)),
+        read_timeout: Some(Duration::from_millis(140)),
+    };
+
+    let started = std::time::Instant::now();
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(end, TunnelSessionEnd::TransportError(ref msg) if msg.contains("heartbeat timeout")),
+        "expected heartbeat timeout TransportError, got {end:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "watchdog took too long to exit: {elapsed:?}"
+    );
+    assert!(
+        saw_ping.load(std::sync::atomic::Ordering::Acquire),
+        "host tunnel must send periodic Message::Ping frames"
+    );
+
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        persisted.is_released(),
+        "heartbeat timeout must release remote-approval.state to ReleasedToNative: {persisted:?}"
+    );
+    let json = serde_json::to_string(&persisted).unwrap();
+    assert!(json.contains("ws_heartbeat_timeout"), "{json}");
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
+#[tokio::test]
+async fn tunnel_stays_alive_when_peer_answers_pings_with_pong() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x63u8; 32];
+    let host_x_secret = [0x64u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let pong_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pong_count_srv = Arc::clone(&pong_count);
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Ping(payload) => {
+                    pong_count_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let _ = ws.send(Message::Pong(payload)).await;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: Some(Duration::from_millis(35)),
+        read_timeout: Some(Duration::from_millis(120)),
+    };
+
+    // Keep the tunnel running well past `read_timeout` before triggering graceful shutdown.
+    let shutdown_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+
+    shutdown_task.await.unwrap();
+    assert_eq!(end, TunnelSessionEnd::Shutdown);
+    assert!(
+        pong_count.load(std::sync::atomic::Ordering::Acquire) >= 2,
+        "expected multiple ping/pong exchanges keeping tunnel alive past read_timeout"
+    );
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(persisted.is_released());
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }
 
 // ---------------------------------------------------------------------------

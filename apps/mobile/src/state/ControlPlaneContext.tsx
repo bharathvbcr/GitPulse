@@ -30,6 +30,170 @@ import {
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
 
+export type AppStateStatusLike = "active" | "background" | "inactive" | "unknown" | "extension";
+
+export interface AppStateListenerModule {
+  readonly currentState?: AppStateStatusLike;
+  addEventListener(
+    type: "change",
+    listener: (nextAppState: AppStateStatusLike) => void,
+  ): { remove: () => void } | (() => void);
+}
+
+export interface NetworkConnectivitySnapshot {
+  readonly isConnected: boolean | null;
+  readonly isInternetReachable?: boolean | null;
+  readonly type?: string;
+}
+
+export type NetworkConnectivityListener = (
+  onChange: (snapshot: NetworkConnectivitySnapshot) => void,
+) => () => void;
+
+function resolveDefaultAppStateModule(): AppStateListenerModule | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require("react-native") as { AppState?: AppStateListenerModule };
+    if (rn?.AppState && typeof rn.AppState.addEventListener === "function") {
+      return rn.AppState;
+    }
+  } catch {
+    // react-native AppState unavailable outside native mobile runtime
+  }
+  return null;
+}
+
+function resolveDefaultNetworkListener(): NetworkConnectivityListener | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const netInfo = require("@react-native-community/netinfo") as {
+      addEventListener?: (
+        cb: (state: {
+          isConnected: boolean | null;
+          isInternetReachable?: boolean | null;
+          type?: string;
+        }) => void,
+      ) => () => void;
+    };
+    if (typeof netInfo?.addEventListener === "function") {
+      return (onChange) =>
+        netInfo.addEventListener!((state) => {
+          onChange({
+            isConnected: state.isConnected,
+            isInternetReachable: state.isInternetReachable,
+            type: state.type,
+          });
+        });
+    }
+  } catch {
+    // @react-native-community/netinfo not installed; fall back to expo-network
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const expoNetwork = require("expo-network") as {
+      addNetworkStateListener?: (
+        cb: (state: {
+          isConnected?: boolean;
+          isInternetReachable?: boolean;
+          type?: string;
+        }) => void,
+      ) => { remove: () => void };
+    };
+    if (typeof expoNetwork?.addNetworkStateListener === "function") {
+      return (onChange) => {
+        const sub = expoNetwork.addNetworkStateListener!((state) => {
+          onChange({
+            isConnected: state.isConnected ?? null,
+            isInternetReachable: state.isInternetReachable ?? null,
+            type: state.type,
+          });
+        });
+        return () => sub.remove();
+      };
+    }
+  } catch {
+    // expo-network unavailable outside native mobile runtime
+  }
+
+  return null;
+}
+
+/**
+ * Subscribes a `ControlPlaneClient` to React Native `AppState` foreground resumes
+ * and network interface transitions so stale sockets recover promptly without ever
+ * reconnecting revoked devices.
+ */
+export function attachControlPlaneLifecycleListeners(params: {
+  readonly client: Pick<ControlPlaneClient, "getState" | "probeLiveness">;
+  readonly appStateModule?: AppStateListenerModule | null;
+  readonly networkListener?: NetworkConnectivityListener | null;
+  readonly canConnect?: () => boolean;
+}): () => void {
+  const { client } = params;
+  const canConnect = params.canConnect ?? (() => true);
+  const appState =
+    params.appStateModule !== undefined ? params.appStateModule : resolveDefaultAppStateModule();
+  const networkListener =
+    params.networkListener !== undefined
+      ? params.networkListener
+      : resolveDefaultNetworkListener();
+
+  const cleanups: Array<() => void> = [];
+
+  if (appState && typeof appState.addEventListener === "function") {
+    let lastAppState: AppStateStatusLike = appState.currentState ?? "active";
+    const sub = appState.addEventListener("change", (nextState) => {
+      const wasBackgrounded = lastAppState !== "active";
+      lastAppState = nextState;
+      if (!wasBackgrounded || nextState !== "active") {
+        return;
+      }
+      if (client.getState().connectionState === "revoked" || !canConnect()) {
+        return;
+      }
+      client.probeLiveness({ forceReconnect: false });
+    });
+    cleanups.push(() => {
+      if (typeof sub === "function") {
+        sub();
+      } else {
+        sub?.remove();
+      }
+    });
+  }
+
+  if (networkListener) {
+    let lastSnapshot: NetworkConnectivitySnapshot | null = null;
+    const unsubNet = networkListener((snapshot) => {
+      const prev = lastSnapshot;
+      lastSnapshot = snapshot;
+      if (client.getState().connectionState === "revoked" || !canConnect()) {
+        return;
+      }
+      if (snapshot.isConnected === false || snapshot.isInternetReachable === false) {
+        return;
+      }
+      const cameBackOnline =
+        prev !== null &&
+        (prev.isConnected === false || prev.isInternetReachable === false);
+      const interfaceChanged =
+        prev !== null &&
+        prev.type !== undefined &&
+        snapshot.type !== undefined &&
+        prev.type !== snapshot.type;
+      client.probeLiveness({ forceReconnect: cameBackOnline || interfaceChanged });
+    });
+    cleanups.push(unsubNet);
+  }
+
+  return () => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
+}
+
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
@@ -62,10 +226,14 @@ const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null)
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
   pairedHost = null,
+  appStateModule,
+  networkListener,
   children,
 }: {
   relayWsBaseUrl?: string;
   pairedHost?: PairedRelayHost | null;
+  appStateModule?: AppStateListenerModule | null;
+  networkListener?: NetworkConnectivityListener | null;
   children: ReactNode;
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
@@ -108,6 +276,15 @@ export function ControlPlaneProvider({
     });
     return unsub;
   }, [client]);
+
+  useEffect(() => {
+    return attachControlPlaneLifecycleListeners({
+      client,
+      appStateModule,
+      networkListener,
+      canConnect: () => pairedHostRef.current !== null,
+    });
+  }, [client, appStateModule, networkListener]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
   useEffect(() => {
