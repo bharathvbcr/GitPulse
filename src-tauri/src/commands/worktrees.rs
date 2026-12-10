@@ -273,6 +273,54 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Detects Conductor (`conductor.json`, `.conductor/settings.toml`,
+/// `.conductor/settings.local.toml`) and Cursor (`.cursor/worktrees.json`)
+/// worktree hook files and returns conversion previews for `.waylode/hooks.json`.
+/// Reads only; never executes competitor files.
+#[tauri::command(async)]
+pub async fn cmd_detect_competitor_hooks(
+    repo_path: String,
+) -> Result<Vec<crate::engine::worktree_hooks_import::CompetitorHooksCandidate>, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::detect_competitor_hooks(&repo)
+    })
+    .await
+}
+
+/// One-time import of a detected Conductor or Cursor hook file into
+/// `.waylode/hooks.json`. Refuses to overwrite an existing `.waylode/hooks.json`
+/// unless `overwrite` is explicitly true, and records byte-for-byte approval
+/// when `approve` is true.
+#[tauri::command(async)]
+pub async fn cmd_import_competitor_hooks(
+    repo_path: String,
+    source_file: String,
+    overwrite: bool,
+    approve: bool,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::import_competitor_hooks(&repo, &source_file, overwrite, approve)
+    })
+    .await
+}
+
+/// Saves edited worktree lifecycle hooks to `.waylode/hooks.json` from the
+/// inline WorktreesPanel editor and optionally approves the exact written file.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+    approve: bool,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, &config, approve)
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(
