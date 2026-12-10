@@ -15,8 +15,12 @@ import {
   connectConfirmText,
   connectSummary,
   getAgentConnectPlan,
+  pendingChangeCount,
+  resolveAgentConnectConflict,
+  resolveConflictConfirmText,
   type ConnectAction,
   type ConnectPlan,
+  type PathStatus,
 } from "./agentConnect";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
@@ -229,5 +233,69 @@ describe("connect UI wiring", () => {
     const lib = readFileSync(join(here, "../../../src-tauri/src/lib.rs"), "utf8");
     expect(lib).toContain("cmd_agent_connect_plan,");
     expect(lib).toContain("cmd_agent_connect_apply,");
+    expect(lib).toContain("cmd_agent_connect_resolve_conflict,");
+  });
+});
+
+describe("plugin-first, conflict resolution, and live PATH status", () => {
+  it("invokes cmd_agent_connect_resolve_conflict with the agent key", async () => {
+    invoke.mockResolvedValueOnce({ results: [{ id: "resolve-conflict:claude", ok: true, message: "Removed." }], plan: plan() });
+    await resolveAgentConnectConflict("claude");
+    expect(invoke).toHaveBeenCalledWith("cmd_agent_connect_resolve_conflict", { agent: "claude" });
+  });
+
+  it("passes claudeMcpOnly when requested", async () => {
+    invoke.mockResolvedValueOnce(plan()).mockResolvedValueOnce({ results: [], plan: plan() });
+    await getAgentConnectPlan(true);
+    await applyAgentConnect(true);
+    expect(invoke).toHaveBeenNthCalledWith(1, "cmd_agent_connect_plan", { claudeMcpOnly: true });
+    expect(invoke).toHaveBeenNthCalledWith(2, "cmd_agent_connect_apply", { claudeMcpOnly: true });
+  });
+
+  it("formats conflict confirmation text with the exact removal command", () => {
+    const text = resolveConflictConfirmText(
+      action({
+        id: "register:claude",
+        kind: "resolve_conflict",
+        agent: "claude",
+        title: "Register with Claude Code",
+        state: "blocked",
+        commands: ["claude mcp remove waylode -s user"],
+      }),
+    );
+    expect(text).toContain("claude mcp remove waylode -s user");
+    expect(text).toContain("plugin registration stays intact");
+  });
+
+  it("includes live PathStatus export line and cargo shadow warning in setup prompt", () => {
+    const pathStatus: PathStatus = {
+      local_bin_on_path: false,
+      probed: true,
+      shell: "zsh",
+      profile_path: "~/.zshrc",
+      export_line: 'export PATH="$HOME/.local/bin:$PATH"',
+      cargo_bin_shadows: true,
+      cargo_shadow_warning: "~/.cargo/bin shadows ~/.local/bin",
+      summary: "~/.local/bin is not on your zsh PATH.",
+    };
+    const text = buildSetupPrompt(plan({ path_status: pathStatus }));
+    expect(text).toContain('export PATH="$HOME/.local/bin:$PATH"');
+    expect(text).toContain("~/.zshrc");
+    expect(text).toContain("~/.cargo/bin shadows ~/.local/bin");
+  });
+
+  it("counts pending todo actions accurately", () => {
+    expect(
+      pendingChangeCount(
+        plan({
+          actions: [
+            action({ id: "a", state: "todo" }),
+            action({ id: "b", state: "done" }),
+            action({ id: "c", state: "blocked" }),
+            action({ id: "d", state: "todo" }),
+          ],
+        }),
+      ),
+    ).toBe(2);
   });
 });

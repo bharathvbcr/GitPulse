@@ -174,13 +174,24 @@
       <Checkbox label="Notify me about agent sessions" checked={draft.enabled} onchange={(next) => { if (draft) draft.enabled = next; }} />
       <Checkbox label="Play a sound" checked={draft.sound} onchange={(next) => { if (draft) draft.sound = next; }} />
       <Checkbox label="Also notify for a plain shell's bell" checked={draft.shell_bell} onchange={(next) => { if (draft) draft.shell_bell = next; }} />
-      <Checkbox label="Configure agent CLIs and plugins Waylode manages" checked={draft.configure_agents} onchange={(next) => { if (draft) draft.configure_agents = next; }} />
+      <Checkbox label="Configure agent CLI notification flags" checked={draft.configure_agents} onchange={(next) => { if (draft) draft.configure_agents = next; }} />
       <p class="text-textMuted pl-6 leading-snug">
         Adds each CLI's own documented notification flag to the sessions Waylode starts —
-        <span class="font-mono">claude --settings</span> and <span class="font-mono">codex -c tui.notifications</span>
-        — and keeps the Antigravity plugin synced at <span class="font-mono">~/.gemini/config/plugins/waylode</span>.
+        <span class="font-mono">claude --settings</span> and <span class="font-mono">codex -c tui.notifications</span>.
         Session flags apply to that session only without modifying your config files; disabling
-        this leaves notifications silent and skips Antigravity plugin sync.
+        this leaves CLI session notifications silent.
+        <button
+          type="button"
+          class="text-accent underline underline-offset-2 ml-1 cursor-pointer"
+          data-testid="session-alerts-agent-connect-link"
+          onclick={() => {
+            document
+              .querySelector('[data-testid="agent-connect"]')
+              ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }}
+        >
+          Manage Antigravity plugin sync in Connect your agent
+        </button>
       </p>
       <Checkbox label="Accept reports from agent hooks" checked={draft.hook_bridge} disabled={!view.bridge_supported} onchange={(next) => { if (draft) draft.hook_bridge = next; }} />
       <p class="text-textMuted pl-6 leading-snug">
