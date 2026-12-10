@@ -1,7 +1,7 @@
 /**
  * Narrow typed transport over `cmd_workbench_request` for host-coordinated
- * workbench methods (DAG readiness, cross-repository queue, GitHub issue sync,
- * and durable outbox) without modifying `client.ts` or adding Tauri commands.
+ * workbench methods (DAG readiness) without modifying `client.ts` or adding
+ * Tauri commands.
  */
 
 import { invoke } from "../ipc/invoke";
@@ -9,28 +9,7 @@ import { WorkbenchError, explainError } from "./client";
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-export type HostWorkbenchMethod =
-  | "items.readiness"
-  | "queue.enqueue_host"
-  | "queue.acquire"
-  | "queue.get"
-  | "queue.list"
-  | "queue.member.update"
-  | "queue.verify_combined"
-  | "queue.sweep"
-  | "queue.cancel"
-  | "github_sync.link"
-  | "github_sync.get"
-  | "github_sync.list"
-  | "github_sync.poll"
-  | "github_sync.accept"
-  | "github_sync.dismiss"
-  | "outbox.preview"
-  | "outbox.enqueue"
-  | "outbox.get"
-  | "outbox.list"
-  | "outbox.deliver"
-  | "outbox.cancel";
+export type HostWorkbenchMethod = "items.readiness";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
