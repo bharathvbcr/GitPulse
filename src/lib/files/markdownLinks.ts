@@ -294,7 +294,13 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
-    if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
+    if (
+      !parent ||
+      block.parentElement?.classList.contains(CODE_FRAME_CLASS) ||
+      block.closest("figure.mermaid-diagram")
+    ) {
+      continue;
+    }
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
     const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];

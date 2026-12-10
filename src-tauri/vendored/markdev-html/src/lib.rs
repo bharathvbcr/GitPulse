@@ -27,6 +27,8 @@ use markdev_md::parse::{
     display_math_is_valid, inline_math_is_valid, options, parse_checked, scan_tags,
 };
 
+#[cfg(feature = "mermaid")]
+pub mod mermaid;
 pub mod site;
 
 /// Rendering is linear but necessarily allocates output proportional to the
@@ -1587,6 +1589,25 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     }
                 }
             }
+            #[cfg(feature = "mermaid")]
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
+                if language
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|token| token.eq_ignore_ascii_case("mermaid")) =>
+            {
+                let mut diagram_source = String::new();
+                while let Some((event, _)) = self.pull() {
+                    let end = matches!(event, Event::End(TagEnd::CodeBlock));
+                    if let Event::Text(value) = &event {
+                        diagram_source.push_str(value);
+                    }
+                    if end {
+                        break;
+                    }
+                }
+                self.html(mermaid::render_mermaid_block(&diagram_source));
+            }
             Event::Start(Tag::MetadataBlock(kind)) => {
                 // The writer prints nothing inside a metadata block; keep its
                 // events so that stays its decision, and lift the text out.
@@ -2758,6 +2779,10 @@ const DOCUMENT_MIDDLE: &str = r#"</title>
   --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c;
   --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e;
   --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781;
+  --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da;
+  --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da;
+  --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa;
+  --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e;
   font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
 }
@@ -2767,6 +2792,10 @@ const DOCUMENT_MIDDLE: &str = r#"</title>
     --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171;
     --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
     --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1;
+    --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8;
+    --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8;
+    --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e;
+    --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -2801,6 +2830,49 @@ pre:has(> code[class*="language-"]) { position: relative; }
 pre > code[class*="language-"]::before { position: absolute; top: .35rem; right: .6rem; color: var(--muted); font: 600 .68rem/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .04em; text-transform: uppercase; }
 pre > code.language-mermaid::before { content: "Mermaid"; }
 pre > code.language-math::before, pre > code.language-latex::before, pre > code.language-tex::before { content: "Math"; }
+.mermaid-diagram { margin: 1.25em 0; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); overflow: hidden; }
+.mermaid-canvas { display: flex; justify-content: center; padding: 1.25rem; background: var(--md-canvas); overflow-x: auto; }
+.mermaid-svg { display: block; max-width: 100%; height: auto; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+.mermaid-svg .md-node { fill: var(--md-node-bg); stroke: var(--md-node-stroke); stroke-width: 1.35; }
+.mermaid-svg .md-node-accent { stroke: var(--md-accent-stroke); }
+.mermaid-svg .md-node-muted { stroke: var(--md-muted-stroke); stroke-width: 1; }
+.mermaid-svg .md-node-divider { fill: none; stroke: var(--border); stroke-width: 1; }
+.mermaid-svg .md-subgraph { fill: color-mix(in srgb, var(--subtle) 55%, transparent); stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
+.mermaid-svg .md-subgraph-title { fill: var(--muted); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.mermaid-svg .md-label { fill: var(--text); font-size: 13px; font-weight: 500; }
+.mermaid-svg .md-label-bold { font-weight: 650; }
+.mermaid-svg .md-label-muted { fill: var(--muted); font-size: 12px; }
+.mermaid-svg .md-edge { fill: none; stroke: var(--md-edge); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.mermaid-svg .md-edge-accent { stroke: var(--md-edge-accent); }
+.mermaid-svg .md-edge-dashed { stroke-dasharray: 5 3; }
+.mermaid-svg .md-edge-thick { stroke-width: 2.6; }
+.mermaid-svg .md-lifeline { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 4; }
+.mermaid-svg .md-arrow { fill: var(--md-edge); stroke: none; }
+.mermaid-svg .md-uml-hollow { fill: var(--md-canvas); stroke: var(--md-edge); stroke-width: 1.4; }
+.mermaid-svg .md-edge-label-bg { fill: var(--md-canvas); stroke: var(--border); stroke-width: 0.75; }
+.mermaid-svg .md-edge-label { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.mermaid-svg .md-note-box { fill: var(--md-note-bg); stroke: var(--border); stroke-width: 1; }
+.mermaid-svg .md-er-key { fill: var(--md-node-stroke); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.mermaid-svg .md-er-key-accent { fill: var(--md-accent-stroke); }
+.mermaid-svg .md-er-type { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.mermaid-svg .md-er-name { fill: var(--text); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.mermaid-svg .md-er-circle { fill: var(--md-canvas); stroke: var(--md-edge-accent); stroke-width: 1.5; }
+.mermaid-svg .md-state-start { fill: var(--md-node-stroke); stroke: none; }
+.mermaid-svg .md-state-end-outer { fill: var(--md-canvas); stroke: var(--md-node-stroke); stroke-width: 1.5; }
+.mermaid-svg .md-gantt-bg { fill: var(--md-gantt-bg); stroke: var(--border); stroke-width: 1; }
+.mermaid-svg .md-gantt-grid { fill: none; stroke: var(--border); stroke-width: 0.75; stroke-dasharray: 3 3; }
+.mermaid-svg .md-gantt-section { fill: color-mix(in srgb, var(--border) 28%, transparent); stroke: none; }
+.mermaid-svg .md-gantt-bar { fill: var(--md-node-stroke); fill-opacity: 0.82; stroke: var(--md-node-stroke); stroke-width: 1; }
+.mermaid-svg .md-gantt-done { fill: var(--md-gantt-done); fill-opacity: 0.75; stroke: var(--md-gantt-done); stroke-width: 1; }
+.mermaid-svg .md-gantt-active { fill: var(--md-gantt-active); fill-opacity: 0.92; stroke: var(--md-gantt-active); stroke-width: 1.2; }
+.mermaid-svg .md-gantt-crit { fill: var(--md-gantt-crit); fill-opacity: 0.85; stroke: var(--md-gantt-crit); stroke-width: 1.2; }
+.mermaid-source { border-top: 1px solid var(--border); background: var(--subtle); }
+.mermaid-source > summary { padding: .5rem .9rem; color: var(--muted); font: 500 .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; user-select: none; }
+.mermaid-source > summary:hover { color: var(--text); }
+.mermaid-source > pre { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: color-mix(in srgb, var(--subtle) 85%, var(--bg)); }
+.mermaid-fallback { margin: 1em 0; border: 1px solid color-mix(in srgb, var(--caution) 45%, var(--border)); border-radius: 10px; overflow: hidden; background: color-mix(in srgb, var(--caution) 6%, var(--subtle)); }
+.mermaid-error { margin: 0; padding: .6rem .9rem; color: var(--caution); font-size: .88rem; border-bottom: 1px solid color-mix(in srgb, var(--caution) 25%, var(--border)); }
+.mermaid-fallback > pre { margin: 0; border: 0; border-radius: 0; }
 kbd { font-size: .8em; padding: .1em .4em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); }
 .math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif; }
 math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif; font-size: 1.08em; }
@@ -2861,9 +2933,10 @@ sup { line-height: 0; }
   pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
 }
 @media print {
-  :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; font-size: 11pt; }
+  :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; --md-canvas: #fff; --md-node-bg: #fff; --md-node-stroke: #111; --md-accent-stroke: #333; --md-muted-stroke: #666; --md-edge: #111; --md-edge-accent: #222; --md-gantt-bg: #fff; --md-gantt-done: #444; --md-gantt-active: #222; --md-gantt-crit: #000; font-size: 11pt; }
   body { max-width: none; padding: 0; }
   .anchor { display: none; }
+  .mermaid-source { display: none; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }

@@ -523,4 +523,56 @@ mod tests {
              harness/markdown-kitchen-sink.md; rerun this test with GITPULSE_BLESS_FIXTURES=1"
         );
     }
+
+    #[test]
+    fn mermaid_diagrams_render_as_sanitized_inline_svg_with_fallback() {
+        let md = r#"```mermaid
+sequenceDiagram
+  participant Author
+  participant Waylode
+  Author->>Waylode: Open README
+  Waylode-->>Author: Inline SVG
+```
+
+```mermaid
+erDiagram
+  Document ||--o{ Diagram : contains
+  Document {
+    string id PK
+  }
+```
+
+```mermaid
+gantt
+  section Broken
+  MissingColonTask
+```
+"#;
+        let rendered = render(md, None).unwrap();
+        assert!(rendered
+            .html
+            .contains("<figure class=\"mermaid-diagram\" data-mermaid-kind=\"sequence\">"));
+        assert!(rendered
+            .html
+            .contains("<figure class=\"mermaid-diagram\" data-mermaid-kind=\"er\">"));
+        assert_eq!(
+            rendered
+                .html
+                .matches("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rendered
+                .html
+                .matches("<details class=\"mermaid-source\">")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rendered.html.matches("class=\"mermaid-fallback\"").count(),
+            1
+        );
+        assert!(!rendered.html.to_ascii_lowercase().contains("<script"));
+    }
 }
