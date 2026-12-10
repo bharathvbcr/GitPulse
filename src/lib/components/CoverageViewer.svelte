@@ -49,6 +49,7 @@
     ChevronRight,
     ShieldCheck,
     ShieldAlert,
+    ChevronUp,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
@@ -62,6 +63,7 @@
     coverageBarColor,
     coverageHitClass,
     formatCoveragePercent,
+    summarizeReportAge,
   } from "../coverage/format";
   import {
     describeGateSource,
@@ -122,6 +124,8 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
+  import CoverageDiagnosticsDrawer from "./CoverageDiagnosticsDrawer.svelte";
+  import Checkbox from "./Checkbox.svelte";
   import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
@@ -139,6 +143,9 @@
   let fileLoaded = $state(false);
   let linesTruncated = $state(false);
   let scanTruncated = $state(false);
+  let fileIsStale = $state(false);
+  let showStaleOverlay = $state(false);
+  let diagnosticsOpen = $state(false);
   let reportVersion = $state(0);
   let scanInflight: AsyncGuard | null = null;
   /** Measurement time of the report currently applied, so a revalidation
@@ -164,6 +171,7 @@
   $effect(() => {
     void artifactsRepo;
     artifactsExpanded = false;
+    diagnosticsOpen = false;
   });
   const effectiveGateEvaluation = $derived.by(() =>
     resolveEffectiveGateEvaluation(report, $interfaceStore.coveragePassThreshold),
@@ -180,9 +188,12 @@
       ? { pass, warn: $interfaceStore.coverageWarnThreshold }
       : { pass };
   });
+  const staleFilesList = $derived.by(() => report?.stale_files ?? []);
+  const stalePathSet = $derived(new Set(staleFilesList.map((file) => file.path.toLowerCase())));
+  const sidebarFiles = $derived.by(() => [...(report?.files ?? []), ...staleFilesList]);
   const visibleFiles = $derived.by(() =>
     filterCoverageFiles(
-      report?.files ?? [],
+      sidebarFiles,
       fileQuery,
       languageFilter,
       coverageFilter,
@@ -192,12 +203,16 @@
     ),
   );
   const coverageDelta = $derived<CoverageDeltaSummary | null>(computeCoverageDelta(baselineReport, report));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
-  const selectedFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
-  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
+  const filterLanguages = $derived.by(() => [...new Set(sidebarFiles.map(file => file.language))].sort());
+  const selectedLiveFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
+  const selectedStaleFile = $derived.by(() => staleFilesList.find(file => samePath(file.path, selectedPath)));
+  const selectedFile = $derived(selectedLiveFile ?? selectedStaleFile);
+  const selectedIsStale = $derived(fileIsStale || (selectedLiveFile === undefined && selectedStaleFile !== undefined));
+  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError || (selectedIsStale && !showStaleOverlay) ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const reportAge = $derived.by(() => summarizeReportAge(report?.artifacts));
 
   function colorForLanguage(language: string, percentage: number): string {
     const familyGate = familyGateForLanguage(effectiveGateEvaluation, language);
@@ -308,12 +323,16 @@
     reportCache.set(repo, next);
     // Case-insensitive on purpose: the backend folds case when serving
     // detail lookups, so a path differing only in case from the artifact's
-    // recorded form must not be reset to files[0].
+    // recorded form must not be reset to files[0]. Also preserve a file that
+    // transitioned into `stale_files` after an edit so the user stays on it.
+    const nextStale = next.stale_files ?? [];
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => samePath(f.path, wanted));
+      wanted !== null &&
+      (next.files.some((f) => samePath(f.path, wanted)) ||
+        nextStale.some((f) => samePath(f.path, wanted)));
     if (!retained) {
-      const first = next.files[0]?.path ?? null;
+      const first = next.files[0]?.path ?? nextStale[0]?.path ?? null;
       selectedPath = first;
       // The auto-pick is a real selection: echo it into the per-repo session
       // store so persistence and the other views agree on what is showing.
@@ -322,10 +341,22 @@
     // Identical totals can hide a different set of missed lines. Refresh
     // details for each new measurement; duplicate publications of the same
     // measurement still keep the existing gutter.
-    const nextEntry = selectedPath ? next.files.find((f) => samePath(f.path, selectedPath)) : undefined;
-    const prevEntry =
+    const nextLiveEntry = selectedPath ? next.files.find((f) => samePath(f.path, selectedPath)) : undefined;
+    const prevLiveEntry =
       prev && selectedPath ? prev.files.find((f) => samePath(f.path, selectedPath)) : undefined;
-    if (newMeasurement || !prevEntry || !nextEntry || !sameCoverageSummary(prevEntry, nextEntry)) {
+    const nextStaleEntry = selectedPath ? nextStale.find((f) => samePath(f.path, selectedPath)) : undefined;
+    const prevStaleEntry =
+      prev && selectedPath ? (prev.stale_files ?? []).find((f) => samePath(f.path, selectedPath)) : undefined;
+    const nextEntry = nextLiveEntry ?? nextStaleEntry;
+    const prevEntry = prevLiveEntry ?? prevStaleEntry;
+    const staleChanged = Boolean(prevStaleEntry) !== Boolean(nextStaleEntry);
+    if (
+      newMeasurement ||
+      staleChanged ||
+      !prevEntry ||
+      !nextEntry ||
+      !sameCoverageSummary(prevEntry, nextEntry)
+    ) {
       reportVersion += 1;
     }
   }
@@ -538,11 +569,18 @@
    * carries the per-family guidance, so the strip and the file sidebar do not
    * repeat it.
    */
-  let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
+  let noCoverageFiles = $derived.by(
+    () => report !== null && report.files.length === 0 && (report.stale_files?.length ?? 0) === 0,
+  );
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
   let regenerableFoundViews = $derived(
     noCoverageFiles ? [] : foundViews.filter((view) => view.pipeline !== null),
   );
+  const selectedFamilyView = $derived.by(() => {
+    const lang = selectedFile?.language;
+    if (!lang) return undefined;
+    return familyViews.find((view) => view.status.languages.includes(lang));
+  });
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
   /**
@@ -1472,6 +1510,8 @@
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
+      fileIsStale = false;
+      showStaleOverlay = false;
       // Hydrate last-known data synchronously so a revisit renders instantly;
       // the scan below then refreshes in place behind the visible content.
       report = reportCache.get(repo) ?? null;
@@ -1524,6 +1564,8 @@
         fileLoaded = false;
         linesTruncated = false;
         scanTruncated = false;
+        fileIsStale = false;
+        showStaleOverlay = false;
         return;
       }
       let cancelled = false;
@@ -1537,6 +1579,8 @@
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
+      fileIsStale = false;
+      showStaleOverlay = false;
       void (async () => {
         try {
           const [detail, contentOutcome] = await Promise.all([
@@ -1565,6 +1609,7 @@
           // The backend flags a capped scan explicitly so absence here reads as
           // "unknown", not "uncovered"; surfacing it keeps that contract.
           scanTruncated = detail.truncated;
+          fileIsStale = detail.stale === true;
           let lines: string[] = [];
           if (contentOutcome.ok) {
             fileLoaded = true;
@@ -1586,6 +1631,8 @@
             fileLoaded = false;
             linesTruncated = false;
             scanTruncated = false;
+            fileIsStale = false;
+            showStaleOverlay = false;
           }
         } finally {
           if (!cancelled) isLoadingFile = false;
@@ -1695,29 +1742,39 @@
         </div>
       {/if}
 
-      <!-- The status word carries its own reasons. "Partial coverage" has six
-           possible causes and named none of them, so the one question it
-           raises had no answer anywhere on screen. -->
-      <span
-        role="status"
-        class="gp-chip shrink-0"
+      <!-- The status chip opens the Scan Diagnostics drawer so every artifact
+           timestamp, drop count, skip reason and stale file is one click away. -->
+      <button
+        type="button"
+        data-coverage-status-chip
+        class="gp-chip shrink-0 {report ? 'cursor-pointer hover:brightness-110 transition-colors' : ''}"
         data-tone={scanStatusPartial ? "warn" : "neutral"}
         data-kind="label"
-        title={scanStatusTitle}
+        aria-expanded={report ? diagnosticsOpen : undefined}
+        aria-controls={report ? "coverage-diagnostics-drawer" : undefined}
+        disabled={!report}
+        title={report ? `${scanStatusTitle}\nClick to ${diagnosticsOpen ? "hide" : "inspect"} scan diagnostics.` : scanStatusTitle}
+        onclick={() => { if (report) diagnosticsOpen = !diagnosticsOpen; }}
       >
         {#if scanStatusPartial}<TriangleAlert size={11} class="shrink-0" />{/if}
-        {coverageScanStatus(report, isScanning, scanError !== null, coverageExclusions.length > 0)}
-      </span>
+        <span>{coverageScanStatus(report, isScanning, scanError !== null, coverageExclusions.length > 0)}</span>
+        {#if report}
+          {#if diagnosticsOpen}
+            <ChevronUp size={11} class="shrink-0" />
+          {:else}
+            <ChevronDown size={11} class="shrink-0" />
+          {/if}
+        {/if}
+      </button>
       {#if scanReasons.length > 0}
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
-      <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
-      {#if report?.artifacts.some((artifact) => !artifact.skipped)}
+      {#if reportAge}
         <span
+          data-coverage-report-age
           class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+          title={reportAge.title}
+        >{reportAge.label}</span>
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1798,6 +1855,17 @@
   </PageHeader>
   </div>
 
+  {#if diagnosticsOpen && report}
+    <CoverageDiagnosticsDrawer
+      {report}
+      {scanReasons}
+      {scanError}
+      {selectedPath}
+      onSelectFile={selectFile}
+      onClose={() => (diagnosticsOpen = false)}
+    />
+  {/if}
+
   {#if report && scanError}
     <div class="px-4 py-1.5 font-sans shrink-0">
       <div class="gp-notice" data-tone="danger" role="alert">
@@ -1865,10 +1933,27 @@
       {#if stripFamilies.length > 0 || report.truncated}
       <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
         {#each stripFamilies as view (view.family)}
+          {@const skippedArtifacts = report.artifacts.filter((artifact) => artifact.skipped && artifact.family === view.family)}
           <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
             <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
             <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
-            <span class="text-faint shrink-0">no report</span>
+            <span class="text-faint shrink-0">{skippedArtifacts.length > 0 ? "artifact skipped" : "no report"}</span>
+            {#if skippedArtifacts.length > 0}
+              <span
+                class="text-warn truncate min-w-0 max-w-[32rem]"
+                data-width-cap="one truncating line of skipped artifact reason beside the family label"
+                title={skippedArtifacts.map((artifact) => `${artifact.path}: ${artifact.skip_reason ?? "skipped"}`).join("\n")}
+              >
+                {skippedArtifacts[0].path}{skippedArtifacts[0].skip_reason ? `: ${skippedArtifacts[0].skip_reason}` : ""}{skippedArtifacts.length > 1 ? ` (+${skippedArtifacts.length - 1} more)` : ""}
+              </span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => (diagnosticsOpen = true)}
+              >View diagnostics</button>
+            {/if}
             {#if view.toolDetail}
               <span class="text-warn truncate min-w-0 max-w-[32rem]" data-width-cap="one truncating line of tool output beside the family label" title={view.toolDetail}>{view.toolDetail}</span>
             {/if}
@@ -2179,7 +2264,7 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && report.files.length > 0}
+      {:else if report && sidebarFiles.length > 0}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
@@ -2198,7 +2283,7 @@
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            <span role="status">Showing {visibleFiles.length} of {sidebarFiles.length} scanned files{staleFilesList.length > 0 ? ` · ${staleFilesList.length} stale` : ""}{report.truncated ? " · partial scan" : ""}</span>
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
@@ -2216,10 +2301,13 @@
               {@const missed = Math.max(0, file.lines_found - file.lines_hit)}
               {@const fileGate = fileGateForPath(effectiveGateEvaluation, file.path)}
               {@const fileDelta = coverageDelta?.files.get(file.path.toLowerCase())}
+              {@const isStaleRow = stalePathSet.has(file.path.toLowerCase())}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
-                aria-label={measured ? `${file.path}, ${formatCoveragePercent(file.percentage)}, ${missed} missed lines` : `${file.path}, unmeasured`}
+                aria-label={isStaleRow
+                  ? `${file.path}, stale, prior ${measured ? formatCoveragePercent(file.percentage) : 'unmeasured'}`
+                  : measured ? `${file.path}, ${formatCoveragePercent(file.percentage)}, ${missed} missed lines` : `${file.path}, unmeasured`}
                 aria-current={isSelected ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
                 class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
@@ -2230,25 +2318,34 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                {#if fileDelta?.changed}
+                {#if isStaleRow}
                   <span
-                    data-coverage-file-delta
-                    class="tabular-nums text-micro shrink-0 {fileDelta.percentageDelta !== null ? (fileDelta.percentageDelta > 0 ? 'text-ok' : fileDelta.percentageDelta < 0 ? 'text-danger' : fileDelta.linesHitDelta > 0 ? 'text-ok' : 'text-danger') : fileDelta.linesHitDelta >= 0 ? 'text-ok' : 'text-danger'}"
-                    title={fileDelta.isNew
-                      ? `Newly covered (${formatLinesDelta(fileDelta.linesHitDelta)})`
-                      : `${fileDelta.previousPercentage !== null ? formatCoveragePercent(fileDelta.previousPercentage) : "unmeasured"} → ${formatCoveragePercent(fileDelta.currentPercentage)} (${formatLinesDelta(fileDelta.linesHitDelta)})`}
-                  >{fileDelta.isNew ? "new" : fileDelta.percentageDelta !== null && fileDelta.percentageDelta !== 0 ? formatPercentDelta(fileDelta.percentageDelta) : formatLinesDelta(fileDelta.linesHitDelta)}</span>
-                {/if}
-                {#if measured}
-                  <span
-                    class="tabular-nums shrink-0"
-                    title={fileGate
-                      ? `${missed} missed lines · gate ${formatThresholdPercent(fileGate.required)} (${formatCoverageDelta(fileGate.delta)})`
-                      : `${missed} missed lines`}
-                    style="color: {colorForFile(file)}"
-                  >{formatCoveragePercent(file.percentage)}</span>
+                    class="gp-chip shrink-0"
+                    data-tone="warn"
+                    data-kind="label"
+                    title={`Edited after coverage report (prior ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "unmeasured"}, excluded from totals)`}
+                  >Stale</span>
                 {:else}
-                  <span class="tabular-nums shrink-0 text-textMuted" title="No coverage data">—</span>
+                  {#if fileDelta?.changed}
+                    <span
+                      data-coverage-file-delta
+                      class="tabular-nums text-micro shrink-0 {fileDelta.percentageDelta !== null ? (fileDelta.percentageDelta > 0 ? 'text-ok' : fileDelta.percentageDelta < 0 ? 'text-danger' : fileDelta.linesHitDelta > 0 ? 'text-ok' : 'text-danger') : fileDelta.linesHitDelta >= 0 ? 'text-ok' : 'text-danger'}"
+                      title={fileDelta.isNew
+                        ? `Newly covered (${formatLinesDelta(fileDelta.linesHitDelta)})`
+                        : `${fileDelta.previousPercentage !== null ? formatCoveragePercent(fileDelta.previousPercentage) : "unmeasured"} → ${formatCoveragePercent(fileDelta.currentPercentage)} (${formatLinesDelta(fileDelta.linesHitDelta)})`}
+                    >{fileDelta.isNew ? "new" : fileDelta.percentageDelta !== null && fileDelta.percentageDelta !== 0 ? formatPercentDelta(fileDelta.percentageDelta) : formatLinesDelta(fileDelta.linesHitDelta)}</span>
+                  {/if}
+                  {#if measured}
+                    <span
+                      class="tabular-nums shrink-0"
+                      title={fileGate
+                        ? `${missed} missed lines · gate ${formatThresholdPercent(fileGate.required)} (${formatCoverageDelta(fileGate.delta)})`
+                        : `${missed} missed lines`}
+                      style="color: {colorForFile(file)}"
+                    >{formatCoveragePercent(file.percentage)}</span>
+                  {:else}
+                    <span class="tabular-nums shrink-0 text-textMuted" title="No coverage data">—</span>
+                  {/if}
                 {/if}
               </button>
             {/if}
@@ -2332,11 +2429,51 @@
           {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
           <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            {#if selectedIsStale && showStaleOverlay}
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/40 border border-dashed border-warn/65"></span> prior hit (stale)</span>
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/40 border border-dashed border-warn/65"></span> prior missed (stale)</span>
+            {:else}
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            {/if}
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+        </div>
+      {/if}
+      {#if selectedIsStale && !noCoverageFiles}
+        <div class="px-4 py-1.5 font-sans shrink-0" data-coverage-stale-banner>
+          <div class="gp-notice text-meta flex-wrap items-center gap-x-3 gap-y-1" data-tone="warn" role="status">
+            <TriangleAlert size={12} class="shrink-0" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1">
+              This file changed after the coverage report was written and is excluded from totals. Prior hits are clamped to current EOF and may have shifted.
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <Checkbox
+                label="Show prior hits (stale)"
+                checked={showStaleOverlay}
+                disabled={isLoadingFile || hitMap.size === 0}
+                onchange={(next) => (showStaleOverlay = next)}
+              />
+              {#if selectedFamilyView?.pipeline}
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  disabled={runControlsDisabled}
+                  onclick={() => void runCoverageFamily(selectedFamilyView.family)}
+                >Regenerate coverage</button>
+              {:else}
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  disabled={isScanning}
+                  onclick={rescan}
+                >Regenerate / rescan</button>
+              {/if}
+            </div>
+          </div>
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -2462,11 +2599,12 @@
         <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
-              {@const hits = hitMap.get(index + 1)}
+              {@const effectiveHits = !selectedIsStale ? hitMap.get(index + 1) : showStaleOverlay ? hitMap.get(index + 1) : undefined}
+              {@const renderingStale = selectedIsStale && showStaleOverlay && effectiveHits !== undefined}
               {@const isActiveMissed = !!activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end}
-              <div data-coverage-line={index + 1} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+              <div data-coverage-line={index + 1} data-coverage-stale-gutter={renderingStale ? "true" : undefined} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(effectiveHits, renderingStale)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
-                <span class={hitBadgeClass(hits)} title={hits === undefined ? undefined : String(hits)}>{hits === undefined ? "·" : formatHitCount(hits)}</span>
+                <span class={hitBadgeClass(effectiveHits, renderingStale)} title={effectiveHits === undefined ? undefined : String(effectiveHits)}>{effectiveHits === undefined ? "·" : formatHitCount(effectiveHits)}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>
             {/if}

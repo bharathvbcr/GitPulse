@@ -152,4 +152,41 @@ describe("coverage exploration", () => {
       filterCoverageFiles(sample, "", "", "failing_gate", "coverage", null, 85).map((f) => f.path),
     ).toEqual(["src-tauri/src/lib.rs"]);
   });
+
+  it("includes stale_files and lines_past_eof in scan reasons and marks the scan Partial coverage", () => {
+    const base: CoverageReport = {
+      files: [],
+      families: [],
+      languages: [],
+      artifacts: [],
+      truncated: false,
+      overall: { lines_found: 10, lines_hit: 8, percentage: 80 },
+    };
+    const withCounts = (stale_files?: number, lines_past_eof?: number): CoverageArtifact => ({
+      ...artifact(false),
+      stale_files,
+      lines_past_eof,
+    });
+
+    expect(coverageScanReasons({ ...base, artifacts: [withCounts(0, 0)] }, false)).toEqual([]);
+    expect(coverageScanReasons({ ...base, artifacts: [withCounts(1, 0)] }, false)).toEqual([
+      "1 stale file was excluded from totals",
+    ]);
+    expect(coverageScanReasons({ ...base, artifacts: [withCounts(2, 1), withCounts(1, 4)] }, false)).toEqual([
+      "3 stale files were excluded from totals",
+      "5 lines past end of file were dropped",
+    ]);
+    expect(coverageScanStatus({ ...base, artifacts: [withCounts(1, 0)] }, false, false, false)).toBe("Partial coverage");
+    expect(coverageScanStatus({ ...base, artifacts: [withCounts(0, 2)] }, false, false, false)).toBe("Partial coverage");
+
+    // Malformed / negative / NaN counts must not cancel valid positive counts.
+    const malformed = [
+      { ...artifact(false), stale_files: -3 as number, lines_past_eof: Number.NaN },
+      { ...artifact(false), stale_files: 2, lines_past_eof: 1 },
+    ];
+    expect(coverageScanReasons({ ...base, artifacts: malformed }, false)).toEqual([
+      "2 stale files were excluded from totals",
+      "1 line past end of file was dropped",
+    ]);
+  });
 });

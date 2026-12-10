@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CoverageViewer from "./CoverageViewer.svelte";
+import CoverageDiagnosticsDrawer from "./CoverageDiagnosticsDrawer.svelte";
+import type { CoverageReport } from "../coverage/types";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CoverageViewer.svelte"),
@@ -39,6 +41,70 @@ describe("CoverageViewer", () => {
     expect(body).toContain("Grok");
     expect(body).toContain("Antigravity");
     expect(body).toContain("Preview prompt");
+  });
+
+  it("renders Scan diagnostics drawer with timestamps, drop counters, skip reasons, limits, and stale file links", () => {
+    const report: CoverageReport = {
+      families: [],
+      languages: [],
+      files: [],
+      overall: { lines_found: 10, lines_hit: 8, percentage: 80 },
+      truncated: true,
+      limit_notices: [{ resource: "covered files", kept: 4000, total: 5200 }],
+      go_modules_partial: true,
+      artifacts: [
+        {
+          path: "coverage/lcov.info",
+          format: "lcov",
+          family: "javascript",
+          skipped: false,
+          totals: { lines_found: 10, lines_hit: 8, percentage: 80 },
+          stale_files: 1,
+          unresolved_files: 2,
+          lines_past_eof: 3,
+          modified_at_ms: Date.now() - 5 * 60_000,
+        },
+        {
+          path: "go/coverage.out",
+          format: "go_cover",
+          family: "go",
+          skipped: true,
+          skip_reason: "no line records",
+          totals: { lines_found: 0, lines_hit: 0, percentage: 0 },
+          modified_at_ms: Date.now() - 12 * 60_000,
+        },
+      ],
+      stale_files: [
+        {
+          path: "src/edited.ts",
+          language: "TypeScript",
+          color_hex: "#3178c6",
+          lines_found: 10,
+          lines_hit: 7,
+          percentage: 70,
+        },
+      ],
+    };
+
+    const { body } = render(CoverageDiagnosticsDrawer, {
+      props: {
+        report,
+        scanReasons: ["1 stale file was excluded from totals"],
+        onSelectFile: () => {},
+        onClose: () => {},
+      },
+    });
+
+    expect(body).toContain("Scan diagnostics");
+    expect(body).toContain("coverage/lcov.info");
+    expect(body).toContain("1 stale file");
+    expect(body).toContain("2 unresolved files");
+    expect(body).toContain("3 lines past EOF");
+    expect(body).toContain("go/coverage.out");
+    expect(body).toContain("Skip reason: no line records");
+    expect(body).toContain("Retained 4,000 of 5,200 covered files");
+    expect(body).toContain("src/edited.ts");
+    expect(body).toContain("prior 70.0%");
   });
 });
 /**

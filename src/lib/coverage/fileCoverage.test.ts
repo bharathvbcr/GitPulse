@@ -68,6 +68,33 @@ describe("coverage file helpers", () => {
     expect(formatHitCount(Number.POSITIVE_INFINITY)).toBe("0");
   });
 
+  it("renders muted italic badges for stale gutter lines", () => {
+    expect(hitBadgeClass(3, true)).toBe(
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-ok/60 italic"
+    );
+    expect(hitBadgeClass(0, true)).toBe(
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-danger/60 italic"
+    );
+    expect(hitBadgeClass(undefined, true)).toBe(
+      "w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden text-transparent"
+    );
+  });
+
+  it("accepts optional boolean stale flag and rejects non-boolean stale values", () => {
+    const base = {
+      path: "src/a.ts",
+      language: "TypeScript",
+      color_hex: "#3178c6",
+      lines: [{ line_no: 1, hits: 2 }],
+      totals: { lines_found: 1, lines_hit: 1, percentage: 100 },
+      truncated: false,
+      lines_truncated: false,
+    };
+    expect(parseFileCoverage({ ...base, stale: true }).stale).toBe(true);
+    expect(parseFileCoverage(base).stale).toBeUndefined();
+    expect(() => parseFileCoverage({ ...base, stale: "yes" })).toThrow(/invalid stale flag/);
+  });
+
   it("rejects a null or item-less file-coverage payload", () => {
     expect(() => parseFileCoverage(null)).toThrow(/no line map/);
     expect(() => parseFileCoverage({ path: "src/a.ts" })).toThrow(/no line map/);

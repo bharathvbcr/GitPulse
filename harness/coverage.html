@@ -32,7 +32,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           { language: "TypeScript", color_hex: "#3178c6", files: 1024, lines_found: 12, lines_hit: 9, percentage: 75 },
           { language: "Go", color_hex: "#00ADD8", files: 3, lines_found: 4, lines_hit: 1, percentage: 25 },
         ] : [],
-        artifacts: measured ? [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals }] : [],
+        artifacts: measured ? [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals, modified_at_ms: Date.now() - 5 * 60_000 }] : [],
         overall: measured ? overall : { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false,
       });
       const policyReport = () => ({
@@ -131,15 +131,27 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             // Measured files beside families that still owe a report: the
             // state in which the strip, not the wide pane, carries them.
             const measured = report(true);
-            if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families] };
+            if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families], artifacts: [...measured.artifacts, ...ojasReport().artifacts] };
             if (mode === "mixed") return { ...measured, families: [...measured.families, ojasReport().families[0]] };
+            if (mode === "stale") {
+              return {
+                ...measured,
+                files: measured.files.filter((f) => f.path !== "src/example.ts"),
+                stale_files: [{ path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", ...totals }],
+                artifacts: [
+                  { ...measured.artifacts[0], stale_files: 1, lines_past_eof: 2, unresolved_files: 1 },
+                  { path: "go/coverage.out", format: "go_cover", family: "go", skipped: true, skip_reason: "no line records", totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, modified_at_ms: Date.now() - 12 * 60_000 },
+                ],
+                families: [...measured.families, ojasReport().families[0]],
+              };
+            }
             return report(mode === "measured" || mode === "redistributed");
           }
           case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
-          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false, stale: mode === "stale" && args.filePath === "src/example.ts" };
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
@@ -236,7 +248,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("store updates do not cancel a pending file load", !button("Next missed block").disabled);
           repoStore.setError(null); mode = "measured";
           button("src/example.ts, 70.0%, 3 missed lines").click(); await until(() => !button("Next missed block").disabled);
-          check("scan status distinguishes artifact age", document.body.textContent.includes("Last scanned:") && document.body.textContent.includes("Artifact age unknown"));
+          check("scan status distinguishes relative report age", document.body.textContent.includes("Last scanned:") && document.querySelector("[data-coverage-report-age]")?.textContent.includes("Report 5m ago"));
           check("four scanned files are counted", document.body.textContent.includes("Showing 4 of 4 scanned files"));
           const search = document.querySelector('input[aria-label="Search coverage files"]');
           search.value = "SRC/"; search.dispatchEvent(new Event("input", { bubbles: true })); await tick();
@@ -377,7 +389,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("a report found but skipped is named with its reason",
             card("go").textContent.includes("go/coverage.out") && card("go").textContent.includes("no line records"));
           check("an artifact age caveat needs an artifact that was read",
-            !document.querySelector("[data-coverage-header]").textContent.includes("Artifact age unknown"));
+            !document.querySelector("[data-coverage-report-age]"));
           // Every family that owes a report stays on screen, however long a
           // neighbour's reason is: the strip scrolled sideways and hid Rust.
           mode = "ojas-mixed"; button("Rescan coverage artifacts").click();
@@ -424,6 +436,35 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           button("Manvi: analyze coverage with the selected model").click(); await tick();
           mode = "measured"; button("Measured coverage").click(); button("Rescan coverage artifacts").click();
           await until(() => !document.querySelector("[data-coverage-family-strip]") || !document.querySelector("[data-coverage-family]"));
+
+          // ---- Diagnostics drawer & stale gutter overlay ----
+          await until(() => !!button("src/example.ts, 70.0%, 3 missed lines"));
+          button("src/example.ts, 70.0%, 3 missed lines").click(); await tick();
+          mode = "stale"; button("Rescan coverage artifacts").click();
+          await until(() => !!document.querySelector("[data-coverage-stale-banner]"));
+          check("rescan preserves selectedPath when the edited file becomes stale",
+            document.querySelector('[aria-current="true"]')?.getAttribute("aria-label")?.startsWith("src/example.ts, stale"));
+          check("stripFamilies surfaces skipped artifact reason and View diagnostics link",
+            (document.querySelector('[data-coverage-family="go"]')?.textContent ?? "").includes("no line records")
+            && (document.querySelector('[data-coverage-family="go"]')?.textContent ?? "").includes("View diagnostics"));
+          check("stale gutter is opt-in and hidden by default",
+            !document.querySelector('[data-coverage-stale-gutter="true"]'));
+          document.querySelector('[data-coverage-stale-banner] input[type="checkbox"]').click(); await tick();
+          check("toggling Show prior hits (stale) renders muted stale gutter",
+            !!document.querySelector('[data-coverage-stale-gutter="true"]'));
+          document.querySelector("[data-coverage-status-chip]").click(); await tick();
+          const drawer = document.querySelector("[data-coverage-diagnostics-drawer]");
+          check("clicking status chip opens Scan Diagnostics drawer with drops, skip reasons, and stale links",
+            !!drawer
+            && drawer.textContent.includes("1 stale file")
+            && drawer.textContent.includes("2 lines past EOF")
+            && drawer.textContent.includes("Skip reason: no line records")
+            && !!drawer.querySelector('[data-diagnostics-stale-file="src/example.ts"]'));
+          document.querySelector("[data-coverage-status-chip]").click(); await tick();
+          check("clicking status chip again closes Scan Diagnostics drawer",
+            !document.querySelector("[data-coverage-diagnostics-drawer]"));
+          mode = "measured"; button("Measured coverage").click(); button("Rescan coverage artifacts").click();
+          await until(() => !document.querySelector("[data-coverage-stale-banner]"));
 
           // Run, copy, selection and honesty behaviour (coverageChecks.js).
           const { runCoverageChecks } = await import("./coverageChecks.js");

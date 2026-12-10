@@ -32,6 +32,9 @@ export function parseFileCoverage(value: unknown): FileCoverage {
   if (typeof value.truncated !== "boolean" || typeof value.lines_truncated !== "boolean") {
     throw new Error("cmd_get_file_coverage omitted truncation flags");
   }
+  if (value.stale !== undefined && typeof value.stale !== "boolean") {
+    throw new Error("cmd_get_file_coverage returned invalid stale flag");
+  }
   return value as unknown as FileCoverage;
 }
 
@@ -57,8 +60,16 @@ export function formatHitCount(hits: number): string {
   return "1T+";
 }
 
-export function hitBadgeClass(hits: number | undefined): string {
+export function hitBadgeClass(hits: number | undefined, stale = false): string {
   const tone =
-    hits === undefined ? "text-transparent" : hits > 0 ? "text-ok" : "text-danger";
+    hits === undefined
+      ? "text-transparent"
+      : stale
+        ? hits > 0
+          ? "text-ok/60 italic"
+          : "text-danger/60 italic"
+        : hits > 0
+          ? "text-ok"
+          : "text-danger";
   return `w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden ${tone}`;
 }
