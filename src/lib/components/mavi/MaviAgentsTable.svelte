@@ -5,7 +5,9 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2, GitBranch, GitPullRequest, RefreshCw } from "@lucide/svelte";
+  import { pullRequestReads } from "../../github/pullRequestReads";
+  import { maviGitHubCache, projectThreadGitStatus, refreshMaviGitHubContext } from "../../mavi/gitStatus";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -63,6 +65,7 @@
       <tr>
         <th scope="col" class="px-4 py-2 font-medium">Agent</th>
         {#if columnVisible("checkout")}<th scope="col" class="px-3 py-2 font-medium">Checkout</th>{/if}
+        <th scope="col" class="px-3 py-2 font-medium">Branch / PR</th>
         {#if columnVisible("presence")}<th scope="col" class="px-3 py-2 font-medium">Presence</th>{/if}
         {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
         {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
@@ -73,6 +76,17 @@
       {#each rows as row (row.key)}
         {@const tone = statusTone(row.status)}
         {@const cellPad = compact ? "py-2" : "py-2.5"}
+        {@const gitStatus = projectThreadGitStatus(
+          {
+            target: row.root ? { kind: "local", root: row.root } : { kind: "ssh", host: row.where, dir: "" },
+            worktree:
+              row.branch && row.parentRepo
+                ? { parentRepo: row.parentRepo, worktreePath: row.root ?? row.parentRepo, branch: row.branch, ownedByMavi: false }
+                : undefined,
+          },
+          $pullRequestReads,
+          $maviGitHubCache,
+        )}
         <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
           <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
             <div class="flex items-center gap-2 min-w-0">
@@ -113,6 +127,65 @@
           {#if columnVisible("checkout")}
             <td class="px-3 {cellPad} align-top text-textSecondary">{row.where}</td>
           {/if}
+          <td class="px-3 {cellPad} align-top" data-testid="agents-mavi-git">
+            {#if gitStatus.branch}
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="gp-chip font-mono" data-tone="neutral" title={`Branch: ${gitStatus.branch}`}>
+                  <GitBranch size={10} aria-hidden="true" />
+                  <span class="truncate max-w-36">{gitStatus.branch}</span>
+                </span>
+                {#if gitStatus.pr}
+                  <span
+                    class="gp-chip font-mono tabular-nums"
+                    data-tone={gitStatus.ciTone}
+                    title={`${gitStatus.pr.is_draft ? "Draft PR" : "PR"} #${gitStatus.pr.number}: ${gitStatus.pr.title}`}
+                  >
+                    <GitPullRequest size={10} aria-hidden="true" />
+                    <span>#{gitStatus.pr.number}</span>
+                  </span>
+                {/if}
+                {#if gitStatus.ciLabel}
+                  <span class="gp-chip" data-tone={gitStatus.ciTone}>{gitStatus.ciLabel}</span>
+                {/if}
+                {#if gitStatus.parentRepo && (gitStatus.cacheState === "unavailable" || gitStatus.cacheState === "stale" || gitStatus.cacheState === "error" || gitStatus.cacheState === "loading")}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={gitStatus.cacheState === "loading"}
+                    title={gitStatus.error
+                      ? `GitHub status unavailable (${gitStatus.error}). Click to retry.`
+                      : gitStatus.cacheState === "stale"
+                        ? "Cached GitHub status is stale. Click to refresh."
+                        : "Load cached PR and CI status from GitHub"}
+                    onclick={() => {
+                      if (gitStatus.parentRepo) {
+                        void refreshMaviGitHubContext(gitStatus.parentRepo, {
+                          force: gitStatus.cacheState === "stale" || gitStatus.cacheState === "error",
+                        });
+                      }
+                    }}
+                  >
+                    <RefreshCw size={10} class={gitStatus.cacheState === "loading" ? "animate-spin" : ""} aria-hidden="true" />
+                    <span>
+                      {#if gitStatus.cacheState === "loading"}
+                        Checking…
+                      {:else if gitStatus.cacheState === "stale"}
+                        Stale
+                      {:else if gitStatus.cacheState === "error"}
+                        Unavailable
+                      {:else}
+                        Load PR/CI
+                      {/if}
+                    </span>
+                  </button>
+                {/if}
+              </div>
+            {:else}
+              <span class="text-textMuted">—</span>
+            {/if}
+          </td>
           {#if columnVisible("presence")}
             <td class="px-3 {cellPad} align-top">
               {#if row.presence === "Working" || row.status === "working"}

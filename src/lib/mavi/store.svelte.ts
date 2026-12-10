@@ -29,6 +29,7 @@ import {
   writeThreadRecords,
   type ThreadRecord,
   type ThreadStatus,
+  type ThreadWorktree,
 } from "./threads";
 import type {
   MaviAttachmentDraft,
@@ -194,6 +195,8 @@ export interface NewThreadOptions {
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+  /** Optional worktree ownership & branch metadata recorded at thread creation. */
+  worktree?: ThreadWorktree;
 }
 
 class MaviStore {
@@ -598,6 +601,7 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(options.worktree ? { worktree: options.worktree } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;

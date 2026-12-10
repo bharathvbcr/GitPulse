@@ -4,8 +4,9 @@
    * generate a concise Markdown summary of the session's work.
    */
   import { untrack } from "svelte";
-  import { Sparkles, Square } from "@lucide/svelte";
+  import { Sparkles, Square, Trash2 } from "@lucide/svelte";
   import { maviPrefs, type MaviSummaryEngine } from "../../mavi/prefs.svelte";
+  import type { ThreadWorktree } from "../../mavi/threads";
   import Dialog from "../Dialog.svelte";
   import Checkbox from "../Checkbox.svelte";
 
@@ -16,6 +17,7 @@
     title,
     working,
     hasActivity,
+    ownedWorktree = null,
     onConfirm,
     onclose,
   }: {
@@ -23,13 +25,21 @@
     title: string;
     working: boolean;
     hasActivity: boolean;
-    onConfirm: (options: { summarize: boolean; engine: MaviSummaryEngine; model: string }) => void;
+    ownedWorktree?: ThreadWorktree | null;
+    onConfirm: (options: {
+      summarize: boolean;
+      engine: MaviSummaryEngine;
+      model: string;
+      removeWorktree: boolean;
+    }) => void;
     onclose?: () => void;
   } = $props();
 
   let summarize = $state(false);
   let engine = $state<MaviSummaryEngine>("claude");
   let model = $state("haiku");
+  let removeWorktree = $state(false);
+  const canRemoveWorktree = $derived(Boolean(ownedWorktree?.ownedByMavi));
 
   $effect(() => {
     if (!open) return;
@@ -37,6 +47,7 @@
     summarize = active ? untrack(() => maviPrefs.summarizeOnEnd) : false;
     engine = untrack(() => maviPrefs.summaryEngine);
     model = untrack(() => maviPrefs.summaryModel);
+    removeWorktree = false;
   });
 
   function cancel() {
@@ -45,8 +56,9 @@
   }
 
   function confirm() {
-    const willSummarize = summarize && hasActivity;
-    if (hasActivity) maviPrefs.summarizeOnEnd = summarize;
+    const willRemoveWorktree = removeWorktree && canRemoveWorktree;
+    const willSummarize = summarize && hasActivity && !willRemoveWorktree;
+    if (hasActivity && !willRemoveWorktree) maviPrefs.summarizeOnEnd = summarize;
     maviPrefs.summaryEngine = engine;
     maviPrefs.summaryModel = model;
     open = false;
@@ -54,6 +66,7 @@
       summarize: willSummarize,
       engine,
       model: maviPrefs.summaryModel,
+      removeWorktree: willRemoveWorktree,
     });
   }
 </script>
@@ -77,12 +90,12 @@
     <Checkbox
       label="Summarize this session's work"
       description="Generates a concise Markdown summary using a small, fast model."
-      checked={summarize}
-      disabled={!hasActivity}
+      checked={summarize && !removeWorktree}
+      disabled={!hasActivity || removeWorktree}
       onchange={(next) => (summarize = next)}
     />
 
-    {#if summarize && hasActivity}
+    {#if summarize && hasActivity && !removeWorktree}
       <div class="flex flex-col gap-2 pt-1">
         <div class="flex items-center justify-between gap-2">
           <span class="gp-label">Engine</span>
@@ -135,16 +148,30 @@
     {/if}
   </div>
 
+  {#if canRemoveWorktree && ownedWorktree}
+    <div class="rounded-xl bg-background/50 px-3 py-2.5 mt-2.5" data-testid="mavi-end-remove-worktree">
+      <Checkbox
+        label="Remove worktree"
+        description={`Deletes Mavi's sibling worktree (${ownedWorktree.branch}) and removes this thread if clean. Dirty worktrees are kept safe.`}
+        checked={removeWorktree}
+        onchange={(next) => (removeWorktree = next)}
+      />
+    </div>
+  {/if}
+
   {#snippet footer()}
     <button type="button" class="gp-btn" data-variant="ghost" onclick={cancel}>Cancel</button>
     <button
       type="button"
       class="gp-btn"
-      data-variant="primary"
+      data-variant={removeWorktree && canRemoveWorktree ? "danger" : "primary"}
       data-testid="mavi-end-confirm"
       onclick={confirm}
     >
-      {#if summarize && hasActivity}
+      {#if removeWorktree && canRemoveWorktree}
+        <Trash2 size={12} aria-hidden="true" />
+        <span>End &amp; remove worktree</span>
+      {:else if summarize && hasActivity}
         <Sparkles size={12} aria-hidden="true" />
         <span>End &amp; summarize</span>
       {:else}

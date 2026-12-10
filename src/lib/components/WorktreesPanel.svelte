@@ -112,6 +112,21 @@
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
 
+  function listenReviewHooks(_node: HTMLElement) {
+    const onReviewHooks = () => {
+      showAddForm = true;
+      runHooks = true;
+      void readHooksPreview();
+      panelRoot?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    };
+    window.addEventListener("gitpulse:review-worktree-hooks", onReviewHooks);
+    return {
+      destroy() {
+        window.removeEventListener("gitpulse:review-worktree-hooks", onReviewHooks);
+      },
+    };
+  }
+
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
@@ -989,7 +1004,7 @@
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />
 
-<div bind:this={panelRoot}>
+<div bind:this={panelRoot} use:listenReviewHooks>
   <div class="gp-label flex items-center justify-between px-2 mb-1">
     <span class="flex items-center gap-1.5">
       <FolderGit2 size={11} />

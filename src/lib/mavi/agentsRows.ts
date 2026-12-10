@@ -34,6 +34,10 @@ export interface MaviAgentRow {
   /** Files the agent edited with its own tools; null when no host session is known. */
   readonly edited: number | null;
   readonly lastActivityAt: number;
+  /** Recorded branch name from `record.worktree.branch`, if any. */
+  readonly branch: string | null;
+  /** Parent repository path for cached GitHub PR/CI lookup, if any. */
+  readonly parentRepo: string | null;
 }
 
 const ACTION: ReadonlySet<ThreadStatus> = new Set(["needs_you", "failed", "review"]);
@@ -83,6 +87,8 @@ export function maviAgentRows(
       needsAction,
       edited: summary ? summary.touched.length : null,
       lastActivityAt: record.lastActivityAt,
+      branch: record.worktree?.branch ?? null,
+      parentRepo: record.worktree?.parentRepo ?? root,
     });
   }
   return rows.sort(
