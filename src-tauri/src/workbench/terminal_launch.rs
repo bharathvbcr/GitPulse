@@ -654,9 +654,28 @@ pub(super) fn admit_launch(
     site: crate::sysload::Site,
     repo_path: &str,
 ) -> Result<(), WorkbenchError> {
-    crate::sysload::admit(site, repo_path)
-        .map(|_| ())
-        .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+    #[cfg(unix)]
+    {
+        let req = crate::sysload::lease::LaunchRequest {
+            site,
+            repo_path: repo_path.to_string(),
+            source: "workbench".to_string(),
+            label: format!("launch:{}", site.name()),
+            priority: crate::sysload::lease::Priority::Run,
+            terminal_session: None,
+            run_id: None,
+            wait_budget: std::time::Duration::ZERO,
+        };
+        crate::sysload::lease::broker_admit_launch(&req)
+            .map(|_| ())
+            .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+    }
+    #[cfg(not(unix))]
+    {
+        crate::sysload::admit(site, repo_path)
+            .map(|_| ())
+            .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+    }
 }
 
 fn prepare_in(

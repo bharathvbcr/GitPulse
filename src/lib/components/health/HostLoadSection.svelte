@@ -272,6 +272,42 @@
   {#if !status}
     <p class="text-textMuted">Reading host load…</p>
   {:else}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-edge bg-surface px-4 py-3 shadow-card"
+      data-testid="host-load-header"
+    >
+      <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+        <span class="text-sm font-semibold text-textPrimary tracking-tight">Health · Host load</span>
+        <span
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium {status.sensor.level === 'critical'
+            ? 'border-danger/40 bg-danger/10 text-danger'
+            : status.sensor.level === 'warn'
+              ? 'border-warn/40 bg-warn/10 text-warn'
+              : 'border-edge bg-canvas/60 text-textMuted'}"
+          data-testid="host-load-memory-badge"
+        >
+          <span
+            class="inline-block h-1.5 w-1.5 rounded-full {status.sensor.level === 'critical'
+              ? 'bg-danger'
+              : status.sensor.level === 'warn'
+                ? 'bg-warn'
+                : 'bg-ok'}"
+          ></span>
+          Memory: {levelLabel(status.sensor.level)}
+        </span>
+      </div>
+      {#if !status.governor.verdict.admit && status.governor.override_remaining_s === null}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={admitting}
+          onclick={() => void admit()}
+          data-testid="host-load-admit-anyway"
+        >Admit anyway</button>
+      {/if}
+    </div>
+
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1">
       <p class="text-textPrimary font-medium" data-testid="host-load-sensor">
         Memory pressure {levelLabel(status.sensor.level)} · sensor {sensorStateLabel(status.sensor.state, status.sensor.age_ms)}
@@ -303,17 +339,9 @@
         <p class="text-warn">New runs are admitted and nothing extra is shed while the sensor cannot be read.</p>
       {/if}
       {#if !status.governor.verdict.admit && status.governor.override_remaining_s === null}
-        <div class="flex items-center gap-2 pt-1">
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={admitting}
-            onclick={() => void admit()}
-            data-testid="host-load-admit-anyway"
-          >Admit anyway</button>
-          <span class="text-textMuted">Asks in a system dialog; admits new runs for two minutes.</span>
-        </div>
+        <p class="text-textMuted pt-0.5">
+          Admit anyway asks in a system dialog and admits new runs for two minutes.
+        </p>
       {/if}
       {#if admitOutcome}
         <p class="text-textMuted" data-testid="host-load-admit-outcome">{admitOutcome}</p>

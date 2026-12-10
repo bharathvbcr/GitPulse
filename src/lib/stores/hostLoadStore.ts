@@ -1005,6 +1005,8 @@ export async function admitAnyway(): Promise<string> {
 /** `sysload::lease::Priority`: terminals first, then task runs, then sessions only observed. */
 export type Priority = "terminal" | "run" | "observed";
 
+export type LeasePool = "build" | "launch";
+
 export interface LeaseRecord {
   pid: number;
   start_us: number;
@@ -1019,6 +1021,8 @@ export interface LeaseRecord {
   tier_at_grant: Tier | null;
   verdict_unavailable_reason: string | null;
   overflow: boolean;
+  pool?: LeasePool;
+  source?: string | null;
 }
 
 export interface LeaseHolder {
@@ -1061,16 +1065,50 @@ export interface LeaseStatus {
   unleased_running: number | null;
   unleased_error: string | null;
   now_mono_ns: number;
+  launch_configured?: number;
+  launch_capacity?: LeaseCapacity;
+  launch_holders?: LeaseHolder[];
+  launch_queue?: LeaseWaiter[];
+  launch_unreadable?: string[];
+  launch_error?: string | null;
 }
 
 /**
- * Reads the build leases; never writes. `queueOnly` skips the process-table
- * read and the miss count (what the terminal pill needs is the queue), and
- * the fields it skipped say so instead of reading zero.
+ * Reads the build and launch leases; never writes. `queueOnly` skips the
+ * process-table read and the miss count (what the terminal pill needs is the
+ * queues), and the fields it skipped say so instead of reading zero.
  */
 export function loadLeaseStatus(queueOnly = false): Promise<LeaseStatus | null> {
   if (!isTauri()) return Promise.resolve(null);
   return invoke<LeaseStatus>("cmd_host_load_leases", { queueOnly });
+}
+
+export interface EnqueueLaunchInput {
+  label: string;
+  cwd: string;
+  source?: string;
+  priority?: Priority;
+  terminalSession?: string | null;
+  runId?: string | null;
+}
+
+/** Enqueues a launch ticket in the unified broker and returns its ticket filename. */
+export async function enqueueLaunchTicket(input: EnqueueLaunchInput): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string>("cmd_host_load_enqueue_launch", {
+    label: input.label,
+    cwd: input.cwd,
+    source: input.source ?? null,
+    priority: input.priority ?? null,
+    terminalSession: input.terminalSession ?? null,
+    runId: input.runId ?? null,
+  });
+}
+
+/** Cancels a queued agent launch ticket by filename. */
+export async function cancelQueuedLaunch(ticketName: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("cmd_host_load_cancel_launch", { ticketName });
 }
 
 /** `sysload::activity::SessionActivity`. */

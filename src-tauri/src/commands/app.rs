@@ -320,13 +320,88 @@ pub async fn cmd_host_load_leases(
         };
         #[cfg(not(unix))]
         let misses = Err("build leases are not supported on this platform".to_string());
-        Ok(crate::sysload::lease::status(
+        let active_sessions = if full {
+            crate::sysload::observe_sessions()
+                .ok()
+                .map(|sessions| u32::try_from(sessions.len()).unwrap_or(u32::MAX))
+        } else {
+            None
+        };
+        Ok(crate::sysload::lease::status_with_sessions(
             crate::tool_config::default_config_dir().as_deref(),
             &crate::tool_config::host_load_leases(),
+            &crate::tool_config::host_load_sessions(),
+            active_sessions,
+            report.override_remaining_s.is_some(),
             &load,
             misses,
             full,
         ))
+    })
+    .await
+}
+
+/// Enqueues a queued agent launch ticket in the unified launch lease broker so
+/// Health and TaskHandoffForm can show its live ordinal position and cancel or
+/// promote it once pressure clears or an override is granted.
+#[tauri::command(async)]
+pub async fn cmd_host_load_enqueue_launch(
+    label: String,
+    cwd: String,
+    source: Option<String>,
+    priority: Option<String>,
+    terminal_session: Option<String>,
+    run_id: Option<String>,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        #[cfg(unix)]
+        {
+            let cfg = crate::tool_config::default_config_dir()
+                .ok_or_else(|| "HOME is not set".to_string())?;
+            let prio = match priority.as_deref() {
+                Some("terminal") => crate::sysload::lease::Priority::Terminal,
+                Some("observed") => crate::sysload::lease::Priority::Observed,
+                _ => crate::sysload::lease::Priority::Run,
+            };
+            let enqueued = crate::sysload::lease::enqueue_launch_ticket(
+                &cfg,
+                source.unwrap_or_else(|| "TaskHandoffForm".to_string()),
+                label,
+                cwd,
+                prio,
+                terminal_session,
+                run_id,
+            )?;
+            Ok(enqueued.ticket_name)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (label, cwd, source, priority, terminal_session, run_id);
+            Err("launch lease queue is not supported on this platform".into())
+        }
+    })
+    .await
+}
+
+/// Cancels a queued agent launch ticket by file name (whether held in this
+/// process or by another CLI/MCP process via a `.cancel` marker).
+#[tauri::command(async)]
+pub async fn cmd_host_load_cancel_launch(ticket_name: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        #[cfg(unix)]
+        {
+            let cfg = crate::tool_config::default_config_dir()
+                .ok_or_else(|| "HOME is not set".to_string())?;
+            Ok(crate::sysload::lease::cancel_launch_ticket(
+                &cfg,
+                &ticket_name,
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ticket_name;
+            Ok(false)
+        }
     })
     .await
 }

@@ -54,6 +54,7 @@
     onToggleDock,
     onActivity,
     onBuildQueue,
+    onLaunchQueue,
     onLaunchingChange,
   }: {
     pillEl: HTMLButtonElement | null;
@@ -68,6 +69,7 @@
     onToggleDock: () => void;
     onActivity: (patch: Record<string, TerminalContext | null>) => void;
     onBuildQueue: (queue: LeaseWaiter[]) => void;
+    onLaunchQueue?: (queue: LeaseWaiter[]) => void;
     onLaunchingChange: (busy: boolean) => void;
   } = $props();
 
@@ -415,10 +417,16 @@
           leasesPolled = true;
           try {
             const leases = await loadLeaseStatus(true);
-            if (!cancelled) onBuildQueue(leases?.queue ?? []);
+            if (!cancelled) {
+              onBuildQueue(leases?.queue ?? []);
+              onLaunchQueue?.(leases?.launch_queue ?? []);
+            }
           } catch {
             // An unread queue says nothing: no session is called queued on a guess.
-            if (!cancelled) onBuildQueue([]);
+            if (!cancelled) {
+              onBuildQueue([]);
+              onLaunchQueue?.([]);
+            }
           }
         }
         for (const session of targets) {

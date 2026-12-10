@@ -26,6 +26,8 @@ fn record(pid: i32, session: &str, priority: Priority, enqueued: u64) -> LeaseRe
         tier_at_grant: None,
         verdict_unavailable_reason: None,
         overflow: false,
+        pool: Pool::Build,
+        source: None,
     }
 }
 
@@ -689,4 +691,211 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     // Health and routing still say the links are not verified.
     let problem = links_problem(&bin_dir(&config), None).unwrap();
     assert!(problem.contains("not verified"), "{problem}");
+}
+
+#[test]
+fn launch_capacity_respects_verdict_sessions_and_override() {
+    let sessions = crate::tool_config::HostLoadSessions {
+        warn_at: 2,
+        refuse_at: 3,
+        elevated_refuse_above: 2,
+    };
+    let clear = launch_capacity(4, &sessions, Some(1), &verdict(Tier::Clear, true), false);
+    assert_eq!(clear.slots, 2);
+    assert!(!clear.refuses);
+
+    let at_cap = launch_capacity(4, &sessions, Some(3), &verdict(Tier::Clear, true), false);
+    assert_eq!(at_cap.slots, 0);
+    assert!(at_cap.refuses);
+
+    let elevated = launch_capacity(4, &sessions, None, &verdict(Tier::Elevated, true), false);
+    assert_eq!(elevated.slots, 2);
+    assert!(!elevated.refuses);
+
+    let severe = launch_capacity(4, &sessions, None, &verdict(Tier::Severe, false), false);
+    assert_eq!(severe.slots, 0);
+    assert!(severe.refuses);
+
+    let overridden = launch_capacity(4, &sessions, Some(3), &verdict(Tier::Severe, false), true);
+    assert_eq!(overridden.slots, 1);
+    assert!(!overridden.refuses);
+    assert!(overridden.note.unwrap().contains("override"));
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_pool_isolates_build_pool_and_preserves_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = temp.path();
+    let root = lease_dir(cfg);
+    let build_dir = Dir::open(&root).unwrap();
+    let launch_dir = Dir::open_pool(&root, Pool::Launch).unwrap();
+
+    let mut build_rec = record(100, "run:b1", Priority::Run, 10);
+    build_rec.label = "cargo build".into();
+    let _build_grant = build_dir.take(1, &build_rec).unwrap().unwrap();
+
+    let mut launch_rec = record(200, "terminal:t1", Priority::Terminal, 20);
+    launch_rec.pool = Pool::Launch;
+    launch_rec.source = Some("TaskHandoffForm".into());
+    launch_rec.label = "claude:fix-auth".into();
+    let _launch_ticket = launch_dir.enqueue(&launch_rec).unwrap();
+
+    let st = status_with_sessions(
+        Some(cfg),
+        &crate::tool_config::HostLoadLeases::default(),
+        &crate::tool_config::HostLoadSessions::default(),
+        None,
+        false,
+        &verdict(Tier::Severe, false),
+        Ok((0, false)),
+        false,
+    );
+    assert_eq!(st.holders.len(), 1);
+    assert_eq!(st.holders[0].slot, 1);
+    assert!(st.queue.is_empty());
+    assert!(st.launch_holders.is_empty());
+    assert_eq!(st.launch_queue.len(), 1);
+    assert_eq!(st.launch_queue[0].record.pool, Pool::Launch);
+    assert_eq!(
+        st.launch_queue[0].record.source.as_deref(),
+        Some("TaskHandoffForm")
+    );
+    assert_eq!(st.launch_capacity.slots, 0);
+    assert!(st.launch_capacity.refuses);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_descriptor_guard_preserves_lock_across_in_process_board_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let launch_dir = Dir::open_pool(&lease_dir(temp.path()), Pool::Launch).unwrap();
+    let mut rec = record(
+        i32::try_from(std::process::id()).unwrap(),
+        "run:guard",
+        Priority::Run,
+        1,
+    );
+    rec.pool = Pool::Launch;
+    let grant = launch_dir.take(1, &rec).unwrap().unwrap();
+    let ticket = launch_dir.enqueue(&rec).unwrap();
+
+    // Scanning the board in the same process must NOT open/close the locked
+    // slot or ticket fds, which on POSIX would silently drop F_SETLK locks.
+    let board = launch_dir.board(&Own::default());
+    assert_eq!(board.holders.len(), 1);
+    assert_eq!(board.waiters.len(), 1);
+
+    // Verify from a separate OS process that the kernel lock on slot-1 is still held!
+    let slot_path = lease_dir(temp.path()).join("launch").join("slot-1");
+    let script = format!(
+        "import fcntl, os, sys\nfd = os.open({:?}, os.O_RDWR)\ntry:\n    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    sys.exit(0)\nexcept BlockingIOError:\n    sys.exit(42)\n",
+        slot_path.to_string_lossy()
+    );
+    if let Ok(output) = std::process::Command::new("python3")
+        .args(["-c", &script])
+        .output()
+    {
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "expected slot-1 POSIX lock to remain held after in-process board scan"
+        );
+    }
+    drop(ticket);
+    drop(grant);
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_queue_wakes_on_override_and_honors_cancel_and_never_overflows_when_refused() {
+    use std::time::Duration;
+
+    struct ScriptedLaunchPorts {
+        now: u64,
+        step: usize,
+        verdicts: Vec<(Load, bool)>,
+    }
+
+    impl LaunchPorts for ScriptedLaunchPorts {
+        fn load(&mut self) -> Load {
+            let idx = self.step.min(self.verdicts.len().saturating_sub(1));
+            self.verdicts[idx].0.clone()
+        }
+        fn sessions_config(&mut self) -> crate::tool_config::HostLoadSessions {
+            crate::tool_config::HostLoadSessions::default()
+        }
+        fn override_active(&mut self) -> bool {
+            let idx = self.step.min(self.verdicts.len().saturating_sub(1));
+            self.verdicts[idx].1
+        }
+        fn now_ns(&self) -> u64 {
+            self.now
+        }
+        fn sleep(&mut self, how_long: Duration) {
+            self.now = self.now.saturating_add(how_long.as_nanos() as u64);
+            self.step += 1;
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = temp.path();
+    let launch_dir = Dir::open_pool(&lease_dir(cfg), Pool::Launch).unwrap();
+    let policy = LaunchPolicy {
+        slots: 2,
+        wait_hard: Duration::from_secs(5),
+        poll: Duration::from_secs(1),
+    };
+
+    // 1. Severe pressure with no override -> never overflows, gives up at wait_hard.
+    let mut rec = record(301, "run:severe", Priority::Run, 1);
+    rec.pool = Pool::Launch;
+    let mut ports = ScriptedLaunchPorts {
+        now: 1_000_000_000,
+        step: 0,
+        verdicts: vec![(verdict(Tier::Severe, false), false)],
+    };
+    let res = acquire_launch(&launch_dir, &rec, &policy, &mut ports).unwrap();
+    assert!(matches!(res, LaunchAcquired::GaveUp { .. }), "{res:?}");
+
+    // 2. Severe pressure -> human override on step 2 -> wakes and grants slot.
+    let mut ports = ScriptedLaunchPorts {
+        now: 1_000_000_000,
+        step: 0,
+        verdicts: vec![
+            (verdict(Tier::Severe, false), false),
+            (verdict(Tier::Severe, false), true),
+        ],
+    };
+    let res = acquire_launch(&launch_dir, &rec, &policy, &mut ports).unwrap();
+    match res {
+        LaunchAcquired::Granted {
+            grant, overridden, ..
+        } => {
+            assert!(overridden);
+            assert_eq!(grant.slot, 1);
+            drop(grant);
+        }
+        other => panic!("expected Granted via override, got {other:?}"),
+    }
+
+    // 3. Enqueue & cancel UI ticket removes it from the queue cleanly.
+    let enqueued = enqueue_launch_ticket(
+        cfg,
+        "TaskHandoffForm".to_string(),
+        "claude:severe".to_string(),
+        "/work".to_string(),
+        Priority::Run,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(launch_dir.board(&Own::default()).waiters.len(), 1);
+    assert!(cancel_launch_ticket(cfg, &enqueued.ticket_name).unwrap());
+    assert!(launch_dir.board(&Own::default()).waiters.is_empty());
+
+    // 4. Override signal file round-trips on disk.
+    publish_override_signal(cfg, 5_000);
+    assert!(override_active_on_disk(cfg, 4_000));
+    assert!(!override_active_on_disk(cfg, 6_000));
 }

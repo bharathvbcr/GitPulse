@@ -28,6 +28,8 @@
   let activity = $state<Record<string, TerminalContext | null>>({});
   /** Builds waiting for a slot, read with the host contexts; empty when it could not be read. */
   let buildQueue = $state<LeaseWaiter[]>([]);
+  /** Agent launches waiting for a launch slot; empty when it could not be read. */
+  let launchQueue = $state<LeaseWaiter[]>([]);
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
   // The hover menu (search, quick-launch, host-context polling) loads as its
@@ -88,6 +90,7 @@
       openTabs: openDockTabs,
       checkouts: $repoStore.openTabs ?? [],
       buildQueue,
+      launchQueue,
     }),
   );
   let pillLabel = $derived.by(() => {
@@ -243,6 +246,7 @@
       onToggleDock={toggleDock}
       onActivity={(patch) => { activity = { ...untrack(() => activity), ...patch }; }}
       onBuildQueue={(queue) => { buildQueue = queue; }}
+      onLaunchQueue={(queue) => { launchQueue = queue; }}
       onLaunchingChange={(busy) => { menuLaunching = busy; }}
     />
   {/if}

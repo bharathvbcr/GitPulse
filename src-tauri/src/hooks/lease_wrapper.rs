@@ -819,31 +819,79 @@ fn exec(
     std::io::Error::last_os_error()
 }
 
-/// `(program, args)` when this process was started as a lease wrapper:
-/// as `cargo` / `go` (a link in `lease-bin`), or as
-/// `gitpulse-hook lease [--] <program> <args>`.
-pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
+/// `(pool, source, program, args)` when this process was started as a lease
+/// wrapper: as `cargo` / `go` (a link in `lease-bin`), or as
+/// `waylode-hook lease [--pool=build|launch] [--source=<name>] [--] <program> <args>`.
+pub fn invocation_with_pool(
+    argv: &[OsString],
+) -> Option<(lease::Pool, Option<String>, String, Vec<OsString>)> {
     let name = Path::new(argv.first()?)
         .file_name()?
         .to_string_lossy()
         .into_owned();
     if PROGRAMS.contains(&name.as_str()) {
-        return Some((name, argv[1..].to_vec()));
+        return Some((lease::Pool::Build, None, name, argv[1..].to_vec()));
     }
     if argv.get(1).map(OsString::as_os_str) != Some(OsStr::new(SUBCOMMAND)) {
         return None;
     }
-    let rest = &argv[2..];
-    let rest = match rest.first() {
-        Some(first) if first == "--" => &rest[1..],
-        _ => rest,
-    };
+    let mut rest = &argv[2..];
+    let mut pool = lease::Pool::Build;
+    let mut source: Option<String> = None;
+    while let Some(first) = rest.first() {
+        let s = first.to_string_lossy();
+        if s == "--" {
+            rest = &rest[1..];
+            break;
+        } else if let Some(val) = s.strip_prefix("--pool=") {
+            pool = match val {
+                "launch" => lease::Pool::Launch,
+                _ => lease::Pool::Build,
+            };
+            rest = &rest[1..];
+        } else if s == "--pool" {
+            if let Some(val) = rest.get(1) {
+                pool = match val.to_string_lossy().as_ref() {
+                    "launch" => lease::Pool::Launch,
+                    _ => lease::Pool::Build,
+                };
+                rest = &rest[2..];
+            } else {
+                break;
+            }
+        } else if let Some(val) = s.strip_prefix("--source=") {
+            if !val.trim().is_empty() {
+                source = Some(val.to_string());
+            }
+            rest = &rest[1..];
+        } else if s == "--source" {
+            if let Some(val) = rest.get(1) {
+                let v = val.to_string_lossy().into_owned();
+                if !v.trim().is_empty() {
+                    source = Some(v);
+                }
+                rest = &rest[2..];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
     let program = rest.first()?.to_string_lossy().into_owned();
     let program = Path::new(&program)
         .file_name()?
         .to_string_lossy()
         .into_owned();
-    Some((program, rest[1..].to_vec()))
+    Some((pool, source, program, rest[1..].to_vec()))
+}
+
+/// `(program, args)` when this process was started as a lease wrapper:
+/// as `cargo` / `go` (a link in `lease-bin`), or as
+/// `gitpulse-hook lease [--] <program> <args>`.
+pub fn invocation(argv: &[OsString]) -> Option<(String, Vec<OsString>)> {
+    let (_pool, _source, program, args) = invocation_with_pool(argv)?;
+    Some((program, args))
 }
 
 fn say_stderr(line: &str) {
@@ -930,6 +978,8 @@ fn template(label: String) -> LeaseRecord {
         tier_at_grant: None,
         verdict_unavailable_reason: None,
         overflow: false,
+        pool: lease::Pool::Build,
+        source: None,
     }
     .bounded()
 }
@@ -997,8 +1047,132 @@ fn label_of(program: &str, args: &[OsString]) -> String {
 /// itself never comes back here, it replaces this process.
 pub fn maybe_run() -> Option<i32> {
     let argv: Vec<OsString> = std::env::args_os().collect();
-    let (program, args) = invocation(&argv)?;
-    Some(run(&program, &args))
+    let (pool, source, program, args) = invocation_with_pool(&argv)?;
+    match pool {
+        lease::Pool::Build => Some(run(&program, &args)),
+        lease::Pool::Launch => Some(run_launch(&program, &args, source)),
+    }
+}
+
+struct LiveLaunchWrapperPorts {
+    config_dir: Option<PathBuf>,
+}
+
+impl lease::LaunchPorts for LiveLaunchWrapperPorts {
+    fn load(&mut self) -> Load {
+        match availability_live() {
+            Availability::Verdict { verdict, .. } => Load::Verdict(verdict),
+            Availability::Unavailable(why) => Load::Unknown(why),
+        }
+    }
+
+    fn sessions_config(&mut self) -> crate::tool_config::HostLoadSessions {
+        crate::tool_config::host_load_sessions()
+    }
+
+    fn override_active(&mut self) -> bool {
+        let now_ms = Clock::now().wall_ms;
+        self.config_dir
+            .as_deref()
+            .is_some_and(|cfg| lease::override_active_on_disk(cfg, now_ms))
+    }
+
+    fn now_ns(&self) -> u64 {
+        Clock::now().mono_ns
+    }
+
+    fn sleep(&mut self, how_long: Duration) {
+        std::thread::sleep(how_long);
+    }
+}
+
+fn run_launch(program: &str, args: &[OsString], source: Option<String>) -> i32 {
+    let config = crate::tool_config::default_config_dir();
+    let own_exe = std::env::current_exe().unwrap_or_default();
+    let mut skip: Vec<PathBuf> = Vec::new();
+    if let Some(config) = &config {
+        skip.push(lease::bin_dir(config));
+    }
+    if let Some(bin) = crate::env_compat::var_os_compat(BIN_ENV, LEGACY_BIN_ENV) {
+        skip.push(PathBuf::from(bin));
+    }
+    let real =
+        std::env::var_os("PATH").and_then(|path| resolve_program(program, &path, &skip, &own_exe));
+    let Some(real) = real else {
+        say_stderr(&format!(
+            "waylode-hook lease --pool=launch: no {program} found on PATH; nothing was run"
+        ));
+        return 127;
+    };
+    let label = label_of(program, args);
+    let mut tpl = template(label);
+    tpl.pool = lease::Pool::Launch;
+    tpl.source = Some(source.unwrap_or_else(|| "cli".to_string()));
+    let tpl = tpl.bounded();
+    let opened = match config.as_ref().map(|c| lease::lease_dir(c)) {
+        Some(path) => Dir::open_pool(&path, lease::Pool::Launch),
+        None => Err("there is no per-user config directory (HOME unset)".to_string()),
+    };
+    let dir = match opened {
+        Ok(dir) => dir,
+        Err(why) => {
+            say_stderr(&format!(
+                "waylode: launch broker unavailable ({why}); starting {program} without a launch slot."
+            ));
+            return finish(
+                exec(&real, program, args, std::env::vars_os().collect()),
+                &real,
+            );
+        }
+    };
+    let settings = crate::tool_config::host_load_leases();
+    let policy = lease::LaunchPolicy {
+        slots: lease::DEFAULT_LAUNCH_SLOTS,
+        wait_hard: Duration::from_secs(settings.wait_hard_s),
+        poll: env_ms(POLL_ENV, LEGACY_POLL_ENV, Duration::from_secs(1), 5, 10_000),
+    };
+    let mut ports = LiveLaunchWrapperPorts {
+        config_dir: config.clone(),
+    };
+    let acquired = match lease::acquire_launch(&dir, &tpl, &policy, &mut ports) {
+        Ok(acquired) => acquired,
+        Err(why) => {
+            say_stderr(&format!(
+                "waylode: launch broker error ({why}); starting {program} without a launch slot."
+            ));
+            return finish(
+                exec(&real, program, args, std::env::vars_os().collect()),
+                &real,
+            );
+        }
+    };
+    match acquired {
+        lease::LaunchAcquired::Granted { grant, .. } => {
+            // Keep the launch slot lock open across exec so the kernel drops it
+            // when the launched process exits.
+            let _ = grant.keep_for_exec();
+            let code = finish(
+                exec(&real, program, args, std::env::vars_os().collect()),
+                &real,
+            );
+            drop(grant);
+            code
+        }
+        lease::LaunchAcquired::Cancelled { waited } => {
+            say_stderr(&format!(
+                "waylode: queued launch for {program} was cancelled after {}s; nothing was started.",
+                waited.as_secs()
+            ));
+            75
+        }
+        lease::LaunchAcquired::GaveUp { waited, .. } => {
+            say_stderr(&format!(
+                "waylode: no launch slot became available after {}s while the host was under pressure; nothing was started.",
+                waited.as_secs()
+            ));
+            75
+        }
+    }
 }
 
 fn run(program: &str, args: &[OsString]) -> i32 {

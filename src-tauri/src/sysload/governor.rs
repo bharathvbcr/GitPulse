@@ -1876,6 +1876,17 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
         grant_session_override()?;
         admitted.push("The next agent launch is admitted over the session cap.".to_string());
     }
+    if !admitted.is_empty() {
+        let expires_wall_ms = crate::sysload::Clock::now()
+            .wall_ms
+            .saturating_add(OVERRIDE_WINDOW.as_millis() as u64);
+        if let Some(cfg) = crate::tool_config::default_config_dir() {
+            crate::sysload::lease::publish_override_signal(&cfg, expires_wall_ms);
+        } else {
+            #[cfg(unix)]
+            crate::sysload::lease::wake_waiters();
+        }
+    }
     Ok(admitted.join(" "))
 }
 
