@@ -53,4 +53,23 @@ describe("AttentionInbox", () => {
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(body).toMatch(/<span[^>]*aria-hidden="true"[^>]*>[\s\S]*?<svg[^>]*aria-label="Waylode"/);
   });
+
+  it("tracks loader loading state, shows Skeleton while loading, and disables Refresh during reads", () => {
+    expect(source).toContain("onLoadingChange: (next) => { loading = next; }");
+    expect(source).toContain("disabled={busy || loading}");
+    expect(source).toContain("{#if result === null && loading}");
+    expect(source).toContain("<Skeleton");
+    expect(source).toContain('data-testid="attention-inbox-loading"');
+  });
+
+  it("renders errors, notices, and empty states using .gp-notice and EmptyState instead of bare alerts or None", () => {
+    expect(source).toContain('class="gp-notice inbox-banner" data-tone="danger" role="alert"');
+    expect(source).toContain('class="gp-notice inbox-banner" data-tone="warn" role="status"');
+    expect(source).toContain(">Try again</button>");
+    expect(source).toContain(">Refresh inbox</button>");
+    expect(source).toContain("<EmptyState");
+    expect(source).not.toContain('<p class="empty">None</p>');
+    expect(source).not.toContain('<div role="alert">{error}</div>');
+    expect(source).not.toContain('<p role="status">{notice}</p>');
+  });
 });

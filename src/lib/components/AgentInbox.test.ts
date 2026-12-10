@@ -561,5 +561,17 @@ describe("AgentInbox", () => {
     expect(replyHtml).toContain('data-testid="timeline-mobile-origin-badge"');
     expect(replyHtml).toContain("Selected option: Option A");
   });
+
+  it("renders Skeleton placeholders instead of flashing No threads found while loading a repository", () => {
+    const html = render(AgentInbox, {
+      props: { repoPath: "/tmp/example-repo" },
+    }).body;
+    expect(html).toContain('data-testid="loading-threads"');
+    expect(html).toContain('aria-label="Loading content"');
+    expect(html).not.toContain('data-testid="empty-threads"');
+    expect(html).not.toContain("No threads found");
+    // Refresh button should be disabled while the initial read is loading.
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-label="Refresh inbox"|<button[^>]*aria-label="Refresh inbox"[^>]*disabled=""/);
+  });
 });
 

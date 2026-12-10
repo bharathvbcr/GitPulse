@@ -158,6 +158,87 @@ describe("createLiveLoader", () => {
     vi.advanceTimersByTime(1000);
     expect(gates).toHaveLength(0);
   });
+
+  it("reports loading transitions across reads, coalesced re-runs, errors, resets, and dispose", async () => {
+    const events: boolean[] = [];
+    const gates: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
+    let canRun = true;
+    const loader = createLiveLoader<string>({
+      canRun: () => canRun,
+      read: () =>
+        new Promise<void>((resolve, reject) => {
+          gates.push({ resolve, reject });
+        }),
+      onError: () => {},
+      onLoadingChange: (next) => events.push(next),
+    });
+
+    // Normal read: true -> false
+    const first = loader.load("first");
+    expect(events).toEqual([true]);
+    gates[0].resolve();
+    await first;
+    expect(events).toEqual([true, false]);
+
+    // Coalesced read mid-flight stays loading without flickering false in between
+    events.length = 0;
+    const second = loader.load("second");
+    void loader.load("third");
+    expect(events).toEqual([true]);
+    gates[1].resolve();
+    await second;
+    await Promise.resolve();
+    expect(events).toEqual([true]);
+    expect(gates).toHaveLength(3);
+    gates[2].resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events).toEqual([true, false]);
+
+    // Rejected read clears loading
+    events.length = 0;
+    const failing = loader.load("err");
+    expect(events).toEqual([true]);
+    gates[3].reject(new Error("boom"));
+    await failing;
+    expect(events).toEqual([true, false]);
+
+    // Reset clears loading immediately when no new load starts
+    events.length = 0;
+    const orphaned = loader.load("orphan");
+    expect(events).toEqual([true]);
+    canRun = false;
+    loader.reset();
+    expect(events).toEqual([true, false]);
+    gates[4].resolve();
+    await orphaned;
+    expect(events).toEqual([true, false]);
+
+    // Reset followed immediately by a new load while orphaned read is still in flight
+    events.length = 0;
+    canRun = true;
+    const stale = loader.load("stale");
+    loader.reset();
+    void loader.load("fresh");
+    expect(events).toEqual([true, false, true]);
+    gates[5].resolve();
+    await stale;
+    await Promise.resolve();
+    expect(gates).toHaveLength(7);
+    expect(events).toEqual([true, false, true]);
+    gates[6].resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events).toEqual([true, false, true, false]);
+
+    // Dispose clears loading immediately
+    events.length = 0;
+    const closing = loader.load("closing");
+    expect(events).toEqual([true]);
+    loader.dispose();
+    expect(events).toEqual([true, false]);
+    gates[7].resolve();
+    await closing;
+    expect(events).toEqual([true, false]);
+  });
 });
 
 /**

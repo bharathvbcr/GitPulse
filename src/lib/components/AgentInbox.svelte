@@ -74,6 +74,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
@@ -182,6 +183,7 @@
       withdrawReason = "";
       replyText = "";
       busy = false;
+      loading = Boolean(activeRepo);
       if (activeRepo) {
         void refreshInbox();
       }
@@ -213,6 +215,7 @@
   let statusFilter = $state<"all" | "open" | "answered" | "withdrawn">("all");
   let searchQuery = $state<string>("");
   let replyText = $state<string>("");
+  let loading = $state<boolean>(untrack(() => !initialThreads && Boolean(repoPath)));
   let busy = $state<boolean>(false);
   let error = $state<string>("");
   let notice = $state<string>("");
@@ -297,7 +300,7 @@
     if (!requestedRepo) return;
     const epoch = ++refreshEpoch;
     inFlightRefreshRepo = requestedRepo;
-    busy = true;
+    loading = true;
     error = "";
     try {
       const res = await invoke<InboxSnapshot>("cmd_inbox_read", {
@@ -329,7 +332,7 @@
     } finally {
       if (epoch === refreshEpoch) {
         inFlightRefreshRepo = null;
-        busy = false;
+        loading = false;
       }
     }
   }
@@ -568,6 +571,7 @@
     }
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -613,7 +617,6 @@
       const body = JSON.stringify(payload);
       const toAgent = newAskToAgent.trim() || null;
 
-      let expectedEpoch = startEpoch;
       if (targetRepo) {
         await invoke<InboxMessageReceipt>("cmd_inbox_post", {
           repoPath: targetRepo,
@@ -676,7 +679,7 @@
         error = failure("post", "the structured ask", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -694,6 +697,7 @@
       return;
     }
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -710,9 +714,9 @@
       if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
         return;
       }
-      const expectedPostRefreshEpoch = refreshEpoch + 1;
+      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
         return;
       }
       if (res?.thread_key) {
@@ -728,7 +732,7 @@
         error = failure("break down", "the task", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -852,6 +856,7 @@
     if (!targetThread || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     const provider = kickoffProvider;
     const mode = kickoffMode;
     busy = true;
@@ -870,9 +875,9 @@
         return;
       }
       if (targetRepo) {
-        const expectedPostRefreshEpoch = refreshEpoch + 1;
+        expectedEpoch = refreshEpoch + 1;
         await refreshInbox();
-        if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+        if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
           return;
         }
       } else if (res.handoffMessage) {
@@ -890,7 +895,7 @@
         error = failure("kick off", "the agent session", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -956,6 +961,7 @@
     if (!selectedThread || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -986,9 +992,9 @@
       if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
         return;
       }
-      const expectedPostRefreshEpoch = refreshEpoch + 1;
+      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
         return;
       }
       notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
@@ -997,7 +1003,7 @@
         error = failure("apply", "the subtasks from mobile companion", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -1201,11 +1207,11 @@
         class="gp-icon-btn"
         data-size="sm"
         onclick={() => refreshInbox()}
-        disabled={busy}
+        disabled={busy || loading}
         aria-label="Refresh inbox"
         title="Refresh inbox"
       >
-        <RefreshCw class="w-3.5 h-3.5 {busy ? 'animate-spin' : ''}" />
+        <RefreshCw class="w-3.5 h-3.5 {busy || loading ? 'animate-spin' : ''}" />
       </button>
     </div>
   </header>
@@ -1633,7 +1639,11 @@
           />
         </div>
       {/if}
-      {#if filteredThreads.length === 0}
+      {#if loading && threads.length === 0}
+        <div class="p-2" data-testid="loading-threads">
+          <Skeleton variant="card" count={3} />
+        </div>
+      {:else if filteredThreads.length === 0}
         <div data-testid="empty-threads">
           <EmptyState
             compact
