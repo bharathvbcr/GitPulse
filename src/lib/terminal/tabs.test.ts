@@ -104,13 +104,20 @@ describe("terminal tab model", () => {
     expect(next.tabs.at(-1)).toMatchObject({ taskRunId: "fresh" });
   });
 
-  it("carries the checkout a hosted launch runs in, and never onto a reattached session", () => {
+  it("carries the checkout a hosted launch or reattached worktree session runs in, while omitting startDir on attach", () => {
     const hosted = openTab(initialState(), "claude", { runId: "r", title: "T", checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
     expect(hosted.tabs.at(-1)).toMatchObject({ checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
     const own = openTab(initialState(), "claude", { runId: "r", title: "T" });
     expect(own.tabs.at(-1)).not.toHaveProperty("checkout");
-    const attached = openTab(initialState(), "shell", { runId: "x", title: "T", attach: { sessionId: "s-1" }, checkout: "/elsewhere" });
-    expect(attached.tabs.at(-1)).not.toHaveProperty("checkout");
+    const attached = openTab(initialState(), "shell", {
+      runId: "x",
+      title: "T",
+      attach: { sessionId: "s-1" },
+      checkout: "/repo/.gitpulse/worktrees/b",
+      startDir: "pkg",
+    });
+    expect(attached.tabs.at(-1)).toMatchObject({ attachSessionId: "s-1", checkout: "/repo/.gitpulse/worktrees/b" });
+    expect(attached.tabs.at(-1)).not.toHaveProperty("startDir");
   });
 
   it("stops at the user's limit, read when asked", () => {

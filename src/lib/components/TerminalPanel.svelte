@@ -137,7 +137,7 @@
     nextSplitChildGrids,
     SplitSeqBook,
   } from "../terminal/splitChildGrid";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
+  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, peekAdoptedSession, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
@@ -1169,6 +1169,14 @@
         tabs: next.tabs.map((tab) => (tab.id === tabId && tab.launcher === "file" ? { ...tab, kept: true } : tab)),
       };
     }
+    if (meta.checkout) {
+      next = {
+        ...next,
+        tabs: next.tabs.map((tab) =>
+          tab.id === tabId && !tab.checkout ? { ...tab, checkout: meta.checkout } : tab,
+        ),
+      };
+    }
     return next;
   }
 
@@ -1238,20 +1246,23 @@
               (meta.checkout !== undefined && sameRepo(fact.repoPath, meta.checkout, pathOpts))),
           splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
           maxTabs: MAX_STRIP_TABS,
+          allowBrowser: $hostPlatform.browser_sessions,
         });
         if (plan.tabs.length > 0) {
           const built = buildRestoredStrip(plan);
-          let next = built.state;
-          for (const entry of plan.tabs) {
-            const id = built.idMap.get(entry.oldId);
-            if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+          if (built.state.tabs.length > 0) {
+            let next = built.state;
+            for (const entry of plan.tabs) {
+              const id = built.idMap.get(entry.oldId);
+              if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+            }
+            // Tabs opened while the host was being listed (a request's, the fallback
+            // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
+            tabState = mergeRestoredTabs(next, tabState, fallbackShellId, MAX_STRIP_TABS);
+            restoredIdMap = built.idMap;
+            deferredTabs = built.deferred;
+            restored = true;
           }
-          // Tabs opened while the host was being listed (a request's, the fallback
-          // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
-          tabState = mergeRestoredTabs(next, tabState, fallbackShellId, MAX_STRIP_TABS);
-          restoredIdMap = built.idMap;
-          deferredTabs = built.deferred;
-          restored = true;
         }
       } catch {
         /* localStorage unavailable: nothing to restore */
@@ -1418,30 +1429,38 @@
             continue;
           }
           if (meta.backendSessionId) {
-            const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
-            if (reclaimed && repoPath && sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
-              const attached = openAttachedChildTab(nextState, {
-                sessionId: reclaimed.sessionId,
-                parentSessionId: meta.parentSessionId,
-                launcher: reclaimed.launcher,
-                title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
-                focus: false,
-              });
-              if (attached.id) {
-                let hydrated = attached.state;
-                if (!meta.parentSessionId && reclaimed.title) {
-                  hydrated = setTabTitle(hydrated, attached.id, reclaimed.title);
+            const candidate = peekAdoptedSession(meta.backendSessionId);
+            const ownedHere =
+              Boolean(candidate && repoPath) &&
+              (sameRepo(candidate!.repoPath, repoPath as string, pathOpts) ||
+                (meta.checkout !== undefined && sameRepo(candidate!.repoPath, meta.checkout, pathOpts)));
+            if (ownedHere) {
+              const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
+              if (reclaimed) {
+                const attached = openAttachedChildTab(nextState, {
+                  sessionId: reclaimed.sessionId,
+                  parentSessionId: meta.parentSessionId,
+                  launcher: reclaimed.launcher,
+                  title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
+                  checkout: meta.checkout,
+                  focus: false,
+                });
+                if (attached.id) {
+                  let hydrated = attached.state;
+                  if (!meta.parentSessionId && reclaimed.title) {
+                    hydrated = setTabTitle(hydrated, attached.id, reclaimed.title);
+                  }
+                  nextState = applyPersistedLeafMeta(hydrated, attached.id, meta);
+                  paneIdMap.set(leafId, attached.id);
+                  usedCurrentTabs.add(attached.id);
+                  continue;
                 }
-                nextState = applyPersistedLeafMeta(hydrated, attached.id, meta);
-                paneIdMap.set(leafId, attached.id);
-                usedCurrentTabs.add(attached.id);
-                continue;
               }
             }
           }
-          // After a restore a session leaf whose session is gone has no tab; pairing
-          // it with any other tab of its launcher would split the wrong session.
-          if (restoredIdMap && meta.backendSessionId) continue;
+          // A session leaf whose session is gone has no tab; pairing it with
+          // any other tab of its launcher would split the wrong session.
+          if (meta.backendSessionId) continue;
           const fallbackExisting = nextState.tabs.find(
             (tab) => !usedCurrentTabs.has(tab.id) && tab.launcher === meta.launcher,
           );
