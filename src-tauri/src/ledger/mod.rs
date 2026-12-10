@@ -2094,7 +2094,10 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
     let result = with_conn(&draft.repo_path, |conn| insert(conn, &event));
 
     match &result {
-        Ok(cursor) => announce(&draft.repo_path, *cursor),
+        Ok(cursor) => {
+            announce(&draft.repo_path, *cursor);
+            transcript_fts::notify_repo_activity(&draft.repo_path);
+        }
         // The entry is already in the ledger: nothing was lost.
         Err(e) if e.code == "duplicate_reflog" => {}
         Err(_) => {
