@@ -13,11 +13,14 @@
   import {
     Bot,
     ChevronDown,
+    ChevronRight,
     ChevronsUpDown,
     FolderTree,
     ListChecks,
     Maximize2,
     Minimize2,
+    PanelBottom,
+    PanelRight,
     PictureInPicture2,
     Pin,
     Check,
@@ -35,6 +38,7 @@
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
+  import { TERMINAL_DOCK_PRESETS_MIN_WIDTH, type TerminalDockWidthPreset } from "../terminal/dockMetrics";
   import type { TabKind } from "../terminal/tabs";
   import type { HostOS } from "../platform";
 
@@ -90,6 +94,11 @@
     onToggleSessionList: () => void;
     dockMode?: "docked" | "overlay";
     onToggleDockMode?: () => void;
+    dockPosition?: "bottom" | "right" | "overlay";
+    onToggleDockPosition?: () => void;
+    dockWidth?: number;
+    activeWidthPreset?: TerminalDockWidthPreset | null;
+    onSelectWidthPreset?: (preset: TerminalDockWidthPreset) => void;
     canTabOptions?: boolean;
     tabOptionsOpen?: boolean;
     onTabOptions?: () => void;
@@ -134,6 +143,11 @@
     onToggleSessionList,
     dockMode = "docked",
     onToggleDockMode,
+    dockPosition = "bottom",
+    onToggleDockPosition,
+    dockWidth,
+    activeWidthPreset = null,
+    onSelectWidthPreset,
     canTabOptions = false,
     tabOptionsOpen = false,
     onTabOptions,
@@ -149,6 +163,16 @@
 
   const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
   const SECTION_ICONS = { shell: SquareTerminal, agents: Bot, files: FolderTree, console: ListChecks } as const;
+  const WIDTH_PRESETS: readonly { id: TerminalDockWidthPreset; label: string; title: string }[] = [
+    { id: "compact", label: "Compact", title: "Compact width (360px)" },
+    { id: "split", label: "Split", title: "Split-pane width (720px)" },
+    { id: "wide", label: "Wide", title: "Wide width (60% of workspace)" },
+  ];
+  const showWidthPresets = $derived(
+    dockPosition === "right" &&
+      Boolean(onSelectWidthPreset) &&
+      (dockWidth === undefined || dockWidth >= TERMINAL_DOCK_PRESETS_MIN_WIDTH),
+  );
 
   /** Lenses are pressed while showing; the Explorer toggle while its tree is on screen. */
   function pressed(id: DockSection): boolean {
@@ -279,7 +303,7 @@
 {/snippet}
 
 <div class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0" data-testid="dock-header">
-  <div class="flex flex-1 items-center gap-2 min-w-0">
+  <div class="flex flex-1 items-center gap-2 min-w-[8.5rem]">
     <!-- Shell is the workspace and Agents and Console are lenses over it: one
          pressed-button track for where the dock is. Explorer is not a place
          the dock goes but the file tree beside Shell's panes, so it is its
@@ -355,6 +379,26 @@
   </div>
 
   <div class="flex items-center gap-1 shrink-0">
+    {#if showWidthPresets && onSelectWidthPreset}
+      <div
+        class="gp-segmented shrink-0 @max-[380px]:hidden"
+        role="group"
+        aria-label="Dock width presets"
+        data-testid="dock-width-presets"
+      >
+        {#each WIDTH_PRESETS as preset (preset.id)}
+          <button
+            type="button"
+            aria-pressed={activeWidthPreset === preset.id}
+            data-active={activeWidthPreset === preset.id ? "true" : "false"}
+            data-testid="dock-width-preset-{preset.id}"
+            class="gp-seg-btn text-micro! px-1.5! {FOCUS_RING}"
+            title={preset.title}
+            onclick={() => onSelectWidthPreset(preset.id)}
+          >{preset.label}</button>
+        {/each}
+      </div>
+    {/if}
     {#if section === "shell"}
       <button
         type="button"
@@ -364,6 +408,18 @@
         title="Find in terminal ({platformChord('⌘F', 'Ctrl+Shift+F', os)})"
         onclick={onFind}
       ><Search size={13} /></button>
+    {/if}
+    {#if onToggleDockPosition && dockPosition !== "overlay"}
+      <button
+        type="button"
+        class="gp-icon-btn {FOCUS_RING}"
+        aria-label={dockPosition === "right" ? "Move dock to bottom" : "Move dock to right"}
+        title={dockPosition === "right" ? "Move dock to bottom" : "Move dock to right"}
+        data-testid="dock-position-toggle"
+        onclick={onToggleDockPosition}
+      >
+        {#if dockPosition === "right"}<PanelBottom size={13} />{:else}<PanelRight size={13} />{/if}
+      </button>
     {/if}
     <button
       bind:this={overflowEl}
@@ -405,7 +461,7 @@
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
         onclick={onClose}
-      ><ChevronDown size={13} /></button>
+      >{#if dockPosition === "right"}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}</button>
     {/if}
   </div>
 </div>

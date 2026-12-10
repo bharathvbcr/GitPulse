@@ -307,3 +307,48 @@ describe("DockHeader overflow menu", () => {
     expect(source).toContain("use:portal={\"body\"}");
   });
 });
+
+describe("DockHeader right-dock presets and dock-edge toggle", () => {
+  it("renders Compact, Split, and Wide presets in right-dock mode when width >= 380px", () => {
+    const body = html({
+      dockPosition: "right",
+      dockWidth: 720,
+      activeWidthPreset: "split",
+      onSelectWidthPreset: () => {},
+    });
+    expect(body).toContain('data-testid="dock-width-presets"');
+    expect(body).toContain('data-testid="dock-width-preset-compact"');
+    expect(body).toContain('data-testid="dock-width-preset-split"');
+    expect(body).toContain('data-testid="dock-width-preset-wide"');
+    expect(tagOf(body, 'data-testid="dock-width-preset-split"')).toContain('aria-pressed="true"');
+    expect(tagOf(body, 'data-testid="dock-width-preset-compact"')).toContain('aria-pressed="false"');
+  });
+
+  it("hides width preset buttons automatically when the right dock is narrower than 380px", () => {
+    const narrow = html({
+      dockPosition: "right",
+      dockWidth: 360,
+      activeWidthPreset: "compact",
+      onSelectWidthPreset: () => {},
+    });
+    expect(narrow).not.toContain('data-testid="dock-width-presets"');
+
+    const bottom = html({
+      dockPosition: "bottom",
+      dockWidth: 720,
+      onSelectWidthPreset: () => {},
+    });
+    expect(bottom).not.toContain('data-testid="dock-width-presets"');
+  });
+
+  it("renders a dock-edge toggle synced with Bottom/Right placement and hides it in overlay mode", () => {
+    const right = html({ dockPosition: "right", onToggleDockPosition: () => {} });
+    expect(tagOf(right, 'data-testid="dock-position-toggle"')).toContain('aria-label="Move dock to bottom"');
+
+    const bottom = html({ dockPosition: "bottom", onToggleDockPosition: () => {} });
+    expect(tagOf(bottom, 'data-testid="dock-position-toggle"')).toContain('aria-label="Move dock to right"');
+
+    const overlay = html({ dockPosition: "overlay", onToggleDockPosition: () => {} });
+    expect(overlay).not.toContain('data-testid="dock-position-toggle"');
+  });
+});

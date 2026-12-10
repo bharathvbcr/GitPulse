@@ -1,12 +1,31 @@
 import { describe, expect, it } from "vitest";
 import {
+  TERMINAL_DOCK_COMPACT_WIDTH,
   TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
   TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
+  TERMINAL_DOCK_MAX_WIDTH_RATIO,
   TERMINAL_DOCK_MIN_HEIGHT,
+  TERMINAL_DOCK_MIN_VIEW_WIDTH,
+  TERMINAL_DOCK_MIN_WIDTH,
+  TERMINAL_DOCK_MIN_WIDTH_RATIO,
+  TERMINAL_DOCK_SPLIT_WIDTH,
+  activeTerminalDockPreset,
   clampTerminalDockHeight,
+  clampTerminalDockWidth,
+  clampTerminalDockWidthRatio,
   fitTerminalDockHeight,
+  fitTerminalDockWidth,
+  nudgedTerminalDockWidth,
   renderedTerminalDockCssHeight,
+  renderedTerminalDockCssWidth,
+  resolveTerminalDockWidth,
+  snapTerminalDockWidth,
   terminalDockCssHeight,
+  terminalDockCssWidth,
+  terminalDockPresetWidth,
+  terminalDockWidthRatioFor,
 } from "./dockMetrics";
 
 describe("clampTerminalDockHeight", () => {
@@ -118,5 +137,77 @@ describe("renderedTerminalDockCssHeight", () => {
     expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
     // A drag started from the expanded state is not what an expanded dock renders.
     expect(renderedTerminalDockCssHeight(true, 520, 300)).toBe(expanded);
+  });
+});
+
+describe("right-dock width metrics", () => {
+  it("clamps width within bounds and falls back to 440px on non-finite values", () => {
+    expect(clampTerminalDockWidth(100)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+    expect(clampTerminalDockWidth(5000)).toBe(TERMINAL_DOCK_MAX_WIDTH);
+    expect(clampTerminalDockWidth(Number.NaN)).toBe(TERMINAL_DOCK_DEFAULT_WIDTH);
+    expect(clampTerminalDockWidth(440.4)).toBe(440);
+    expect(clampTerminalDockWidth(440.6)).toBe(441);
+  });
+
+  it("clamps and computes proportional workspace ratios", () => {
+    expect(clampTerminalDockWidthRatio(null)).toBeNull();
+    expect(clampTerminalDockWidthRatio(0)).toBeNull();
+    expect(clampTerminalDockWidthRatio(Number.NaN)).toBeNull();
+    expect(clampTerminalDockWidthRatio(0.05)).toBe(TERMINAL_DOCK_MIN_WIDTH_RATIO);
+    expect(clampTerminalDockWidthRatio(0.95)).toBe(TERMINAL_DOCK_MAX_WIDTH_RATIO);
+    expect(terminalDockWidthRatioFor(720, 1280)).toBe(0.5625);
+    expect(terminalDockWidthRatioFor(720, 0)).toBeNull();
+  });
+
+  it("scales proportionally across displays without overflowing the workspace", () => {
+    const ratio = terminalDockWidthRatioFor(720, 1280);
+    expect(ratio).toBe(0.5625);
+    // Moving to a 2560px monitor scales proportionally.
+    expect(resolveTerminalDockWidth(720, ratio, 2560)).toBe(1440);
+    // Moving to a compact 800px workspace preserves at least TERMINAL_DOCK_MIN_VIEW_WIDTH.
+    const onLaptop = resolveTerminalDockWidth(720, ratio, 800);
+    expect(onLaptop).toBe(450);
+    expect(800 - onLaptop).toBeGreaterThanOrEqual(TERMINAL_DOCK_MIN_VIEW_WIDTH);
+    // Without a stored ratio, falls back to the stored pixel width fitted to the container.
+    expect(resolveTerminalDockWidth(440, null, 1000)).toBe(440);
+  });
+
+  it("snaps softly within 10px of 440px and 720px, and bypasses snapping when Alt is held", () => {
+    expect(snapTerminalDockWidth(448)).toEqual({ width: 440, snappedTo: 440 });
+    expect(snapTerminalDockWidth(430)).toEqual({ width: 440, snappedTo: 440 });
+    expect(snapTerminalDockWidth(429)).toEqual({ width: 429, snappedTo: null });
+    expect(snapTerminalDockWidth(712)).toEqual({ width: 720, snappedTo: 720 });
+    expect(snapTerminalDockWidth(730)).toEqual({ width: 720, snappedTo: 720 });
+    expect(snapTerminalDockWidth(731)).toEqual({ width: 731, snappedTo: null });
+    expect(snapTerminalDockWidth(715, { bypass: true })).toEqual({ width: 715, snappedTo: null });
+  });
+
+  it("nudges right-dock width on ArrowLeft (grow) and ArrowRight (shrink)", () => {
+    expect(nudgedTerminalDockWidth("ArrowLeft", 440)).toBe(464);
+    expect(nudgedTerminalDockWidth("ArrowRight", 440)).toBe(416);
+    expect(nudgedTerminalDockWidth("ArrowUp", 440)).toBeNull();
+  });
+
+  it("computes Compact (360px), Split (720px), and Wide (60%) presets and reaches 720px on a 1280px window", () => {
+    // 1280px window minus 360px default sidebar = 920px workspace row.
+    const workspaceOn1280 = 920;
+    expect(terminalDockPresetWidth("compact", workspaceOn1280)).toBe(TERMINAL_DOCK_COMPACT_WIDTH);
+    const splitWidth = fitTerminalDockWidth(terminalDockPresetWidth("split", workspaceOn1280), workspaceOn1280);
+    expect(splitWidth).toBe(TERMINAL_DOCK_SPLIT_WIDTH);
+    expect(splitWidth).toBeGreaterThanOrEqual(720);
+    expect(terminalDockPresetWidth("wide", 1000)).toBe(600);
+    expect(activeTerminalDockPreset(360, 1000)).toBe("compact");
+    expect(activeTerminalDockPreset(720, 1000)).toBe("split");
+    expect(activeTerminalDockPreset(600, 1000)).toBe("wide");
+    expect(activeTerminalDockPreset(500, 1000)).toBeNull();
+  });
+
+  it("renders CSS width from expanded, drag, ratio, and stored width in priority order", () => {
+    expect(renderedTerminalDockCssWidth(true, 500, 440, 0.5, 1000)).toBe(
+      terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0),
+    );
+    expect(renderedTerminalDockCssWidth(false, 520, 440, 0.5, 1000)).toBe(terminalDockCssWidth(520));
+    expect(renderedTerminalDockCssWidth(false, null, 440, 0.5, 1000)).toBe(terminalDockCssWidth(500));
+    expect(renderedTerminalDockCssWidth(false, null, 440, null, 1000)).toBe(terminalDockCssWidth(440));
   });
 });

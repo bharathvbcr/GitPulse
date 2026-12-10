@@ -629,6 +629,33 @@ export function minimumSplitHeight(
 }
 
 /**
+ * The width the pane area must be for every visible pane of a split layout to
+ * get at least `minPanePx`.
+ *
+ * Returns `0` for an unsplit or zoomed single pane so a narrow right dock can
+ * fit a single terminal without horizontal scrollbars. For side-by-side (`row`)
+ * splits, each side keeps at least `minPanePx` at its own share of the width so
+ * narrow docks scroll horizontally rather than collapsing panes.
+ */
+export function minimumSplitWidth(
+  root: SplitNode | null,
+  activeId: string | null,
+  zoomedPaneId: string | null = null,
+  minPanePx: number = MIN_PANE_WIDTH_PX,
+): number {
+  if (zoomApplies(root, activeId, zoomedPaneId) || !root || root.kind === "leaf") return 0;
+  const need = (node: SplitNode): number => {
+    if (node.kind === "leaf") return minPanePx;
+    const a = need(node.a);
+    const b = need(node.b);
+    if (node.direction === "col") return Math.max(a, b);
+    const r = clampSplitRatio(node.ratio);
+    return Math.max(a / r, b / (1 - r));
+  };
+  return Math.ceil(need(root));
+}
+
+/**
  * Spatial neighbor lookup (`⌘⌥←/→/↑/↓`) across arbitrary 2D split geometry.
  */
 export function adjacentPane(

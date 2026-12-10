@@ -204,6 +204,7 @@
     leafPaneIds,
     MAX_SPLIT_PANES,
     minimumSplitHeight,
+    minimumSplitWidth,
     movePaneToSplit,
     moveSplitGroupByStep,
     moveSplitGroupToStripEnd,
@@ -306,6 +307,7 @@
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { createMoveCoalescer } from "../terminal/fitSchedule";
+  import type { TerminalDockWidthPreset } from "../terminal/dockMetrics";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
 
   /** The shared wire shape; aliased for this panel's existing call sites. */
@@ -320,6 +322,11 @@
     onToggleExpanded,
     dockMode = "docked",
     onToggleDockMode,
+    dockPosition = "bottom",
+    onToggleDockPosition,
+    dockWidth,
+    activeWidthPreset = null,
+    onSelectWidthPreset,
     onGoToSession,
     onOpenInCodeView,
     onOpenExternalInCodeView,
@@ -338,6 +345,11 @@
     /** Whether the dock floats over the view or takes its own row; the dock owns the choice. */
     dockMode?: "docked" | "overlay";
     onToggleDockMode?: () => void;
+    dockPosition?: "bottom" | "right" | "overlay";
+    onToggleDockPosition?: () => void;
+    dockWidth?: number;
+    activeWidthPreset?: TerminalDockWidthPreset | null;
+    onSelectWidthPreset?: (preset: TerminalDockWidthPreset) => void;
     /**
      * Brings a session from the cross-repository Sessions list on screen,
      * switching repository tabs when it lives in another one.
@@ -995,6 +1007,8 @@
   const activeSplitSlot = $derived(activeId ? splitSlotByTabId[activeId] ?? null : null);
   /** The pane canvas's least height; below it the pane area scrolls (`minimumSplitHeight`). */
   const paneCanvasMinHeight = $derived(minimumSplitHeight(splitRoot, activeId, zoomedPaneId));
+  /** The pane canvas's least width when split; below it the pane area scrolls horizontally. */
+  const paneCanvasMinWidth = $derived(minimumSplitWidth(splitRoot, activeId, zoomedPaneId));
   const visibleFileTab = $derived(
     tabState.tabs.find(
       (tab) =>
@@ -5278,6 +5292,11 @@
     onToggleSessionList={toggleSessionList}
     {dockMode}
     onToggleDockMode={onToggleDockMode}
+    {dockPosition}
+    {onToggleDockPosition}
+    {dockWidth}
+    {activeWidthPreset}
+    {onSelectWidthPreset}
     canTabOptions={Boolean(activeId) && section === "shell"}
     tabOptionsOpen={tabOptions}
     onTabOptions={showTabOptions}
@@ -7796,7 +7815,12 @@
       <!-- Pane boxes are fractions of this canvas, which is never shorter
            than every pane's minimum: a short dock scrolls its panes instead
            of squeezing a split to grids with no rows. Sash drags measure it. -->
-      <div bind:this={panesContainerEl} class="terminal-panes-canvas relative h-full" style:min-height={`${paneCanvasMinHeight}px`}>
+      <div
+        bind:this={panesContainerEl}
+        class="terminal-panes-canvas relative h-full"
+        style:min-height={`${paneCanvasMinHeight}px`}
+        style:min-width={paneCanvasMinWidth > 0 ? `${paneCanvasMinWidth}px` : undefined}
+      >
       {#if !repoPath}
         <div class="h-full flex items-center justify-center text-textMuted text-xs">
           Open a repository to start a shell.

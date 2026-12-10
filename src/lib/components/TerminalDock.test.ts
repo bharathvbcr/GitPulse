@@ -4,7 +4,14 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  terminalDockCssHeight,
+  terminalDockCssWidth,
+} from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -329,5 +336,42 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect([...result.hosted].filter((id) => id !== "tab-5" && id !== "tab-6")).toHaveLength(
       MAX_HOSTED_IDLE_PANELS,
     );
+  });
+});
+
+describe("TerminalDock right-dock resize, presets, and motion", () => {
+  it("renders a left-edge vertical separator, left-side rounded corners, and CSS width when docked right", () => {
+    interfaceStore.reset();
+    interfaceStore.setTerminalDockPosition("right");
+    try {
+      const body = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(body).toContain('data-dock-position="right"');
+      expect(body).toContain("rounded-l-lg");
+      expect(body).not.toContain("rounded-t-lg");
+      expect(body).toContain('aria-orientation="vertical"');
+      expect(body).not.toContain('aria-orientation="horizontal"');
+      expect(body).toContain('data-testid="terminal-dock-width-separator"');
+      expect(body).toContain('data-testid="dock-width-presets"');
+      expect(body).toContain('data-testid="dock-position-toggle"');
+      expect(body).toContain(`width: ${terminalDockCssWidth(TERMINAL_DOCK_DEFAULT_WIDTH)}`);
+    } finally {
+      interfaceStore.reset();
+    }
+  });
+
+  it("tracks horizontal m41 in inFlightOffset and commits width + ratio on drag end, double-click, and keyboard nudge", () => {
+    expect(source).toContain("const x = matrix.m41;");
+    expect(source).toContain("renderedTerminalDockCssWidth(");
+    expect(source).toContain("snapTerminalDockWidth(raw, { bypass: moveEvent.altKey })");
+    expect(source).toContain('data-testid="terminal-dock-width-readout"');
+    expect(source).toContain("ondblclick={resetDockWidth}");
+    expect(source).toContain("nudgedTerminalDockWidth(event.key, width, TERMINAL_DOCK_RESIZE_STEP)");
+    // Pointer move during width drag never writes to interfaceStore directly.
+    const widthDrag = source.slice(source.indexOf("function startWidthDrag("), source.indexOf("function resetDockWidth("));
+    const moveBlock = widthDrag.slice(widthDrag.indexOf("const move ="), widthDrag.indexOf("const end ="));
+    expect(moveBlock).not.toContain("interfaceStore.");
+    expect(widthDrag).toContain("commitDragWidth();");
   });
 });

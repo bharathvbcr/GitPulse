@@ -19,6 +19,7 @@ import {
   swapPanes,
   visiblePaneIds,
   minimumSplitHeight,
+  minimumSplitWidth,
   MIN_PANE_HEIGHT_PX,
   MIN_PANE_WIDTH_PX,
   normalizeSplitGroups,
@@ -63,6 +64,32 @@ describe("minimumSplitHeight", () => {
     for (const box of Object.values(computeSplitLayout(root, "p1").panes)) {
       expect(box.height * total).toBeGreaterThanOrEqual(min - 1e-9);
     }
+  });
+});
+
+describe("minimumSplitWidth", () => {
+  const min = MIN_PANE_WIDTH_PX;
+
+  it("returns 0 for no split, a lone leaf, or a zoomed pane so single panes never scroll horizontally", () => {
+    expect(minimumSplitWidth(null, "p1")).toBe(0);
+    expect(minimumSplitWidth(null, null)).toBe(0);
+    const root = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    expect(minimumSplitWidth(root, "p1", "p1")).toBe(0);
+  });
+
+  it("requires 2 * MIN_PANE_WIDTH_PX (720px) for a balanced row split and MIN_PANE_WIDTH_PX for a col split", () => {
+    const row = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    expect(minimumSplitWidth(row, "p1")).toBe(2 * min);
+    const col = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(minimumSplitWidth(col, "p1")).toBe(min);
+  });
+
+  it("honours an uneven row split ratio so the narrower side still gets its minimum width", () => {
+    const uneven = splitPane(null, "p1", "p2", "row", "after", 0.25);
+    const total = minimumSplitWidth(uneven, "p1");
+    const boxes = computeSplitLayout(uneven, "p1").panes;
+    for (const id of ["p1", "p2"]) expect(boxes[id].width * total).toBeGreaterThanOrEqual(min - 1e-9);
+    expect(total).toBe(Math.ceil(min / 0.25));
   });
 });
 
