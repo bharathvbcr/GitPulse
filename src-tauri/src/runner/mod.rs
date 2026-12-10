@@ -33,6 +33,6 @@ pub use registry::{Origin, Runner, Session, SessionState, SshRef};
 pub use service::{start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec};
 pub use types::{
     ApprovalList, ApprovalView, CheckStatus, CloudVmView, EndedApproval, ProbeCheck,
-    ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
-    StopOutcome, TeardownOutcome, TickReport,
+    ProvisionBudgetView, RunnerAliasPreflight, RunnerProbe, RunnerSession, RunnerStarted,
+    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome, TickReport,
 };

@@ -1093,6 +1093,7 @@ pub fn run() {
             cmd_tracker_import_jira,
             cmd_runner_status,
             cmd_runner_list,
+            cmd_runner_preflight_alias,
             cmd_runner_add,
             cmd_runner_probe,
             cmd_runner_remove,

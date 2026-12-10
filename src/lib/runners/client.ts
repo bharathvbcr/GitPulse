@@ -53,6 +53,14 @@ export interface RunnerView {
   sessions: number;
 }
 
+/** Advisory local SSH config preflight for an `~/.ssh/config` host alias. */
+export interface RunnerAliasPreflight {
+  host: string;
+  port: string;
+  known_hosts_present: boolean;
+  scan_blocked_reason: string | null;
+}
+
 export interface RunnerSession {
   id: string;
   runner_id: string;
@@ -187,15 +195,55 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+const CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(kind: string | undefined): boolean {
+  return Boolean(kind && (kind.startsWith("ssh-") || kind.startsWith("ecdsa-")) && !kind.includes("-cert-"));
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an out-of-band pinned SSH host public key in two-token (`<type> <base64> [comment]`)
+ * or three-token (`<host> <type> <base64> [comment]`) form, rejecting certificate types (`-cert-`),
+ * `@` markers, empty/over-long input, and control characters.
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
   if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (isPlainHostKeyType(parts[0])) {
+    return isBase64Token(parts[1]);
+  }
+  if (parts.length >= 3 && !parts[0].startsWith("@") && isPlainHostKeyType(parts[1])) {
+    return isBase64Token(parts[2]);
+  }
+  return false;
+}
+
+/**
+ * Validates a literal-host `@cert-authority <host> <key-type> <base64> [comment]` pin line.
+ * Rejects wildcards, host lists, negations, hashed patterns, and certificate key types.
+ */
+export function isValidHostCaLineFormat(raw: string): boolean {
+  const text = raw.trim();
+  if (!text || text.length > 2048 || /[\u0000-\u001f\u007f]/.test(text)) return false;
+  const parts = text.split(/\s+/);
+  if (parts.length < 4) return false;
+  const [marker, pattern, keyType, keyB64] = parts;
+  if (marker !== "@cert-authority") return false;
+  if (!pattern || /[,!*?|]/.test(pattern)) return false;
+  if (!keyType || !CA_KEY_TYPES.has(keyType)) return false;
+  return isBase64Token(keyB64);
 }
 
 export function formatCentsUsd(cents: number): string {
@@ -217,6 +265,13 @@ export function getRunnerStatus(): Promise<RunnerStatus> {
 
 export function listRunners(): Promise<RunnerView[]> {
   return invoke<RunnerView[]>("cmd_runner_list");
+}
+
+/** Inspects `~/.ssh/config` and `known_hosts` locally without connecting or scanning. */
+export function preflightRunnerAlias(alias: string): Promise<RunnerAliasPreflight> {
+  return invoke<RunnerAliasPreflight>("cmd_runner_preflight_alias", {
+    alias: alias.trim(),
+  });
 }
 
 export function addRunner(
