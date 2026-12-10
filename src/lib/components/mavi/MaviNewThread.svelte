@@ -61,6 +61,8 @@
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
+  import { reportPanelError } from "../../diagnostics/report";
+  import { failureLine } from "../../ui/copy/describeFailure";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -464,7 +466,7 @@
     try {
       probe = await maviClient.sshProbe(host.trim(), dir.trim());
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       probing = false;
     }
@@ -519,7 +521,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(failureLine("Couldn't attach files", reportPanelError("mavi", e)));
     }
   }
 
@@ -528,7 +530,7 @@
       const drafts = await readBrowserFiles(files);
       mergeIncomingAttachments(drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(failureLine("Couldn't attach files", reportPanelError("mavi", e)));
     }
   }
 
@@ -539,7 +541,7 @@
         if (picked.length === 0) return;
         mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
       } catch (e) {
-        toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+        toastStore.warning(failureLine("Couldn't pick files", reportPanelError("mavi", e)));
       }
     } else {
       fileInputEl?.click();
@@ -666,7 +668,7 @@
       });
       onStarted(key);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       starting = false;
     }

@@ -58,6 +58,9 @@
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { reportPanelError } from "../../diagnostics/report";
+  import { describeFailure, failureLine } from "../../ui/copy/describeFailure";
+  import Skeleton from "../Skeleton.svelte";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
@@ -116,6 +119,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let retryingThreadError = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -333,7 +337,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(failureLine("Couldn't pick files", reportPanelError("mavi", e)));
     }
   }
 
@@ -356,7 +360,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(failureLine("Couldn't attach files", reportPanelError("mavi", e)));
     }
   }
 
@@ -365,7 +369,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(failureLine("Couldn't attach files", reportPanelError("mavi", e)));
     }
   }
 
@@ -465,6 +469,21 @@
         (summary?.touched.length ?? 0) > 0),
   );
   let showNew = $derived(composing || maviStore.records.length === 0 || !record);
+  let threadError = $derived.by(() => {
+    if (!record) return null;
+    const raw = maviStore.errors[record.key];
+    if (!raw) return null;
+    const kind = maviStore.errorKinds[record.key];
+    const action =
+      kind === "replay"
+        ? { verb: "load", object: "this thread" }
+        : kind === "queue"
+          ? { verb: "send", object: "queued messages" }
+          : kind === "send"
+            ? { verb: "send", object: "your message" }
+            : { verb: "update", object: "this thread" };
+    return describeFailure(action, raw);
+  });
   $effect(() => onComposing?.(showNew));
 
   // Which open requests are on screen in this pane. The composer's "waiting
@@ -552,9 +571,19 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = reportPanelError("mavi", e);
     } finally {
       resuming = false;
+    }
+  }
+
+  async function retryThreadError(key: string) {
+    if (retryingThreadError) return;
+    retryingThreadError = true;
+    try {
+      await maviStore.retryError(key);
+    } finally {
+      retryingThreadError = false;
     }
   }
 </script>
@@ -738,7 +767,9 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      <div class="flex-1 min-h-0 overflow-hidden mavi-lane w-full py-4" data-testid="mavi-pane-loading">
+        <Skeleton variant="pane-shell" />
+      </div>
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -766,8 +797,38 @@
           onOpenAttachment={openAttachmentFile}
         />
       {/key}
-      {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+      {#if threadError}
+        <div class="mavi-lane w-full pb-2">
+          <div class="gp-notice items-center" data-tone="danger" role="alert" data-testid="mavi-thread-error">
+            <div class="min-w-0 flex-1 text-meta">
+              <div class="font-medium">{threadError.headline}</div>
+              {#if threadError.detail}<div class="text-textMuted">{threadError.detail}</div>{/if}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={retryingThreadError}
+                data-testid="mavi-thread-error-retry"
+                onclick={() => void retryThreadError(record.key)}
+              >
+                {threadError.retryLabel}
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={retryingThreadError}
+                data-testid="mavi-thread-error-dismiss"
+                onclick={() => maviStore.clearError(record.key)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -825,7 +886,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = reportPanelError("mavi", e);
                     });
                   }}
                 />
@@ -858,7 +919,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = reportPanelError("mavi", e);
                     });
                   }}
                 />

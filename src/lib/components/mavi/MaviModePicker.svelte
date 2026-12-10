@@ -21,6 +21,7 @@
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
+  import { reportPanelError } from "../../diagnostics/report";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import Checkbox from "../Checkbox.svelte";
@@ -142,7 +143,7 @@
       close();
       restoreFocusTo(triggerEl);
     } catch (e) {
-      localError = e instanceof Error ? e.message : String(e);
+      localError = reportPanelError("mavi", e);
     } finally {
       submitting = false;
     }

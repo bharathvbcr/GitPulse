@@ -19,6 +19,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
+  import { reportPanelError } from "../../diagnostics/report";
   import MaviHunks from "./MaviHunks.svelte";
 
   let {
@@ -62,7 +63,7 @@
     try {
       await onAnswer(decision, decision === "deny" ? note : undefined);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       busy = false;
       pendingDecision = null;

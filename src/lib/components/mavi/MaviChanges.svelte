@@ -17,6 +17,9 @@
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
+  import Skeleton from "../Skeleton.svelte";
+  import { reportPanelError } from "../../diagnostics/report";
+  import { describeFailure, type FailureCopy } from "../../ui/copy/describeFailure";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
@@ -55,7 +58,9 @@
    * Patches of unattributed files, read on demand. Keyed by session, path and
    * the last turn that moved the file, so a later turn reads it again.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<
+    Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: FailureCopy } | "loading">
+  >({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -71,17 +76,27 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    const current = fetched[key];
+    if (current === "loading") return;
+    if (current !== undefined && !force) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      const reason = reportPanelError("mavi", e);
+      fetched[key] = { error: describeFailure({ verb: "load", object: "this diff" }, reason) };
     }
+  }
+
+  function retryPatch(change: FileChange) {
+    const key = patchKey(change);
+    delete fetched[key];
+    void loadPatch(change, true);
   }
 
   function toggle(change: FileChange) {
@@ -258,9 +273,23 @@
                 {@const patch = fetched[patchKey(change)]}
                 <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
                 {#if patch === "loading" || patch === undefined}
-                  <p class="text-meta text-textMuted">Reading the change…</p>
+                  <Skeleton variant="diff-hunks" count={3} />
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <div class="gp-notice items-center" data-tone="danger" role="alert" data-testid="mavi-change-diff-error">
+                    <div class="min-w-0 flex-1 text-meta">
+                      <div class="font-medium">{patch.error.headline}</div>
+                      {#if patch.error.detail}<div class="text-textMuted">{patch.error.detail}</div>{/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-size="sm"
+                      data-testid="mavi-change-diff-retry"
+                      onclick={() => retryPatch(change)}
+                    >
+                      {patch.error.retryLabel}
+                    </button>
+                  </div>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

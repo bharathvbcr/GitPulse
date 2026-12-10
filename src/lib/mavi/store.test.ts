@@ -875,4 +875,81 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("formats object-shaped IPC rejections cleanly and routes JS runtime faults to Diagnostics under 'mavi'", async () => {
+    const store = await freshStore();
+    const { diagnostics } = await import("../diagnostics/diagnostics");
+    const { INTERNAL_ERROR_COPY } = await import("../ui/formatError");
+    const { get } = await import("svelte/store");
+    diagnostics.clear();
+
+    // Object-shaped IPC rejection renders readable JSON instead of "[object Object]".
+    host.sendError = { code: "E_BUSY", detail: "host overloaded" } as unknown as Error;
+    const key1 = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "first" });
+    expect(store.errors[key1]).toBe('{"code":"E_BUSY","detail":"host overloaded"}');
+    expect(store.errors[key1]).not.toContain("[object Object]");
+    expect(store.errorKinds[key1]).toBe("send");
+
+    // JavaScript runtime fault displays INTERNAL_ERROR_COPY and logs once under "mavi".
+    diagnostics.clear();
+    const fault = new TypeError("Cannot read properties of undefined (reading 'invoke')");
+    host.sendError = fault;
+    const key2 = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "second" });
+    expect(store.errors[key2]).toBe(INTERNAL_ERROR_COPY);
+    const entries = get(diagnostics).filter((entry) => entry.source === "mavi");
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.message).toContain("Cannot read properties of undefined");
+  });
+
+  it("retries failed replay, initial send, and queue flush via retryError, and dismisses via clearError", async () => {
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+
+    // 1. Initial send failure -> retryError sends draft and clears error + draft.
+    host.sendError = new Error("Transient send error");
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "Retry me" });
+    expect(store.errors[key]).toBe("Transient send error");
+    expect(store.errorKinds[key]).toBe("send");
+    expect(store.drafts[key]).toBe("Retry me");
+
+    host.sendError = null;
+    await store.retryError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.errorKinds[key]).toBeUndefined();
+    expect(store.drafts[key]).toBeUndefined();
+    expect(host.sent.at(-1)).toEqual({ id: "s1", text: "Retry me" });
+
+    // 2. Replay failure -> retryError re-fetches events and clears error.
+    vi.mocked(maviClient.events).mockRejectedValueOnce({ code: "E_REPLAY" });
+    delete store.timelines[key];
+    await store.open(key);
+    expect(store.errors[key]).toBe('{"code":"E_REPLAY"}');
+    expect(store.errorKinds[key]).toBe("replay");
+
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "Replayed", turn: 1 }) }] });
+    await store.retryError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.timelines[key]?.items.some((i) => i.kind === "user" && i.text === "Replayed")).toBe(true);
+
+    // 3. Queue flush failure -> retryError flushes queue; clearError dismisses.
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "queued msg");
+    host.sendError = new Error("Still running");
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 99 }));
+    await vi.waitFor(() => expect(store.errors[key]).toBe("Still running"));
+    expect(store.errorKinds[key]).toBe("queue");
+
+    store.clearError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.errorKinds[key]).toBeUndefined();
+
+    // Even after clearError, if error re-occurs, retryError recovers it.
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 100 }));
+    await vi.waitFor(() => expect(store.errors[key]).toBe("Still running"));
+    host.sendError = null;
+    await store.retryError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual([]);
+    expect(host.sent.at(-1)).toEqual({ id: "s1", text: "queued msg" });
+  });
 });

@@ -13,6 +13,7 @@
   import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
+  import { reportPanelError } from "../../diagnostics/report";
 
   let {
     tool,
@@ -59,7 +60,7 @@
     try {
       await action();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       busy = false;
     }

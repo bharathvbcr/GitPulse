@@ -7,6 +7,7 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { reportPanelError } from "../diagnostics/report";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
@@ -223,6 +224,7 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
   errors = $state<Record<string, string>>({});
+  errorKinds = $state<Record<string, "replay" | "send" | "queue">>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -558,10 +560,13 @@ class MaviStore {
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
+      delete this.errors[record.key];
+      delete this.errorKinds[record.key];
     } catch (error) {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = reportPanelError("mavi", error);
+      this.errorKinds[record.key] = "replay";
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -615,7 +620,8 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = reportPanelError("mavi", error);
+      this.errorKinds[record.key] = "send";
     }
     return record.key;
   }
@@ -633,6 +639,7 @@ class MaviStore {
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
+    delete this.errorKinds[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
@@ -854,6 +861,7 @@ class MaviStore {
       else await maviClient.send(record.sessionId, outgoing);
       this.#dropDelivered(key, shared);
       delete this.errors[key];
+      delete this.errorKinds[key];
       this.#saveUnsent();
     } catch (error) {
       // Not sent (a turn the agent started itself, say): the messages go back
@@ -862,7 +870,8 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = reportPanelError("mavi", error);
+      this.errorKinds[key] = "queue";
     } finally {
       this.#flushing.delete(key);
     }
@@ -953,11 +962,48 @@ class MaviStore {
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
-        this.summaryErrors[key] = error instanceof Error ? error.message : String(error);
+        this.summaryErrors[key] = reportPanelError("mavi", error);
       }
       return null;
     } finally {
       delete this.summarizing[key];
+    }
+  }
+
+  /** Clears a thread's inline error banner. */
+  clearError(key: string): void {
+    delete this.errors[key];
+    delete this.errorKinds[key];
+  }
+
+  /** Retries the failed operation recorded for `key` (replay, queued flush, or initial send). */
+  async retryError(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const kind = this.errorKinds[key];
+    delete this.errors[key];
+    delete this.errorKinds[key];
+    if (kind === "queue" || (!kind && (this.queues[key]?.length ?? 0) > 0)) {
+      await this.#flushQueue(key);
+      return;
+    }
+    if (kind === "send") {
+      const draft = this.drafts[key] ?? "";
+      const draftAtts = this.draftAttachments[key] ? [...this.draftAttachments[key]] : [];
+      if (!draft.trim() && draftAtts.length === 0) return;
+      try {
+        await this.send(key, draft, draftAtts);
+        if (this.drafts[key] === draft) delete this.drafts[key];
+        if (draftAtts.length > 0) delete this.draftAttachments[key];
+        this.#saveUnsent();
+      } catch (error) {
+        this.errors[key] = reportPanelError("mavi", error);
+        this.errorKinds[key] = "send";
+      }
+      return;
+    }
+    if (record.sessionId) {
+      await this.#load(record);
     }
   }
 
@@ -987,6 +1033,7 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.errorKinds[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);

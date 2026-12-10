@@ -14,6 +14,7 @@
   import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
+  import { reportPanelError } from "../../diagnostics/report";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
@@ -426,7 +427,7 @@
       }
       queueMicrotask(fit);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       sending = false;
     }
@@ -437,7 +438,7 @@
     try {
       await onStop();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     }
   }
 
@@ -449,7 +450,7 @@
       await onChangeMode(next, acknowledged);
     } catch (e) {
       if (acknowledged) throw e;
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       changingMode = false;
     }
