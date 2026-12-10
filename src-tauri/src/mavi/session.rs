@@ -103,6 +103,7 @@ pub struct MaviSummary {
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub phase: MaviPhase,
     pub conversation_id: Option<String>,
     pub pending: usize,
@@ -211,6 +212,7 @@ pub(crate) struct Session {
     pub backend: MaviBackend,
     pub target: MaviTarget,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub started_at_ms: u64,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
@@ -279,7 +281,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
     ) -> Result<Arc<Session>, String> {
-        Self::spawn_with_reconnect(id, target, mode, model, command, emit, history, None)
+        Self::spawn_with_reconnect(id, target, mode, model, None, command, emit, history, None)
     }
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
@@ -290,6 +292,7 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
+        effort: Option<String>,
         mut command: Command,
         emit: Emit,
         history: super::history::History,
@@ -320,6 +323,7 @@ impl Session {
             backend: MaviBackend::Claude,
             target,
             model,
+            effort,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
@@ -461,6 +465,7 @@ impl Session {
             backend,
             target,
             model,
+            effort: None,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
@@ -717,6 +722,7 @@ impl Session {
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
+            effort: self.effort.clone(),
             phase: core.phase,
             conversation_id: core.conversation_id.clone(),
             pending: core.pending.len(),
@@ -2222,6 +2228,7 @@ read hold
             },
             "ask".into(),
             None,
+            None,
             initial,
             emit,
             super::super::history::History::default(),
@@ -2302,6 +2309,7 @@ exit 255
             },
             "edit".into(),
             None,
+            None,
             initial,
             emit,
             super::super::history::History::default(),
@@ -2355,6 +2363,7 @@ exit 255
             },
             "ask".into(),
             None,
+            None,
             initial,
             emit,
             super::super::history::History::default(),
@@ -2395,6 +2404,7 @@ exit 255
                 dir: "/srv/app".into(),
             },
             "ask".into(),
+            None,
             None,
             perm_cmd,
             emit2,
@@ -2476,6 +2486,7 @@ exit 255
                 dir: "/srv/app".into(),
             },
             "ask".into(),
+            None,
             None,
             command,
             emit,

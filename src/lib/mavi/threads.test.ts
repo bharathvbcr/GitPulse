@@ -78,6 +78,17 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("persists valid effort levels and drops unknown ones", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("with-effort", { effort: "xhigh", lastActivityAt: 10 }),
+      record("bad-effort", { effort: "turbo" as never, lastActivityAt: 5 }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read[0]!.effort).toBe("xhigh");
+    expect(read[1]!.effort).toBeUndefined();
+  });
 });
 
 describe("labels", () => {

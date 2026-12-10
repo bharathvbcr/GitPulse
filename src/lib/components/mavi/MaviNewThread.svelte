@@ -49,7 +49,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles } from "../../files/repoListing";
@@ -102,6 +102,14 @@
     "Review uncommitted changes",
   ] as const;
 
+  const EFFORT_LABELS: Record<EffortLevel, string> = {
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+
   function seededMode(): MaviModeId {
     try {
       return (effectiveMode(agentDefaults().defaults, "claude") ?? "ask") as MaviModeId;
@@ -116,9 +124,18 @@
       return "";
     }
   }
+  function seededEffortFor(kind: "claude" | "agy"): EffortLevel | "" {
+    try {
+      return modelChoiceOf(agentDefaults().defaults, kind).effort ?? "";
+    } catch {
+      return "";
+    }
+  }
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
+  let defaultClaudeEffort = $derived<EffortLevel | "">(modelChoiceOf($agentDefaultsStore.defaults, "claude").effort ?? "");
+  let defaultAgyEffort = $derived<EffortLevel | "">(modelChoiceOf($agentDefaultsStore.defaults, "agy").effort ?? "");
 
   let agentChosen = false;
   let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
@@ -152,6 +169,9 @@
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state<EffortLevel | "">(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
@@ -411,9 +431,13 @@
   }
 
   async function selectAgentModel(opt: AgentModelOption) {
+    const agentChanged = opt.agent !== agent;
     agentChosen = true;
     agent = opt.agent;
     model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+    if (agentChanged) {
+      effort = opt.agent === "claude" ? defaultClaudeEffort : defaultAgyEffort;
+    }
     if (opt.agent === "agy") {
       where = "local";
       acknowledged = false;
@@ -452,6 +476,7 @@
     agentChosen = true;
     agent = nextAgent;
     model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
+    effort = nextAgent === "claude" ? defaultClaudeEffort : defaultAgyEffort;
     if (nextAgent === "agy") {
       where = "local";
       acknowledged = false;
@@ -661,6 +686,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: effort || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -844,6 +870,9 @@
             <LauncherIcon kind={agent} size={13} />
             <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted">· {EFFORT_LABELS[effort]}</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -965,6 +994,45 @@
                     </button>
                   {/if}
                 </div>
+
+                {#if agent === "claude"}
+                  <div class="flex flex-col gap-1.5 pt-1">
+                    <div class="flex items-center justify-between gap-2 px-1">
+                      <span class="gp-label">Reasoning effort</span>
+                      {#if effort}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-variant="ghost"
+                          data-size="sm"
+                          onclick={() => (effort = "")}
+                        >
+                          Default
+                        </button>
+                      {/if}
+                    </div>
+                    <div
+                      class="gp-segmented w-full"
+                      data-size="sm"
+                      role="group"
+                      aria-label="Reasoning effort"
+                      data-testid="mavi-start-effort-selector"
+                    >
+                      {#each EFFORT_LEVELS as level (level)}
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1"
+                          data-active={effort === level}
+                          aria-pressed={effort === level}
+                          data-effort={level}
+                          onclick={() => (effort = effort === level ? "" : level)}
+                        >
+                          {EFFORT_LABELS[level]}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
           {/if}
