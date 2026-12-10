@@ -279,7 +279,7 @@
   subtitle={drawerSubtitle}
   testid="env-file-drawer"
   scrimDim="soft"
-  cardClass="max-w-xl! bg-background"
+  cardClass="max-w-144! bg-background"
   bodyClass="flex min-h-0 flex-col"
   onclose={handleClose}
 >
