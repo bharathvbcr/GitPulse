@@ -591,6 +591,70 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("the devcontainer setup calls the same installer", () => {
     expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
   });
+
+  it("downloads, verifies SHA-256, and installs the standalone CLI archive when a pinned release is configured", () => {
+    const s = sandbox();
+    const archiveSrc = path.join(s.dir, "cli-src");
+    mkdirSync(archiveSrc, { recursive: true });
+    for (const [bin, out] of [
+      ["devmap", "devmap 0.3.0 (store schema 30)"],
+      ["waylode-mcp", "waylode-mcp 0.2.0"],
+      ["waylode-hook", "waylode-hook 0.2.0"],
+    ]) {
+      const p = path.join(archiveSrc, bin);
+      writeFileSync(p, `#!/bin/bash\necho "${out}"\n`);
+      chmodSync(p, 0o755);
+    }
+    const tarball = path.join(s.dir, "waylode-cli.tar.gz");
+    expect(spawnSync("tar", ["-czf", tarball, "-C", archiveSrc, "waylode-mcp", "waylode-hook", "devmap"]).status).toBe(0);
+    const sha = spawnSync("sha256sum", [tarball], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0];
+    expect(sha).toMatch(/^[0-9a-f]{64}$/);
+
+    const curlLog = path.join(s.dir, "curl.log");
+    s.stub(
+      "curl",
+      `echo "$*" >> "${curlLog}"\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done\ncp "${tarball}" "$out"`,
+    );
+    const env = {
+      WAYLODE_CLI_RELEASE_TAG: "v0.2.0",
+      WAYLODE_CLI_RELEASE_SHA256: sha,
+    };
+    const first = s.run(setup, [], env);
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("waylode-mcp: AVAILABLE waylode-mcp 0.2.0");
+    expect(lastLine(first.stdout)).toMatch(/^devmap: AVAILABLE devmap 0\.3\.0 .*standalone CLI release v0\.2\.0/);
+    for (const bin of ["devmap", "waylode-mcp", "waylode-hook"]) {
+      const installed = path.join(s.home, "bin", bin);
+      expect(existsSync(installed), bin).toBe(true);
+      expect(lstatSync(installed).mode & 0o777).toBe(0o755);
+    }
+    expect(readFileSync(curlLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+    const second = s.run(setup, [], env);
+    expect(second.status).toBe(0);
+    expect(lastLine(second.stdout)).toMatch(/already installed from standalone CLI release v0\.2\.0/);
+    expect(readFileSync(curlLog, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("refuses a standalone CLI archive on SHA-256 mismatch without installing any binary", () => {
+    const s = sandbox();
+    const tarball = path.join(s.dir, "bad.tar.gz");
+    writeFileSync(tarball, "corrupted-bytes");
+    s.stub(
+      "curl",
+      `out=""\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done\ncp "${tarball}" "$out"`,
+    );
+    const env = {
+      WAYLODE_CLI_RELEASE_TAG: "v0.2.0",
+      WAYLODE_CLI_RELEASE_SHA256: "a".repeat(64),
+    };
+    const r = s.run(setup, [], env);
+    expect(r.status).toBe(0);
+    expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE: SHA-256 mismatch/);
+    expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
+    expect(existsSync(path.join(s.home, "bin/waylode-mcp"))).toBe(false);
+    expect(s.run(setup, ["--strict"], env).status).toBe(1);
+  });
 });
 
 describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifacts)", () => {

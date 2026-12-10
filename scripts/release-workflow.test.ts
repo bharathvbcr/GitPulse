@@ -175,13 +175,14 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "cli-release", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
     expect(needs("macos-frontend")).toEqual(["preflight"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
     expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
+    expect(needs("cli-release")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
@@ -201,7 +202,7 @@ describe("release workflow contracts", () => {
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
     // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle", "cli-release"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -214,9 +215,10 @@ describe("release workflow contracts", () => {
     // first attempt built. They have to outlive more than a day for that.
     expect(job("release")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    expect(job("cli-release")).toContain("retention-days: 7");
+    // publish and verify wait for the macOS installer and standalone CLI archives as they wait for the matrix.
+    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle", "cli-release"]);
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "cli-release", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -279,7 +281,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle, cli-release]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -332,7 +334,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -493,7 +495,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-release, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -647,4 +649,21 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(verify).toContain("needs.prepare.result");
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
+});
+
+it("builds headless standalone CLI archives with pinned devmap and gates packaging on check:vendor-schema", () => {
+  const cli = job("cli-release");
+  expect(cli).toContain("contents: read");
+  expect(cli).not.toContain("apt-get");
+  expect(cli).toContain("cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --target \"$TARGET\" --bin waylode-mcp --bin waylode-hook");
+  expect(cli).toContain('cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --target "$TARGET" --root "$root"');
+  const schemaCheck = cli.indexOf('PATH="$stage:$PATH" bun run check:vendor-schema');
+  const tarStep = cli.indexOf('tar -czf "$out/waylode-cli-$TARGET.tar.gz" -C "$stage" waylode-mcp waylode-hook devmap');
+  const uploadStep = cli.indexOf("- name: Upload Standalone CLI Archive Artifact");
+  expect(schemaCheck).toBeGreaterThan(0);
+  expect(tarStep).toBeGreaterThan(schemaCheck);
+  expect(uploadStep).toBeGreaterThan(tarStep);
+  for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]) {
+    expect(cli).toContain(`target: '${target}'`);
+  }
 });

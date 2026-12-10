@@ -908,9 +908,146 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Standalone headless CLI archives (`waylode-cli-<target>.tar.gz`) bundling
+  # `waylode-mcp`, `waylode-hook`, and the pinned schema-30 `devmap` binary.
+  # Built with `--no-default-features` so Linux runners need no Tauri, GTK, or
+  # WebKit system libraries. Packaging fails before upload if
+  # `scripts/check-vendor-schema.mjs` reports a schema mismatch.
+  cli-release:
+    name: Build Standalone CLI (${{ matrix.target }})
+    permissions:
+      contents: read
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: 'ubuntu-22.04'
+            target: 'x86_64-unknown-linux-gnu'
+          - runner: 'ubuntu-22.04-arm'
+            target: 'aarch64-unknown-linux-gnu'
+          - runner: 'macos-latest'
+            target: 'aarch64-apple-darwin'
+          - runner: 'macos-latest'
+            target: 'x86_64-apple-darwin'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.target }}
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-cli-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Build Headless CLI Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --target "$TARGET" --bin waylode-mcp --bin waylode-hook
+
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap-${{ matrix.target }}
+          key: devmap-${{ matrix.target }}-${{ env.DEVMAP_REV }}
+
+      - name: Install Pinned devmap
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap-$TARGET"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --target "$TARGET" --root "$root"
+          fi
+          "$root/bin/devmap" --version
+
+      - name: Verify Bundled devmap Schema And Package CLI Archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/waylode-cli-$TARGET"
+          out="$RUNNER_TEMP/cli-assets"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+          install -m 0755 "src-tauri/target/$TARGET/release/waylode-mcp" "$stage/waylode-mcp"
+          install -m 0755 "src-tauri/target/$TARGET/release/waylode-hook" "$stage/waylode-hook"
+          install -m 0755 "$HOME/.cache/gitpulse-ci/devmap-$TARGET/bin/devmap" "$stage/devmap"
+          resolved="$(PATH="$stage:$PATH" command -v devmap)"
+          if [ "$resolved" != "$stage/devmap" ]; then
+            echo "::error::Expected packaged devmap at $stage/devmap, resolved $resolved"
+            exit 1
+          fi
+          PATH="$stage:$PATH" bun run check:vendor-schema
+          COPYFILE_DISABLE=1 tar -czf "$out/waylode-cli-$TARGET.tar.gz" -C "$stage" waylode-mcp waylode-hook devmap
+          ls -lh "$out/waylode-cli-$TARGET.tar.gz"
+
+      - name: Keep the verified devmap build
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap-${{ matrix.target }}
+          key: devmap-${{ matrix.target }}-${{ env.DEVMAP_REV }}
+
+      - name: Upload Standalone CLI Archive Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-assets-${{ matrix.target }}
+          path: ${{ runner.temp }}/cli-assets
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, tests, prepare, release, macos-bundle, cli-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -946,6 +1083,13 @@ jobs:
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
 
+      - name: Download Standalone CLI Archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-assets-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
       - name: Upload Installers To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -956,7 +1100,7 @@ jobs:
           import { readdirSync } from "node:fs";
           import path from "node:path";
           import { parseTag } from "./scripts/check-release-version.mjs";
-          import { expectedInstallerNames } from "./scripts/check-release-assets.mjs";
+          import { expectedReleaseUploadNames } from "./scripts/check-release-assets.mjs";
 
           const repo = process.env.GH_REPO;
           const releaseId = process.env.RELEASE_ID;
@@ -964,7 +1108,7 @@ jobs:
           const parsed = parseTag(process.env.RELEASE_TAG ?? "");
           if (!parsed.ok) throw new Error(parsed.reason);
 
-          const expected = expectedInstallerNames(parsed.version);
+          const expected = expectedReleaseUploadNames(parsed.version);
           const actual = readdirSync(assetsDir).sort();
           if (JSON.stringify(actual) !== JSON.stringify(expected)) {
             throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
@@ -1084,7 +1228,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-release, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1117,6 +1261,7 @@ jobs:
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
+          echo "CLI release job result: ${{ needs.cli-release.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
@@ -1137,6 +1282,10 @@ jobs:
           fi
           if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
             echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.cli-release.result }}" != "success" ]; then
+            echo "::error::Standalone CLI archive build concluded ${{ needs.cli-release.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then

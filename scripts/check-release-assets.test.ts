@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
+  CLI_TARGETS,
   PLATFORM_INSTALLERS,
   bundleArgs,
   bundleSpecs,
@@ -18,7 +19,9 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedCliArchiveNames,
   expectedInstallerNames,
+  expectedReleaseUploadNames,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
@@ -137,11 +140,14 @@ describe("release asset completeness contract", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
+    const cliArchives = expectedCliArchiveNames();
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
+    expect(cliArchives).toHaveLength(CLI_TARGETS.length);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
+      .toEqual([...arm, ...cliArchives, ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+    expect(expectedReleaseUploadNames("0.0.3")).toEqual([...expectedInstallerNames("0.0.3"), ...cliArchives].sort());
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -256,7 +262,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(10 + CLI_TARGETS.length + 3);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Install DevMap for a Claude Code cloud environment, an SSH host, or the dev
-# container. Idempotent. One owner of the pin: DEVMAP_REV in
+# Install DevMap (and standalone Waylode CLI binaries when a pinned release
+# exists) for a Claude Code cloud environment, an SSH host, or the dev
+# container. Idempotent. One owner of the source pin: DEVMAP_REV in
 # .github/workflows/ci.yml (read from there, never copied into this file).
 #
-# DevMap is the only Waylode tool this can provide on Linux. `waylode-mcp`
-# (legacy `gitpulse-mcp`) has no published Linux build, so it is NOT installed
-# here; docs/CLOUD_SESSIONS.md describes building the headless one from source.
+# When WAYLODE_CLI_RELEASE_TAG and WAYLODE_CLI_RELEASE_SHA256 are pinned, this
+# script downloads and SHA-256 verifies the standalone `waylode-cli-<target>.tar.gz`
+# archive from GitPulse Releases (installing `waylode-mcp`, `waylode-hook`, and
+# `devmap` together with zero Rust compilation). Until a release is pinned, it
+# falls back to compiling `devmap-cli` at `DEVMAP_REV` from source;
+# docs/CLOUD_SESSIONS.md describes building headless `waylode-mcp` from source.
 #
 # Default exit status is 0 even when DevMap could not be installed (or anything
 # else went wrong), because a setup script that exits non-zero blocks the whole
@@ -30,6 +34,11 @@
 #   DEVMAP_DOWNLOAD_TIMEOUT     seconds for fetching ci.yml     (120)
 #   WAYLODE_RAW_BASE            where ci.yml is fetched from when the script is
 #                               pasted without the repo (fallback: GITPULSE_RAW_BASE)
+#   WAYLODE_CLI_RELEASE_TAG     pinned GitPulse release tag for standalone CLI
+#                               archive download (requires WAYLODE_CLI_RELEASE_SHA256)
+#   WAYLODE_CLI_RELEASE_SHA256  expected 64-hex SHA-256 of waylode-cli-<target>.tar.gz
+#   WAYLODE_RELEASE_BASE        release download base URL override (default:
+#                               https://github.com/bharathvbcr/GitPulse/releases/download)
 set -Eeuo pipefail
 
 STRICT="${DEVMAP_SETUP_STRICT:-0}"
@@ -56,7 +65,10 @@ INSTALL_TIMEOUT="${DEVMAP_INSTALL_TIMEOUT:-1800}"
 DOWNLOAD_TIMEOUT="${DEVMAP_DOWNLOAD_TIMEOUT:-120}"
 RAW_BASE_ENV="${WAYLODE_RAW_BASE:-${GITPULSE_RAW_BASE:-}}"
 RAW_BASE="${RAW_BASE_ENV:-https://raw.githubusercontent.com/bharathvbcr/GitPulse/main}"
+RELEASE_BASE="${WAYLODE_RELEASE_BASE:-https://github.com/bharathvbcr/GitPulse/releases/download}"
 DEVCOUNCIL_GIT="https://github.com/bharathvbcr/DevCouncil"
+CLI_RELEASE_TAG="${WAYLODE_CLI_RELEASE_TAG:-}"
+CLI_RELEASE_SHA256="${WAYLODE_CLI_RELEASE_SHA256:-}"
 
 # --- layout -----------------------------------------------------------------
 uid="$(id -u 2>/dev/null || echo 1)"
@@ -157,6 +169,98 @@ existing_stamp() {
     cat "$LEGACY_STAMP"
   fi
 }
+
+detect_cli_target() {
+  local os arch
+  os="$(uname -s 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+  case "$os:$arch" in
+    Linux:x86_64|Linux:amd64) echo "x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
+    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
+    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
+    *) return 1 ;;
+  esac
+}
+
+sha256_file() { # $1 = file
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+report_cli_ok() { # $1 = how
+  local devmap_ver mcp_ver
+  devmap_ver="$("$BIN_DIR/devmap" --version 2>&1 | head -n 1 || true)"
+  [ -n "$devmap_ver" ] || unavailable "installed devmap binary failed to run --version"
+  mcp_ver="$("$BIN_DIR/waylode-mcp" --version 2>&1 | head -n 1 || true)"
+  [ -n "$mcp_ver" ] || unavailable "installed waylode-mcp binary failed to run --version"
+  echo "waylode-mcp: AVAILABLE $mcp_ver at $BIN_DIR/waylode-mcp ($1)"
+  echo "devmap: AVAILABLE $devmap_ver at $BIN_DIR/devmap ($1)"
+  exit 0
+}
+
+# 0. Pinned standalone GitPulse CLI release archive (`waylode-cli-<target>.tar.gz`).
+if [ -n "$CLI_RELEASE_TAG" ]; then
+  if [ "${#CLI_RELEASE_SHA256}" -ne 64 ] || [ -n "${CLI_RELEASE_SHA256//[0-9a-f]/}" ]; then
+    unavailable "WAYLODE_CLI_RELEASE_TAG is set ($CLI_RELEASE_TAG) without a valid 64-character lowercase hex WAYLODE_CLI_RELEASE_SHA256"
+  fi
+  CLI_TARGET="$(detect_cli_target || true)"
+  if [ -z "$CLI_TARGET" ]; then
+    unavailable "no standalone CLI archive target for $(uname -s 2>/dev/null || echo unknown)/$(uname -m 2>/dev/null || echo unknown)"
+  fi
+  if [ -x "$BIN_DIR/devmap" ] && [ -x "$BIN_DIR/waylode-mcp" ] && [ -x "$BIN_DIR/waylode-hook" ] \
+    && [ "$(existing_stamp)" = "release $CLI_RELEASE_TAG $CLI_RELEASE_SHA256" ] \
+    && "$BIN_DIR/devmap" --version >/dev/null 2>&1 \
+    && "$BIN_DIR/waylode-mcp" --version >/dev/null 2>&1; then
+    report_cli_ok "already installed from standalone CLI release $CLI_RELEASE_TAG"
+  fi
+  mkdir -p "$BIN_DIR" "$STATE_DIR" 2>/dev/null || unavailable "cannot create $BIN_DIR or $STATE_DIR (not writable?)"
+  chmod 0755 "$STATE_DIR" 2>/dev/null || true
+  if ! command -v curl >/dev/null 2>&1; then
+    unavailable "curl not found (needed to download standalone CLI release $CLI_RELEASE_TAG)"
+  fi
+  cli_tmp="$(mktemp -d)" || unavailable "cannot create temp directory"
+  cli_asset="waylode-cli-${CLI_TARGET}.tar.gz"
+  cli_url="${RELEASE_BASE%/}/${CLI_RELEASE_TAG}/${cli_asset}"
+  cli_archive="$cli_tmp/$cli_asset"
+  cli_stage="$cli_tmp/unpacked"
+  mkdir -p "$cli_stage"
+  echo "setup: downloading $cli_asset ($CLI_RELEASE_TAG)" >&2
+  if ! run_bounded "$DOWNLOAD_TIMEOUT" curl -fsSL --proto '=https' --proto-redir '=https' --max-time "$DOWNLOAD_TIMEOUT" -o "$cli_archive" "$cli_url"; then
+    rm -rf "$cli_tmp"
+    unavailable "failed to download standalone CLI archive $cli_asset from $CLI_RELEASE_TAG"
+  fi
+  actual_sha="$(sha256_file "$cli_archive" || true)"
+  if [ -z "$actual_sha" ]; then
+    rm -rf "$cli_tmp"
+    unavailable "neither sha256sum nor shasum is available to verify $cli_asset"
+  fi
+  if [ "$actual_sha" != "$CLI_RELEASE_SHA256" ]; then
+    rm -rf "$cli_tmp"
+    unavailable "SHA-256 mismatch for $cli_asset (expected $CLI_RELEASE_SHA256, got $actual_sha)"
+  fi
+  if ! tar -xzf "$cli_archive" -C "$cli_stage"; then
+    rm -rf "$cli_tmp"
+    unavailable "failed to extract $cli_asset"
+  fi
+  for bin in devmap waylode-mcp waylode-hook; do
+    if [ ! -f "$cli_stage/$bin" ]; then
+      rm -rf "$cli_tmp"
+      unavailable "standalone CLI archive $cli_asset is missing $bin"
+    fi
+  done
+  for bin in devmap waylode-mcp waylode-hook; do
+    install -m 0755 "$cli_stage/$bin" "$BIN_DIR/$bin" || { rm -rf "$cli_tmp"; unavailable "cannot install $bin into $BIN_DIR"; }
+  done
+  rm -rf "$cli_tmp"
+  write_stamp "release $CLI_RELEASE_TAG $CLI_RELEASE_SHA256"
+  report_cli_ok "standalone CLI release $CLI_RELEASE_TAG"
+fi
 
 resolve_rev
 REV_OK=0
