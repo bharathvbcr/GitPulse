@@ -265,4 +265,59 @@ describe("CommitComposer", () => {
     }
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
+
+  it("guards commit submission and disables Commit anyway while a commit is in flight", () => {
+    const disabledDecl = source.slice(
+      source.indexOf("let commitDisabled = $derived("),
+      source.indexOf("let commitTitle = $derived("),
+    );
+    expect(disabledDecl).toContain("isCommitting");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitFn).toMatch(/async function handleCommit\([^)]*\)\s*\{\s*if \(isCommitting\) return;/);
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    const guardIdx = keydownFn.indexOf("if (isCommitting) return;");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(guardIdx).toBeLessThan(keydownFn.indexOf("includeUnstaged = true;"));
+    expect(guardIdx).toBeLessThan(keydownFn.indexOf("void handleCommit("));
+
+    const secretBranch = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretBranch).toContain("disabled={isCommitting}");
+  });
+
+  it("shows a spinning Loader, active label, and aria-busy on the Commit button while committing", () => {
+    const commitBtn = source.slice(
+      source.indexOf('data-commit-split'),
+      source.indexOf('data-commit-split-divider'),
+    );
+    expect(commitBtn).toContain("aria-busy={isCommitting}");
+    expect(commitBtn).toContain("{#if isCommitting}");
+    expect(commitBtn).toContain('<Loader size={12} class="animate-spin" />');
+    expect(commitBtn).toContain('"Committing all…"');
+    expect(commitBtn).toContain('"Committing…"');
+
+    const { body } = render(CommitComposer);
+    expect(body).toContain('aria-busy="false"');
+    expect(body).toContain("Commit (0)");
+  });
+
+  it("shows HookRunNotice after 1500ms by default while keeping afterMs configurable", () => {
+    const hookNoticeSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "HookRunNotice.svelte"),
+      "utf8",
+    );
+    expect(hookNoticeSource).toContain("afterMs = 1500");
+    expect(hookNoticeSource).toContain("afterMs?: number");
+    expect(hookNoticeSource).not.toContain("afterMs = 4000");
+  });
 });

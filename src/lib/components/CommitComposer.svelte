@@ -85,7 +85,7 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    isCommitting || !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
     nothingToCommit
@@ -235,6 +235,7 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
+    if (isCommitting) return;
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -266,6 +267,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (isCommitting) return;
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -494,6 +496,7 @@
           class="gp-btn"
           data-size="sm"
           data-variant="danger"
+          disabled={isCommitting}
           title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
           onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
         >
@@ -576,12 +579,18 @@
         type="button"
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
+        aria-busy={isCommitting}
         title={commitTitle}
         class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
         data-variant="primary"
       >
-        <Send size={12} />
-        <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {#if isCommitting}
+          <Loader size={12} class="animate-spin" />
+          <span>{quickCommit ? "Committing all…" : "Committing…"}</span>
+        {:else}
+          <Send size={12} />
+          <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {/if}
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->

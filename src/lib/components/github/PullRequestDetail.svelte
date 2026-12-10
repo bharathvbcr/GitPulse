@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Loader } from "@lucide/svelte";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -70,10 +71,13 @@
     onBusyChange?: (busy: boolean) => void;
   } = $props();
 
+  type PrActiveAction = "worktree" | "checkout" | "approve" | "comment" | "request_changes" | "merge";
+
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let busy = $state(false);
+  let activeAction = $state<PrActiveAction | null>(null);
+  const busy = $derived(activeAction !== null);
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
@@ -111,9 +115,13 @@
 
   const open = $derived(detail?.state === "OPEN");
 
-  async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
-    if (busy) return;
-    busy = true;
+  async function run(
+    action: Parameters<typeof confirmAndRunPrAction>[1],
+    done: string,
+    kind: Exclude<PrActiveAction, "worktree" | "checkout">,
+  ) {
+    if (busy || locked) return;
+    activeAction = kind;
     actionError = null;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
@@ -128,13 +136,13 @@
         ? failure("merge", `#${number}`, error)
         : failure("submit", "the review", error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   async function checkoutInPlace() {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "checkout";
     actionError = null;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
@@ -142,13 +150,13 @@
     } catch (error) {
       actionError = failure("check out", `#${number}`, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   async function openInWorktree() {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "worktree";
     actionError = null;
     try {
       const result = await openPullRequestWorktree(repoPath, number);
@@ -156,12 +164,12 @@
     } catch (error) {
       actionError = failure("open", `#${number} in a worktree`, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   function review(verdict: PrReviewVerdict) {
-    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
+    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.", verdict);
   }
 
   function merge() {
@@ -169,6 +177,7 @@
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
       `Merged #${number}.`,
+      "merge",
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
@@ -177,7 +186,8 @@
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
-  let sendingComments = $state(false);
+  let sendingTarget = $state<"terminal" | "mavi" | null>(null);
+  const sendingComments = $derived(sendingTarget !== null);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -192,7 +202,8 @@
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
     if (prComments.length === 0 || sendingComments) return;
-    sendingComments = true;
+    sendingTarget = target;
+    actionError = null;
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
@@ -208,9 +219,25 @@
             ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
             : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
         );
+      } else {
+        const message = !res.text
+          ? "Review comments could not be formatted to send."
+          : target === "mavi"
+            ? "Couldn't open Mavi composer with review comments."
+            : "Couldn't send review comments to an agent.";
+        actionError = message;
+        if (!res.text) {
+          toastStore.error(message);
+        }
       }
+    } catch (error) {
+      const message = target === "mavi"
+        ? failure("open", "Mavi composer", error)
+        : failure("send", "review comments to an agent", error);
+      actionError = message;
+      toastStore.error(message);
     } finally {
-      sendingComments = false;
+      sendingTarget = null;
     }
   }
 
@@ -337,20 +364,32 @@
               data-variant="primary"
               data-size="sm"
               disabled={sendingComments}
+              aria-busy={sendingTarget === "terminal"}
               data-testid="pr-send-review-comments"
               onclick={() => void sendPrCommentsToAgent("terminal")}
             >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              {#if sendingTarget === "terminal"}
+                <Loader size={12} class="animate-spin" />
+                <span>Sending…</span>
+              {:else}
+                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              {/if}
             </button>
             <button
               type="button"
               class="gp-btn"
               data-size="sm"
               disabled={sendingComments}
+              aria-busy={sendingTarget === "mavi"}
               data-testid="pr-send-review-comments-mavi"
               onclick={() => void sendPrCommentsToAgent("mavi")}
             >
-              Send to Mavi
+              {#if sendingTarget === "mavi"}
+                <Loader size={12} class="animate-spin" />
+                <span>Opening Mavi…</span>
+              {:else}
+                Send to Mavi
+              {/if}
             </button>
             <button
               type="button"
@@ -389,15 +428,31 @@
         class="gp-btn"
         data-size="sm"
         disabled={busy || locked}
+        aria-busy={activeAction === "worktree"}
         onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
+      >
+        {#if activeAction === "worktree"}
+          <Loader size={12} class="animate-spin" />
+          <span>Opening worktree…</span>
+        {:else}
+          Open in new worktree
+        {/if}
+      </button>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
         disabled={busy || locked}
+        aria-busy={activeAction === "checkout"}
         onclick={() => void checkoutInPlace()}
-      >Checkout in place</button>
+      >
+        {#if activeAction === "checkout"}
+          <Loader size={12} class="animate-spin" />
+          <span>Checking out…</span>
+        {:else}
+          Checkout in place
+        {/if}
+      </button>
     </div>
 
     {#if open}
@@ -410,9 +465,15 @@
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} aria-busy={activeAction === "approve"} onclick={() => review("approve")}>
+            {#if activeAction === "approve"}<Loader size={12} class="animate-spin" /><span>Approving…</span>{:else}Approve…{/if}
+          </button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} aria-busy={activeAction === "comment"} onclick={() => review("comment")}>
+            {#if activeAction === "comment"}<Loader size={12} class="animate-spin" /><span>Commenting…</span>{:else}Comment…{/if}
+          </button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} aria-busy={activeAction === "request_changes"} onclick={() => review("request_changes")}>
+            {#if activeAction === "request_changes"}<Loader size={12} class="animate-spin" /><span>Requesting changes…</span>{:else}Request changes…{/if}
+          </button>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">
@@ -434,9 +495,17 @@
           data-variant="danger"
           data-size="sm"
           disabled={busy || locked || detail.is_draft}
+          aria-busy={activeAction === "merge"}
           title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
           onclick={merge}
-        >Merge…</button>
+        >
+          {#if activeAction === "merge"}
+            <Loader size={12} class="animate-spin" />
+            <span>Merging…</span>
+          {:else}
+            Merge…
+          {/if}
+        </button>
       </div>
     {/if}
     {/if}
