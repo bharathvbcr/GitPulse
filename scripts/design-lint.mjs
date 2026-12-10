@@ -750,7 +750,7 @@ function parseToken(raw, start) {
 }
 
 const CLASS_ATTR = /^(?:class|[A-Za-z]*[Cc]lass(?:es|Name)?)$/;
-const ALLOW_LISTED = new Set(["gp-menu-sep", "gp-separator", "gp-card", "gp-field", "gp-field-multi", "gp-btn", "gp-chip", "gp-floor", "gp-select"]);
+const ALLOW_LISTED = new Set(["gp-menu-sep", "gp-separator", "gp-card", "gp-field", "gp-field-multi", "gp-field-shell", "gp-btn", "gp-chip", "gp-floor", "gp-select"]);
 
 // ---------------------------------------------------------------------------
 // Model builder.

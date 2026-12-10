@@ -942,6 +942,36 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   }
 }
 
+@utility gp-field-shell {
+  /* Composite input wrapper (search bar, filter pill, composer card):
+     carries the focus chrome on the outer container while keeping inner text
+     inputs visually borderless and Windows High Contrast safe. */
+  transition: border-color var(--gp-dur-fast) var(--gp-ease-effect);
+  /* Progressive enhancement: scope the shell highlight to text-input focus so
+     secondary toolbar buttons inside composite bars (TerminalSession,
+     BrowserElementPicker, MaviNewThread) keep their own focus ring without
+     lighting up the whole container. */
+  &:has(:is(input, textarea):focus) {
+    border-color: var(--field-focus-edge);
+  }
+  &:has(:is(input, textarea):focus-visible) {
+    border-color: var(--field-focus-edge);
+    box-shadow: var(--ring-focus);
+  }
+  @supports not selector(:has(*)) {
+    &:focus-within {
+      border-color: var(--field-focus-edge);
+    }
+  }
+  /* Use a transparent outline rather than `outline: none` on focus so Windows
+     High Contrast automatically recolors it to `Highlight` without drawing an
+     extra inner box on unfocused inputs. */
+  & :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea):focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 0;
+  }
+}
+
 @utility gp-chip {
   /* The one chip: a count, a label, a status tag (design language §9). Bare
      `gp-chip` is the outlined pill every call site already wears.
@@ -1173,10 +1203,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      literal here would leave a teal window wearing a blue focus ring. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.55);
     --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.28);
-    /* A text field's focus: its edge leans toward the accent, with no halo.
-       The caret already says where typing goes (owner, 2026-11-11: "make the
-       focus ring less annoying"); the ring stays for operated controls. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.45);
+    /* A text field's focus: its edge leans toward the accent, held at >= 3:1
+       contrast against every dark surface (WCAG 2.2 SC 1.4.11). */
+    --field-focus-edge: rgb(var(--c-accent) / 0.65);
     --brand-gradient: linear-gradient(
       135deg,
       #7dd3fc 0%,
@@ -1260,8 +1289,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      indicator rather than weakening it. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.45);
     --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.22);
-    /* Light plates wash a pale tint out, so the edge is a little stronger. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.55);
+    /* Light plates wash a pale tint out, so the edge is held at >= 3:1
+       contrast against every light surface (WCAG 2.2 SC 1.4.11). */
+    --field-focus-edge: rgb(var(--c-accent) / 0.7);
     --brand-gradient: linear-gradient(
       135deg,
       #0284c7 0%,
@@ -1431,71 +1461,33 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     box-shadow: var(--ring-focus);
   }
 
+  /* Bare unwrapped text inputs keep a visible :focus-visible outline
+     (WCAG 2.2 SC 2.4.7 / C45). Inputs that are or sit inside a field chrome
+     primitive (.gp-field, .gp-field-multi, .gp-field-shell) delegate focus
+     chrome to the field border and use a transparent outline so Windows High
+     Contrast still recolors it to Highlight. */
   input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
   textarea:focus-visible {
-    outline: none;
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
+  }
+
+  input:is(.gp-field, .gp-field-multi):not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
+  textarea:is(.gp-field, .gp-field-multi):focus-visible,
+  :is(.gp-field, .gp-field-multi, .gp-field-shell) input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
+  :is(.gp-field, .gp-field-multi, .gp-field-shell) textarea:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 0;
   }
 }
 
 @layer utilities {
-  /*
- * Forced colours (Windows High Contrast) and high-contrast preferences.
- *
- * The base focus style is `outline: none` plus a `box-shadow` ring. Forced
- * colours suppress box-shadow, and the removed outline is not restored — so
- * keyboard focus became invisible on a platform GitPulse ships to. The shadow
- * ring is the enhancement; a real outline is the floor, and it is drawn in the
- * system's own Highlight colour rather than a token, because in forced-colours
- * mode the palette belongs to the user, not to us.
- */
-  @media (forced-colors: active) {
-    button:focus-visible,
-    [role="button"]:focus-visible,
-    [role="tab"]:focus-visible,
-    [role="option"]:focus-visible,
-    a:focus-visible,
-    [tabindex]:focus-visible,
-    input:focus-visible,
-    textarea:focus-visible,
-    select:focus-visible,
-    .gp-focus-flash:focus-visible {
-      outline: 2px solid Highlight;
-      outline-offset: 2px;
-    }
-
-    /* Meaning carried only by a translucent tint is lost when the system
-     replaces every background. Keep the shapes readable as structure. */
-    .gp-card,
-    .gp-menu,
-    .gp-chip,
-    .gp-keycap,
-    .gp-segmented,
-    .gp-btn,
-    .gp-btn-primary,
-    .gp-btn-danger,
-    .gp-field,
-    .gp-separator,
-    .gp-menu-sep {
-      border: 1px solid CanvasText;
-    }
-
-    /* Gradient-fade edges vanish when the system owns the palette; a solid
-     CanvasText border is the floor so the panel break still reads. */
-    .gp-section-edge {
-      border-image: none;
-      border-color: CanvasText;
-    }
-
-    .gp-seg-btn[data-active='true'] {
-      outline: 2px solid Highlight;
-      outline-offset: -2px;
-    }
-  }
-
   /* A user asking for more contrast gets a thicker, opaque ring rather than the
    soft translucent halo the default theme uses. */
   @media (prefers-contrast: more) {
-    :root {
+    :root,
+    html.dark,
+    html.light {
       --ring-focus: 0 0 0 3px rgb(var(--c-accent));
       --field-focus-edge: rgb(var(--c-accent));
     }
@@ -1503,7 +1495,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
        for more contrast gets the field's ring back, opaque. */
     .gp-field:focus,
     .gp-field:focus-within,
-    .gp-field-multi:focus {
+    .gp-field-multi:focus,
+    .gp-field-shell:focus-within {
       box-shadow: var(--ring-focus);
     }
   }
@@ -2658,7 +2651,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2671,7 +2664,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 
@@ -3405,5 +3398,59 @@ html.dark {
   .gp-block-chip {
     background: rgb(var(--c-surface));
     opacity: 1;
+  }
+}
+
+/*
+ * Forced colours (Windows High Contrast) — intentionally unlayered at the end
+ * of app.css so it always beats unlayered Svelte component <style> blocks in
+ * the CSS cascade.
+ *
+ * The base focus style relies on borders and box-shadows, which forced colours
+ * suppress or remap. A real outline in the system's own Highlight colour is
+ * the floor because in forced-colours mode the palette belongs to the user.
+ */
+@media (forced-colors: active) {
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="option"]:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  .gp-focus-flash:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+
+  /* Meaning carried only by a translucent tint is lost when the system
+   replaces every background. Keep the shapes readable as structure. */
+  .gp-card,
+  .gp-menu,
+  .gp-chip,
+  .gp-keycap,
+  .gp-segmented,
+  .gp-btn,
+  .gp-btn-primary,
+  .gp-btn-danger,
+  .gp-field,
+  .gp-field-shell,
+  .gp-separator,
+  .gp-menu-sep {
+    border: 1px solid CanvasText;
+  }
+
+  /* Gradient-fade edges vanish when the system owns the palette; a solid
+   CanvasText border is the floor so the panel break still reads. */
+  .gp-section-edge {
+    border-image: none;
+    border-color: CanvasText;
+  }
+
+  .gp-seg-btn[data-active='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }

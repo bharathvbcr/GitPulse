@@ -1596,7 +1596,7 @@
          pill keeps one height whether or not there is a query. The contents
          toggle is one icon at the pill's right end, so the pill is one row at
          every rail width, the 264px sidebar included. -->
-    <div class="file-tree-filter-pill relative flex items-center gap-1.5 bg-background border border-edge rounded-full pl-2.5 pr-1 py-0.5 focus-within:border-(--field-focus-edge) transition-colors">
+    <div class="file-tree-filter-pill gp-field-shell relative flex items-center gap-1.5 bg-background border border-edge rounded-full pl-2.5 pr-1 py-0.5 focus-within:border-(--field-focus-edge) transition-colors">
       <Search size={12} class="pointer-events-none text-textMuted shrink-0" />
       <div class="relative flex-1 min-w-0">
         <input

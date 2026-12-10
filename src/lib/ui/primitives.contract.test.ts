@@ -197,7 +197,7 @@ describe("gp-field-multi", () => {
   it("gives the ring back, opaque, to a user who asked for more contrast", () => {
     const more = blockOf("@media (prefers-contrast: more) {");
     expect(more).toContain("--field-focus-edge: rgb(var(--c-accent));");
-    expect(more).toMatch(/\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus \{\s*box-shadow: var\(--ring-focus\);/);
+    expect(more).toMatch(/\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus,\s*\.gp-field-shell:focus-within \{\s*box-shadow: var\(--ring-focus\);/);
   });
 
   it("is in both reduced-motion lists and the macOS field fill, beside gp-field", () => {
