@@ -2430,6 +2430,27 @@ impl GitReader {
         })
     }
 
+    /// Lists every tag in the repository, newest first, with peeled commit IDs
+    /// and ahead/behind counts against the default branch. Unlike [`Self::list_tags`],
+    /// this does not cut at [`TAG_LIST_CAP`] so paginated callers can walk all tags
+    /// without silent truncation.
+    pub fn list_all_tags(repo_path: &str) -> Result<Vec<TagInfo>, CommandError> {
+        Self::list_tags_page(repo_path, 0, None).map(|list| list.tags)
+    }
+
+    /// Counts all tag refs under `refs/tags/` without applying [`TAG_LIST_CAP`]
+    /// or computing ahead/behind counts, so callers that only need an exact
+    /// `tag_count` avoid per-tag commit graph walks.
+    pub fn count_tags(repo_path: &str) -> Result<usize, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let text = ref_cache::git_text(
+            &repo,
+            &["refs/tags"],
+            &["for-each-ref", "--format=%(refname)", "refs/tags/"],
+        )?;
+        Ok(text.lines().filter(|line| !line.is_empty()).count())
+    }
+
     pub fn get_reflog(
         repo_path: &str,
         max_entries: usize,

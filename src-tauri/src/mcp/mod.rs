@@ -2343,6 +2343,36 @@ tool_args! {
     }
 }
 
+const REF_KINDS: &[&str] = &["all", "local", "remote", "tag"];
+const LIST_REFS_DEFAULT_LIMIT: usize = 100;
+const LIST_REFS_MAX_LIMIT: u64 = 500;
+
+tool_args! {
+    struct ListRefsArgs {
+        repo_path: String = repo_spec(),
+        kind: Option<String> = Spec::one_of(
+            "Which ref kinds to return ('all', 'local', 'remote', or 'tag'; default 'all')",
+            REF_KINDS,
+        ),
+        remote: Option<String> = Spec::bytes(
+            "Optional remote name filter for remote-tracking branches (e.g. 'origin')",
+            1,
+            256,
+        ),
+        prefix: Option<String> = Spec::bytes(
+            "Optional ref name prefix filter (e.g. 'feature/' or 'v1.')",
+            1,
+            256,
+        ),
+        limit: Option<u64> = Spec::int(
+            "Maximum refs to return per page (default 100, max 500)",
+            1,
+            LIST_REFS_MAX_LIMIT,
+        ),
+        cursor: Option<String> = Spec::chars("Opaque next_cursor token from a previous page", 1, 180),
+    }
+}
+
 tool_args! {
     struct StackRestackArgs {
         repo_path: String = repo_spec(),
@@ -4919,10 +4949,60 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "default_branch": { "type": "string" },
                     "total_branches": { "type": "integer", "minimum": 0 },
+                    "local_branch_count": { "type": "integer", "minimum": 0 },
+                    "remote_branch_count": { "type": "integer", "minimum": 0 },
                     "truncated": { "type": "boolean" },
                     "nodes": { "type": "array" }
                 },
-                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
+                "required": [
+                    "ok",
+                    "repo_path",
+                    "default_branch",
+                    "total_branches",
+                    "local_branch_count",
+                    "remote_branch_count",
+                    "truncated",
+                    "nodes"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_list_refs",
+            "List repository branches, remote branches, and tags",
+            "Read-only paginated listing of local branches, remote-tracking branches, and tags with peeled commit IDs, ahead/behind counts against the default branch, configured remotes, and exact repository ref counts. Filter by kind ('all', 'local', 'remote', 'tag'), remote name, or prefix; continue with next_cursor when truncated is true.",
+            ListRefsArgs::properties(),
+            &ListRefsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "local_branch_count": { "type": "integer", "minimum": 0 },
+                    "remote_branch_count": { "type": "integer", "minimum": 0 },
+                    "tag_count": { "type": "integer", "minimum": 0 },
+                    "configured_remotes": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "total_matching": { "type": "integer", "minimum": 0 },
+                    "returned": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "next_cursor": { "type": ["string", "null"] },
+                    "refs": { "type": "array" }
+                },
+                "required": [
+                    "ok",
+                    "repo_path",
+                    "local_branch_count",
+                    "remote_branch_count",
+                    "tag_count",
+                    "configured_remotes",
+                    "total_matching",
+                    "returned",
+                    "truncated",
+                    "next_cursor",
+                    "refs"
+                ]
             }),
         ),
         mutating_tool(
@@ -5200,7 +5280,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7256,6 +7336,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
+        "waylode_list_refs" => handle_list_refs(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
@@ -8389,8 +8470,12 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
+    const STACK_HISTORY_LIMIT: usize = 500;
+    let mut raw_commits =
+        crate::engine::GitReader::read_commit_history(&a.repo_path, STACK_HISTORY_LIMIT + 1, None)
+            .unwrap_or_default();
+    let truncated = raw_commits.len() > STACK_HISTORY_LIMIT;
+    raw_commits.truncate(STACK_HISTORY_LIMIT);
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
@@ -8438,15 +8523,170 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
+    let local_branch_count = locals.len();
+    let remote_branch_count = branches.iter().filter(|b| b.is_remote).count();
+    let total_branches = local_branch_count;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "default_branch": default_branch,
         "total_branches": total_branches,
-        "truncated": false,
+        "local_branch_count": local_branch_count,
+        "remote_branch_count": remote_branch_count,
+        "truncated": truncated,
         "nodes": nodes,
     }))
+}
+
+fn ref_matches_prefix(name: &str, remote_name: Option<&str>, prefix: &str) -> bool {
+    if name.starts_with(prefix) {
+        return true;
+    }
+    if let Some(remote) = remote_name {
+        if let Some(short) = name
+            .strip_prefix(remote)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return short.starts_with(prefix);
+        }
+    }
+    false
+}
+
+fn handle_list_refs(a: ListRefsArgs) -> Result<Value, String> {
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let kind = a.kind.as_deref().unwrap_or("all");
+    let remote_filter = a.remote.as_deref();
+    let prefix_filter = a.prefix.as_deref();
+    let limit = a
+        .limit
+        .map(|n| usize::try_from(n).unwrap_or(LIST_REFS_MAX_LIMIT as usize))
+        .unwrap_or(LIST_REFS_DEFAULT_LIMIT);
+
+    // Read branches via GitReader::list_branches (never branch_stats) and
+    // configured remotes via configured_remote_names.
+    let branches = crate::engine::GitReader::list_branches(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let configured_remotes = crate::engine::git_reader::configured_remote_names(&repo);
+
+    let local_branch_count = branches.iter().filter(|b| !b.is_remote).count();
+    let remote_branch_count = branches.iter().filter(|b| b.is_remote).count();
+
+    let need_tags = matches!(kind, "all" | "tag") && remote_filter.is_none();
+    let (tag_count, tags) = if need_tags {
+        let all_tags = crate::engine::GitReader::list_all_tags(&a.repo_path)
+            .map_err(CommandError::into_message)?;
+        (all_tags.len(), all_tags)
+    } else {
+        let count = crate::engine::GitReader::count_tags(&a.repo_path)
+            .map_err(CommandError::into_message)?;
+        (count, Vec::new())
+    };
+
+    let mut matched: Vec<Value> = Vec::new();
+    let include_local = matches!(kind, "all" | "local") && remote_filter.is_none();
+    let include_remote = matches!(kind, "all" | "remote");
+
+    for branch in branches {
+        if branch.is_remote {
+            if !include_remote {
+                continue;
+            }
+            if let Some(wanted_remote) = remote_filter {
+                if branch.remote_name.as_deref() != Some(wanted_remote) {
+                    continue;
+                }
+            }
+        } else if !include_local {
+            continue;
+        }
+        if let Some(prefix) = prefix_filter {
+            if !ref_matches_prefix(&branch.name, branch.remote_name.as_deref(), prefix) {
+                continue;
+            }
+        }
+        matched.push(json!({
+            "kind": if branch.is_remote { "remote" } else { "local" },
+            "name": branch.name,
+            "commit_id": branch.tip_commit_id,
+            "is_current": branch.is_current,
+            "is_default": branch.is_default,
+            "remote_name": branch.remote_name,
+            "upstream": branch.upstream,
+            "ahead_count": branch.ahead_count,
+            "behind_count": branch.behind_count,
+            "is_gone": branch.is_gone,
+            "commits_ahead_of_base": branch.commits_ahead_of_base,
+            "commits_behind_base": branch.commits_behind_base,
+            "compared_to": branch.compared_to,
+            "last_commit_timestamp": branch.last_commit_timestamp,
+            "last_author": branch.last_author,
+            "last_summary": branch.last_summary,
+            "message": null,
+        }));
+    }
+
+    if need_tags {
+        for tag in tags {
+            if let Some(prefix) = prefix_filter {
+                if !tag.name.starts_with(prefix) {
+                    continue;
+                }
+            }
+            matched.push(json!({
+                "kind": "tag",
+                "name": tag.name,
+                "commit_id": tag.commit_id,
+                "is_current": false,
+                "is_default": false,
+                "remote_name": null,
+                "upstream": null,
+                "ahead_count": 0,
+                "behind_count": 0,
+                "is_gone": false,
+                "commits_ahead_of_base": tag.commits_ahead_of_base,
+                "commits_behind_base": tag.commits_behind_base,
+                "compared_to": tag.compared_to,
+                "last_commit_timestamp": null,
+                "last_author": null,
+                "last_summary": null,
+                "message": tag.message,
+            }));
+        }
+    }
+
+    let total_matching = matched.len();
+    let paged = page::slice_with_limit(matched, a.cursor.as_deref(), "refs", limit)
+        .map_err(|err| err.message())?;
+    let returned = paged.items.len();
+    let truncated = paged.next_cursor.is_some();
+
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "local_branch_count": local_branch_count,
+        "remote_branch_count": remote_branch_count,
+        "tag_count": tag_count,
+        "configured_remotes": configured_remotes,
+        "total_matching": total_matching,
+        "returned": returned,
+        "truncated": truncated,
+        "next_cursor": paged.next_cursor,
+        "refs": paged.items,
+    }))
+}
+
+/// Bounded first page of repository refs for the `waylode://refs{+repo_path}` resource.
+pub(super) fn refs_document(repo_path: &str) -> Result<Value, String> {
+    handle_list_refs(ListRefsArgs {
+        repo_path: repo_path.to_string(),
+        kind: None,
+        remote: None,
+        prefix: None,
+        limit: Some(LIST_REFS_DEFAULT_LIMIT as u64),
+        cursor: None,
+    })
 }
 
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
@@ -15669,6 +15909,7 @@ mod tests {
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
+            ("waylode_list_refs", ListRefsArgs),
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
@@ -15823,6 +16064,7 @@ mod tests {
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
                 ("waylode_stack_info", StackInfoArgs),
+                ("waylode_list_refs", ListRefsArgs),
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
@@ -18403,6 +18645,365 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_list_refs_in_catalog_manifest_and_discover_with_read_only_hint() {
+        let catalog_tool = tools()
+            .into_iter()
+            .find(|t| t["name"] == "waylode_list_refs")
+            .expect("waylode_list_refs in tools()");
+        assert_eq!(catalog_tool["annotations"]["readOnlyHint"], true);
+
+        let manifest_contents =
+            resources::read(&format!("{}server/manifest", uri::SCHEME)).expect("manifest");
+        let manifest: Value =
+            serde_json::from_str(manifest_contents[0]["text"].as_str().unwrap()).unwrap();
+        let manifest_tool = manifest["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "waylode_list_refs")
+            .expect("waylode_list_refs in server/manifest");
+        assert_eq!(manifest_tool["annotations"]["readOnlyHint"], true);
+
+        let discover = discover_result(true);
+        let instructions = discover["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("87 canonical tools by default: 75 waylode_* + 12 devmap_*"),
+            "{instructions}"
+        );
+        assert!(instructions.contains("waylode_list_refs"), "{instructions}");
+    }
+
+    #[test]
+    fn waylode_list_refs_counts_filters_and_tag_metadata() {
+        use crate::procguard::LockedSpawn;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let base_oid = run(&["rev-parse", "HEAD"]);
+
+        // Create a second local branch and an annotated tag ahead of main.
+        run(&["checkout", "-q", "-b", "feat/alpha"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "feature commit"]);
+        let feat_oid = run(&["rev-parse", "HEAD"]);
+        run(&["tag", "-a", "v1.0.0", "-m", "Release 1.0"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["tag", "v0.9.0", &base_oid]);
+
+        // Configure two remotes and seed remote-tracking refs.
+        run(&["remote", "add", "origin", "https://example.com/origin.git"]);
+        run(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://example.com/upstream.git",
+        ]);
+        let mut child = Command::new("git")
+            .current_dir(repo)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn_locked()
+            .expect("update-ref");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "create refs/remotes/origin/main {base_oid}").unwrap();
+            writeln!(
+                stdin,
+                "create refs/remotes/origin/feat/remote-one {feat_oid}"
+            )
+            .unwrap();
+            writeln!(stdin, "create refs/remotes/upstream/release-1 {base_oid}").unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+
+        // Repo is inert (plain git init with no hooks/programs): must be admitted.
+        let all = handle_tool_call("waylode_list_refs", &json!({ "repo_path": repo_path }))
+            .expect("list all refs");
+        assert_eq!(all["ok"], true);
+        assert_eq!(all["local_branch_count"], 2, "{all}");
+        assert_eq!(all["remote_branch_count"], 3, "{all}");
+        assert_eq!(all["tag_count"], 2, "{all}");
+        let remotes: Vec<&str> = all["configured_remotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(remotes.contains(&"origin"), "{remotes:?}");
+        assert!(remotes.contains(&"upstream"), "{remotes:?}");
+        assert_eq!(all["total_matching"], 7, "{all}");
+        assert_eq!(all["returned"], 7, "{all}");
+        assert_eq!(all["truncated"], false, "{all}");
+        assert!(all["next_cursor"].is_null(), "{all}");
+
+        // Remote filter + prefix filter (both short and full prefix forms).
+        let origin_feat = handle_tool_call(
+            "waylode_list_refs",
+            &json!({
+                "repo_path": repo_path,
+                "kind": "remote",
+                "remote": "origin",
+                "prefix": "feat/",
+            }),
+        )
+        .expect("origin feat remote refs");
+        assert_eq!(origin_feat["local_branch_count"], 2);
+        assert_eq!(origin_feat["remote_branch_count"], 3);
+        assert_eq!(origin_feat["tag_count"], 2);
+        assert_eq!(origin_feat["returned"], 1, "{origin_feat}");
+        assert_eq!(origin_feat["refs"][0]["name"], "origin/feat/remote-one");
+        assert_eq!(origin_feat["refs"][0]["remote_name"], "origin");
+        assert_eq!(origin_feat["refs"][0]["kind"], "remote");
+
+        // Tag filter returns peeled commit ID and ahead count against main.
+        let tags = handle_tool_call(
+            "waylode_list_refs",
+            &json!({ "repo_path": repo_path, "kind": "tag", "prefix": "v1." }),
+        )
+        .expect("v1 tags");
+        assert_eq!(tags["tag_count"], 2);
+        assert_eq!(tags["returned"], 1, "{tags}");
+        assert_eq!(tags["refs"][0]["kind"], "tag");
+        assert_eq!(tags["refs"][0]["name"], "v1.0.0");
+        assert_eq!(tags["refs"][0]["commit_id"], feat_oid);
+        assert_eq!(tags["refs"][0]["commits_ahead_of_base"], 1);
+        assert_eq!(tags["refs"][0]["commits_behind_base"], 0);
+        assert_eq!(tags["refs"][0]["message"], "Release 1.0");
+
+        // Invalid cursor is rejected clearly.
+        let err = handle_tool_call(
+            "waylode_list_refs",
+            &json!({ "repo_path": repo_path, "cursor": "not-a-valid-cursor" }),
+        )
+        .expect_err("malformed cursor must fail");
+        assert!(err.contains("invalid cursor"), "{err}");
+
+        // Hostile repo config must be refused by validate_repo_git_safe.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap()
+            .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+            .unwrap();
+        let hostile_err = handle_tool_call("waylode_list_refs", &json!({ "repo_path": repo_path }))
+            .expect_err("hostile repo must be refused");
+        assert!(
+            crate::repository_trust::refused(&hostile_err),
+            "expected trust refusal: {hostile_err}"
+        );
+    }
+
+    #[test]
+    fn waylode_list_refs_paginates_over_500_remote_branches_and_400_tags_without_duplicates() {
+        use crate::procguard::LockedSpawn;
+        use std::collections::HashSet;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let oid = run(&["rev-parse", "HEAD"]);
+        run(&["remote", "add", "origin", "https://example.com/origin.git"]);
+
+        const REMOTE_COUNT: usize = 510;
+        const TAG_COUNT: usize = 420;
+        let mut child = Command::new("git")
+            .current_dir(repo)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn_locked()
+            .expect("update-ref");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for i in 0..REMOTE_COUNT {
+                writeln!(stdin, "create refs/remotes/origin/rb-{i:03} {oid}").unwrap();
+            }
+            for i in 0..TAG_COUNT {
+                writeln!(stdin, "create refs/tags/tag-{i:03} {oid}").unwrap();
+            }
+        }
+        assert!(child.wait().unwrap().success());
+
+        // Paginate across all 510 remote branches.
+        let mut seen_remotes = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let mut args = json!({
+                "repo_path": repo_path,
+                "kind": "remote",
+                "limit": 120,
+            });
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let page = handle_tool_call("waylode_list_refs", &args).expect("remote page");
+            pages += 1;
+            assert_eq!(page["local_branch_count"], 1);
+            assert_eq!(page["remote_branch_count"], REMOTE_COUNT);
+            assert_eq!(page["tag_count"], TAG_COUNT);
+            for item in page["refs"].as_array().unwrap() {
+                assert_eq!(item["kind"], "remote");
+                let name = item["name"].as_str().unwrap().to_string();
+                assert!(
+                    seen_remotes.insert(name.clone()),
+                    "duplicate remote branch {name}"
+                );
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => {
+                    assert_eq!(page["truncated"], true);
+                    cursor = Some(next.to_string());
+                }
+                None => {
+                    assert_eq!(page["truncated"], false);
+                    break;
+                }
+            }
+            assert!(pages < 20, "remote pagination did not terminate");
+        }
+        assert_eq!(seen_remotes.len(), REMOTE_COUNT);
+
+        // Paginate across all 420 tags (exceeds TAG_LIST_CAP = 400).
+        let mut seen_tags = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let mut args = json!({
+                "repo_path": repo_path,
+                "kind": "tag",
+                "limit": 150,
+            });
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let page = handle_tool_call("waylode_list_refs", &args).expect("tag page");
+            pages += 1;
+            assert_eq!(page["tag_count"], TAG_COUNT);
+            for item in page["refs"].as_array().unwrap() {
+                assert_eq!(item["kind"], "tag");
+                let name = item["name"].as_str().unwrap().to_string();
+                assert!(seen_tags.insert(name.clone()), "duplicate tag {name}");
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => {
+                    assert_eq!(page["truncated"], true);
+                    cursor = Some(next.to_string());
+                }
+                None => {
+                    assert_eq!(page["truncated"], false);
+                    break;
+                }
+            }
+            assert!(pages < 20, "tag pagination did not terminate");
+        }
+        assert_eq!(seen_tags.len(), TAG_COUNT);
+    }
+
+    #[test]
+    fn waylode_stack_info_reports_local_remote_counts_and_history_truncation() {
+        use crate::procguard::LockedSpawn;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "c0"]);
+        let oid = run(&["rev-parse", "HEAD"]);
+        run(&["branch", "feat/local"]);
+        run(&["remote", "add", "origin", "https://example.com/origin.git"]);
+        run(&["update-ref", "refs/remotes/origin/main", &oid]);
+        run(&["update-ref", "refs/remotes/origin/r1", &oid]);
+        run(&["update-ref", "refs/remotes/origin/r2", &oid]);
+
+        let small = handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+            .expect("small stack info");
+        assert_eq!(small["total_branches"], 2, "{small}");
+        assert_eq!(small["local_branch_count"], 2, "{small}");
+        assert_eq!(small["remote_branch_count"], 3, "{small}");
+        assert_eq!(small["truncated"], false, "{small}");
+
+        // Push commit history past the 500-commit cap via git fast-import.
+        let mut import = Command::new("git")
+            .current_dir(repo)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn_locked()
+            .expect("fast-import");
+        {
+            let stdin = import.stdin.as_mut().unwrap();
+            for i in 1..=505 {
+                let ts = 1_700_000_000 + i;
+                writeln!(stdin, "commit refs/heads/main").unwrap();
+                writeln!(stdin, "committer Tester <tester@example.com> {ts} +0000").unwrap();
+                let msg = format!("c{i}");
+                writeln!(stdin, "data {}\n{msg}", msg.len()).unwrap();
+                if i == 1 {
+                    writeln!(stdin, "from {oid}").unwrap();
+                }
+            }
+            writeln!(stdin, "done").unwrap();
+        }
+        assert!(import.wait().unwrap().success());
+
+        let deep = handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+            .expect("deep stack info");
+        assert_eq!(deep["total_branches"], 2, "{deep}");
+        assert_eq!(deep["local_branch_count"], 2, "{deep}");
+        assert_eq!(deep["remote_branch_count"], 3, "{deep}");
+        assert_eq!(deep["truncated"], true, "{deep}");
     }
 }
 
