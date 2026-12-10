@@ -121,4 +121,14 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("<span>Try again</span>");
     expect(source).toContain("Task import paused");
   });
+
+  it("renders Sync all linked when issues exist and wires sync/outbox loading and row popover", () => {
+    const { body } = render(IssueTaskActions, { props: { issues: [issue], onReported: () => {} } });
+    expect(body).toContain("Sync all linked");
+    expect(source).toContain("listGitHubIssueSync");
+    expect(source).toContain("listOutboxEntries");
+    expect(source).toContain("pollGitHubIssue");
+    expect(source).toContain("IssueSyncPopover");
+    expect(source).toContain("syncAllLinkedIssues");
+  });
 });

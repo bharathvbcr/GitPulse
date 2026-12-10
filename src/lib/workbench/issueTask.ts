@@ -31,6 +31,7 @@ import {
 } from "./client";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 import { DEFAULT_PRIORITY, type Priority } from "./taskPriority";
+import { linkGitHubIssue, type IssueSnapshot, type IssueSyncLink } from "./githubSync";
 import type { IssueInfo } from "../ops/model";
 
 export const MAX_ISSUE_TASK_TITLE = 300;
@@ -369,9 +370,78 @@ export function issueToTaskDraft(
   };
 }
 
+/** Normalize a GitHub issue state string to `"open" | "closed"`. */
+export function normalizeIssueState(state?: string | null): "open" | "closed" {
+  return typeof state === "string" && state.trim().toLowerCase() === "closed" ? "closed" : "open";
+}
+
+/**
+ * Extract an `owner/repo` slug from a GitHub issue URL (preferred) or a Git
+ * remote URL fallback. Returns `null` when neither yields a valid slug.
+ */
+export function extractGitHubRepoSlug(
+  issueUrl?: string | null,
+  remoteUrl?: string | null,
+): string | null {
+  if (typeof issueUrl === "string" && issueUrl.trim()) {
+    const issueMatch = /^https?:\/\/[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/\d+(?:[/?#].*)?$/i.exec(
+      issueUrl.trim(),
+    );
+    if (issueMatch?.[1]) {
+      return issueMatch[1].replace(/\.git$/i, "");
+    }
+  }
+  if (typeof remoteUrl === "string" && remoteUrl.trim()) {
+    const trimmed = remoteUrl.trim();
+    const httpsMatch = /^(?:https?|ssh):\/\/(?:[^@/\s]+@)?[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+      trimmed,
+    );
+    if (httpsMatch?.[1]) return httpsMatch[1];
+    const scpMatch = /^[^@:\s]+@[^:\s]+:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(trimmed);
+    if (scpMatch?.[1]) return scpMatch[1];
+  }
+  return null;
+}
+
+/** Build an `IssueSnapshot` baseline from an `IssueInfo` row for `github_sync.link`. */
+export function issueInfoToSnapshot(issue: IssueInfo): IssueSnapshot {
+  return {
+    title: typeof issue.title === "string" ? issue.title : "",
+    body: "",
+    state: normalizeIssueState(issue.state),
+    labels: Array.isArray(issue.labels)
+      ? issue.labels.filter((l): l is string => typeof l === "string")
+      : [],
+    updated_at: typeof issue.updated_at === "string" && issue.updated_at.trim() ? issue.updated_at.trim() : null,
+  };
+}
+
+/**
+ * Create a `work_issue_sync` link connecting a task to its GitHub issue.
+ * Returns `null` if no `owner/repo` slug can be resolved from the issue or remote URL.
+ */
+export async function linkTaskToGitHubIssue(
+  taskId: string,
+  issue: IssueInfo,
+  remoteUrl?: string | null,
+): Promise<IssueSyncLink | null> {
+  const repoSlug = extractGitHubRepoSlug(issue.url, remoteUrl);
+  if (!repoSlug || issue.number <= 0) return null;
+  return bounded(
+    linkGitHubIssue({
+      task_id: taskId,
+      repo_slug: repoSlug,
+      issue_number: issue.number,
+      issue_url: issue.url?.trim() || undefined,
+      outbound_opt_in: false,
+      last_seen: issueInfoToSnapshot(issue),
+    }),
+  );
+}
+
 /**
  * Creates a workbench Task from a GitHub issue, registering the repository
- * first if needed.
+ * first if needed, and links it in `work_issue_sync` for two-way sync.
  */
 export async function createTaskFromIssue(
   issue: IssueInfo,
@@ -398,6 +468,15 @@ export async function createTaskFromIssue(
   const taskId = newID();
   const writeBody = taskWrite(taskId, 0, draft);
   const saved = await bounded(putTask(writeBody));
+
+  // 4. Link the new task to the GitHub issue for two-way sync.
+  // Best-effort after putTask so a sync link error never hides the created task
+  // or triggers duplicate task creation on retry (the row popover offers one-click linking).
+  try {
+    await linkTaskToGitHubIssue(saved.id, issue, repo.remote_url);
+  } catch {
+    // Non-fatal: task is already persisted and can be linked from the row popover.
+  }
 
   return saved;
 }
@@ -460,6 +539,12 @@ export async function batchCreateTasksFromIssues(
       const taskId = newID();
       const writeBody = taskWrite(taskId, 0, draft);
       const saved = await bounded(putTask(writeBody));
+
+      try {
+        await linkTaskToGitHubIssue(saved.id, issue, repo.remote_url);
+      } catch {
+        // Non-fatal: task is already persisted and can be linked from the row popover.
+      }
 
       result.created.push(saved);
       currentTasks.push(saved);

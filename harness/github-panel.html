@@ -154,6 +154,8 @@
       let tasksMode = "ok";
       /** Tasks the fixture workbench holds, per repository id. */
       const taskStore = [];
+      const syncStore = [];
+      const outboxStore = [];
       const repoId = (path) => `repo-${path.split("/").pop()}`;
       const workbenchPage = (items) => JSON.stringify({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
 
@@ -225,6 +227,156 @@
             const saved = { ...input, revision: 1, updated_at: 1, due_at: input.due_at ?? null };
             taskStore.push(saved);
             return JSON.stringify({ ok: true, item: saved });
+          }
+          if (a.method === "github_sync.list") {
+            return JSON.stringify({ ok: true, items: syncStore, total: syncStore.length, has_more: false, next_cursor: null });
+          }
+          if (a.method === "github_sync.link") {
+            const existingIdx = syncStore.findIndex((s) => s.id === input.id || s.task_id === input.task_id);
+            const prior = existingIdx >= 0 ? syncStore[existingIdx] : null;
+            const saved = {
+              id: prior?.id ?? input.id,
+              revision: (prior?.revision ?? 0) + 1,
+              task_id: input.task_id,
+              repo_slug: input.repo_slug,
+              issue_number: input.issue_number,
+              issue_url: input.issue_url ?? prior?.issue_url ?? null,
+              outbound_opt_in: input.outbound_opt_in ?? prior?.outbound_opt_in ?? false,
+              last_seen: input.last_seen ?? prior?.last_seen ?? null,
+              pending_proposal: prior?.pending_proposal ?? null,
+              last_dismissed_digest: prior?.last_dismissed_digest ?? null,
+              created_at: prior?.created_at ?? 1,
+              updated_at: 2,
+            };
+            if (existingIdx >= 0) syncStore[existingIdx] = saved;
+            else syncStore.push(saved);
+            return JSON.stringify({ ok: true, item: saved });
+          }
+          if (a.method === "github_sync.poll") {
+            const idx = syncStore.findIndex((s) => s.id === input.id || s.task_id === input.task_id);
+            if (idx < 0) return JSON.stringify({ ok: false, code: "not_found", message: "missing sync link" });
+            const cur = syncStore[idx];
+            const updated = {
+              ...cur,
+              revision: cur.revision + 1,
+              pending_proposal: cur.issue_number === 11
+                ? {
+                    observed_at: 10,
+                    remote: {
+                      title: "Issue 11",
+                      body: "Updated on GitHub",
+                      state: "open",
+                      labels: ["bug", "priority:high"],
+                      updated_at: iso(1),
+                    },
+                    remote_digest: "remote-digest-11",
+                    changed_fields: ["labels"],
+                    locked_skipped: [],
+                    applicable_fields: ["labels"],
+                    conflicting_fields: [],
+                    conflicts: {},
+                  }
+                : null,
+              updated_at: 10,
+            };
+            syncStore[idx] = updated;
+            return JSON.stringify({ ok: true, item: updated });
+          }
+          if (a.method === "github_sync.accept" || a.method === "github_sync.dismiss") {
+            const idx = syncStore.findIndex((s) => s.id === input.id);
+            if (idx < 0) return JSON.stringify({ ok: false, code: "not_found", message: "missing sync link" });
+            const cur = syncStore[idx];
+            const updated = {
+              ...cur,
+              revision: cur.revision + 1,
+              pending_proposal: null,
+              last_dismissed_digest: a.method === "github_sync.dismiss" ? (cur.pending_proposal?.remote_digest ?? null) : cur.last_dismissed_digest,
+              updated_at: 11,
+            };
+            syncStore[idx] = updated;
+            return JSON.stringify({ ok: true, item: updated });
+          }
+          if (a.method === "outbox.list") {
+            return JSON.stringify({ ok: true, items: outboxStore, total: outboxStore.length, has_more: false, next_cursor: null });
+          }
+          if (a.method === "outbox.preview") {
+            const link = syncStore.find((s) => s.task_id === input.task_id);
+            return JSON.stringify({
+              ok: true,
+              preview: {
+                sync_id: link?.id ?? null,
+                op: input.op,
+                repo_slug: link?.repo_slug ?? input.repo_slug ?? "acme/app",
+                issue_number: link?.issue_number ?? null,
+                outbound_opt_in: link?.outbound_opt_in === true,
+                can_enqueue: link?.outbound_opt_in === true,
+                payload: {
+                  op: input.op,
+                  task_id: input.task_id,
+                  repo_slug: link?.repo_slug ?? "acme/app",
+                  issue_number: link?.issue_number ?? null,
+                  fields: ["title", "body", "state", "labels"],
+                  title: "Issue 11",
+                  body: "Local task details",
+                  state: "open",
+                  labels: ["bug"],
+                },
+                payload_digest: "sha256preview11",
+                conflicts: {},
+              },
+            });
+          }
+          if (a.method === "outbox.enqueue") {
+            const entry = {
+              id: input.id,
+              revision: 1,
+              sync_id: syncStore.find((s) => s.task_id === input.task_id)?.id ?? null,
+              task_id: input.task_id,
+              op: input.op,
+              repo_slug: input.repo_slug ?? "acme/app",
+              issue_number: syncStore.find((s) => s.task_id === input.task_id)?.issue_number ?? null,
+              state: "pending",
+              confirmed: input.confirmed === true,
+              outbound_opt_in: input.outbound_opt_in === true,
+              idempotency_key: input.idempotency_key,
+              payload_digest: input.confirm_payload_digest,
+              payload: {
+                op: input.op,
+                task_id: input.task_id,
+                repo_slug: input.repo_slug ?? "acme/app",
+                issue_number: 11,
+                fields: ["title", "body", "state", "labels"],
+                title: "Issue 11",
+                body: "Local task details",
+                state: "open",
+                labels: ["bug"],
+              },
+              attempts: 0,
+              max_attempts: 5,
+              next_attempt_at: 0,
+              last_preflight_at: null,
+              delivered_at: null,
+              last_error: null,
+              conflict: null,
+              created_at: 12,
+              updated_at: 12,
+            };
+            outboxStore.push(entry);
+            return JSON.stringify({ ok: true, item: entry });
+          }
+          if (a.method === "outbox.deliver") {
+            const idx = outboxStore.findIndex((e) => e.id === input.id);
+            if (idx < 0) return JSON.stringify({ ok: false, code: "not_found", message: "missing outbox entry" });
+            const delivered = { ...outboxStore[idx], revision: outboxStore[idx].revision + 1, state: "delivered", delivered_at: 13, updated_at: 13 };
+            outboxStore[idx] = delivered;
+            return JSON.stringify({ ok: true, item: delivered });
+          }
+          if (a.method === "outbox.cancel") {
+            const idx = outboxStore.findIndex((e) => e.id === input.id);
+            if (idx < 0) return JSON.stringify({ ok: false, code: "not_found", message: "missing outbox entry" });
+            const cancelled = { ...outboxStore[idx], revision: outboxStore[idx].revision + 1, state: "cancelled", updated_at: 14 };
+            outboxStore[idx] = cancelled;
+            return JSON.stringify({ ok: true, item: cancelled });
           }
           unexpected.push(`cmd_workbench_request:${a.method}`);
           return null;
@@ -789,26 +941,54 @@
           check("and Remote re-reads GitHub so the issue can appear", () => count("cmd_github_context") > contextsBeforeReport);
 
           const addButton = (n) => $$("button", issues()).filter((el) => words(el) === "Add to tasks")[n];
+          const syncedChips = () => $$("button[data-issue-sync-trigger]", issues());
           const putsBefore = taskStore.length;
           addButton(0).click();
-          await until(() => taskStore.length === putsBefore + 1);
+          await until(() => taskStore.length === putsBefore + 1 && syncedChips().length === 1);
           await settle();
-          check("Add to tasks creates one task for that issue and the row becomes In tasks", () =>
+          check("Add to tasks creates one task for that issue and links it as Synced #11", () =>
             taskStore.length === putsBefore + 1 && taskStore.at(-1).title.includes("11") &&
-            $$("button", issues()).filter((el) => words(el) === "In tasks").length === 1);
+            words(syncedChips()[0]) === "Synced #11");
           check("and offers the Tasks board", () => !!button("Open Tasks", issues()) && text().includes("Task [#11] created."));
           addAll().click();
           await until(() => !!get(promptState));
           check("Add all to tasks asks first, naming how many", () => /Create 4 tasks/.test(get(promptState)?.options?.message ?? ""));
           completePrompt(true);
-          await until(() => taskStore.length === putsBefore + 5);
+          await until(() => taskStore.length === putsBefore + 5 && syncedChips().length === 5);
           await settle();
-          check("and then creates a task for every issue that was not one", () =>
-            taskStore.length === putsBefore + 5 && $$("button", issues()).filter((el) => words(el) === "In tasks").length === 5 &&
+          check("and then creates and links a task for every issue that was not one", () =>
+            taskStore.length === putsBefore + 5 && syncedChips().length === 5 &&
             !$$("button", issues()).some((el) => words(el) === "Add to tasks"));
           addAll().click();
           await settle();
           check("(all in tasks) pressing it again creates nothing", () => taskStore.length === putsBefore + 5 && text().includes("All open issues are already in tasks."));
+
+          // Sync all linked polls every linked issue and opens the popover with proposal & push controls.
+          button("Sync all linked", issues()).click();
+          await until(() => text().includes("Synced 5 linked issues"));
+          await settle();
+          check("Sync all linked polls linked issues and surfaces remote updates", () =>
+            text().includes("Synced 5 linked issues — 1 with remote updates ready.") &&
+            syncedChips().some((el) => words(el) === "Sync #11 · 1 update"));
+          syncedChips().find((el) => words(el) === "Sync #11 · 1 update").click();
+          await until(() => !!$('[data-testid="issue-sync-popover"]'));
+          await settle();
+          check("clicking the sync chip opens the anchored popover with inbound Accept/Dismiss and outbound push controls", () => {
+            const pop = $('[data-testid="issue-sync-popover"]');
+            return !!pop && words(pop).includes("1 remote update ready") && words(pop).includes("+priority:high") && words(pop).includes("Allow push to GitHub");
+          });
+          $('[data-testid="issue-sync-accept-btn"]').click();
+          await until(() => !$('[data-testid="issue-sync-proposal"]'));
+          $('[data-testid="issue-sync-popover"] button[role="switch"]').click();
+          await until(() => !$('[data-testid="issue-sync-preview-btn"]').disabled);
+          $('[data-testid="issue-sync-preview-btn"]').click();
+          await until(() => !!$('[data-testid="issue-sync-push-preview"]'));
+          $('[data-testid="issue-sync-deliver-btn"]').click();
+          await until(() => words($('[data-testid="issue-sync-popover"]')).includes("Pushed local changes to GitHub issue #11."));
+          check("confirming outbound push enqueues and delivers to GitHub", () =>
+            outboxStore.some((e) => e.state === "delivered" && e.payload_digest === "sha256preview11"));
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await settle();
 
           // An unreadable task list is unknown, never empty: nothing may be imported against it.
           tasksMode = "throw";
@@ -825,8 +1005,8 @@
           button("Try again", issues()).click();
           await until(() => !text().includes("Task import paused"));
           await settle();
-          check("Try again reads the catalog, and the existing tasks show as In tasks rather than being re-created", () =>
-            taskStore.length === putsPaused && $$("button", issues()).filter((el) => words(el) === "In tasks").length === 5);
+          check("Try again reads the catalog, and the existing tasks show as linked rather than being re-created", () =>
+            taskStore.length === putsPaused && syncedChips().length === 5);
 
           // An agent in another app's terminal removes one of those tasks while
           // GitPulse sits beside it on screen without focus. The task list
@@ -838,7 +1018,7 @@
           const followed = await until(() => $$("button", issues()).filter((el) => words(el) === "Add to tasks").length === 1, 6000);
           noteForegroundFocus(true);
           check("on screen without focus, the task list follows a change another process made", () =>
-            followed && $$("button", issues()).filter((el) => words(el) === "In tasks").length === 4);
+            followed && syncedChips().length === 4);
 
           // Report issue… stays available when the listing itself failed.
           await activate(B);

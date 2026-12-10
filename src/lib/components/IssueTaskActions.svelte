@@ -21,6 +21,14 @@
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
+  import {
+    listGitHubIssueSync,
+    listOutboxEntries,
+    pollGitHubIssue,
+    type IssueSyncLink,
+    type OutboxEntry,
+  } from "../workbench/githubSync";
+  import IssueSyncPopover from "./IssueSyncPopover.svelte";
 
   /**
    * The issue-to-task half of the Remote pane's Open issues block: report an
@@ -66,14 +74,66 @@
   /** The task catalog as read; `null` while loading or after a failed read, never "empty". */
   let repoTasks = $state<TaskCard[] | null>(null);
   let repoTasksError = $state<string | null>(null);
+  let repoRemoteUrl = $state<string | null>(null);
+  let syncLinks = $state<IssueSyncLink[]>([]);
+  let outboxEntries = $state<OutboxEntry[]>([]);
   let taskAddingNumber = $state<number | null>(null);
   let batchAdding = $state(false);
+  let syncingAll = $state(false);
+  let openPopoverIssueNumber = $state<number | null>(null);
+  let popoverAnchorEl = $state<HTMLElement | null>(null);
 
   const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
   // Unknown, not zero: with no catalog every issue would look new.
   const unimportedCount = $derived(repoTasks === null ? 0 : unimportedIssues.length);
   const importPaused = $derived(repoTasks === null && issues.length > 0);
-  const working = $derived(reporting || batchAdding || taskAddingNumber !== null);
+  const working = $derived(reporting || batchAdding || syncingAll || taskAddingNumber !== null);
+
+  const syncLinkByTaskId = $derived.by(() => {
+    const map = new Map<string, IssueSyncLink>();
+    for (const link of syncLinks) map.set(link.task_id, link);
+    return map;
+  });
+
+  const activeOutboxByTaskId = $derived.by(() => {
+    const rank: Record<OutboxEntry["state"], number> = {
+      conflict: 5,
+      outcome_unknown: 4,
+      delivering: 3,
+      pending: 2,
+      failed: 1,
+      delivered: 0,
+      cancelled: 0,
+    };
+    const map = new Map<string, OutboxEntry>();
+    for (const entry of outboxEntries) {
+      if (entry.state === "delivered" || entry.state === "cancelled") continue;
+      const existing = map.get(entry.task_id);
+      if (
+        !existing ||
+        rank[entry.state] > rank[existing.state] ||
+        (rank[entry.state] === rank[existing.state] && entry.updated_at > existing.updated_at)
+      ) {
+        map.set(entry.task_id, entry);
+      }
+    }
+    return map;
+  });
+
+  const openPopoverIssue = $derived(
+    openPopoverIssueNumber === null
+      ? null
+      : (issues.find((item) => item.number === openPopoverIssueNumber) ?? null),
+  );
+  const openPopoverTask = $derived(
+    openPopoverIssue ? (findTaskForIssue(repoTasks, openPopoverIssue.number) ?? null) : null,
+  );
+  const openPopoverLink = $derived(
+    openPopoverTask ? (syncLinkByTaskId.get(openPopoverTask.id) ?? null) : null,
+  );
+  const openPopoverOutbox = $derived(
+    openPopoverTask ? (activeOutboxByTaskId.get(openPopoverTask.id) ?? null) : null,
+  );
 
   async function openExternal(url: string) {
     try {
@@ -134,10 +194,37 @@
   });
   function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }
 
+  async function listAllSyncLinks(maxPages = 5): Promise<IssueSyncLink[]> {
+    const all: IssueSyncLink[] = [];
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      const page = await listGitHubIssueSync({ limit: 200, cursor });
+      all.push(...page.items);
+      if (!page.has_more || !page.next_cursor || page.items.length === 0) break;
+      cursor = page.next_cursor;
+    }
+    return all;
+  }
+
+  async function listAllOutboxEntries(maxPages = 5): Promise<OutboxEntry[]> {
+    const all: OutboxEntry[] = [];
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      const page = await listOutboxEntries({ limit: 200, cursor });
+      all.push(...page.items);
+      if (!page.has_more || !page.next_cursor || page.items.length === 0) break;
+      cursor = page.next_cursor;
+    }
+    return all;
+  }
+
   async function loadRepoTasks(repoPath: string = $repoStore.currentPath ?? "") {
     if (!repoPath) {
       repoTasks = null;
       repoTasksError = null;
+      repoRemoteUrl = null;
+      syncLinks = [];
+      outboxEntries = [];
       return;
     }
     const currentGen = ++repoTasksGeneration;
@@ -145,9 +232,25 @@
       const registered = await registerRepository(repoPath);
       if ($repoStore.currentPath !== repoPath || !registered?.id || currentGen !== repoTasksGeneration) return;
       const tasks = await listAllRepositoryTasks(registered.id);
+      const taskIds = new Set(tasks.map((t) => t.id));
+      let nextSyncLinks: IssueSyncLink[] = [];
+      let nextOutboxEntries: OutboxEntry[] = [];
+      try {
+        const [allLinks, allOutbox] = await Promise.all([
+          listAllSyncLinks(),
+          listAllOutboxEntries(),
+        ]);
+        nextSyncLinks = allLinks.filter((link) => taskIds.has(link.task_id));
+        nextOutboxEntries = allOutbox.filter((entry) => taskIds.has(entry.task_id));
+      } catch {
+        // Keep the task catalog usable even if sync/outbox tables cannot be read.
+      }
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = tasks;
         repoTasksError = null;
+        repoRemoteUrl = registered.remote_url ?? null;
+        syncLinks = nextSyncLinks;
+        outboxEntries = nextOutboxEntries;
       }
     } catch (err) {
       // Unknown, not empty: importing against a catalog that was not read
@@ -155,7 +258,143 @@
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = null;
         repoTasksError = failure("read", "the task list", err);
+        syncLinks = [];
+        outboxEntries = [];
       }
+    }
+  }
+
+  function upsertSyncLink(next: IssueSyncLink) {
+    syncLinks = [next, ...syncLinks.filter((item) => item.id !== next.id && item.task_id !== next.task_id)];
+  }
+
+  function upsertOutboxEntry(next: OutboxEntry) {
+    outboxEntries = [next, ...outboxEntries.filter((item) => item.id !== next.id)];
+  }
+
+  function toggleSyncPopover(issue: IssueInfo, trigger: HTMLElement) {
+    if (openPopoverIssueNumber === issue.number) {
+      openPopoverIssueNumber = null;
+      popoverAnchorEl = null;
+      return;
+    }
+    popoverAnchorEl = trigger;
+    openPopoverIssueNumber = issue.number;
+  }
+
+  function closeSyncPopover() {
+    openPopoverIssueNumber = null;
+    popoverAnchorEl = null;
+  }
+
+  function syncChipDescriptor(
+    issueNumber: number,
+    link: IssueSyncLink | null,
+    outbox: OutboxEntry | null,
+  ): { tone: "ok" | "warn" | "danger" | "info" | "accent"; dotClass: string | null; label: string; title: string } {
+    if (outbox?.state === "conflict") {
+      return {
+        tone: "danger",
+        dotClass: "bg-danger",
+        label: `Conflict #${issueNumber}`,
+        title: `Issue #${issueNumber} has an outbound push conflict. Open sync controls.`,
+      };
+    }
+    if (outbox?.state === "outcome_unknown") {
+      return {
+        tone: "warn",
+        dotClass: "bg-warn",
+        label: `Check push #${issueNumber}`,
+        title: `Issue #${issueNumber} has an unconfirmed push. Open sync controls to reconcile.`,
+      };
+    }
+    if (outbox?.state === "failed") {
+      return {
+        tone: "danger",
+        dotClass: "bg-danger",
+        label: `Push failed #${issueNumber}`,
+        title: `Last GitHub push for issue #${issueNumber} failed. Open sync controls.`,
+      };
+    }
+    if (outbox?.state === "pending" || outbox?.state === "delivering") {
+      return {
+        tone: "info",
+        dotClass: "bg-accent",
+        label: `Push queued #${issueNumber}`,
+        title: `Issue #${issueNumber} has a queued push. Open sync controls.`,
+      };
+    }
+    const pendingCount = link?.pending_proposal?.changed_fields.length ?? 0;
+    if (link && pendingCount > 0) {
+      return {
+        tone: "warn",
+        dotClass: "bg-warn",
+        label: `Sync #${issueNumber} · ${pendingCount} update${pendingCount === 1 ? "" : "s"}`,
+        title: `Issue #${issueNumber} has ${pendingCount} remote update${pendingCount === 1 ? "" : "s"} ready. Open sync controls.`,
+      };
+    }
+    if (link) {
+      return {
+        tone: "ok",
+        dotClass: "bg-ok",
+        label: `Synced #${issueNumber}`,
+        title: `Issue #${issueNumber} is linked to a task. Open sync and push controls.`,
+      };
+    }
+    return {
+      tone: "accent",
+      dotClass: null,
+      label: "In tasks",
+      title: `Issue #${issueNumber} is in tasks without a sync link. Open sync controls to link it.`,
+    };
+  }
+
+  async function syncAllLinkedIssues() {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || working || repoTasks === null) return;
+    const targets = [...syncLinks];
+    if (targets.length === 0) {
+      say("No linked issues in this repository to sync yet.");
+      return;
+    }
+    syncingAll = true;
+    notice = null;
+    let checked = 0;
+    let withUpdates = 0;
+    let failed = 0;
+    let firstError = "";
+    try {
+      for (const link of targets) {
+        if ($repoStore.currentPath !== repoPath) return;
+        try {
+          const updated = await pollGitHubIssue({ id: link.id, repo_path: repoPath });
+          if ($repoStore.currentPath !== repoPath) return;
+          upsertSyncLink(updated);
+          checked += 1;
+          if ((updated.pending_proposal?.changed_fields.length ?? 0) > 0) {
+            withUpdates += 1;
+          }
+        } catch (err) {
+          failed += 1;
+          if (!firstError) firstError = failure("check", `issue #${link.issue_number}`, err);
+        }
+      }
+      if ($repoStore.currentPath === repoPath) {
+        if (failed === 0) {
+          const summary =
+            withUpdates > 0
+              ? `Synced ${checked} linked issue${checked === 1 ? "" : "s"} — ${withUpdates} with remote updates ready.`
+              : `Synced ${checked} linked issue${checked === 1 ? "" : "s"} — all up to date.`;
+          say(summary);
+        } else {
+          say(
+            `Synced ${checked} of ${targets.length} linked issues (${withUpdates} with updates). ${failed} failed. ${firstError}`,
+            { tone: "danger" },
+          );
+        }
+      }
+    } finally {
+      syncingAll = false;
     }
   }
 
@@ -176,6 +415,7 @@
       const saved = await createTaskFromIssue(issue, repoPath);
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
+        void loadRepoTasks(repoPath);
         toastStore.success(`Created task for issue #${issue.number}`);
         say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
       }
@@ -213,6 +453,7 @@
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [...result.created, ...(repoTasks ?? [])];
         if (result.created.length > 0) {
+          void loadRepoTasks(repoPath);
           toastStore.success(
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
@@ -268,6 +509,11 @@
     untrack(() => {
       repoTasks = null;
       repoTasksError = null;
+      repoRemoteUrl = null;
+      syncLinks = [];
+      outboxEntries = [];
+      openPopoverIssueNumber = null;
+      popoverAnchorEl = null;
       notice = null;
       reportOpen = false;
       if (repo) void loadRepoTasks(repo);
@@ -292,15 +538,25 @@
 {#snippet rowAction(issue: IssueInfo)}
   {@const inTask = findTaskForIssue(repoTasks, issue.number)}
   {#if inTask}
+    {@const link = syncLinkByTaskId.get(inTask.id) ?? null}
+    {@const outbox = activeOutboxByTaskId.get(inTask.id) ?? null}
+    {@const chip = syncChipDescriptor(issue.number, link, outbox)}
     <button
       type="button"
-      class="gp-chip cursor-pointer gap-1"
-      data-tone="accent"
-      onclick={openTasksView}
-      title={`Issue #${issue.number} is in tasks. Open the Tasks board.`}
+      class="gp-chip cursor-pointer gap-1.5"
+      data-tone={chip.tone}
+      data-issue-sync-trigger={issue.number}
+      aria-expanded={openPopoverIssueNumber === issue.number}
+      aria-haspopup="dialog"
+      onclick={(event) => toggleSyncPopover(issue, event.currentTarget)}
+      title={chip.title}
     >
-      <CheckCircle2 size={11} class="text-ok" />
-      <span>In tasks</span>
+      {#if chip.dotClass}
+        <span class={`h-1.5 w-1.5 rounded-full shrink-0 ${chip.dotClass}`} aria-hidden="true"></span>
+      {:else}
+        <CheckCircle2 size={11} class="text-ok" />
+      {/if}
+      <span>{chip.label}</span>
     </button>
   {:else}
     <button
@@ -362,6 +618,25 @@
           {#if unimportedCount > 0}<span class="gp-chip" data-tone="neutral" data-kind="count">{unimportedCount}</span>{/if}
         {/if}
       </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        onclick={syncAllLinkedIssues}
+        disabled={working || repoTasks === null || syncLinks.length === 0}
+        title={syncLinks.length > 0
+          ? `Poll GitHub for updates on ${syncLinks.length} linked issue${syncLinks.length === 1 ? "" : "s"}`
+          : "Link or import an issue first to sync with GitHub"}
+        data-testid="sync-all-linked-btn"
+      >
+        {#if syncingAll}
+          <LoaderCircle size={12} class="animate-spin text-accent" />
+          <span>Syncing…</span>
+        {:else}
+          <RefreshCw size={12} class="text-accent" />
+          <span>Sync all linked</span>
+        {/if}
+      </button>
     {/if}
   </div>
 
@@ -402,4 +677,21 @@
   {/if}
 
   {@render children?.(rowAction)}
+
+  {#if openPopoverIssue && openPopoverTask}
+    <IssueSyncPopover
+      issue={openPopoverIssue}
+      task={openPopoverTask}
+      link={openPopoverLink}
+      outboxEntry={openPopoverOutbox}
+      repoPath={$repoStore.currentPath ?? ""}
+      {repoRemoteUrl}
+      anchorEl={popoverAnchorEl}
+      onClose={closeSyncPopover}
+      onLinkUpdated={upsertSyncLink}
+      onOutboxUpdated={upsertOutboxEntry}
+      onTaskMutated={() => void loadRepoTasks()}
+      onOpenTask={openTasksView}
+    />
+  {/if}
 </div>

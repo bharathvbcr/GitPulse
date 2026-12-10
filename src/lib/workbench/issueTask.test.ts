@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import {
   batchCreateTasksFromIssues,
   createTaskFromIssue,
+  extractGitHubRepoSlug,
   findTaskForIssue,
   formatAcceptanceCriteria,
   formatAgentDescription,
@@ -15,6 +16,7 @@ import {
   MAX_ISSUE_TASK_DESCRIPTION_BYTES,
   MAX_ISSUE_TASK_LABELS,
   MAX_ISSUE_TASK_TITLE,
+  normalizeIssueState,
   sanitizeIssueLabels,
   sanitizeIssueTitle,
 } from "./issueTask";
@@ -431,6 +433,134 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     expect(result.created).toHaveLength(2);
     expect(result.created[0].title).toBe("[#11] New issue 11");
     expect(result.created[1].title).toBe("[#12] New issue 12");
+  });
+
+  it("extracts owner/repo slugs from GitHub issue URLs and remote URL fallbacks", () => {
+    expect(extractGitHubRepoSlug("https://github.com/acme/widgets/issues/142")).toBe("acme/widgets");
+    expect(extractGitHubRepoSlug("https://ghe.example.com/org/app/issues/9?tab=1")).toBe("org/app");
+    expect(extractGitHubRepoSlug("https://example.invalid/7", "git@github.com:acme/widgets.git")).toBe("acme/widgets");
+    expect(extractGitHubRepoSlug("", "https://github.com/acme/widgets.git")).toBe("acme/widgets");
+    expect(extractGitHubRepoSlug("https://example.invalid/7", null)).toBeNull();
+    expect(normalizeIssueState("CLOSED")).toBe("closed");
+    expect(normalizeIssueState("OPEN")).toBe("open");
+  });
+
+  it("calls github_sync.link after creating tasks in single and batch imports", async () => {
+    const linkPayloads: Array<Record<string, unknown>> = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "cmd_workbench_register_repository") {
+        return JSON.stringify({
+          ok: true,
+          repository: {
+            id: "repo-abc",
+            revision: 1,
+            updated_at: 100,
+            name: "GitPulse",
+            identity_key: "local:/path",
+            remote_url: "https://github.com/bharathvbcr/GitPulse.git",
+          },
+        });
+      }
+      if (cmd === "cmd_workbench_request") {
+        const { method, input } = args as { method: string; input: string };
+        const parsed = JSON.parse(input);
+        if (method === "github_sync.link") {
+          linkPayloads.push(parsed);
+          return JSON.stringify({
+            ok: true,
+            item: {
+              ...parsed,
+              revision: 1,
+              pending_proposal: null,
+              last_dismissed_digest: null,
+              created_at: 101,
+              updated_at: 101,
+            },
+          });
+        }
+        return JSON.stringify({
+          ok: true,
+          item: {
+            id: parsed.id,
+            revision: 1,
+            updated_at: 101,
+            due_at: parsed.due_at ?? null,
+            severity: parsed.severity ?? null,
+            owner: parsed.owner ?? null,
+            home_workspace_id: parsed.home_workspace_id ?? null,
+            ...parsed,
+          },
+        });
+      }
+      return JSON.stringify({ ok: true });
+    });
+
+    const single = await createTaskFromIssue(sampleIssue({ number: 142 }), "/path/to/repo");
+    expect(linkPayloads).toHaveLength(1);
+    expect(linkPayloads[0]).toMatchObject({
+      task_id: single.id,
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 142,
+      outbound_opt_in: false,
+    });
+
+    linkPayloads.length = 0;
+    const batch = await batchCreateTasksFromIssues(
+      [
+        sampleIssue({ number: 143, url: "https://github.com/bharathvbcr/GitPulse/issues/143" }),
+        sampleIssue({ number: 144, url: "https://github.com/bharathvbcr/GitPulse/issues/144" }),
+      ],
+      "/path/to/repo",
+      [],
+    );
+    expect(batch.created).toHaveLength(2);
+    expect(linkPayloads).toHaveLength(2);
+    expect(linkPayloads.map((p) => p.issue_number)).toEqual([143, 144]);
+    expect(linkPayloads[0].task_id).toBe(batch.created[0].id);
+    expect(linkPayloads[1].task_id).toBe(batch.created[1].id);
+  });
+
+  it("still returns the created task if github_sync.link fails", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "cmd_workbench_register_repository") {
+        return JSON.stringify({
+          ok: true,
+          repository: {
+            id: "repo-abc",
+            revision: 1,
+            updated_at: 100,
+            name: "GitPulse",
+            identity_key: "local:/path",
+            remote_url: null,
+          },
+        });
+      }
+      if (cmd === "cmd_workbench_request") {
+        const { method, input } = args as { method: string; input: string };
+        if (method === "github_sync.link") {
+          return JSON.stringify({ ok: false, code: "busy", message: "store busy" });
+        }
+        const parsed = JSON.parse(input);
+        return JSON.stringify({
+          ok: true,
+          item: {
+            id: parsed.id,
+            revision: 1,
+            updated_at: 101,
+            due_at: null,
+            severity: null,
+            owner: null,
+            home_workspace_id: null,
+            ...parsed,
+          },
+        });
+      }
+      return JSON.stringify({ ok: true });
+    });
+
+    const task = await createTaskFromIssue(sampleIssue({ number: 150 }), "/path/to/repo");
+    expect(task.id).toBeDefined();
+    expect(task.title).toContain("[#150]");
   });
 });
 
