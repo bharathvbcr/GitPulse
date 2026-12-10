@@ -86,12 +86,48 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+fn default_gptf_version() -> u8 {
+    GPTF_VERSION
+}
+
+/// Inbound Noise `IK` handshake initiation frame sent by a paired mobile client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkInitMessage {
+    #[serde(default = "default_gptf_version")]
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_init_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_b64: Option<String>,
+}
+
+/// Outbound Noise `IK` handshake response frame sent by the desktop host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkRespMessage {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    pub to_devices: Vec<String>,
+    pub handshake_resp_b64: String,
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
+    /// Inbound Noise `IK` handshake initiation from a paired mobile client.
+    NoiseIkInit(NoiseIkInitMessage),
+    /// Outbound Noise `IK` handshake response to a paired mobile client.
+    NoiseIkResp(NoiseIkRespMessage),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
     WakePush(WakePushFrame),
     /// Zero-knowledge encrypted GPTF v1 outer frame (`{v: 1, frame_id, stream_id, ...}`).
@@ -911,7 +947,160 @@ pub async fn run_host_tunnel_once(
                                         }
                                     }
                                 }
-                                RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}
+                                RelayWireMessage::NoiseIkInit(init) => {
+                                    if init.msg_type != "noise_ik_init" {
+                                        continue;
+                                    }
+                                    if !init.to_devices.is_empty()
+                                        && !init.to_devices.iter().any(|d| d == &params.host_device_id)
+                                    {
+                                        continue;
+                                    }
+                                    let host_x25519 = match trust.host_noise_static_x25519() {
+                                        Ok(key) => key,
+                                        Err(TrustAnchorError::KeychainLocked(reason))
+                                        | Err(TrustAnchorError::Unavailable(reason)) => {
+                                            let _ = write_remote_approval_state(
+                                                &params.state_dir,
+                                                &RemoteApprovalState::ReleasedToNative {
+                                                    reason: format!("keychain_locked: {reason}"),
+                                                    updated_at_ms: now_unix_ms(),
+                                                },
+                                            );
+                                            return TunnelSessionEnd::KeychainLocked(reason);
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "ignoring noise_ik_init: failed to read host X25519 key: {err}"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    let Some(cert_b64) = init.certificate_b64.as_deref() else {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "rejecting noise_ik_init from '{}': missing certificate_b64",
+                                            init.from_device
+                                        );
+                                        continue;
+                                    };
+                                    let Ok(cert_bytes) =
+                                        base64::engine::general_purpose::STANDARD.decode(cert_b64.trim())
+                                    else {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "rejecting noise_ik_init from '{}': invalid certificate_b64",
+                                            init.from_device
+                                        );
+                                        continue;
+                                    };
+                                    let Ok(cert) =
+                                        serde_json::from_slice::<DeviceCertificate>(&cert_bytes)
+                                    else {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "rejecting noise_ik_init from '{}': malformed DeviceCertificate",
+                                            init.from_device
+                                        );
+                                        continue;
+                                    };
+                                    if cert.device_id != init.from_device {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "rejecting noise_ik_init: cert.device_id '{}' != from_device '{}'",
+                                            cert.device_id,
+                                            init.from_device
+                                        );
+                                        continue;
+                                    }
+                                    let Ok(msg1) = base64::engine::general_purpose::STANDARD
+                                        .decode(init.handshake_init_b64.trim())
+                                    else {
+                                        log::warn!(
+                                            target: "wayloded",
+                                            "rejecting noise_ik_init from '{}': invalid handshake_init_b64",
+                                            init.from_device
+                                        );
+                                        continue;
+                                    };
+
+                                    let accept_res = {
+                                        let rev = revocations
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        let mut mgr = noise_mgr
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        let expected_stream = mgr.stream_id();
+                                        if !init.stream_id.is_empty()
+                                            && init.stream_id != expected_stream
+                                        {
+                                            Err(ProtocolError::BindingMismatch(format!(
+                                                "noise_ik_init stream_id mismatch: expected {expected_stream}, got {}",
+                                                init.stream_id
+                                            )))
+                                        } else {
+                                            mgr.accept_mobile(
+                                                &host_x25519,
+                                                &cert,
+                                                &rev,
+                                                &msg1,
+                                                now_unix_secs(),
+                                            )
+                                            .map(|msg2| (expected_stream, msg2))
+                                        }
+                                    };
+
+                                    match accept_res {
+                                        Ok((stream_id, msg2)) => {
+                                            let resp = RelayWireMessage::NoiseIkResp(
+                                                NoiseIkRespMessage {
+                                                    v: GPTF_VERSION,
+                                                    msg_type: "noise_ik_resp".to_string(),
+                                                    stream_id,
+                                                    from_device: params.host_device_id.clone(),
+                                                    to_devices: vec![cert.device_id.clone()],
+                                                    handshake_resp_b64:
+                                                        base64::engine::general_purpose::STANDARD
+                                                            .encode(&msg2),
+                                                },
+                                            );
+                                            if let Ok(resp_json) = serde_json::to_string(&resp) {
+                                                if let Err(e) = ws_sink
+                                                    .send(Message::Text(resp_json.into()))
+                                                    .await
+                                                {
+                                                    return TunnelSessionEnd::TransportError(
+                                                        format!("ws send noise_ik_resp: {e}"),
+                                                    );
+                                                }
+                                            }
+                                            snapshot_seq += 1;
+                                            if let Err(err) = emit_inbox_snapshot(
+                                                &mut ws_sink,
+                                                &params.host_device_id,
+                                                snapshot_seq,
+                                                noise_mgr,
+                                                snapshot_provider,
+                                            )
+                                            .await
+                                            {
+                                                return TunnelSessionEnd::TransportError(err);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "accept_mobile rejected noise_ik_init from '{}': {err}",
+                                                init.from_device
+                                            );
+                                        }
+                                    }
+                                }
+                                RelayWireMessage::CursorGap(_)
+                                | RelayWireMessage::NoiseIkResp(_)
+                                | RelayWireMessage::WakePush(_) => {}
                             }
                         }
                     }
@@ -959,6 +1148,190 @@ where
             .map_err(|e| format!("send inbox_snapshot: {e}"))?;
     }
     Ok(())
+}
+
+/// Converts a relay `wss://` or `ws://` URL into its HTTP(S) base origin for
+/// authenticated REST calls (such as `GET /v1/identity/revocations`).
+fn relay_http_base_url(relay_url: &str) -> Result<String, String> {
+    let trimmed = relay_url.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .split_once("/v1/tunnel/ws")
+        .map_or(trimmed, |(base, _)| base)
+        .trim_end_matches('/');
+    let converted = if let Some(rest) = stripped.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = stripped.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if stripped.starts_with("https://") || stripped.starts_with("http://") {
+        stripped.to_string()
+    } else {
+        return Err(format!("unsupported relay_url scheme: {relay_url:?}"));
+    };
+    url::Url::parse(&converted)
+        .map_err(|e| format!("invalid relay http base {converted:?}: {e}"))?;
+    Ok(converted)
+}
+
+/// Fetches and verifies the latest Account IdentityKey-signed
+/// [`SignedRevocationList`] from `GET /v1/identity/revocations` using our
+/// verified rustls client configuration and updates `revocations`.
+pub async fn refresh_revocations_from_relay(
+    relay_url: &str,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+) -> Result<(), String> {
+    let seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| format!("read host signing seed: {e}"))?;
+    let http_base = relay_http_base_url(relay_url)?;
+    let path = "/v1/identity/revocations";
+    let target_url = format!("{http_base}{path}");
+    let auth_headers = sign_relay_request(host_device_id, &seed, "GET", path, now_unix_ms(), &[])
+        .map_err(|e| format!("sign revocation request: {e}"))?;
+
+    let tls_cfg = relay_tls_client_config()?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls((*tls_cfg).clone())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("build relay http client: {e}"))?;
+
+    let mut req = client.get(&target_url);
+    for (name, value) in auth_headers.pairs() {
+        req = req.header(name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("fetch revocations: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "fetch revocations failed with HTTP {}",
+            resp.status()
+        ));
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read revocations body: {e}"))?;
+    let list: waylode_protocol::wire::SignedRevocationList =
+        serde_json::from_slice(&body).map_err(|e| format!("parse SignedRevocationList: {e}"))?;
+
+    let mut guard = revocations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .update(list, now_unix_secs())
+        .map_err(|e| format!("verify SignedRevocationList: {e}"))
+}
+
+/// Runs [`run_host_tunnel_once`] inside a bounded jittered [`ReconnectBackoff`]
+/// loop until graceful shutdown or relay revocation/downgrade (`4003`).
+///
+/// Before each attempt, refreshes the host [`RevocationCache`] if stale; if the
+/// refresh fails, `run_host_tunnel_once` fails closed with
+/// [`TunnelSessionEnd::RevocationStale`] and releases active remote approval
+/// holds to native prompts.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_loop(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    let mut backoff = ReconnectBackoff::default();
+
+    loop {
+        if *shutdown.borrow() {
+            return TunnelSessionEnd::Shutdown;
+        }
+
+        let is_stale = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_bypass_remote_holds(now_unix_secs());
+        if is_stale {
+            if let Err(err) = refresh_revocations_from_relay(
+                &params.relay_url,
+                &params.host_device_id,
+                trust,
+                revocations,
+            )
+            .await
+            {
+                log::warn!(
+                    target: "wayloded",
+                    "failed to refresh revocation list from relay: {err}"
+                );
+            }
+        }
+
+        let started_at = std::time::Instant::now();
+        let end = run_host_tunnel_once(
+            params,
+            trust,
+            revocations,
+            noise_mgr,
+            snapshot_provider,
+            inbound_tx,
+            None,
+            shutdown.clone(),
+        )
+        .await;
+
+        if started_at.elapsed() >= RECONNECT_BACKOFF_MAX {
+            backoff.reset();
+        }
+
+        match end {
+            TunnelSessionEnd::Shutdown => return TunnelSessionEnd::Shutdown,
+            TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "relay closed tunnel with 4003 (revoked or downgraded): {reason}; stopping reconnect loop"
+                );
+                return TunnelSessionEnd::RevokedOrDowngraded(reason);
+            }
+            TunnelSessionEnd::GoingAway(reason) => {
+                log::info!(
+                    target: "wayloded",
+                    "relay sent GoingAway (1001): {reason}; reconnecting with jittered backoff"
+                );
+            }
+            TunnelSessionEnd::KeychainLocked(reason) => {
+                log::warn!(
+                    target: "wayloded",
+                    "keychain locked or unavailable ({reason}); retrying with backoff"
+                );
+            }
+            TunnelSessionEnd::RevocationStale => {
+                log::warn!(
+                    target: "wayloded",
+                    "revocation cache stale past TTL; holds released to native, retrying with backoff"
+                );
+            }
+            TunnelSessionEnd::TransportError(err) => {
+                log::warn!(
+                    target: "wayloded",
+                    "host tunnel transport ended ({err}); reconnecting with backoff"
+                );
+            }
+        }
+
+        let delay = backoff.next_delay();
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return TunnelSessionEnd::Shutdown;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
 }
 
 pub(crate) fn now_unix_secs() -> i64 {

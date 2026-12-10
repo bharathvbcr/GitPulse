@@ -469,6 +469,10 @@ export function deriveCapabilityBadges(session: SessionSnapshot): CapabilityBadg
   return badges;
 }
 
+import { deriveSafetyCodeFromHostKey } from "./safetyCode";
+
+export { deriveSafetyCodeFromHostKey };
+
 /** A pairing QR is single-use and short-lived: reject anything valid for longer. */
 export const PAIRING_QR_MAX_TTL_MS = 10 * 60 * 1000;
 const PAIRING_TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/;
@@ -477,11 +481,11 @@ const X25519_PUB_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
 const SAFETY_CODE_RE = /^\d{3}-\d{3}$/;
 
 /**
- * Validates and parses a QR pairing payload scanned on Pair screen.
+ * Validates and parses a QR pairing payload scanned on the Pair screen.
  *
- * SECURITY: pairing must not be wired to enrollment until the phone derives the
- * safety code itself from the host key (host_x25519_pub_b64). Today safety_code
- * is read from the same untrusted payload, so showing it proves nothing.
+ * Derives the expected 6-digit safety code locally from `host_x25519_pub_b64`
+ * via `deriveSafetyCodeFromHostKey` and rejects any payload whose `safety_code`
+ * is missing, malformed, or does not match the derived code.
  * `nowMs` is injectable for tests.
  */
 export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): PairingQrPayload {
@@ -524,14 +528,23 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (relay.username || relay.password) {
     throw invalid("relay_url", "must not contain credentials");
   }
-  if (!X25519_PUB_B64_RE.test(obj.host_x25519_pub_b64 as string)) {
+  const hostX25519PubB64 = obj.host_x25519_pub_b64 as string;
+  if (!X25519_PUB_B64_RE.test(hostX25519PubB64)) {
     throw invalid("host_x25519_pub_b64", "must be base64 of exactly 32 bytes");
   }
   if (!PAIRING_TOKEN_RE.test(obj.pairing_token as string)) {
     throw invalid("pairing_token", "must be base64url, 22 to 128 characters");
   }
-  if (!SAFETY_CODE_RE.test(obj.safety_code as string)) {
+  const providedSafetyCode = obj.safety_code as string;
+  if (!SAFETY_CODE_RE.test(providedSafetyCode)) {
     throw invalid("safety_code", "must look like 123-456");
+  }
+  const derivedSafetyCode = deriveSafetyCodeFromHostKey(hostX25519PubB64);
+  if (providedSafetyCode !== derivedSafetyCode) {
+    throw invalid(
+      "safety_code",
+      "does not match the key-derived safety code for host_x25519_pub_b64",
+    );
   }
   const exp = obj.expires_at_ms;
   if (typeof exp !== "number" || !Number.isSafeInteger(exp)) {
@@ -543,5 +556,13 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (exp > nowMs + PAIRING_QR_MAX_TTL_MS) {
     throw invalid("expires_at_ms", "is more than 10 minutes in the future");
   }
-  return obj as unknown as PairingQrPayload;
+  return {
+    v: 1,
+    host_id: obj.host_id as string,
+    relay_url: obj.relay_url as string,
+    host_x25519_pub_b64: hostX25519PubB64,
+    pairing_token: obj.pairing_token as string,
+    safety_code: derivedSafetyCode,
+    expires_at_ms: exp,
+  };
 }
