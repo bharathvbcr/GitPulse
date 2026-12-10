@@ -394,6 +394,7 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
     );
     expect(ctxSrc).not.toContain("createBrowserOrRnWebSocket");
     expect(ctxSrc).not.toMatch(/new\s+GlobalWs\s*\(/);
+    expect(ctxSrc).not.toContain('"local-host"');
     expect(ctxSrc).toContain("createNoiseRelayTransport");
     expect(ctxSrc).toContain("assertSecureRelayUrl");
 
@@ -402,6 +403,8 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
       "utf8",
     );
     expect(clientSrc).not.toContain("this.ws.send(JSON.stringify(");
+    expect(clientSrc).not.toContain("device_revoke_req");
+    expect(clientSrc).toContain("consent_grant_id");
     expect(clientSrc).toContain("noise_ik_gptf_v1");
 
     expect(() =>

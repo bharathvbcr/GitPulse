@@ -320,12 +320,18 @@ export function createNoiseRelayTransport(
         code,
       );
     }
+    if (resp.status === 204) {
+      return undefined as TResponse;
+    }
     return (await resp.json()) as TResponse;
   }
 
   return {
     protocol: "noise_ik_gptf_v1",
     fetchJson,
+    async revokeDevice(deviceId: string): Promise<void> {
+      await fetchJson<void>("DELETE", `/v1/devices/${encodeURIComponent(deviceId)}`);
+    },
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;

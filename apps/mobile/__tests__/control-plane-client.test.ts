@@ -15,6 +15,7 @@ import {
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
 import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
+import { resolveSteeringHostId } from "../src/state/ControlPlaneContext";
 
 function makeTicket(id: string): ApprovalTicket {
   return {
@@ -62,26 +63,38 @@ function makeAntigravityIdleSession(): SessionSnapshot {
   };
 }
 
-function createHarness() {
+function createHarness(options?: {
+  steeringTimeoutMs?: number;
+  fetchJson?: (
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    headers?: Record<string, string>,
+  ) => Promise<unknown>;
+}) {
   const sent: Array<Record<string, unknown>> = [];
   const urls: string[] = [];
   let activeSocket: EncryptedTunnelSocket | null = null;
-  let scheduledTimers: Array<{ fn: () => void; ms: number }> = [];
+  let nextTimerId = 1;
+  const scheduledTimers = new Map<number, { fn: () => void; ms: number }>();
 
   const client = new ControlPlaneClient({
     relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
     deviceId: "ios-device-1",
     now: () => 1_700_000_000_000,
     random: () => 0.5,
+    steeringTimeoutMs: options?.steeringTimeoutMs,
     scheduleTimer: (fn, ms) => {
-      scheduledTimers.push({ fn, ms });
-      return scheduledTimers.length as unknown as ReturnType<typeof setTimeout>;
+      const id = nextTimerId++;
+      scheduledTimers.set(id, { fn, ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
     },
-    clearTimer: () => {
-      scheduledTimers = [];
+    clearTimer: (id) => {
+      scheduledTimers.delete(id as unknown as number);
     },
     transport: {
       protocol: "noise_ik_gptf_v1",
+      fetchJson: options?.fetchJson as never,
       connectEncrypted(url) {
         urls.push(url);
         const ws: EncryptedTunnelSocket = {
@@ -105,28 +118,33 @@ function createHarness() {
     sent,
     urls,
     getSocket: () => activeSocket!,
-    getTimers: () => scheduledTimers,
+    getTimers: () => Array.from(scheduledTimers.values()),
   };
 }
 
 describe("ControlPlaneClient state machine", () => {
-  it("handles cursor_gap by requesting snapshot_resync_req and replacing state on inbox_snapshot", () => {
+  it("handles cursor_gap by requesting canonical snapshot_resync_req and replacing state on inbox_snapshot", () => {
     const { client, sent, getSocket } = createHarness();
     client.connect();
     getSocket().onopen?.();
 
-    // Initial connect requests snapshot
-    expect(sent.some((m) => m.type === "snapshot_resync_req")).toBe(true);
+    // Initial connect requests canonical snapshot_resync_req with request_id
+    expect(sent).toContainEqual({
+      type: "snapshot_resync_req",
+      request_id: expect.any(String),
+    });
+    expect(sent[0]).not.toHaveProperty("after_epoch");
+    expect(sent[0]).not.toHaveProperty("after_seq");
     sent.length = 0;
 
-    // Seed a stale ticket
+    // Seed a stale ticket (canonical approval_created has no host_epoch/seq)
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 5,
       ticket: makeTicket("tkt-stale"),
     });
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-stale"]);
+    expect(client.getState().hostEpoch).toBe(0);
+    expect(client.getState().lastSeq).toBe(0);
 
     // Relay reports cursor_gap
     client.applyEvent({
@@ -140,82 +158,132 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().hostEpoch).toBe(2);
     expect(sent).toContainEqual({
       type: "snapshot_resync_req",
-      after_epoch: 2,
-      after_seq: 5,
+      request_id: expect.any(String),
     });
     expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
 
-    // Authoritative host inbox_snapshot arrives with current open ticket
+    // Authoritative canonical host inbox_snapshot arrives with open_approvals & host_id
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-mac-1",
       host_epoch: 2,
       seq: 55,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [makeTicket("tkt-fresh")],
-      probe_gaps: [],
+      open_approvals: [makeTicket("tkt-fresh")],
+      generated_at_ms: 1_700_000_000_123,
     });
 
     expect(client.getState().resyncing).toBe(false);
+    expect(client.getState().hostId).toBe("host-mac-1");
+    expect(client.getState().hostEpoch).toBe(2);
     expect(client.getState().lastSeq).toBe(55);
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-fresh"]);
+
+    // Canonical session_delta updates hostId and sessions without corrupting cursor
+    client.applyEvent({
+      type: "session_delta",
+      host_id: "host-mac-2",
+      session: { ...makeAntigravityIdleSession(), title: "Updated Title" },
+    });
+    expect(client.getState().hostId).toBe("host-mac-2");
+    expect(client.getState().sessions[0]?.title).toBe("Updated Title");
+    expect(client.getState().hostEpoch).toBe(2);
+    expect(client.getState().lastSeq).toBe(55);
   });
 
-  it("emits a not_applied banner when an approval decision arrives late (Opus P0-1)", () => {
+  it("emits a not_applied banner when canonical nested approval_resolved arrives late (Opus P0-1)", () => {
     const { client } = createHarness();
     client.applyEvent({
-      type: "approval_created",
-      host_epoch: 1,
+      type: "inbox_snapshot",
+      host_id: "host-1",
+      host_epoch: 3,
       seq: 10,
-      ticket: makeTicket("tkt-late"),
+      sessions: [],
+      open_approvals: [makeTicket("tkt-late")],
+      generated_at_ms: 1_700_000_000_000,
     });
 
     client.applyEvent({
       type: "approval_resolved",
-      host_epoch: 1,
-      seq: 11,
-      ticket_id: "tkt-late",
-      host_id: "host-1",
-      outcome: "not_applied",
-      reason: "User returned to desktop keyboard; prompt released to native terminal.",
-      resolved_at: 1_700_000_050,
+      resolved: {
+        ticket_id: "tkt-late",
+        host_id: "host-1",
+        outcome: "not_applied",
+        reason: "User returned to desktop keyboard; prompt released to native terminal.",
+        resolved_at: 1_700_000_050,
+      },
     });
 
     expect(client.getState().openTickets).toHaveLength(0);
+    expect(client.getState().hostEpoch).toBe(3);
+    expect(client.getState().lastSeq).toBe(10);
     const banner = client.getState().banners[0];
     expect(banner?.kind).toBe("not_applied");
     expect(banner?.ticket_id).toBe("tkt-late");
     expect(banner?.message).toContain("User returned to desktop");
   });
 
-  it("supports 2-step preview -> confirm steering and surfaces steering_expired for idle Antigravity", async () => {
+  it("correlates 2-step preview -> confirm steering over the tunnel and surfaces steering_expired", async () => {
     const { client, sent, getSocket } = createHarness();
+
+    // Disconnected tunnel must reject immediately (no local fabrication)
+    await expect(
+      client.previewSteering({
+        request_id: "req-offline",
+        session_key: "agy:repo:1",
+        text: "Check failing test",
+      }),
+    ).rejects.toThrow(/not connected/i);
+
     client.connect();
     getSocket().onopen?.();
     sent.length = 0;
 
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 1,
       seq: 1,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [],
-      probe_gaps: [],
+      open_approvals: [],
+      generated_at_ms: 1_700_000_000_000,
     });
 
-    const preview = await client.previewSteering({
+    const previewReq = {
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
+    };
+    const previewPromise = client.previewSteering(previewReq);
+    expect(sent).toContainEqual({
+      type: "steering_preview_req",
+      req: previewReq,
     });
+
+    client.applyEvent({
+      type: "steering_preview_resp",
+      resp: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+        confirm_token: "tok-1",
+        warning: "Antigravity has no native idle wake.",
+      },
+    });
+
+    const preview = await previewPromise;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
 
-    const confirm = await client.confirmSteering({
+    const confirmReq = {
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
       text: "Check failing test",
+      confirm_token: preview.confirm_token,
       signed: {
         host_id: "host-1",
         session_key: preview.session_key,
@@ -228,19 +296,27 @@ describe("ControlPlaneClient state machine", () => {
         device_id: "ios-device-1",
         sig_p256_der_b64: "MEUCIQDagy==",
       },
+    };
+    const confirmPromise = client.confirmSteering(confirmReq);
+    expect(sent).toContainEqual({
+      type: "steering_confirm_req",
+      req: confirmReq,
     });
-    expect(confirm.status).toBe("queued");
-    expect(sent).toContainEqual(
-      expect.objectContaining({
-        type: "steering_confirm_req",
+
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      resp: {
         request_id: "req-agy-1",
-        expect_route: "queued_next_turn",
-        signed: expect.objectContaining({
-          text_sha256: "e".repeat(64),
-          device_id: "ios-device-1",
-        }),
-      }),
-    );
+        session_key: "agy:repo:1",
+        status: "queued",
+        route_used: "queued_next_turn",
+        expires_at: 1_700_007_200,
+        reason: "Queued (next turn) — 2h TTL.",
+      },
+    });
+
+    const confirm = await confirmPromise;
+    expect(confirm.status).toBe("queued");
 
     // Rejects unsigned or mismatched steering confirm (Opus #23 P1)
     await expect(
@@ -249,22 +325,183 @@ describe("ControlPlaneClient state machine", () => {
         session_key: "agy:repo:1",
         expect_route: "queued_next_turn",
         text: "Injected text",
-        signed: undefined as unknown as Parameters<ControlPlaneClient["confirmSteering"]>[0]["signed"],
+        signed: undefined,
       }),
     ).rejects.toThrow(/Opus #23 P1/i);
 
     client.applyEvent({
       type: "steering_expired",
-      host_epoch: 1,
-      seq: 2,
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
-      harness: "antigravity",
-      message: "Queued steering message expired after 2h TTL without a new turn.",
+      expired_at: 1_700_007_200,
     });
 
+    expect(client.getState().hostEpoch).toBe(1);
+    expect(client.getState().lastSeq).toBe(1);
     expect(client.getState().banners[0]?.kind).toBe("steering_expired");
     expect(client.getState().banners[0]?.session_key).toBe("agy:repo:1");
+  });
+
+  it("rejects in-flight steering requests on timeout or tunnel close", async () => {
+    const { client, getSocket, getTimers } = createHarness({ steeringTimeoutMs: 5000 });
+    const signedConfirm = {
+      host_id: "host-1",
+      session_key: "agy:repo:1",
+      request_id: "req-confirm-offline",
+      expect_route: "queued_next_turn",
+      text_sha256: "e".repeat(64),
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      nonce: "nonce-1",
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDagy==",
+    };
+    await expect(
+      client.confirmSteering({
+        request_id: "req-confirm-offline",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        text: "Offline confirm",
+        signed: signedConfirm,
+      }),
+    ).rejects.toThrow(/not connected/i);
+
+    client.connect();
+    getSocket().onopen?.();
+
+    const previewTimeoutPromise = client.previewSteering({
+      request_id: "req-timeout",
+      session_key: "agy:repo:1",
+      text: "Will time out",
+    });
+    expect(getTimers()).toHaveLength(1);
+    getTimers()[0]!.fn();
+    await expect(previewTimeoutPromise).rejects.toThrow(/timed out/i);
+
+    const previewClosePromise = client.previewSteering({
+      request_id: "req-close",
+      session_key: "agy:repo:1",
+      text: "Will close",
+    });
+    const confirmClosePromise = client.confirmSteering({
+      request_id: "req-confirm-close",
+      session_key: "agy:repo:1",
+      expect_route: "queued_next_turn",
+      text: "Will close",
+      signed: { ...signedConfirm, request_id: "req-confirm-close" },
+    });
+    getSocket().onclose?.({ code: 1001, reason: "going_away" });
+    await expect(previewClosePromise).rejects.toThrow(/going_away/i);
+    await expect(confirmClosePromise).rejects.toThrow(/going_away/i);
+  });
+
+  it("forwards canonical pty_output data_b64 and emits canonical pty_input consent_grant_id", () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    const received: Array<{ sessionKey: string; dataB64: string }> = [];
+    client.subscribePtyOutput((sessionKey, dataB64) => {
+      received.push({ sessionKey, dataB64 });
+    });
+
+    client.applyEvent({
+      type: "pty_output",
+      session_key: "claude:repo:1",
+      chunk_seq: 42,
+      data_b64: utf8ToBase64("hello pty\n"),
+    });
+    expect(received).toEqual([
+      { sessionKey: "claude:repo:1", dataB64: utf8ToBase64("hello pty\n") },
+    ]);
+
+    client.setPtyConsentGrant({
+      session_key: "claude:repo:1",
+      host_id: "host-1",
+      device_id: "ios-device-1",
+      scope: "pty.input",
+      granted_at_ms: 1_699_999_990_000,
+      expires_at_ms: 1_700_000_060_000,
+      audit_id: "grant-xyz-789",
+    });
+    client.sendPtyInput("claude:repo:1", utf8ToBase64("ls\n"), 1_699_999_995_000);
+
+    expect(sent).toContainEqual({
+      type: "pty_input",
+      session_key: "claude:repo:1",
+      consent_grant_id: "grant-xyz-789",
+      data_b64: utf8ToBase64("ls\n"),
+    });
+    expect(sent[0]).not.toHaveProperty("audit_id");
+  });
+
+  it("handles canonical revocation_list_update via event.list and revokes devices via DELETE /v1/devices/{id}", async () => {
+    const restCalls: Array<{ method: string; path: string }> = [];
+    const { client, sent, getSocket } = createHarness({
+      fetchJson: async (method, path) => {
+        restCalls.push({ method, path });
+        return undefined;
+      },
+    });
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.setPairedDevices([
+      {
+        device_id: "ios-device-1",
+        name: "My iPhone",
+        kind: "mobile",
+        hardware_backed: true,
+        expires_at: 1_900_000_000,
+        revoked: false,
+      },
+      {
+        device_id: "other/device 2",
+        name: "Old iPad",
+        kind: "mobile",
+        hardware_backed: true,
+        expires_at: 1_900_000_000,
+        revoked: false,
+      },
+    ]);
+
+    await client.revokeDevice("other/device 2");
+    expect(restCalls).toEqual([
+      { method: "DELETE", path: "/v1/devices/other%2Fdevice%202" },
+    ]);
+    expect(sent.some((f) => f.type === "device_revoke_req")).toBe(false);
+    expect(
+      client.getState().pairedDevices.find((d) => d.device_id === "other/device 2")?.revoked,
+    ).toBe(true);
+
+    // Peer revocation via canonical event.list
+    client.applyEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 2,
+        issued_at: 1_700_000_000,
+        expires_at: 1_800_000_000,
+        revoked_device_ids: ["other/device 2"],
+        identity_sig_b64: "sig==",
+      },
+    });
+    expect(client.getState().connectionState).toBe("connected");
+
+    // Self revocation via canonical event.list triggers immediate eviction
+    client.applyEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 3,
+        issued_at: 1_700_000_010,
+        expires_at: 1_800_000_010,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "sig2==",
+      },
+    });
+    expect(client.getState().connectionState).toBe("revoked");
+    expect(client.getState().banners[0]?.kind).toBe("revoked");
   });
 
   it("evicts state and stops reconnecting immediately on close code 4003", () => {
@@ -273,8 +510,6 @@ describe("ControlPlaneClient state machine", () => {
     getSocket().onopen?.();
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 1,
       ticket: makeTicket("tkt-1"),
     });
 
@@ -294,6 +529,20 @@ describe("ControlPlaneClient state machine", () => {
         expect(delay).toBeLessThanOrEqual(RECONNECT_MAX_MS);
       }
     }
+  });
+
+  it("resolveSteeringHostId prefers pairedHost.hostId, falls back to state.hostId, and fails closed when absent", () => {
+    expect(
+      resolveSteeringHostId(
+        { hostId: "mac-paired-1", remoteCertJson: "{}" },
+        "mac-snapshot-2",
+      ),
+    ).toBe("mac-paired-1");
+    expect(resolveSteeringHostId(null, "mac-snapshot-2")).toBe("mac-snapshot-2");
+    expect(() => resolveSteeringHostId(null, null)).toThrow(/no paired host ID/i);
+    expect(() => resolveSteeringHostId({ hostId: "   ", remoteCertJson: "{}" }, "")).toThrow(
+      /no paired host ID/i,
+    );
   });
 });
 
@@ -467,8 +716,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     rawSocket!.onmessage?.({
       data: JSON.stringify({
         type: "approval_created",
-        host_epoch: 7,
-        seq: 1,
         ticket: makeTicket("forged-plaintext"),
       }),
     });
@@ -478,8 +725,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Encrypted OuterFrame with mismatched stream_id must also be rejected
     const badStreamPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 1,
       ticket: makeTicket("wrong-stream"),
     });
     rawSocket!.onmessage?.({
@@ -501,8 +746,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Valid encrypted OuterFrame decrypts & updates state
     const validPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 2,
       ticket: makeTicket("tkt-e2ee-ok"),
     });
     rawSocket!.onmessage?.({
@@ -521,6 +764,56 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 15));
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-e2ee-ok"]);
     expect(base64ToUtf8("dGVzdA==")).toBe("test");
+  });
+
+  it("noiseRelayTransport.revokeDevice calls signed DELETE /v1/devices/{deviceId} and handles 204 No Content", async () => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 1,
+      getPairedHost: () => null,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init.method, headers: init.headers });
+        return {
+          ok: true,
+          status: 204,
+          async json() {
+            throw new Error("204 No Content must not call resp.json()");
+          },
+        };
+      },
+      crypto: {
+        async signRelayRequest(method, requestUri) {
+          expect(method).toBe("DELETE");
+          expect(requestUri).toBe("/v1/devices/dev%2Fwith%20space");
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519DeleteSig==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          throw new Error("unused");
+        },
+        async tunnelHandshakeComplete() {
+          throw new Error("unused");
+        },
+        async tunnelEncrypt() {
+          throw new Error("unused");
+        },
+        async tunnelDecrypt() {
+          throw new Error("unused");
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    await transport.revokeDevice!("dev/with space");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.method).toBe("DELETE");
+    expect(calls[0]?.url).toBe("https://relay.gitpulse.dev/v1/devices/dev%2Fwith%20space");
+    expect(calls[0]?.headers["X-GitPulse-Signature"]).toBe("ed25519DeleteSig==");
   });
 
   it("fails closed when transport is plaintext, native crypto is unavailable, or signing fails", async () => {

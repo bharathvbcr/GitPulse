@@ -57,6 +57,24 @@ export interface ControlPlaneContextValue {
   readonly resyncNow: () => void;
 }
 
+/**
+ * Resolves the authoritative host ID for hardware-signed steering confirmations.
+ * Prefers the paired host's ID, falling back to the host ID observed in control-plane
+ * snapshots/deltas, and fails closed if neither is available.
+ */
+export function resolveSteeringHostId(
+  pairedHost: PairedRelayHost | null,
+  stateHostId: string | null,
+): string {
+  const candidate = pairedHost?.hostId?.trim() || stateHostId?.trim() || "";
+  if (!candidate) {
+    throw new Error(
+      "Cannot confirm steering: no paired host ID or snapshot host_id is available.",
+    );
+  }
+  return candidate;
+}
+
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
 export function ControlPlaneProvider({
@@ -216,8 +234,9 @@ export function ControlPlaneProvider({
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        const hostId = resolveSteeringHostId(pairedHostRef.current, state.hostId);
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: hostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,
