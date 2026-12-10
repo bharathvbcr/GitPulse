@@ -97,6 +97,17 @@ pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, St
     guard_command_allowing(repo_path, argv, &[])
 }
 
+/// Guards a human-initiated desktop UI command (such as clicking Push in the
+/// Git panel), passing explicit user-initiated context so `command.remote_push`
+/// does not block human UI pushes while `command.force_push` and all other
+/// hard rules remain enforced.
+pub fn guard_command_user_initiated(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<PolicyVerdict, String> {
+    judge_command_with_origin(repo_path, argv, &[], true).and_then(gated)
+}
+
 /// Guards a command while declaring an allowlist for it.
 ///
 /// The local CI runner is the caller this exists for. It used to bypass the
@@ -110,7 +121,7 @@ pub(crate) fn guard_command_allowing(
     argv: &[&str],
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, allowed).and_then(gated)
+    judge_command_with_origin(repo_path, argv, allowed, false).and_then(gated)
 }
 
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
@@ -127,13 +138,14 @@ pub(crate) fn guard_command_allowing(
 ///
 /// `Err` only when there is no checkout to judge the command under.
 pub fn judge_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, &[])
+    judge_command_with_origin(repo_path, argv, &[], false)
 }
 
-fn judge_command_allowing(
+fn judge_command_with_origin(
     repo_path: &str,
     argv: &[&str],
     allowed: &[String],
+    user_initiated: bool,
 ) -> Result<PolicyVerdict, String> {
     let command = render_command(argv);
     // Resolved once: the scope this action is judged under and the ledger row
@@ -152,6 +164,9 @@ fn judge_command_allowing(
         return Ok(*refused);
     }
     let verdict = match scope_at(&address) {
+        Ok(scope) if user_initiated => {
+            policy::check_command_user_initiated(repo_path, &command, scope.as_ref(), allowed)
+        }
         Ok(scope) => check_command_allowing(repo_path, &command, scope.as_ref(), allowed),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
             return Err(failure.missing_checkout(&command));

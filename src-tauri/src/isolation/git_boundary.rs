@@ -342,6 +342,18 @@ pub fn prepare_isolated_shallow_clone(
         |err| format!("failed to create lane branch '{lane_branch}': {err}"),
     )?;
 
+    // Disable pushing from inside the isolated clone so even script-wrapped
+    // `git push` invocations fail locally without reaching any remote.
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["config", "remote.origin.pushurl", "no_push"],
+            DEFAULT_TIMEOUT,
+        ),
+        "git config remote.origin.pushurl",
+        |err| format!("failed to disable pushurl on isolated clone: {err}"),
+    )?;
+
     Ok(IsolatedGitLane {
         host_repo_root: host_canon,
         clone_dir: clone_dir.to_path_buf(),
@@ -853,6 +865,58 @@ mod tests {
         missing_branch.lane_branch = "lane/does-not-exist".into();
         assert!(fetch_lane_back_to_host(&missing_branch).is_err());
         assert!(clone_dir.exists());
+    }
+
+    #[test]
+    fn isolated_shallow_clone_disables_pushurl_while_host_fetch_and_clean_check_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane =
+            prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/no-push-1").unwrap();
+
+        let pushurl_out = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["config", "--get", "remote.origin.pushurl"])
+            .output()
+            .expect("read remote.origin.pushurl");
+        assert!(pushurl_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&pushurl_out.stdout).trim(),
+            "no_push"
+        );
+
+        std::fs::write(clone_dir.join("work.txt"), "isolated commit\n").unwrap();
+        git_in(&clone_dir, &["add", "work.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "isolated work"]);
+
+        // Pushing from inside the clone MUST fail because pushurl is disabled.
+        let push_status = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["push", "origin", "HEAD"])
+            .output()
+            .expect("spawn git push");
+        assert!(
+            !push_status.status.success(),
+            "git push inside isolated clone must fail when remote.origin.pushurl=no_push"
+        );
+
+        // Host-side fetch and clean verification MUST continue to succeed.
+        let fetched_sha = fetch_lane_back_to_host(&lane).unwrap();
+        assert!(!fetched_sha.is_empty());
+        assert_ne!(fetched_sha, lane.base_commit);
+        assert!(
+            verify_lane_clone_clean(&clone_dir, &lane.lane_branch)
+                .unwrap()
+                .clean
+        );
     }
 
     #[test]

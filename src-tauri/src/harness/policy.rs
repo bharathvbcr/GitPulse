@@ -371,6 +371,38 @@ pub(crate) fn check_command_on(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
+    check_command_on_with_origin(lane, root, command, scope, allowed, false)
+}
+
+pub(crate) fn check_command_user_initiated(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+) -> PolicyVerdict {
+    check_command_on_with_origin(Lane::Shared, root, command, scope, allowed, true)
+}
+
+/// Clears a soft `command.remote_push` refusal for an explicit human-initiated
+/// desktop UI push while keeping `command.force_push` and every hard rule
+/// strictly enforced.
+pub(crate) fn apply_user_initiated_push_override(verdict: &mut PolicyVerdict) {
+    if verdict.blocks() && verdict.rule == "command.remote_push" && verdict.severity == "soft" {
+        verdict.status = PolicyStatus::Demoted;
+        if verdict.demoted.is_empty() {
+            verdict.demoted = "user_initiated: desktop UI push".to_string();
+        }
+    }
+}
+
+fn check_command_on_with_origin(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    user_initiated: bool,
+) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
@@ -383,9 +415,15 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if user_initiated {
+        params["user_initiated"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
+            if user_initiated {
+                apply_user_initiated_push_override(&mut verdict);
+            }
             let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
             apply_capability_grant(root, command, wd, &mut verdict);
             verdict
@@ -1172,5 +1210,90 @@ mod contract_tests {
             PolicyVerdict::from_decision("t", denied).status,
             PolicyStatus::Blocked
         );
+    }
+
+    #[test]
+    fn user_initiated_push_override_clears_remote_push_but_never_force_push() {
+        let mut remote_push = PolicyVerdict::from_decision(
+            "git push origin feat/ok",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.remote_push".into(),
+                severity: "soft".into(),
+                reason: "Remote git pushes require explicit authorization.".into(),
+                target: "git push origin feat/ok".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        assert!(remote_push.blocks());
+        apply_user_initiated_push_override(&mut remote_push);
+        assert!(!remote_push.blocks());
+        assert_eq!(remote_push.status, PolicyStatus::Demoted);
+        assert!(!remote_push.demoted.is_empty());
+
+        let mut force_push = PolicyVerdict::from_decision(
+            "git push --force origin main",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.force_push".into(),
+                severity: "hard".into(),
+                reason: "Force pushes are not allowed.".into(),
+                target: "git push --force origin main".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        apply_user_initiated_push_override(&mut force_push);
+        assert!(force_push.blocks());
+        assert_eq!(force_push.status, PolicyStatus::Blocked);
+        assert_eq!(force_push.rule, "command.force_push");
+    }
+
+    #[test]
+    fn capability_grant_clears_soft_remote_push_to_granted() {
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let grant = crate::grants::create_grant(
+            &repo_str,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["**".into()],
+                argv_prefixes: vec!["git push origin feat/ok".into()],
+                reason: "reviewed branch ready to push".into(),
+                granted_by: Some("reviewer".into()),
+            },
+        )
+        .expect("create capability grant");
+
+        let mut verdict = PolicyVerdict::from_decision(
+            "git push origin feat/ok",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.remote_push".into(),
+                severity: "soft".into(),
+                reason: "Remote git pushes require explicit authorization.".into(),
+                target: "git push origin feat/ok".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        let matched = apply_capability_grant(&repo_str, "git push origin feat/ok", None, &mut verdict);
+        assert!(matched.is_some());
+        assert_eq!(verdict.status, PolicyStatus::Granted);
+        assert_eq!(verdict.grant_id, grant.id);
+        assert_eq!(verdict.granted_by, "reviewer");
     }
 }

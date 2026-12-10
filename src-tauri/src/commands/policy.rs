@@ -32,6 +32,17 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// [`guard`] for a human-initiated desktop UI push (`cmd_push`), passing
+/// explicit user-initiated context so `command.remote_push` does not block
+/// human UI pushes while `command.force_push` remains strictly enforced.
+pub(super) fn guard_user_initiated(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<crate::harness::PolicyVerdict, String> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_user_initiated(repo_path, argv)
+}
+
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict
 /// resolution, a move or a cleanup. The harness's file check resolves the
 /// worktree's task binding with git, so the promotion comes first: as a
