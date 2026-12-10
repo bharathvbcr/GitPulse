@@ -271,15 +271,33 @@ export function createSessionLifecycle(options: {
    * known to be an idle shell is closed, so empty prompts do not pile up.
    * A detach that fails keeps the slot and says so: never a silent kill.
    */
+  /** Bounded retry budget for a transient `options.idle` failure during `leave()`. */
+  const IDLE_RETRY_MS = 1000;
+
   async function leave() {
     if (starting) await starting;
     if (closing) { await closing; return; }
     const target = id;
     if (!target) { release(); return; }
     let idle = false;
-    try {
-      idle = options.idle ? await terminalDeadline(options.idle(target), CONTEXT_READ_MS, "Reading terminal context", { clock: options.clock }) : false;
-    } catch { idle = false; }
+    if (options.idle) {
+      const checkIdle = options.idle;
+      try {
+        idle = await terminalDeadline(checkIdle(target), CONTEXT_READ_MS, "Reading terminal context", { clock: options.clock });
+      } catch (error) {
+        // Retry once with a short bounded timeout on transient failure (skip if
+        // the full read budget already timed out or the session already ended).
+        if (id === target && !(error instanceof TerminalTimeoutError)) {
+          try {
+            idle = await terminalDeadline(checkIdle(target), IDLE_RETRY_MS, "Retrying terminal context", { clock: options.clock });
+          } catch {
+            idle = false;
+          }
+        } else {
+          idle = false;
+        }
+      }
+    }
     if (id !== target) return;
     if (idle) { await closeCurrent(); return; }
     let adopt: ((slot: Slot) => void) | null = null;
@@ -306,6 +324,20 @@ export function createSessionLifecycle(options: {
         return;
       } catch { /* the slot was not taken; this lifecycle keeps it below */ }
     }
+    // The view is gone and the host has detached the session: unsubscribe the
+    // view's output/error/notice listeners unconditionally so an unmounted view
+    // never leaks subscriptions, keeping only a minimal exit watch for the slot.
+    subscription?.();
+    subscription = null;
+    subscription = bus.subscribe(target, {
+      onOutput() {},
+      onExit() {
+        if (id !== target) return;
+        attemptEnded = true;
+        release();
+      },
+    });
+    if (!id) { subscription(); subscription = null; return; }
     slot?.setPlacement({ isActive: false, splitSlot: null, attention: null });
     slot?.update("Still running — its tab was closed");
   }

@@ -901,3 +901,56 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("leave() idle retry and output listener cleanup", () => {
+  it("retries options.idle once on transient failure and closes the shell when retry succeeds", async () => {
+    const registry = createSessionRegistry();
+    const idle = vi.fn<() => Promise<boolean>>()
+      .mockRejectedValueOnce(new Error("transient ipc busy"))
+      .mockResolvedValueOnce(true);
+    const f = fixture({}, registry, "tab-a", false, { idle });
+    await f.owner.start();
+    f.owner.dispose(); await flush();
+    expect(idle).toHaveBeenCalledTimes(2);
+    expect(f.transport.kill).toHaveBeenCalledWith("native-a");
+    expect(f.transport.detach).not.toHaveBeenCalled();
+    expect(get(registry)).toHaveLength(0);
+  });
+
+  it("bounds the options.idle retry and detaches when the retry hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const registry = createSessionRegistry();
+      const idle = vi.fn<() => Promise<boolean>>()
+        .mockRejectedValueOnce(new Error("transient ipc busy"))
+        .mockImplementationOnce(() => new Promise<boolean>(() => {}));
+      const f = fixture({}, registry, "tab-a", false, { idle });
+      await f.owner.start();
+      f.owner.dispose();
+      await vi.advanceTimersByTimeAsync(1500); await flush();
+      expect(idle).toHaveBeenCalledTimes(2);
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("unsubscribes the view's bus.subscribe output listener after detach even when options.keep returns null or throws", async () => {
+    for (const keep of [vi.fn(async () => null), vi.fn(async () => { throw new Error("list failed"); })]) {
+      const registry = createSessionRegistry();
+      const f = fixture({}, registry, "tab-a", false, { keep });
+      await f.owner.start();
+      f.hooks.output.mockClear();
+      f.unsubscribe.mockClear();
+      f.owner.dispose(); await flush();
+      expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+      expect(f.unsubscribe).toHaveBeenCalledTimes(1);
+      // Output arriving after detach must not reach the unmounted view's output hook.
+      f.output("late bytes");
+      expect(f.hooks.output).not.toHaveBeenCalled();
+      // Exit still releases the retained slot and its exit-only subscription.
+      f.exit();
+      expect(get(registry)).toHaveLength(0);
+      expect(f.unsubscribe).toHaveBeenCalledTimes(2);
+    }
+  });
+});

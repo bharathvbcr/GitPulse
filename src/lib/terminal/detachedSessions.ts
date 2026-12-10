@@ -25,8 +25,9 @@ import { invoke as tauriInvoke } from "../ipc/invoke";
 import { ptyBus as tauriBus } from "./ptyBus.tauri";
 import type { PtyBus } from "./ptyBus";
 import { settleKill, type KillOutcome } from "./killOrigin";
-import { FAMILY_LOOKUP_MS, terminalDeadline } from "./inputQueue";
+import { CONTEXT_READ_MS, FAMILY_LOOKUP_MS, KILL_HARD_MS, terminalDeadline, type DeadlineClock } from "./inputQueue";
 import type { TerminalListing } from "./runResult";
+import { isProvablyIdle, parseTerminalContext } from "./sessionContext";
 import type { EffectiveIsolation } from "../isolation/types";
 import { hostedClaude, settleConversation, type createHostedClaudeStore, type ExitFacts } from "./hostedClaude";
 import { terminalSessions, type createSessionRegistry, type TerminalSessionRecord } from "./sessionRegistry";
@@ -42,6 +43,11 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive: boolean }) => Promise<boolean>;
 
 const KEY_PREFIX = "detached:";
+/**
+ * Default quiet duration (15 minutes) after which an unprotected detached plain
+ * shell is inspected and closed if provably idle during startup adoption.
+ */
+export const DEFAULT_STALE_IDLE_SHELL_MS = 15 * 60 * 1000;
 const adoptionSettledStore = writable(false);
 const adoptionFailedStore = writable(false);
 const adoptedDrops = new Map<string, () => void>();
@@ -141,6 +147,7 @@ export function parseListing(raw: unknown): TerminalListing | null {
   if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128)) return null;
   if (row.title !== undefined && row.title !== null && !text(row.title, 512)) return null;
   if (row.name !== undefined && row.name !== null && !text(row.name, 128)) return null;
+  if (row.quiet_ms !== undefined && row.quiet_ms !== null && (typeof row.quiet_ms !== "number" || !Number.isFinite(row.quiet_ms) || row.quiet_ms < 0)) return null;
   if (row.isolation !== undefined && row.isolation !== null && !isIsolation(row.isolation, text)) return null;
   const parsedTitle = typeof row.title === "string" ? row.title.trim() : "";
   const parsedName = typeof row.name === "string" ? row.name.trim() : "";
@@ -152,6 +159,7 @@ export function parseListing(raw: unknown): TerminalListing | null {
     ...(typeof row.parent_session_id === "string" ? { parent_session_id: row.parent_session_id } : {}),
     ...(parsedTitle ? { title: parsedTitle } : {}),
     ...(parsedName ? { name: parsedName } : {}),
+    ...(typeof row.quiet_ms === "number" ? { quiet_ms: row.quiet_ms } : {}),
     ...(row.protected === true ? { protected: true } : {}),
     ...(row.isolation ? { isolation: row.isolation as EffectiveIsolation } : {}),
   };
@@ -314,6 +322,48 @@ function launcherOf(listing: TerminalListing): LauncherKind {
   return LAUNCHERS.find((launcher) => launcher.kind === listing.launcher)?.kind ?? "shell";
 }
 
+function isStalePlainShellCandidate(listing: TerminalListing, staleIdleMs: number): boolean {
+  return (
+    listing.launcher === null &&
+    listing.run_id === null &&
+    listing.protected !== true &&
+    listing.ending !== true &&
+    typeof listing.quiet_ms === "number" &&
+    listing.quiet_ms > staleIdleMs
+  );
+}
+
+/**
+ * Checks whether a stale detached plain shell is provably idle and closes it
+ * with `idle_reaper` so it is not adopted into the session registry. Fails
+ * closed on any timeout, error, unreadable context, or protected skip.
+ */
+async function sweepStaleIdleShell(
+  listing: TerminalListing,
+  invoke: Invoke,
+  clock?: DeadlineClock,
+): Promise<boolean> {
+  try {
+    const rawContext = await terminalDeadline(
+      invoke<unknown>("cmd_terminal_context", { sessionId: listing.id }),
+      CONTEXT_READ_MS,
+      "Reading terminal context",
+      { clock },
+    );
+    const context = parseTerminalContext(rawContext);
+    if (!context || !isProvablyIdle(context)) return false;
+    const outcome = await terminalDeadline(
+      invoke<KillOutcome>("cmd_terminal_kill", { sessionId: listing.id, origin: "idle_reaper" }),
+      KILL_HARD_MS,
+      "Closing idle terminal",
+      { clock },
+    );
+    return outcome !== "skipped_protected";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Lists the host's sessions and adopts each detached one into `registry`.
  * Returns how many were adopted; a listing that fails adopts none and says
@@ -330,11 +380,20 @@ export async function adoptDetachedSessions(deps: {
    * same repository (`taskLaunches.hostTabFor`). Absent: none is looked up.
    */
   familyOf?: (path: string) => Promise<string | null>;
+  /**
+   * Quiet duration threshold (in ms) above which detached plain shells are
+   * inspected and closed if provably idle instead of being adopted. Defaults
+   * to `DEFAULT_STALE_IDLE_SHELL_MS` (15 minutes).
+   */
+  staleIdleMs?: number;
+  /** Clock seam for bounded context/kill deadlines in tests. */
+  clock?: DeadlineClock;
 } = {}): Promise<number> {
   const invoke = deps.invoke ?? (tauriInvoke as Invoke);
   const bus = deps.bus ?? tauriBus;
   const confirm = deps.confirm ?? askConfirm;
   const registry = deps.registry ?? terminalSessions;
+  const staleIdleMs = deps.staleIdleMs ?? DEFAULT_STALE_IDLE_SHELL_MS;
   try {
     const raw = await invoke<unknown>("cmd_terminal_sessions");
     if (!Array.isArray(raw)) throw new Error("The terminal host returned an invalid session list.");
@@ -346,6 +405,11 @@ export async function adoptDetachedSessions(deps: {
       if (!listing?.detached) continue;
       // Adopting twice must not list a session twice.
       if (get(registry).some((record) => record.sessionId === listing.id)) continue;
+      if (isStalePlainShellCandidate(listing, staleIdleMs)) {
+        const swept = await sweepStaleIdleShell(listing, invoke, deps.clock);
+        if (swept) continue;
+        if (get(registry).some((record) => record.sessionId === listing.id)) continue;
+      }
       // An attempt's terminal is re-opened as a task tab, which any checkout of
       // its repository can host; a plain session is taken over in its own.
       const family = listing.run_id && deps.familyOf ? await deps.familyOf(listing.repo).catch(() => null) : null;
