@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CODEX_LAST_SENTINEL,
   MAX_HOSTED_AGENT,
   carriesSession,
   conversationForStart,
@@ -8,6 +9,7 @@ import {
   endedFromOutside,
   readHostedAgent,
   settleConversation,
+  unindexedExitOffer,
   withSessionId,
   type AgentProvider,
   type HostedStorage,
@@ -560,5 +562,51 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
         provider: "claude",
       }),
     ).toThrow("distinct");
+  });
+
+  it("supports Codex fresh launches, UUID resume, and __codex_last__ fallback sentinel", () => {
+    const record = { repoPath: "/work/repo", startDir: null, mode: "edit" as const, startedAt: 10 };
+    const store = createHostedAgentStore(null);
+
+    expect(withSessionId(["fix bug"], () => ID, "codex")).toEqual({ args: ["fix bug"], sessionId: null });
+
+    const freshCodex = conversationForStart(store, {
+      attach: null,
+      resumeId: null,
+      args: ["fix bug"],
+      record,
+      newId: () => ID,
+      provider: "codex",
+    });
+    expect(freshCodex).toEqual({ args: ["fix bug"], sessionId: null, resume: null });
+
+    const resumedCodex = conversationForStart(store, {
+      attach: null,
+      resumeId: ID,
+      args: undefined,
+      record,
+      newId: () => OTHER,
+      provider: "codex",
+    });
+    expect(resumedCodex).toEqual({ args: undefined, sessionId: ID, resume: { session_id: ID, fork: false } });
+    expect(store.get(ID)?.provider).toBe("codex");
+
+    const fallbackCodex = conversationForStart(store, {
+      attach: null,
+      resumeId: CODEX_LAST_SENTINEL,
+      args: undefined,
+      record,
+      provider: "codex",
+    });
+    expect(fallbackCodex).toEqual({
+      args: undefined,
+      sessionId: null,
+      resume: { session_id: CODEX_LAST_SENTINEL, fork: false },
+    });
+
+    expect(unindexedExitOffer("codex", null, { signal: "Terminated: 15", ended_by_gitpulse: false, error: null })).toBe(
+      CODEX_LAST_SENTINEL,
+    );
+    expect(unindexedExitOffer("codex", null, { signal: "", ended_by_gitpulse: false, error: null })).toBeNull();
   });
 });

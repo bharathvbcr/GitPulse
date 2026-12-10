@@ -264,8 +264,8 @@ it("validates fork resume options fail-closed and delivers resume and custom nam
     requests.request("/repo", "claude", undefined, undefined, { resume: { sessionId: "__agy_continue__", mode: null, fork: true } }),
   ).rejects.toThrow("Claude Code");
   await expect(
-    requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
-  ).rejects.toThrow("Claude Code or Antigravity");
+    requests.request("/repo", "grok", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
+  ).rejects.toThrow("Claude Code, Antigravity, or Codex");
 
   const pending = requests.request("/repo-fork", "claude", undefined, undefined, {
     resume: { sessionId: ID, mode: "edit", fork: true },

@@ -187,6 +187,15 @@
                 >
                   {parking === session.terminal_session ? "Parking" : "Park"}
                 </button>
+              {:else if session.park_blocked}
+                <span
+                  class="gp-chip"
+                  data-tone="neutral"
+                  data-testid="host-load-park-blocked"
+                  title={session.park_blocked}
+                >
+                  not parkable
+                </span>
               {/if}
             </td>
           </tr>

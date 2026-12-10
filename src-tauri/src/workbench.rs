@@ -39,6 +39,7 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
+pub mod provider_recovery;
 mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;

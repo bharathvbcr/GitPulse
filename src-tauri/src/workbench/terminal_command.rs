@@ -921,6 +921,11 @@ pub(crate) fn is_canonical_uuid(id: &str) -> bool {
 /// [`resume`] into `agy --continue --add-dir <checkout>`.
 pub const AGY_CONTINUE_SENTINEL: &str = "__agy_continue__";
 
+/// Sentinel session id recorded when a Codex session exited on a signal or
+/// app quit before reporting a conversation UUID, resolved by [`resume`] into
+/// `codex resume --last`.
+pub const CODEX_LAST_SENTINEL: &str = "__codex_last__";
+
 /// The provider-specific flag pair that assigns a *fresh* conversation id
 /// ahead of launch (`claude --session-id <uuid>`).
 ///
@@ -960,40 +965,17 @@ pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 
 /// The single Rust owner of resume CLI arguments beside [`policy`].
 ///
-/// Maps `(provider, session_id, checkout)` into the provider's documented
-/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`, or
-/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`]).
-/// Refuses unsupported providers and malformed ids instead of letting callers
-/// construct raw resume flags.
+/// Maps `(provider, session_id, checkout)` through the centralized
+/// [`super::provider_recovery`] registry (`claude --resume <uuid>`,
+/// `agy --conversation <uuid>`, `agy --continue --add-dir <checkout>`,
+/// `codex resume <uuid>`, or `codex resume --last`). Refuses unsupported
+/// providers and malformed ids instead of letting callers construct raw resume
+/// flags.
 pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<String>, String> {
     let provider = provider.trim();
     let sid = session_id.trim();
-    match provider {
-        "claude" => {
-            if !is_canonical_uuid(sid) {
-                return Err(format!(
-                    "Claude Code resume requires a canonical session UUID, got {sid:?}."
-                ));
-            }
-            Ok(vec!["--resume".into(), sid.to_ascii_lowercase()])
-        }
-        "agy" => {
-            if sid == AGY_CONTINUE_SENTINEL {
-                let mut argv = vec!["--continue".to_owned()];
-                let dir = checkout.to_string_lossy();
-                if !dir.is_empty() {
-                    argv.push("--add-dir".into());
-                    argv.push(dir.into_owned());
-                }
-                return Ok(argv);
-            }
-            if !is_canonical_uuid(sid) {
-                return Err(format!(
-                    "Antigravity resume requires a canonical conversation UUID, got {sid:?}."
-                ));
-            }
-            Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
-        }
+    match super::provider_recovery::lookup(provider) {
+        Some(adapter) if adapter.supports_resume() => adapter.build_resume_args(sid, checkout),
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
         )),
@@ -4092,7 +4074,15 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_LAST_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());

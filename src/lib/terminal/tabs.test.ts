@@ -327,10 +327,12 @@ describe("a resumed conversation's tab", () => {
     }
   });
 
-  it("opens nothing for a launcher or session id Claude Code would refuse", () => {
+  it("opens nothing for a non-resumable launcher or invalid session id, and opens for codex", () => {
     const start = initialState();
-    expect(openTab(start, "codex", resume)).toBe(start);
+    expect(openTab(start, "grok", resume)).toBe(start);
     expect(openTab(start, "claude", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    const codexState = openTab(start, "codex", resume);
+    expect(codexState.tabs.find((item) => item.id === codexState.activeId)?.launcher).toBe("codex");
   });
 });
 

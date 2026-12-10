@@ -140,12 +140,21 @@ fn waiting_comes_only_from_a_report_that_asks_or_finishes_and_only_for_agents_th
             "{event:?}"
         );
     }
-    // Codex has no hooks that report a waiting state.
-    let Waiting::Unknown(why) = waiting_from_standing(AgentKind::Codex, Some("idle_prompt"), 9)
+    // Codex reports waiting state over Waylode's notify hook bridge.
+    assert_eq!(
+        waiting_from_standing(AgentKind::Codex, Some("idle_prompt"), 9),
+        Waiting::Since(9)
+    );
+    assert_eq!(
+        waiting_from_standing(AgentKind::Codex, Some("turn_finished"), 11),
+        Waiting::Since(11)
+    );
+    // Grok has no hooks that report a waiting state.
+    let Waiting::Unknown(why) = waiting_from_standing(AgentKind::Grok, Some("idle_prompt"), 9)
     else {
-        panic!("codex is unknown")
+        panic!("grok is unknown")
     };
-    assert!(why.contains("Codex") || why.contains("codex"), "{why}");
+    assert!(why.contains("Grok") || why.contains("grok"), "{why}");
 }
 
 fn session(kind: AgentKind, terminal: Option<&str>) -> AgentSession {
@@ -180,7 +189,7 @@ fn waiting_facts() -> Facts {
 }
 
 #[test]
-fn park_refuses_codex_and_observed_sessions() {
+fn park_allows_claude_agy_codex_and_refuses_non_resumable_and_observed_sessions() {
     // A launched Claude session with a known conversation can be parked.
     assert_eq!(
         park_blocker(
@@ -191,19 +200,30 @@ fn park_refuses_codex_and_observed_sessions() {
         ),
         None
     );
+    // A launched Codex session with a known conversation can be parked.
+    assert_eq!(
+        park_blocker(
+            AgentKind::Codex,
+            Some("term-1"),
+            Some(("codex", UUID)),
+            Some("/w")
+        ),
+        None
+    );
+    assert_eq!(tab_blocker(AgentKind::Codex, Some("codex"), 1), None);
     // An observed session: GitPulse did not launch it.
     let observed =
         park_blocker(AgentKind::Claude, None, Some(("claude", UUID)), Some("/w")).unwrap();
     assert!(observed.contains("did not launch"), "{observed}");
-    // Codex cannot be resumed from GitPulse, launched or not.
-    let codex = park_blocker(
-        AgentKind::Codex,
+    // Grok cannot be resumed from Waylode, launched or not.
+    let grok = park_blocker(
+        AgentKind::Grok,
         Some("term-1"),
-        Some(("codex", UUID)),
+        Some(("grok", UUID)),
         Some("/w"),
     )
     .unwrap();
-    assert!(codex.contains("cannot be resumed"), "{codex}");
+    assert!(grok.contains("cannot be resumed"), "{grok}");
     // No conversation id, a malformed one, another agent's: not resumable.
     assert!(
         park_blocker(AgentKind::Claude, Some("term-1"), None, Some("/w"))

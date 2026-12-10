@@ -142,7 +142,11 @@ pub fn waiting_from_standing(
     standing_event: Option<&str>,
     standing_age_ms: u64,
 ) -> Waiting {
-    if !matches!(kind, AgentKind::Claude | AgentKind::Antigravity) {
+    let supports_waiting = crate::workbench::provider_recovery::lookup_agent_kind(kind)
+        .is_some_and(
+            crate::workbench::provider_recovery::ProviderRecoveryAdapter::supports_waiting_state,
+        );
+    if !supports_waiting {
         return Waiting::Unknown(format!(
             "{} reports no waiting state to Waylode",
             kind.name()
@@ -167,16 +171,15 @@ pub fn park_blocker(
     if terminal_session.is_none() {
         return Some("Waylode did not launch it, so it will not close it".into());
     }
-    let provider = match kind {
-        AgentKind::Claude => "claude",
-        AgentKind::Antigravity => "agy",
-        _ => {
-            return Some(format!(
-                "{} sessions cannot be resumed from Waylode",
-                kind.name()
-            ))
-        }
+    let Some(adapter) = crate::workbench::provider_recovery::lookup_agent_kind(kind)
+        .filter(|a| a.supports_resume())
+    else {
+        return Some(format!(
+            "{} sessions cannot be resumed from Waylode",
+            kind.name()
+        ));
     };
+    let provider = adapter.id();
     let Some((agent, conversation_id)) = conversation else {
         return Some(
             "its conversation id has not been reported, so it could not be resumed".into(),
@@ -203,11 +206,12 @@ pub fn tab_blocker(
     launcher: Option<&str>,
     agents_in_terminal: usize,
 ) -> Option<String> {
-    let expected = match kind {
-        AgentKind::Claude => "claude",
-        AgentKind::Antigravity => "agy",
+    let Some(expected) = crate::workbench::provider_recovery::lookup_agent_kind(kind)
+        .filter(|a| a.supports_resume())
+        .map(crate::workbench::provider_recovery::ProviderRecoveryAdapter::id)
+    else {
         // Refused for its own reason by `park_blocker`.
-        _ => return None,
+        return None;
     };
     if agents_in_terminal > 1 {
         return Some(format!(

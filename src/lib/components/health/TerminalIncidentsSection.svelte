@@ -149,8 +149,9 @@
       </div>
       <ul class="space-y-1.5">
         {#each previewSlice(offerRows(ledgerOffers), ledgerExpanded, LIST_PREVIEW_ROWS) as { offer, child } (offer.row_id)}
+          {@const resumeSupported = offer.resume_supported ?? (offer.launcher !== "shell" && offer.end_state !== "unreadable")}
           {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2 text-meta" class:ml-4={child} data-child={child ? "true" : undefined} data-testid="health-ledger-row" data-end-state={offer.end_state}>
+          <li class="rounded-xl border border-edge bg-surface px-3 py-2 text-meta" class:ml-4={child} data-child={child ? "true" : undefined} data-testid="health-ledger-row" data-end-state={offer.end_state} data-resume-supported={resumeSupported ? "true" : "false"}>
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex items-center gap-1.5 flex-wrap">
@@ -160,10 +161,12 @@
                   <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
                     {describeEndState(offer.end_state, offer.signal)}
                   </span>
-                  {#if offer.launcher === "shell"}
-                    <span class="text-textMuted" data-testid="health-ledger-not-restorable">not restorable</span>
-                  {:else if offer.end_state === "unreadable"}
+                  {#if offer.end_state === "unreadable"}
                     <span class="text-danger" data-testid="health-ledger-unreadable">unreadable</span>
+                  {:else if !resumeSupported}
+                    <span class="gp-chip" data-tone="neutral" data-testid="health-ledger-not-restorable">not restorable</span>
+                  {:else}
+                    <span class="gp-chip" data-tone="good" data-testid="health-ledger-resume-supported">Resumable</span>
                   {/if}
                   {#if offer.mode}
                     <span class="font-mono text-textMuted">{offer.mode}</span>
