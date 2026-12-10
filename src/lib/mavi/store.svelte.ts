@@ -196,6 +196,13 @@ export interface NewThreadOptions {
   paneId?: string;
 }
 
+export type MaviThreadErrorKind = "replay" | "send" | "queue";
+
+export interface MaviThreadError {
+  kind: MaviThreadErrorKind;
+  message: string;
+}
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
@@ -222,7 +229,7 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
-  errors = $state<Record<string, string>>({});
+  errors = $state<Record<string, MaviThreadError>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -527,6 +534,23 @@ class MaviStore {
     await this.#ensureLoaded(record);
   }
 
+  /** Clears any inline error banner for `key` without touching unsent drafts. */
+  clearError(key: string): void {
+    delete this.errors[key];
+  }
+
+  /** Retries replaying a thread's transcript; joins any replay already in flight. */
+  async reload(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    if (!record.sessionId) {
+      delete this.errors[key];
+      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+      return;
+    }
+    await this.#load(record);
+  }
+
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
@@ -557,11 +581,14 @@ class MaviStore {
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      delete this.errors[record.key];
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = {
+        kind: "replay",
+        message: error instanceof Error ? error.message : String(error),
+      };
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -615,7 +642,10 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = {
+        kind: "send",
+        message: error instanceof Error ? error.message : String(error),
+      };
     }
     return record.key;
   }
@@ -747,6 +777,7 @@ class MaviStore {
     if (summary && (summary.phase === "working" || summary.phase === "approval")) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
+      delete this.errors[key];
       this.#saveUnsent();
       return;
     }
@@ -755,6 +786,7 @@ class MaviStore {
     const inputs = toAttachmentInputs(items);
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
+    delete this.errors[key];
     this.#dropDelivered(key, shared);
   }
 
@@ -834,6 +866,11 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** Retries sending queued messages for `key` if a previous flush failed. */
+  async flushQueue(key: string): Promise<void> {
+    await this.#flushQueue(key);
+  }
+
   async #flushQueue(key: string): Promise<void> {
     if (this.#flushing.has(key)) return;
     const queue = this.queues[key];
@@ -862,7 +899,10 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = {
+        kind: "queue",
+        message: error instanceof Error ? error.message : String(error),
+      };
     } finally {
       this.#flushing.delete(key);
     }

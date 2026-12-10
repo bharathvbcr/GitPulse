@@ -17,6 +17,7 @@
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
@@ -71,9 +72,12 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    const current = fetched[key];
+    if (current === "loading") return;
+    if (!force && current !== undefined && !("error" in current)) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
@@ -260,7 +264,11 @@
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <MaviErrorNotice
+                    message={patch.error}
+                    onRetry={() => void loadPatch(change, true)}
+                    testId="mavi-change-diff-error"
+                  />
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

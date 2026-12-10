@@ -79,6 +79,9 @@
   const scenario = params.get("scenario") ?? "approval";
   const isLong = params.get("long") === "1" || scenario === "long";
   const noRepo = params.get("norepo") === "1";
+  let remainingInitFails = Number(params.get("failInit") ?? 0);
+  let remainingReplayFails = Number(params.get("failReplay") ?? 0);
+  let remainingDiffFails = Number(params.get("failDiff") ?? 0);
 
   function longMainLines() {
     const base = mainLines().map(s => JSON.parse(s));
@@ -215,8 +218,16 @@
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_mavi_list":
+        if (remainingInitFails > 0) {
+          remainingInitFails -= 1;
+          throw new Error("Mavi host daemon is starting up (connection refused)");
+        }
         return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
       case "cmd_mavi_events": {
+        if (remainingReplayFails > 0) {
+          remainingReplayFails -= 1;
+          throw new Error("Transcript stream timed out while reading session log");
+        }
         if (args.id === MAIN_SESSION && scenario === "history") {
           const history = historyText.split("\n").filter(Boolean);
           return { entries: entries(history), next_seq: 999, summary: summary(MAIN_SESSION, "ready", { touched: [] }) };
@@ -264,6 +275,10 @@
         return { kind: "ok", message: "Ready.", root: "/home/me/ingest", millis: 182 };
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
+        if (remainingDiffFails > 0) {
+          remainingDiffFails -= 1;
+          throw new Error("git diff exited with code 128: index.lock exists");
+        }
         return { patch: SNAPSHOT_PATCH, truncated: false };
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
@@ -381,9 +396,12 @@
   mount(MaviView, { target: document.getElementById("app") });
   if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
-    await maviStore.init();
-    await maviStore.open("k-main");
-    if (params.get("file")) setTimeout(() => document.querySelector(`[data-path="${params.get("file")}"]`)?.click(), 50);
+    window.__maviStore = maviStore;
+    if (Number(params.get("failInit") ?? 0) === 0) {
+      await maviStore.init();
+      await maviStore.open("k-main");
+      if (params.get("file")) setTimeout(() => document.querySelector(`[data-path="${params.get("file")}"]`)?.click(), 50);
+    }
   }
 </script>
 </body></html>

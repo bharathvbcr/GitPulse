@@ -406,7 +406,7 @@
     void onDropFiles?.(images);
   }
 
-  async function send() {
+  async function send(rethrow = false) {
     const value = text.trim();
     const sentAttachments = [...attachments];
     if ((!value && sentAttachments.length === 0) || sending || disabled) return;
@@ -426,6 +426,7 @@
       }
       queueMicrotask(fit);
     } catch (e) {
+      if (rethrow) throw e;
       error = e instanceof Error ? e.message : String(e);
     } finally {
       sending = false;
@@ -504,6 +505,10 @@
 
   export function focus() {
     field?.focus();
+  }
+
+  export function submit() {
+    return send(true);
   }
 </script>
 
@@ -714,7 +719,7 @@
             class="gp-btn shrink-0"
             data-variant="primary"
             disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
-            onclick={send}
+            onclick={() => void send()}
             title={sendTitle}
           >
             <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}

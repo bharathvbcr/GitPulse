@@ -66,6 +66,7 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -116,6 +117,8 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let retryingError = $state(false);
+  let replayDismissed = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -178,6 +181,8 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+    retryingError = false;
+    replayDismissed = false;
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -465,6 +470,20 @@
         (summary?.touched.length ?? 0) > 0),
   );
   let showNew = $derived(composing || maviStore.records.length === 0 || !record);
+  let paneError = $derived(record ? (maviStore.errors[record.key] ?? null) : null);
+  let hasUnsentDraft = $derived(
+    Boolean(
+      record &&
+        ((maviStore.drafts[record.key] ?? "").trim().length > 0 ||
+          (maviStore.draftAttachments[record.key]?.length ?? 0) > 0),
+    ),
+  );
+  let canRetryPaneError = $derived.by(() => {
+    if (!record || !paneError) return false;
+    if (paneError.kind === "replay") return true;
+    if (paneError.kind === "queue") return running && (maviStore.queues[record.key]?.length ?? 0) > 0;
+    return running && hasUnsentDraft;
+  });
   $effect(() => onComposing?.(showNew));
 
   // Which open requests are on screen in this pane. The composer's "waiting
@@ -534,6 +553,48 @@
       paneEl.querySelector<HTMLElement>(".mavi-approval");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
+  }
+
+  async function retryReplay() {
+    if (!record || retryingError) return;
+    retryingError = true;
+    replayDismissed = false;
+    try {
+      await maviStore.reload(record.key);
+    } finally {
+      retryingError = false;
+    }
+  }
+
+  function dismissReplayError() {
+    if (!record) return;
+    replayDismissed = true;
+    maviStore.clearError(record.key);
+  }
+
+  async function retryPaneError() {
+    if (!record || !paneError || retryingError) return;
+    const key = record.key;
+    const kind = paneError.kind;
+    retryingError = true;
+    try {
+      if (kind === "replay") {
+        await maviStore.reload(key);
+      } else if (kind === "queue") {
+        await maviStore.flushQueue(key);
+      } else if (kind === "send") {
+        try {
+          await composerRef?.submit();
+        } catch (e) {
+          maviStore.errors[key] = {
+            kind: "send",
+            message: e instanceof Error ? e.message : String(e),
+          };
+        }
+      }
+    } finally {
+      retryingError = false;
+    }
   }
 
   async function resume() {
@@ -738,7 +799,29 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {#if paneError?.kind === "replay"}
+        <div class="flex-1 overflow-y-auto py-8">
+          <div class="mavi-lane">
+            <MaviErrorNotice
+              title="Couldn't load the conversation"
+              message={paneError.message}
+              busy={retryingError}
+              onRetry={retryReplay}
+              onDismiss={dismissReplayError}
+              testId="mavi-replay-error"
+            />
+          </div>
+        </div>
+      {:else if replayDismissed}
+        <div class="flex-1 flex flex-col items-center justify-center gap-2 py-8 px-4 text-center">
+          <p class="text-xs text-textMuted">Conversation wasn't loaded.</p>
+          <button type="button" class="gp-btn" data-size="sm" disabled={retryingError} onclick={retryReplay}>
+            Try again
+          </button>
+        </div>
+      {:else}
+        <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {/if}
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -766,8 +849,16 @@
           onOpenAttachment={openAttachmentFile}
         />
       {/key}
-      {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+      {#if paneError}
+        <div class="mavi-lane w-full pt-2">
+          <MaviErrorNotice
+            message={paneError.message}
+            busy={retryingError}
+            onRetry={canRetryPaneError ? retryPaneError : undefined}
+            onDismiss={() => maviStore.clearError(record.key)}
+            testId="mavi-pane-error"
+          />
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
