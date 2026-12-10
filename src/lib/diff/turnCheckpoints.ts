@@ -55,6 +55,10 @@ export interface TurnCheckpointDiff {
   redacted: boolean;
 }
 
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
 export interface TurnCheckpointRestore {
   checkpoint_ref: string;
   commit: string;
@@ -65,6 +69,16 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
 }
 
 export async function listTurnCheckpoints(
@@ -93,6 +107,21 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+/**
+ * Returns true when a restore failure indicates uncommitted working-tree
+ * changes that can be overridden only with an explicit `force: true` retry.
+ * Parked multi-step operations (rebase/merge) return different errors and must
+ * not trigger the force-restore retry prompt.
+ */
+export function isDirtyWorktreeRestoreError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("force=true") ||
+    lower.includes("uncommitted changes") ||
+    lower.includes("working tree became dirty")
+  );
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

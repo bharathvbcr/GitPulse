@@ -1,18 +1,22 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert, X } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { repoStore } from "../stores/repoStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -33,8 +37,15 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let confirmRestoreOpen = $state(false);
+  let restoring = $state(false);
+  let dirtyRestoreError = $state<string | null>(null);
+  let restoreError = $state<string | null>(null);
+  let restoreResult = $state<TurnCheckpointRestore | null>(null);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
+  let restoreGuard: AsyncGuard | null = null;
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
 
@@ -98,7 +109,69 @@
     }
   }
 
+  function resetRestoreState() {
+    restoreGuard?.cancel();
+    confirmRestoreOpen = false;
+    restoring = false;
+    dirtyRestoreError = null;
+    restoreError = null;
+    restoreResult = null;
+  }
+
+  function openRestoreConfirm() {
+    dirtyRestoreError = null;
+    restoreError = null;
+    restoreResult = null;
+    confirmRestoreOpen = true;
+  }
+
+  function cancelRestore() {
+    confirmRestoreOpen = false;
+    dirtyRestoreError = null;
+    restoreError = null;
+  }
+
+  async function runRestore(force: boolean) {
+    if (!repoPath || !selected || restoring) return;
+    const targetRepo = repoPath;
+    const targetRef = selected.ref_name;
+    restoreGuard?.cancel();
+    const guard = createAsyncGuard();
+    restoreGuard = guard;
+    restoring = true;
+    restoreError = null;
+    if (!force) {
+      dirtyRestoreError = null;
+    }
+    try {
+      const result = await restoreTurnCheckpoint(targetRepo, targetRef, { force });
+      if (guard.isLive()) {
+        confirmRestoreOpen = false;
+        dirtyRestoreError = null;
+        restoreError = null;
+        restoreResult = result;
+      }
+      void refresh();
+      void repoStore.refresh(targetRepo);
+    } catch (err) {
+      if (guard.isLive()) {
+        const message = describeError(err, "restore");
+        confirmRestoreOpen = false;
+        if (!force && isDirtyWorktreeRestoreError(message)) {
+          dirtyRestoreError = message;
+          restoreError = null;
+        } else {
+          dirtyRestoreError = null;
+          restoreError = message;
+        }
+      }
+    } finally {
+      if (guard.isLive()) restoring = false;
+    }
+  }
+
   function selectTurn(entry: TurnCheckpointSummary) {
+    resetRestoreState();
     selected = entry;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
@@ -113,6 +186,7 @@
 
   function backToList() {
     diffGuard?.cancel();
+    resetRestoreState();
     selected = null;
     diffData = null;
     diffError = null;
@@ -131,6 +205,7 @@
     return () => {
       listGuard?.cancel();
       diffGuard?.cancel();
+      restoreGuard?.cancel();
     };
   });
 
@@ -140,7 +215,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (confirmRestoreOpen || dirtyRestoreError || restoreError) {
+          cancelRestore();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -164,9 +243,135 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn-primary text-micro! shrink-0"
+        data-size="sm"
+        disabled={restoring}
+        data-testid="turn-restore-btn"
+        onclick={openRestoreConfirm}
+      >
+        <RotateCcw size={11} />
+        <span>Restore</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {#if confirmRestoreOpen}
+        <div
+          class="gp-notice"
+          data-tone="danger"
+          role="region"
+          aria-label="Confirm checkpoint restore"
+          data-testid="turn-restore-confirm"
+        >
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="font-medium text-text">Restore working tree to this checkpoint?</div>
+            <div class="text-micro text-textMuted">
+              Waylode saves an automatic undo snapshot before changing files.
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                class="gp-btn-primary text-micro!"
+                data-size="sm"
+                disabled={restoring}
+                data-testid="turn-restore-confirm-btn"
+                onclick={() => void runRestore(false)}
+              >
+                {restoring ? "Restoring…" : "Confirm restore"}
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-micro!"
+                data-size="sm"
+                disabled={restoring}
+                data-testid="turn-restore-cancel-btn"
+                onclick={cancelRestore}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else if dirtyRestoreError}
+        <div
+          class="gp-notice"
+          data-tone="warn"
+          role="alert"
+          data-testid="turn-restore-dirty"
+        >
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="font-medium text-text">Working tree has uncommitted changes</div>
+            <div class="text-micro text-textMuted">{dirtyRestoreError}</div>
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                class="gp-btn-danger text-micro!"
+                data-size="sm"
+                disabled={restoring}
+                data-testid="turn-restore-force-btn"
+                onclick={() => void runRestore(true)}
+              >
+                {restoring ? "Restoring…" : "Force restore"}
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-micro!"
+                data-size="sm"
+                disabled={restoring}
+                onclick={cancelRestore}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else if restoreError}
+        <div
+          class="gp-notice"
+          data-tone="danger"
+          role="alert"
+          data-testid="turn-restore-error"
+        >
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="font-medium text-text">Couldn't restore checkpoint</div>
+            <div class="text-micro text-textMuted">{restoreError}</div>
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                class="gp-btn text-micro!"
+                data-size="sm"
+                onclick={cancelRestore}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else if restoreResult}
+        <div
+          class="gp-notice"
+          data-tone="ok"
+          role="status"
+          data-testid="turn-restore-success"
+        >
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="font-medium text-text">Working tree restored</div>
+            <div class="text-micro text-textMuted break-all">
+              Undo snapshot saved at <code>{restoreResult.op_snapshot_ref}</code>.
+            </div>
+          </div>
+          <button
+            type="button"
+            class="gp-icon-btn shrink-0"
+            aria-label="Dismiss restore notice"
+            onclick={() => { restoreResult = null; }}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      {/if}
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">

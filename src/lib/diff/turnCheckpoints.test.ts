@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -80,6 +83,64 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("reads and saves turn checkpoint settings via Tauri IPC commands", async () => {
+    invoke.mockClear();
+    invoke
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: true });
+
+    const current = await getTurnCheckpointSettings();
+    const saved = await saveTurnCheckpointSettings({ enabled: true });
+
+    expect(current).toEqual({ enabled: false });
+    expect(saved).toEqual({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+
+  it("defaults restoreTurnCheckpoint force to false and worktreePath to null", async () => {
+    invoke.mockClear();
+    await restoreTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/002");
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_restore_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: null,
+          checkpointRef: "refs/gitpulse/turns/key/002",
+          force: false,
+        },
+      ],
+    ]);
+  });
+});
+
+describe("isDirtyWorktreeRestoreError", () => {
+  it("recognizes dirty-worktree refusals that allow explicit force retry", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree became dirty before restore; pass force=true to overwrite",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not flag parked rebase/merge or other backend errors as force-retryable", () => {
+    expect(
+      isDirtyWorktreeRestoreError("cannot restore checkpoint while a rebase is in progress"),
+    ).toBe(false);
+    expect(
+      isDirtyWorktreeRestoreError("cannot restore checkpoint while a merge is in progress"),
+    ).toBe(false);
+    expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
   });
 });
 
