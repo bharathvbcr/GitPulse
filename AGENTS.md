@@ -74,6 +74,36 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+### Local verification for subpackages and portable E2E suites
+
+`bun run ci:local` runs the full local gate list (including `core-typecheck`,
+`core-tests`, `mobile-typecheck`, `mobile-tests`, and `e2e-portable`) without
+modifying `node_modules`. Install subpackage dependencies once before running
+the workspace suites locally:
+
+```bash
+bun install --frozen-lockfile --cwd packages/waylode-core
+bun install --frozen-lockfile --cwd apps/mobile
+```
+
+Run the three suites directly with:
+
+```bash
+bun --cwd packages/waylode-core typecheck
+bun --cwd packages/waylode-core test
+bun --cwd apps/mobile typecheck
+bun --cwd apps/mobile test
+bun x vitest run --config vitest.e2e.config.ts \
+  tests/e2e/tier2-boundary-corner.test.ts \
+  tests/e2e/tier3-cross-feature.test.ts \
+  tests/e2e/tier4-application-scenarios.test.ts \
+  tests/e2e/tier5-adversarial-hardening.test.ts
+```
+
+`tests/e2e/tier1-feature-coverage.test.ts` is excluded from `ci:local` and
+hosted workflows because it invokes Cargo and expects sibling local checkouts
+such as `DevCouncil`.
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)

@@ -215,6 +215,31 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
+      - name: Core Package Typecheck & Tests (waylode-core)
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --cwd packages/waylode-core
+          bun --cwd packages/waylode-core typecheck
+          bun --cwd packages/waylode-core test
+
+      - name: Mobile App Typecheck & Tests (apps/mobile)
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --cwd apps/mobile
+          bun --cwd apps/mobile typecheck
+          bun --cwd apps/mobile test
+
+      # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
+      # checkouts (DevCouncil), so hosted release preflight runs the portable tier2..tier5 E2E suites.
+      - name: E2E Portable Suites (Vitest)
+        shell: bash
+        run: |
+          bun x vitest run --config vitest.e2e.config.ts \
+            tests/e2e/tier2-boundary-corner.test.ts \
+            tests/e2e/tier3-cross-feature.test.ts \
+            tests/e2e/tier4-application-scenarios.test.ts \
+            tests/e2e/tier5-adversarial-hardening.test.ts
+
       # The worktree-overlay and agent-bus radar tests drive the real `devmap`
       # CLI; build from the pinned DEVMAP_REV and verify schema parity before
       # running the Rust suite.

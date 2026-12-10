@@ -48,6 +48,15 @@ const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 /**
+ * Joins backslash shell line continuations (`\` followed by newline and
+ * optional indentation) into a single space so multi-line commands such as
+ * `bun x vitest run ...` match as one logical line.
+ */
+function normalizeContinuations(text: string): string {
+  return text.replace(/[ \t]*\\\r?\n[ \t]*/g, " ");
+}
+
+/**
  * package.json script names a workflow (or a command line) invokes: `bun run x`.
  * Bare `bun test` is Bun's own test runner, not the `test` script, so it is
  * deliberately not matched.
@@ -60,6 +69,27 @@ function npmScripts(text: string): Set<string> {
   return found;
 }
 
+/**
+ * Inline non-root Bun commands a workflow (or a gate cover) invokes:
+ * - `bun --cwd <dir> <script>` (excluding `install`, matching the root `bun install` rule)
+ * - `bun x vitest run ...` (joined across backslash continuations)
+ */
+function inlineBunCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  const normalized = normalizeContinuations(text);
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    if (/^\s*#/.test(rawLine)) continue;
+    for (const match of rawLine.matchAll(/\bbun --cwd (\S+) (?:run )?([\w:.-]+)/g)) {
+      if (match[2] === "install") continue;
+      found.add(`bun --cwd ${match[1]} ${match[2]}`);
+    }
+    for (const match of rawLine.matchAll(/\bbun x vitest run\b[^\n#;&|]*/g)) {
+      found.add(match[0].replace(/\s+/g, " ").trim());
+    }
+  }
+  return found;
+}
+
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
 
@@ -67,11 +97,23 @@ const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml
 function gateScripts(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
-    if (gate.program === "bun") {
-      found.add(gate.args[0] === "run" ? gate.args[1] : gate.args[0]);
+    if (gate.program === "bun" && gate.args[0] === "run") {
+      found.add(gate.args[1]);
     }
     for (const covered of gate.covers ?? []) {
       for (const script of npmScripts(covered)) found.add(script);
+    }
+  }
+  return found;
+}
+
+/** Every inline `bun --cwd` / `bun x vitest run` command this runner invokes or covers. */
+function gateCommands(): Set<string> {
+  const found = new Set<string>();
+  for (const gate of GATES) {
+    for (const command of inlineBunCommands(commandLine(gate))) found.add(command);
+    for (const covered of gate.covers ?? []) {
+      for (const command of inlineBunCommands(covered)) found.add(command);
     }
   }
   return found;
@@ -92,29 +134,75 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(missing).toEqual([]);
   });
 
+  it("runs every inline bun --cwd and vitest gate the push workflows run", () => {
+    const remote = new Set<string>();
+    for (const file of PUSH_WORKFLOWS) {
+      for (const command of inlineBunCommands(workflow(file))) remote.add(command);
+    }
+    // `bun install --frozen-lockfile --cwd ...` is dependency installation, not
+    // a gate, so it never enters this set.
+    expect(remote.size).toBeGreaterThanOrEqual(5);
+
+    const local = gateCommands();
+    const missing = [...remote].filter((command) => !local.has(command)).sort();
+    expect(missing).toEqual([]);
+  });
+
+  it("extracts inline bun --cwd and backslash-continued vitest commands while ignoring installs and comments", () => {
+    const sample = [
+      "      # bun --cwd packages/ignored test",
+      "      - name: Inline Suites",
+      "        shell: bash",
+      "        run: |",
+      "          bun install --frozen-lockfile --cwd packages/waylode-core",
+      "          bun --cwd packages/waylode-core install --frozen-lockfile",
+      "          bun --cwd packages/waylode-core typecheck",
+      "          bun --cwd packages/waylode-core test",
+      "          bun x vitest run --config vitest.e2e.config.ts \\",
+      "            tests/e2e/tier2-boundary-corner.test.ts \\",
+      "            tests/e2e/tier3-cross-feature.test.ts",
+    ].join("\n");
+    expect([...inlineBunCommands(sample)].sort()).toEqual([
+      "bun --cwd packages/waylode-core test",
+      "bun --cwd packages/waylode-core typecheck",
+      "bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts",
+    ]);
+  });
+
   it("claims no coverage of a step the workflows no longer run", () => {
     const everywhere = new Set<string>();
+    const everywhereInline = new Set<string>();
     for (const file of ALL_WORKFLOWS) {
-      for (const script of npmScripts(workflow(file))) everywhere.add(script);
+      const text = workflow(file);
+      for (const script of npmScripts(text)) everywhere.add(script);
+      for (const command of inlineBunCommands(text)) everywhereInline.add(command);
     }
     const claimed = new Set<string>();
+    const claimedInline = new Set<string>();
     for (const gate of GATES) {
       for (const covered of gate.covers ?? []) {
         for (const script of npmScripts(covered)) claimed.add(script);
+        for (const command of inlineBunCommands(covered)) claimedInline.add(command);
       }
     }
     expect(claimed.size).toBeGreaterThan(5);
     const stale = [...claimed].filter((script) => !everywhere.has(script)).sort();
     expect(stale).toEqual([]);
 
+    expect(claimedInline.size).toBeGreaterThanOrEqual(5);
+    const staleInline = [...claimedInline].filter((command) => !everywhereInline.has(command)).sort();
+    expect(staleInline).toEqual([]);
+
     // Every verbatim command declared in gate.covers (including non-npm commands
-    // such as actionlint, cargo fmt/clippy/nextest/test) must still appear in at
-    // least one tracked workflow so non-npm covers entries cannot silently rot.
-    const allTexts = ALL_WORKFLOWS.map((file) => workflow(file));
+    // such as actionlint, cargo fmt/clippy/nextest/test, and multi-line vitest
+    // invocations) must still appear in at least one tracked workflow so
+    // non-npm covers entries cannot silently rot.
+    const allTexts = ALL_WORKFLOWS.map((file) => normalizeContinuations(workflow(file)));
     for (const gate of GATES) {
       for (const covered of gate.covers ?? []) {
+        const normalizedCovered = normalizeContinuations(covered);
         expect(
-          allTexts.some((text) => text.includes(covered)),
+          allTexts.some((text) => text.includes(normalizedCovered)),
           `stale gate cover on ${gate.id}: ${covered}`,
         ).toBe(true);
       }

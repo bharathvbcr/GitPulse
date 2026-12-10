@@ -158,6 +158,18 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
+    expect(tests).toContain("bun install --frozen-lockfile --cwd packages/waylode-core");
+    expect(tests).toContain("bun --cwd packages/waylode-core typecheck");
+    expect(tests).toContain("bun --cwd packages/waylode-core test");
+    expect(tests).toContain("bun install --frozen-lockfile --cwd apps/mobile");
+    expect(tests).toContain("bun --cwd apps/mobile typecheck");
+    expect(tests).toContain("bun --cwd apps/mobile test");
+    expect(tests).toContain("bun x vitest run --config vitest.e2e.config.ts");
+    expect(tests).toContain("tests/e2e/tier2-boundary-corner.test.ts");
+    expect(tests).toContain("tests/e2e/tier3-cross-feature.test.ts");
+    expect(tests).toContain("tests/e2e/tier4-application-scenarios.test.ts");
+    expect(tests).toContain("tests/e2e/tier5-adversarial-hardening.test.ts");
+    expect(tests).not.toContain("tests/e2e/tier1-feature-coverage.test.ts");
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
