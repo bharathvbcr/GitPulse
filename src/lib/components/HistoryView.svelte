@@ -20,6 +20,7 @@
   import DiffViewer from "./DiffViewer.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import SettingSegment from "./SettingSegment.svelte";
+  import GraphDisplayPopover from "./GraphDisplayPopover.svelte";
   import { suspectsQuery } from "../codeintel/suspectsQuery";
   // The lists Graph can draw above the commit details. "HEAD moves" is the
   // reflog and "Suspects" the regression ranking, each once its own section;
@@ -110,6 +111,7 @@
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
+      <GraphDisplayPopover />
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>

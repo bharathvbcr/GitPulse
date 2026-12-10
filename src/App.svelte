@@ -240,7 +240,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { resolveSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -288,12 +288,13 @@
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
-    requestedSettingsSection = section;
+  async function openSettingsSection(section: SettingsSectionId | string) {
+    const resolved = resolveSettingsSectionId(section) ?? "general";
+    requestedSettingsSection = resolved;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: resolved } }));
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -831,12 +832,13 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
-      requestedSettingsSection = typed;
+      const resolved = resolveSettingsSectionId(
+        (event as CustomEvent<{ section?: unknown }>).detail?.section,
+      );
+      if (!resolved) return;
+      requestedSettingsSection = resolved;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(resolved);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -1329,7 +1331,7 @@
         isSettingsModalOpen = false;
         window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
       },
-      openPermissions: () => void openSettingsSection("permissions"),
+      openPermissions: () => void openSettingsSection("system_power"),
       zoomIn: () => interfaceStore.zoomIn(),
       zoomOut: () => interfaceStore.zoomOut(),
       resetZoom: () => interfaceStore.resetZoom(),
@@ -1455,7 +1457,7 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(resolveSettingsSectionId(event.payload) ?? "system_power");
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
@@ -2070,7 +2072,7 @@
     onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
-    onPermissions={() => void openSettingsSection("permissions")}
+    onPermissions={() => void openSettingsSection("system_power")}
     onAgentSettings={() => void openSettingsSection("agents")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}

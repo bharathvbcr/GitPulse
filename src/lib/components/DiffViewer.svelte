@@ -249,6 +249,7 @@
   import type { CommitFileChange } from "../stores/graphStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import DiffFileRail from "./DiffFileRail.svelte";
+  import DiffDisplayPopover from "./DiffDisplayPopover.svelte";
   import {
     buildFileRail,
     railPosition,
@@ -461,6 +462,29 @@
   let railTab = $state<RailTab>("files");
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
+
+  // Sync live diff display state whenever Settings or DiffDisplayPopover
+  // updates the backing interfaceStore preferences.
+  let syncedDiffLayout = diffDefaults.diffLayout;
+  let syncedDiffWrap = diffDefaults.diffWordWrap;
+  let syncedDiffSyntax = diffDefaults.diffSyntaxHighlight;
+  $effect(() => {
+    const nextLayout = $interfaceStore.diffLayout;
+    const nextWrap = $interfaceStore.diffWordWrap;
+    const nextSyntax = $interfaceStore.diffSyntaxHighlight;
+    if (nextLayout !== syncedDiffLayout) {
+      syncedDiffLayout = nextLayout;
+      viewMode = nextLayout;
+    }
+    if (nextWrap !== syncedDiffWrap) {
+      syncedDiffWrap = nextWrap;
+      wordWrap = nextWrap;
+    }
+    if (nextSyntax !== syncedDiffSyntax) {
+      syncedDiffSyntax = nextSyntax;
+      syntaxOn = nextSyntax;
+    }
+  });
   interface LoadedImageSide {
     readonly blob: FileBlob | null;
     readonly path: string;
@@ -2774,6 +2798,12 @@
             Split
           </button>
         </div>
+        <DiffDisplayPopover
+          onLayoutChange={(layout) => setViewMode(layout)}
+          onWrapChange={(next) => (wordWrap = next)}
+          onSyntaxChange={(next) => (syntaxOn = next)}
+          onWhitespaceChange={(next) => repoStore.setIgnoreWhitespace(next)}
+        />
         <button
           type="button"
           class="gp-icon-btn text-textMuted"
