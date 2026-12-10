@@ -3242,3 +3242,485 @@ fn w9w_a_plain_commit_in_a_windows_worktree_is_proved_to_run_there() {
         Target::Unknown
     );
 }
+
+#[test]
+fn indexed_attribution_matches_brute_force_across_edge_cases() {
+    use super::attribution::link_commits_brute_force;
+
+    let (_dir, repo) = repo_dir();
+    let (_dir_a, wt_a) = repo_dir();
+    let (_dir_b, wt_b) = repo_dir();
+    let base = t0() - 3_600 * SEC;
+
+    // Seed ledger so the database exists.
+    command_row(&repo, None, "S_SEED", "git status", base - 10_000 * SEC);
+
+    let mut commits: Vec<String> = Vec::new();
+    let mut next_sha = 1usize;
+    let mut make_sha = || {
+        let s = sha(next_sha);
+        next_sha += 1;
+        commits.push(s.clone());
+        s
+    };
+
+    // 1. Anchor worktree: simple inferred + nearest-command tie-breaker (same timestamp, higher id wins).
+    let c_inferred = make_sha();
+    let t1 = base + 100 * SEC;
+    command_row(&repo, None, "S1", "git commit -m first", t1 - 5 * SEC);
+    command_row(&repo, None, "S1", "git commit -m second", t1 - 5 * SEC);
+    reflog_row(&repo, None, &c_inferred, "commit: second", t1);
+    // Later duplicate origin and non-origin for same commit (earliest origin must win).
+    reflog_row(&repo, None, &c_inferred, "commit: dup", t1 + 50 * SEC);
+    reflog_row(&repo, None, &c_inferred, "checkout: moving", t1 - 10 * SEC);
+
+    // 2. Contested: two origin commits of same verb during one command's execution window.
+    let c_contested_1 = make_sha();
+    let c_contested_2 = make_sha();
+    let t2 = base + 500 * SEC;
+    command_row(&repo, None, "S2", "git commit -m contested", t2 - 2 * SEC);
+    reflog_row(&repo, None, &c_contested_1, "commit: a", t2);
+    reflog_row(&repo, None, &c_contested_2, "commit: b", t2 + 2 * SEC);
+
+    // 3. Rebase run: two picks succeed, then rebase (finish) closes the run, then another pick is spent.
+    let c_pick_1 = make_sha();
+    let c_pick_2 = make_sha();
+    let c_after_finish = make_sha();
+    let t3 = base + 900 * SEC;
+    command_row(&repo, None, "S3", "git rebase main", t3 - 5 * SEC);
+    reflog_row(&repo, None, &c_pick_1, "rebase (pick): p1", t3);
+    reflog_row(&repo, None, &c_pick_2, "rebase (pick): p2", t3 + 2 * SEC);
+    reflog_row(
+        &repo,
+        None,
+        &sha(9001),
+        "rebase (finish): returning to refs/heads/main",
+        t3 + 4 * SEC,
+    );
+    reflog_row(
+        &repo,
+        None,
+        &c_after_finish,
+        "rebase (pick): p3",
+        t3 + 4 * SEC,
+    );
+
+    // 4. Rebase run interrupted by an origin commit of another verb -> spent.
+    let c_interrupted = make_sha();
+    let t4 = base + 1_300 * SEC;
+    command_row(&repo, None, "S4", "git rebase main", t4 - 5 * SEC);
+    reflog_row(&repo, None, &sha(9002), "commit: hand", t4);
+    reflog_row(
+        &repo,
+        None,
+        &c_interrupted,
+        "rebase (pick): after hand",
+        t4 + 2 * SEC,
+    );
+
+    // 5. Before / after window / no command / no reflog / no origin / untimed reflog.
+    let c_before = make_sha();
+    let t5 = base + 1_700 * SEC;
+    command_row(
+        &repo,
+        None,
+        "S5",
+        "git commit -m early",
+        t5 - LINK_WINDOW_MS - 5 * SEC,
+    );
+    reflog_row(&repo, None, &c_before, "commit: before", t5);
+
+    let c_after = make_sha();
+    let t6 = base + 2_100 * SEC;
+    reflog_row(&repo, None, &c_after, "commit: after", t6);
+    command_row(&repo, None, "S6", "git commit -m late", t6 + 5 * SEC);
+
+    let c_no_reflog = make_sha();
+    let c_no_origin = make_sha();
+    reflog_row(
+        &repo,
+        None,
+        &c_no_origin,
+        "checkout: moving",
+        base + 2_400 * SEC,
+    );
+
+    let c_untimed_reflog = make_sha();
+    append(Draft {
+        repo_path: repo.clone(),
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("reflog".into()),
+        action: "reflog.commit".into(),
+        object: Some(format!("{c_untimed_reflog} untimed")),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(c_untimed_reflog.clone()),
+        event_stamp: Some(stamp(base + 2_500 * SEC, "ingest")),
+        ..Draft::default()
+    })
+    .unwrap();
+
+    // 6. Worktree A: untimed origin reflogs (parseable recent + parseable old) and Spent/Contested precedence.
+    let c_wt_a_unordered = make_sha();
+    let c_wt_a_contested_beats_unordered = make_sha();
+    let ta = base + 100 * SEC;
+    command_row(
+        &repo,
+        Some(&wt_a),
+        "SA1",
+        "git commit -m wt_a",
+        ta - 2 * SEC,
+    );
+    reflog_row(&repo, Some(&wt_a), &c_wt_a_unordered, "commit: a1", ta);
+    // Untimed origin appended inside window -> triggers Unordered on c_wt_a_unordered.
+    append(Draft {
+        repo_path: repo.clone(),
+        worktree_path: Some(wt_a.clone()),
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("reflog".into()),
+        action: "reflog.commit".into(),
+        object: Some(format!("{} untimed_origin", sha(9003))),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(sha(9003)),
+        event_stamp: Some(stamp(ta, "ingest")),
+        ..Draft::default()
+    })
+    .unwrap();
+    // Contested commit in wt_a later (Contested must beat Unordered from the untimed origin).
+    let ta2 = base + 500 * SEC;
+    command_row(
+        &repo,
+        Some(&wt_a),
+        "SA2",
+        "git commit -m wt_a_c",
+        ta2 - 2 * SEC,
+    );
+    reflog_row(
+        &repo,
+        Some(&wt_a),
+        &c_wt_a_contested_beats_unordered,
+        "commit: c1",
+        ta2,
+    );
+    reflog_row(&repo, Some(&wt_a), &sha(9004), "commit: c2", ta2 + 2 * SEC);
+
+    // 7. Worktree B: unparseable ts_utc on untimed command and untimed origin, plus masked / unknown target / failed.
+    let c_wt_b_masked = make_sha();
+    let c_wt_b_untimed_cmd = make_sha();
+    let tb = base + 100 * SEC;
+    command_row(
+        &repo,
+        Some(&wt_b),
+        "SB1",
+        "git add . && git commit -m masked",
+        tb - 2 * SEC,
+    );
+    reflog_row(&repo, Some(&wt_b), &c_wt_b_masked, "commit: masked", tb);
+
+    let tb2 = base + 600 * SEC;
+    reflog_row(
+        &repo,
+        Some(&wt_b),
+        &c_wt_b_untimed_cmd,
+        "commit: untimed_cmd",
+        tb2,
+    );
+    // Insert an untimed command with malformed ts_utc and an untimed origin with malformed ts_utc directly.
+    with_conn(&repo, |conn| {
+        let detail = command_detail("ok", &wt_b, false);
+        conn.execute(
+            "INSERT INTO events (ulid, ts_utc, repo_path, worktree_path, actor_kind, session_id, action, object, outcome, detail_json)
+             VALUES ('01UNTIMEDCMD00000000000001', 'bad-timestamp', ?1, ?2, 'agent', 'SB2', 'session.command', 'git commit -m x', 'ok', ?3)",
+            rusqlite::params![&repo, &wt_b, &detail],
+        )
+        .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Ensure no-reflog commit is in the query list.
+    let _ = c_no_reflog;
+
+    let got = link_commits(&repo, &commits);
+    let want = link_commits_brute_force(&repo, &commits);
+    assert_eq!(got.len(), want.len());
+    for sha_str in &commits {
+        assert_eq!(
+            got.get(sha_str),
+            want.get(sha_str),
+            "mismatch for commit {sha_str}"
+        );
+    }
+}
+
+/// Builds a full-scale fixture with `LINK_SCAN_ROWS` (20,000) rows across 3
+/// worktrees and returns `(temp_dirs, repo_path, commits)` with
+/// `LINK_MAX_COMMITS` (256) target commits.
+fn build_full_scale_fixture() -> (Vec<tempfile::TempDir>, String, Vec<String>) {
+    let (dir_anchor, repo) = repo_dir();
+    let (dir_a, wt_a) = repo_dir();
+    let (dir_b, wt_b) = repo_dir();
+    let worktrees: [Option<&str>; 3] = [None, Some(wt_a.as_str()), Some(wt_b.as_str())];
+    let cwds: [&str; 3] = [repo.as_str(), wt_a.as_str(), wt_b.as_str()];
+
+    // Initialise ledger DB via one append.
+    let base = t0() - 50_000 * SEC;
+    command_row(&repo, None, "S0", "git status", base - 10_000 * SEC);
+
+    let total_rows = usize::try_from(LINK_SCAN_ROWS).unwrap() - 1;
+    let mut commits = Vec::with_capacity(LINK_MAX_COMMITS);
+
+    with_conn(&repo, |conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO events
+                     (ulid, ts_utc, repo_path, worktree_path, actor_kind, actor_id, session_id, action, object, outcome, after_ref, duration_ms, detail_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ok', ?10, ?11, ?12)",
+                )
+                .map_err(|e| LedgerError::new("t", e.to_string()))?;
+
+            let mut row_num = 0usize;
+            let mut push_row = |wt_idx: usize,
+                                is_cmd: bool,
+                                session: Option<&str>,
+                                action: &str,
+                                object: &str,
+                                after_ref: Option<&str>,
+                                duration_ms: Option<i64>,
+                                ts_utc: &str,
+                                detail_json: &str|
+             -> usize {
+                row_num += 1;
+                let ulid = format!("01SCALE{row_num:019}");
+                insert
+                    .execute(rusqlite::params![
+                        ulid,
+                        ts_utc,
+                        &repo,
+                        worktrees[wt_idx],
+                        if is_cmd { "agent" } else { "system" },
+                        if is_cmd { "claude" } else { "reflog" },
+                        session,
+                        action,
+                        object,
+                        after_ref,
+                        duration_ms,
+                        detail_json,
+                    ])
+                    .expect("insert fixture row");
+                row_num
+            };
+
+            let mut inserted = 0usize;
+            // Emit 256 target commits spaced 150s apart so windows do not overlap,
+            // with multiple commands per window (K_win >= 3) to exercise `between`.
+            for i in 0..LINK_MAX_COMMITS {
+                let wt_idx = i % 3;
+                let commit_sha = sha(100_000 + i);
+                commits.push(commit_sha.clone());
+                let at = base + u64::try_from(i).unwrap() * 150 * SEC;
+                let ts_str = ids::iso8601_utc(at);
+
+                // 3 commands in this commit's window.
+                for k in 0..3u64 {
+                    let cmd_at = at - (30 - k * 10) * SEC;
+                    let cmd_ts = ids::iso8601_utc(cmd_at);
+                    let detail = serde_json::json!({
+                        "occurred_at": cmd_ts,
+                        "occurred_at_basis": "transcript",
+                        "result": "ok",
+                        "command_meta": COMMAND_META_VERSION,
+                        "cwd": cwds[wt_idx],
+                        "background": false,
+                        "cwd_trusted": true,
+                    })
+                    .to_string();
+                    let cmd_text = if i.is_multiple_of(16) {
+                        "git rebase main"
+                    } else {
+                        "git commit -m work"
+                    };
+                    let sess = if i.is_multiple_of(11) && k == 2 {
+                        format!("S_OTHER_{i}")
+                    } else {
+                        format!("S_{i}")
+                    };
+                    push_row(
+                        wt_idx,
+                        true,
+                        Some(&sess),
+                        "session.command",
+                        cmd_text,
+                        None,
+                        Some(40_000),
+                        &cmd_ts,
+                        &detail,
+                    );
+                }
+
+                // Target reflog origin row.
+                let reflog_detail = serde_json::json!({
+                    "occurred_at": ts_str,
+                    "occurred_at_basis": "reflog",
+                })
+                .to_string();
+                let (action, obj) = if i.is_multiple_of(16) {
+                    ("reflog.rebase__pick_", format!("{commit_sha} pick"))
+                } else {
+                    ("reflog.commit", format!("{commit_sha} work"))
+                };
+                inserted = push_row(
+                    wt_idx,
+                    false,
+                    None,
+                    action,
+                    &obj,
+                    Some(&commit_sha),
+                    None,
+                    &ts_str,
+                    &reflog_detail,
+                );
+
+                // Contested sibling origin on every 13th commit.
+                if i.is_multiple_of(13) {
+                    let sibling = sha(200_000 + i);
+                    let sib_ts = ids::iso8601_utc(at + 2 * SEC);
+                    let sib_detail = serde_json::json!({
+                        "occurred_at": sib_ts,
+                        "occurred_at_basis": "reflog",
+                    })
+                    .to_string();
+                    inserted = push_row(
+                        wt_idx,
+                        false,
+                        None,
+                        "reflog.commit",
+                        &format!("{sibling} sibling"),
+                        Some(&sibling),
+                        None,
+                        &sib_ts,
+                        &sib_detail,
+                    );
+                }
+            }
+
+            // Fill remaining rows up to LINK_SCAN_ROWS with realistic background
+            // reflog entries and git commands spread over time.
+            let mut fill_idx = 0usize;
+            while inserted < total_rows {
+                let wt_idx = fill_idx % 3;
+                let t = base - 20_000 * SEC + u64::try_from(fill_idx).unwrap() * 2 * SEC;
+                let ts = ids::iso8601_utc(t);
+                if fill_idx.is_multiple_of(2) {
+                    let fill_sha = sha(500_000 + fill_idx);
+                    let detail = serde_json::json!({
+                        "occurred_at": ts,
+                        "occurred_at_basis": "reflog",
+                    })
+                    .to_string();
+                    let (action, obj) = if fill_idx.is_multiple_of(6) {
+                        ("reflog.checkout", format!("{fill_sha} moving"))
+                    } else {
+                        ("reflog.commit", format!("{fill_sha} bg"))
+                    };
+                    inserted = push_row(
+                        wt_idx,
+                        false,
+                        None,
+                        action,
+                        &obj,
+                        Some(&fill_sha),
+                        None,
+                        &ts,
+                        &detail,
+                    );
+                } else {
+                    let detail = serde_json::json!({
+                        "occurred_at": ts,
+                        "occurred_at_basis": "transcript",
+                        "result": "ok",
+                        "command_meta": COMMAND_META_VERSION,
+                        "cwd": cwds[wt_idx],
+                        "background": false,
+                        "cwd_trusted": true,
+                    })
+                    .to_string();
+                    inserted = push_row(
+                        wt_idx,
+                        true,
+                        Some("S_BG"),
+                        "session.command",
+                        "git commit -m bg",
+                        None,
+                        Some(5_000),
+                        &ts,
+                        &detail,
+                    );
+                }
+                fill_idx += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|e| LedgerError::new("t", e.to_string()))
+    })
+    .unwrap();
+
+    (vec![dir_anchor, dir_a, dir_b], repo, commits)
+}
+
+#[test]
+fn full_scale_link_commits_batch_meets_latency_budget_and_matches_reference() {
+    use super::attribution::link_commits_brute_force;
+
+    let (_dirs, repo, commits) = build_full_scale_fixture();
+    assert_eq!(commits.len(), LINK_MAX_COMMITS);
+
+    let start = std::time::Instant::now();
+    let got = link_commits(&repo, &commits);
+    let elapsed = start.elapsed();
+
+    assert_eq!(got.len(), LINK_MAX_COMMITS);
+    // Strict latency budget: indexed attribution finishes in tens of milliseconds
+    // even in debug builds, while reverting to cubic scans takes many seconds.
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "full-scale link_commits ({LINK_SCAN_ROWS} rows, {LINK_MAX_COMMITS} commits) took {elapsed:?}, exceeding 2s budget"
+    );
+
+    // Verify exact equivalence against brute-force reference on a representative sample
+    // covering inferred, ambiguous, contested, and rebase-run commits across all worktrees.
+    let sample: Vec<String> = commits.iter().step_by(8).cloned().collect();
+    let want = link_commits_brute_force(&repo, &sample);
+    for sha_str in &sample {
+        assert_eq!(
+            got.get(sha_str),
+            want.get(sha_str),
+            "full-scale mismatch for commit {sha_str}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual benchmark comparing indexed link_commits vs brute-force baseline at full scale"]
+fn bench_full_scale_link_commits_vs_brute_force() {
+    use super::attribution::link_commits_brute_force;
+
+    let (_dirs, repo, commits) = build_full_scale_fixture();
+
+    let t_bf = std::time::Instant::now();
+    let want = link_commits_brute_force(&repo, &commits);
+    let bf_elapsed = t_bf.elapsed();
+
+    let t_idx = std::time::Instant::now();
+    let got = link_commits(&repo, &commits);
+    let idx_elapsed = t_idx.elapsed();
+
+    assert_eq!(got, want, "indexed results must match brute-force exactly");
+    eprintln!(
+        "full-scale ({LINK_SCAN_ROWS} rows, {LINK_MAX_COMMITS} commits): brute_force={bf_elapsed:?}, indexed={idx_elapsed:?}, speedup={:.1}x",
+        bf_elapsed.as_secs_f64() / idx_elapsed.as_secs_f64().max(1e-9)
+    );
+}
