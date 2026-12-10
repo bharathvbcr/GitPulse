@@ -5,12 +5,12 @@
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
-    AlertTriangle,
-    CheckCircle2,
+    TriangleAlert,
+    CircleCheck,
     ChevronRight,
     GitBranch,
     Tag,
-    Trash2,
+    Trash,
   } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
@@ -327,7 +327,7 @@
             <div class="py-3" aria-label="Inspecting Git refs"><Skeleton variant="text" count={3} /></div>
           {:else if cleanup}
             {#if !cleanupInvariant}
-              <div class="gp-notice mb-2" data-tone="danger" role="alert"><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Cleanup coverage is inconsistent; deletion is disabled.</div>
+              <div class="gp-notice mb-2" data-tone="danger" role="alert"><TriangleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Cleanup coverage is inconsistent; deletion is disabled.</div>
             {/if}
             <div class="max-h-52 space-y-1 overflow-auto">
               {#each cleanup.candidates as branch, i (`${branch.name}#${i}`)}
@@ -341,7 +341,7 @@
                   {#if branch.upstream_gone}<span class="gp-chip" data-tone="warn" data-kind="label">upstream gone</span>{/if}
                 </div>
               {:else}
-                <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No merged local branches need cleanup.</div>
+                <div class="flex items-center gap-2 py-5 text-textMuted"><CircleCheck size={15} class="text-ok" /> No merged local branches need cleanup.</div>
               {/each}
             </div>
             <div class="gp-separator" aria-hidden="true"></div>
@@ -353,7 +353,7 @@
                 </span>
               {/if}
               <button class="gp-btn" data-variant="danger" data-size="sm" onclick={cleanBranches} disabled={!cleanupInvariant || selectedBranches.length === 0 || busy !== null}>
-                <Trash2 size={13} /> Delete {selectedBranches.length} selected
+                <Trash size={13} /> Delete {selectedBranches.length} selected
               </button>
             </div>
           {:else}
@@ -373,13 +373,13 @@
             <div class="py-3" aria-label="Measuring tags against the base"><Skeleton variant="text" count={3} /></div>
           {:else if tagPlan}
             {#if !tagInvariant}
-              <div class="gp-notice mb-2" data-tone="danger" role="alert"><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Tag coverage is inconsistent; deletion is disabled.</div>
+              <div class="gp-notice mb-2" data-tone="danger" role="alert"><TriangleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Tag coverage is inconsistent; deletion is disabled.</div>
             {/if}
             {#if tagPlan.truncated}
               <div class="gp-notice mb-2" data-tone="warn" role="status">The tag listing was capped, so these counts describe a sample of this repository's tags, not all of them.</div>
             {/if}
             {#if tagPlan.total_tags === 0}
-              <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> This repository has no tags.</div>
+              <div class="flex items-center gap-2 py-5 text-textMuted"><CircleCheck size={15} class="text-ok" /> This repository has no tags.</div>
             {:else}
               {#if tagPlan.retained_count > 0}
                 <p class="mb-1 text-textSecondary">Holding work {tagPlan.compared_to ?? "the base"} does not have — kept, not deletable.</p>
@@ -404,7 +404,7 @@
                     <span class="min-w-0 flex-1 truncate"><span class="font-mono">{tag.name}</span><span class="ml-2 text-textMuted">{tag.summary}</span></span>
                   </div>
                 {:else}
-                  <div class="flex items-center gap-2 py-4 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No tags are redundant with {tagPlan.compared_to ?? "the base"}.</div>
+                  <div class="flex items-center gap-2 py-4 text-textMuted"><CircleCheck size={15} class="text-ok" /> No tags are redundant with {tagPlan.compared_to ?? "the base"}.</div>
                 {/each}
               </div>
               {#if tagPlan.candidates.length < tagPlan.deletable_count}
@@ -424,7 +424,7 @@
                 {/if}
               </span>
               <button class="gp-btn" data-variant="danger" data-size="sm" onclick={cleanTags} disabled={!tagInvariant || selectedTags.length === 0 || busy !== null}>
-                <Trash2 size={13} /> Delete {selectedTags.length} selected
+                <Trash size={13} /> Delete {selectedTags.length} selected
               </button>
             </div>
           {:else}

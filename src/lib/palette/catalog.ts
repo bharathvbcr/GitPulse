@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowUpRightExit, Terminal, Trash, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -146,7 +146,7 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
       description: file
         ? `Opens ${file}${lineInEditor(file) ? ` at line ${lineInEditor(file)}` : ""} in the editor chosen in Settings (VS Code, Antigravity IDE, Cursor or Zed).`
         : "Opens the file Explorer has open in the external editor chosen in Settings, at the selected line when the viewer has one.",
-      keywords: "file open external editor ide vscode vs code antigravity cursor zed line goto launch", category: "Workspace", icon: SquareArrowOutUpRight,
+      keywords: "file open external editor ide vscode vs code antigravity cursor zed line goto launch", category: "Workspace", icon: SquareArrowUpRightExit,
       disabledReason: unavailable ?? (file ? undefined : noFile),
       action: async () => {
         checkOrigin();
@@ -358,7 +358,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
-    { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
+    { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommitHorizontal, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
       if (!name?.trim()) return { ok: false };
@@ -376,7 +376,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
-    { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
+    { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
     ...views,

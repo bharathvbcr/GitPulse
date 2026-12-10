@@ -8,7 +8,7 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, Plus, Server, Laptop, Trash, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
@@ -282,7 +282,7 @@
                   title="Remove from the list (ends its agent)"
                   onclick={() => void remove(record)}
                 >
-                  <Trash2 size={11} aria-hidden="true" />
+                  <Trash size={11} aria-hidden="true" />
                 </button>
               </span>
             {/if}

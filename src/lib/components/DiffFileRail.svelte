@@ -27,7 +27,7 @@
     ChevronRight,
     EyeOff,
     FileCode,
-    Filter,
+    Funnel,
     GitBranch,
     GitCommitHorizontal,
     GitCompareArrows,
@@ -439,7 +439,7 @@
   </div>
 
   <div class="flex items-center gap-1 px-2 py-1">
-    <Filter size={11} class="shrink-0 text-textMuted" />
+    <Funnel size={11} class="shrink-0 text-textMuted" />
     <input
       bind:value={query}
       type="text"

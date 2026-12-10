@@ -66,7 +66,7 @@
   import { portal } from "../dom/portal";
   import ChurnBar from "./ChurnBar.svelte";
   import {
-    AlertTriangle,
+    TriangleAlert,
     ChevronDown,
     ChevronRight,
     Cloud,
@@ -77,14 +77,14 @@
     GitBranch,
     GitCompare,
     GitMerge,
-    MoreHorizontal,
+    Ellipsis,
     Pencil,
     Plus,
     Search,
     Sparkles,
     Star,
     Tag,
-    Trash2,
+    Trash,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -1034,7 +1034,7 @@
     aria-haspopup="menu"
     aria-expanded={menu?.branch?.name === branch.name && !menu?.tag}
   >
-    <MoreHorizontal size={12} />
+    <Ellipsis size={12} />
   </button>
 {/snippet}
 
@@ -1336,12 +1336,12 @@
   {#if $repoStore.tagsFailed}
     <!-- An unreadable tag list must not render as "no tags". -->
     <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-unknown">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+      <TriangleAlert size={11} class="mt-0.5 shrink-0" />
       <span>The tag list couldn't be read, so this may not be complete.</span>
     </p>
   {:else if $repoStore.tagsTruncated}
     <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+      <TriangleAlert size={11} class="mt-0.5 shrink-0" />
       <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
     </p>
   {/if}
@@ -1600,7 +1600,7 @@
         </button>
         {#if !b.is_current}
           <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runDelete(b)}>
-            <Trash2 size={12} /> Delete…
+            <Trash size={12} /> Delete…
           </button>
         {/if}
       {/if}
@@ -1632,7 +1632,7 @@
         class="gp-menu-item text-danger"
         onclick={() => void runDeleteTag(t)}
       >
-        <Trash2 size={12} /> Delete…
+        <Trash size={12} /> Delete…
       </button>
     {/if}
   </div>

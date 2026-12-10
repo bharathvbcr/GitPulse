@@ -4,7 +4,7 @@
   import {
     Eye,
     Code,
-    Columns,
+    Columns2,
     Rows2,
     ExternalLink,
     Copy,
@@ -16,13 +16,13 @@
     Moon,
     Grid3x3,
     Grid2x2,
-    Link2,
+    LinkHorizontal,
     ImageDown,
     Pause,
     Play,
     Info,
     Shield,
-    AlertTriangle,
+    TriangleAlert,
     FileImage,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
@@ -891,7 +891,7 @@
       {#if effectiveSplitDirection === "vertical"}
         <Rows2 size={12} />
       {:else}
-        <Columns size={12} />
+        <Columns2 size={12} />
       {/if}
       <span class={modeLabelClass}>Split</span>
     </button>
@@ -1108,7 +1108,7 @@
           class="m-auto flex flex-col items-center justify-center p-6 text-center gap-3 max-w-md"
           data-testid="svg-too-large"
         >
-          <AlertTriangle size={24} class="text-warn" />
+          <TriangleAlert size={24} class="text-warn" />
           <div class="space-y-1">
             <p class="text-sm font-semibold text-textPrimary">This SVG file is too large for inline live preview</p>
             <p class="text-meta text-textMuted">
@@ -1135,7 +1135,7 @@
           role="alert"
           data-testid="svg-parse-error"
         >
-          <AlertTriangle size={24} class="text-danger" />
+          <TriangleAlert size={24} class="text-danger" />
           <div class="space-y-1">
             <p class="text-sm font-semibold text-textPrimary">Couldn't render SVG markup</p>
             <p class="text-meta font-mono text-textMuted wrap-break-word">{effectiveParseError}</p>
@@ -1143,7 +1143,7 @@
           {#if viewMode === "preview"}
             <div class="flex items-center gap-2">
               <button type="button" class="gp-btn text-meta" data-size="sm" onclick={() => setMode("split")}>
-                <Columns size={12} />
+                <Columns2 size={12} />
                 <span>Edit in Split</span>
               </button>
               <button type="button" class="gp-btn text-meta" data-size="sm" onclick={() => setMode("code")}>
@@ -1167,7 +1167,7 @@
           </div>
           {#if viewMode === "preview"}
             <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={() => setMode("split")}>
-              <Columns size={12} />
+              <Columns2 size={12} />
               <span>Open Split</span>
             </button>
           {/if}
@@ -1293,7 +1293,7 @@
               {#if effectiveSplitDirection === "horizontal"}
                 <Rows2 size={12} />
               {:else}
-                <Columns size={12} />
+                <Columns2 size={12} />
               {/if}
             </button>
           {/if}
@@ -1361,7 +1361,7 @@
               <Check size={11} class="text-ok" />
               <span class="hidden @2xl/svgview:inline text-ok font-semibold">Copied URI</span>
             {:else}
-              <Link2 size={11} />
+              <LinkHorizontal size={11} />
               <span class="hidden @2xl/svgview:inline">Data URI</span>
             {/if}
           </button>

@@ -15,7 +15,7 @@
    * other agent defaults through unchanged.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import {
     CLAUDE_SETTING_SOURCES,
@@ -98,7 +98,7 @@
   </p>
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid="agent-setting-sources-error">{error}</span>
     </div>
   {/if}

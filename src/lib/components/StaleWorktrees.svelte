@@ -10,7 +10,7 @@
   import type { CleanerState } from "../storage/hygiene/globalTypes";
   import type { StaleWorktreeReport } from "../storage/staleWorktreeTypes";
   import type { StorageReport } from "../storage/types";
-  import { Search, Trash2 } from "@lucide/svelte";
+  import { Search, Trash } from "@lucide/svelte";
 
   let { repoPath, storage }: { repoPath: string; storage: StorageReport } = $props();
 
@@ -123,7 +123,7 @@
                   {#if row.stale}
                     {#if confirming === row.path}
                       <span class="mr-2 text-warn">Remove {row.name} and its directory?</span>
-                      <button class="gp-btn" data-size="sm" data-variant="danger" onclick={() => remove(row.path)} disabled={removing !== null}><Trash2 size={12} />{removing === row.path ? "Removing…" : "Confirm remove"}</button>
+                      <button class="gp-btn" data-size="sm" data-variant="danger" onclick={() => remove(row.path)} disabled={removing !== null}><Trash size={12} />{removing === row.path ? "Removing…" : "Confirm remove"}</button>
                       <button class="gp-btn" data-size="sm" onclick={() => (confirming = null)} disabled={removing !== null}>Cancel</button>
                     {:else}
                       <button class="gp-btn" data-size="sm" onclick={() => { confirming = row.path; removeError = null; }} disabled={removing !== null}>Remove…</button>

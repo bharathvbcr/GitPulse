@@ -21,7 +21,7 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, RotateCcwClock, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -464,7 +464,7 @@
                   data-testid="policy-revoke-grant-{cap.id}"
                   onclick={() => void handleRevokeCapabilityGrant(cap.id)}
                 >
-                  <Trash2 size={11} />
+                  <Trash size={11} />
                 </button>
               </div>
             {/each}
@@ -554,7 +554,7 @@
       <section class="gp-card p-4 space-y-2">
         <div class="flex items-center justify-between">
           <h3 class="gp-label flex items-center gap-1.5">
-            <History size={11} />
+            <RotateCcwClock size={11} />
             <span>Agent activity ({recentActions.length})</span>
           </h3>
           <div class="flex items-center gap-1">

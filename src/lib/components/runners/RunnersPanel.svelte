@@ -12,7 +12,7 @@
     Server,
     ShieldCheck,
     Square,
-    Trash2,
+    Trash,
     Wrench,
   } from "@lucide/svelte";
   import RunnerApprovals from "./RunnerApprovals.svelte";
@@ -589,7 +589,7 @@
                     onclick={() => void handleRemoveRunner(runner.id)}
                     aria-label={`Remove runner ${runner.label}`}
                   >
-                    <Trash2 size={12} />
+                    <Trash size={12} />
                   </button>
                 </div>
               </div>
@@ -805,7 +805,7 @@
                       onclick={() => void handleTeardownVm(vm, false)}
                       data-testid="vm-teardown-btn"
                     >
-                      <Trash2 size={11} />
+                      <Trash size={11} />
                       <span>Teardown</span>
                     </button>
                   {/if}
@@ -854,7 +854,7 @@
                 <span>Bring back</span>
               </button>
               <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCleanup(session.id)} disabled={busyId === `cleanup:${session.id}`}>
-                <Trash2 size={11} />
+                <Trash size={11} />
                 <span>Cleanup</span>
               </button>
             </div>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
+  import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash, CircleCheck } from "@lucide/svelte";
   import { modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
@@ -198,7 +198,7 @@
                 disabled={busy}
                 onclick={() => void modStore.uninstall(mod.manifest.id)}
               >
-                <Trash2 size={13} />
+                <Trash size={13} />
               </button>
             </div>
           </div>
@@ -269,7 +269,7 @@
                 disabled={busy}
                 onclick={() => void enableShown(mod)}
               >
-                <CheckCircle2 size={12} />
+                <CircleCheck size={12} />
                 <span>Approve hash</span>
               </button>
             </div>

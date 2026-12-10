@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import { TriangleAlert, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -2740,7 +2740,7 @@
       {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     </div>
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
-    {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
+    {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><TriangleAlert size={10} aria-hidden="true" /> {flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
@@ -2851,7 +2851,7 @@
   {@const selected = scope.kind === "repository" && scope.id === repo.id}
   <div class="nav-row" data-repository-row={repo.id} data-hidden={hidden || undefined} data-checkout={health?.state ?? "unread"}>
     <button type="button" class="gp-row nav-scope" class:selected aria-pressed={selected} data-active={selected} onclick={() => chooseScope({ kind: "repository", id: repo.id })} title={health && health.state !== "available" ? health.detail : repo.identity_key}>
-      {@render scopeSelection(selected)}<span class="nav-name">{repo.name}</span>{#if health?.state === "missing"}<span class="nav-meta checkout-mark" data-testid="repository-checkout-missing"><AlertTriangle size={10} aria-hidden="true" /> Missing</span>{:else if health?.state === "remote"}<span class="nav-meta" data-testid="repository-remote-only">Remote only</span>{:else if health?.state === "unknown"}<span class="nav-meta" data-testid="repository-checkout-unknown">Not checked</span>{/if}
+      {@render scopeSelection(selected)}<span class="nav-name">{repo.name}</span>{#if health?.state === "missing"}<span class="nav-meta checkout-mark" data-testid="repository-checkout-missing"><TriangleAlert size={10} aria-hidden="true" /> Missing</span>{:else if health?.state === "remote"}<span class="nav-meta" data-testid="repository-remote-only">Remote only</span>{:else if health?.state === "unknown"}<span class="nav-meta" data-testid="repository-checkout-unknown">Not checked</span>{/if}
     </button>
     <span class="nav-trail">
       {#if hidden}
@@ -3228,7 +3228,7 @@
         {/if}
         {#if parsedQuery.problems.length}
           <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
+            {#each parsedQuery.problems as problem}<li><TriangleAlert size={11} aria-hidden="true" /> {problem}</li>{/each}
           </ul>
         {/if}
         {#if showSearchHelp}
@@ -3293,7 +3293,7 @@
         {#if pendingDelete}
           <span>{deletesRunning > 0 && pendingDelete.running ? `Deleting ${plural(pendingDelete.cards.length, "task")}…` : `${describeTaskAction({kind:"delete"}, pendingDelete.cards.length)}. Nothing is written until ${DEFERRED_DELETE_MS / 1000} seconds pass.`}</span>
           <button type="button" class="gp-btn" aria-keyshortcuts="Meta+Z Control+Z" disabled={deletesRunning > 0 && pendingDelete.running} onclick={() => cancelPendingDelete()}><Undo2 size={12} /> Undo</button>
-          <button type="button" class="gp-btn" data-variant="danger" disabled={deletesRunning > 0 && pendingDelete.running} onclick={() => void commitPendingDelete()}><Trash2 size={12} /> Delete now</button>
+          <button type="button" class="gp-btn" data-variant="danger" disabled={deletesRunning > 0 && pendingDelete.running} onclick={() => void commitPendingDelete()}><Trash size={12} /> Delete now</button>
         {:else if undoOffer}
           <span>{undoOffer.label}</span>
           <button type="button" class="gp-btn" aria-keyshortcuts="Meta+Z Control+Z" disabled={busy} onclick={() => void undoLast()}><Undo2 size={12} /> Undo</button>
@@ -3345,7 +3345,7 @@
           title={selectionMerge.ok ? "Merge — fold these into one task and delete the rest" : selectionMerge.reason}
           onclick={() => { if (selectionMerge.ok) mergeDialog = { cards: [...selectedCards], repositoryId: selectionMerge.repositoryId }; }}
         ><Merge size={12} /> Merge…</button>
-        <button type="button" class="gp-btn" data-variant="danger" onclick={() => void removeSelected()} disabled={busy}><Trash2 size={12} /> Delete</button>
+        <button type="button" class="gp-btn" data-variant="danger" onclick={() => void removeSelected()} disabled={busy}><Trash size={12} /> Delete</button>
         <button type="button" class="gp-btn" onclick={() => { selected = new Set(); selectionAnchor = null; }}>Clear</button>
       </div>
     {/if}

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Funnel, MessageSquarePlus, Trash } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
@@ -187,7 +187,7 @@
 
     {#if files.length > 4}
       <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
-        <Filter size={11} class="shrink-0 text-textMuted" />
+        <Funnel size={11} class="shrink-0 text-textMuted" />
         <input
           bind:value={fileFilter}
           type="text"
@@ -316,7 +316,7 @@
                               aria-label="Remove review comment"
                               onclick={() => onRemoveComment?.(c.id)}
                             >
-                              <Trash2 size={11} />
+                              <Trash size={11} />
                             </button>
                           {/if}
                         </div>

@@ -46,8 +46,8 @@
     Eye,
     EyeOff,
     ListCollapse,
-    UnfoldVertical,
-    FoldVertical,
+    ArrowsFromAxisDashedHorizontal,
+    ArrowsToAxisDashedHorizontal,
     Pencil,
     Ungroup,
     RotateCcw,
@@ -2397,7 +2397,7 @@
           closeGroupMenu();
         }}
       >
-        <UnfoldVertical size={12} class="shrink-0 text-textMuted" />
+        <ArrowsFromAxisDashedHorizontal size={12} class="shrink-0 text-textMuted" />
         <span>Expand all groups</span>
       </button>
       <button
@@ -2408,7 +2408,7 @@
           closeGroupMenu();
         }}
       >
-        <FoldVertical size={12} class="shrink-0 text-textMuted" />
+        <ArrowsToAxisDashedHorizontal size={12} class="shrink-0 text-textMuted" />
         <span>Collapse all groups</span>
       </button>
       <button
@@ -2650,11 +2650,11 @@
         <span>Collapse inactive groups</span>
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => { repoStore.expandAllGroups(); closeStripMenu(); }}>
-        <UnfoldVertical size={12} class="shrink-0 text-textMuted" />
+        <ArrowsFromAxisDashedHorizontal size={12} class="shrink-0 text-textMuted" />
         <span>Expand all groups</span>
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => { repoStore.collapseAllGroups(); closeStripMenu(); }}>
-        <FoldVertical size={12} class="shrink-0 text-textMuted" />
+        <ArrowsToAxisDashedHorizontal size={12} class="shrink-0 text-textMuted" />
         <span>Collapse all groups</span>
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => { repoStore.ungroupTabs(); closeStripMenu(); }}>

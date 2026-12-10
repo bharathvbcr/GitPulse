@@ -111,7 +111,7 @@
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
+  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -941,7 +941,7 @@
               disabled={$diagnostics.length === 0}
               title="Clear only the frontend diagnostics shown in this app; backend logs remain on disk"
             >
-              <Trash2 size={13} />
+              <Trash size={13} />
               <span>Clear frontend</span>
             </button>
             <button type="button" class="gp-btn" onclick={onClose}>Done</button>

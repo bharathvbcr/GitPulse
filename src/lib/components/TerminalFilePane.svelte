@@ -10,7 +10,7 @@
     RotateCw,
     Send,
     FileText,
-    AlertCircle,
+    CircleAlert,
     Maximize2,
   } from "@lucide/svelte";
   import { invoke } from "../ipc/invoke";
@@ -819,7 +819,7 @@
       role="alert"
       data-testid="terminal-file-pane-error"
     >
-      <AlertCircle size={12} class="shrink-0 mt-0.5" />
+      <CircleAlert size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1 wrap-break-word">{loadError}</span>
       <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => (loadError = null)}>✕</button>
     </div>

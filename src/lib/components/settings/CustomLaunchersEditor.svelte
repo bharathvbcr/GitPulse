@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Plus, RefreshCw, Save, Terminal, Trash2 } from "@lucide/svelte";
+  import { Plus, RefreshCw, Save, Terminal, Trash } from "@lucide/svelte";
   import {
     listCustomLaunchers,
     saveCustomLaunchers,
@@ -161,7 +161,7 @@
             aria-label={`Remove ${p.label}`}
             onclick={() => removeProfile(p.id)}
           >
-            <Trash2 size={12} />
+            <Trash size={12} />
           </button>
         </li>
       {/each}
