@@ -14,6 +14,7 @@
 //! shows which ranges were landed without one.
 
 use crate::ipc_error::CommandError;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -27,6 +28,10 @@ pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
 /// Upper bound on the attempt branches one gate decision considers. A
 /// repository with more is refused rather than judged on a prefix of them.
 const MAX_ATTEMPT_BRANCHES: usize = 512;
+
+/// Maximum number of `--contains=<sha>` flags passed to one `git for-each-ref`
+/// call, keeping command lines safely below Windows' `CreateProcess` limit.
+const CONTAINS_BATCH_SIZE: usize = 128;
 
 /// The revisions a guarded command would land on the current branch, or
 /// `None` when it lands nothing (a different verb, or `--abort`/`--continue`,
@@ -105,12 +110,13 @@ pub(crate) fn attempts_landed(
     repo: &Path,
     revisions: &[String],
 ) -> Result<Vec<Landed>, CommandError> {
+    let ref_prefix = format!("refs/heads/{ATTEMPT_BRANCH_PREFIX}");
     let listing = git_cli::git_text(
         repo,
         &[
             "for-each-ref",
             "--format=%(refname:short) %(objectname)",
-            &format!("refs/heads/{ATTEMPT_BRANCH_PREFIX}"),
+            &ref_prefix,
         ],
     )?;
     let attempts: Vec<Landed> = listing
@@ -133,6 +139,8 @@ pub(crate) fn attempts_landed(
         .into());
     }
     let mut landed: Vec<Landed> = Vec::new();
+    let mut unlanded_commits: Vec<String> = Vec::new();
+    let mut seen_commits: HashSet<String> = HashSet::new();
     for revision in revisions {
         // `a..b` and `a...b` land what `b` reaches; a cherry-pick of `^x`
         // excludes rather than lands.
@@ -158,13 +166,34 @@ pub(crate) fn attempts_landed(
             ],
         )
         .map_err(|e| e.wrap(|e| format!("could not resolve {end}: {e}")))?;
-        let commit = commit.trim();
-        if contains(repo, "HEAD", commit)? {
+        let commit = commit.trim().to_string();
+        if contains(repo, "HEAD", &commit)? {
             continue;
         }
-        for attempt in &attempts {
-            if contains(repo, &attempt.tip, commit)? {
-                push_unique(&mut landed, attempt);
+        if seen_commits.insert(commit.clone()) {
+            unlanded_commits.push(commit);
+        }
+    }
+    for chunk in unlanded_commits.chunks(CONTAINS_BATCH_SIZE) {
+        let contains_flags: Vec<String> = chunk
+            .iter()
+            .map(|sha| format!("--contains={sha}"))
+            .collect();
+        let mut args: Vec<&str> = Vec::with_capacity(contains_flags.len() + 3);
+        args.push("for-each-ref");
+        args.push("--format=%(refname:short) %(objectname)");
+        args.extend(contains_flags.iter().map(String::as_str));
+        args.push(&ref_prefix);
+        let matches = git_cli::git_text(repo, &args)?;
+        for line in matches.lines() {
+            if let Some((branch, tip)) = line.split_once(' ') {
+                push_unique(
+                    &mut landed,
+                    &Landed {
+                        branch: branch.to_string(),
+                        tip: tip.to_string(),
+                    },
+                );
             }
         }
     }
@@ -461,6 +490,228 @@ mod tests {
     }
 
     #[test]
+    fn batched_ancestry_handles_multi_commit_shared_ancestors_merges_and_invalid_revisions() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_in(repo, &["add", "base.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+
+        // Create a shared unlanded commit that two attempt branches both build on.
+        git_in(repo, &["switch", "-q", "-c", "gitpulse/shared-a"]);
+        std::fs::write(repo.join("shared.txt"), "shared\n").unwrap();
+        git_in(repo, &["add", "shared.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "shared"]);
+        let shared = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Branch gitpulse/shared-b from the shared commit.
+        git_in(repo, &["switch", "-q", "-c", "gitpulse/shared-b"]);
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_in(repo, &["add", "b.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "b"]);
+        let tip_b = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Advance gitpulse/shared-a with its own commit.
+        git_in(repo, &["switch", "-q", "gitpulse/shared-a"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git_in(repo, &["add", "a.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "a"]);
+        let tip_a = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create a third attempt branch with a merge commit (unlanded).
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(repo, &["switch", "-q", "-c", "side-feature"]);
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        git_in(repo, &["add", "side.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "side"]);
+
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(repo, &["switch", "-q", "-c", "gitpulse/merged-c"]);
+        std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+        git_in(repo, &["add", "c.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "c"]);
+        git_in(
+            repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side-feature"],
+        );
+        let tip_c = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create an attempt branch whose commit is already merged into main.
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(repo, &["switch", "-q", "-c", "gitpulse/already-landed"]);
+        std::fs::write(repo.join("landed.txt"), "landed\n").unwrap();
+        git_in(repo, &["add", "landed.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "landed"]);
+        let already_landed_commit = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(
+            repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "land it",
+                "gitpulse/already-landed",
+            ],
+        );
+
+        // 1. Shared ancestor commit matches both attempt branches in refname order.
+        let shared_matches = attempts_landed(repo, std::slice::from_ref(&shared)).unwrap();
+        assert_eq!(
+            shared_matches,
+            vec![
+                Landed {
+                    branch: "gitpulse/shared-a".to_string(),
+                    tip: tip_a.clone(),
+                },
+                Landed {
+                    branch: "gitpulse/shared-b".to_string(),
+                    tip: tip_b.clone(),
+                },
+            ]
+        );
+
+        // 2. Multi-commit cherry-pick across distinct attempt branches (with a duplicate)
+        //    returns the union of matching attempt branches without duplicates.
+        let multi = attempts_landed(repo, &[tip_b.clone(), tip_c.clone(), tip_b.clone()]).unwrap();
+        assert_eq!(
+            multi,
+            vec![
+                Landed {
+                    branch: "gitpulse/merged-c".to_string(),
+                    tip: tip_c.clone(),
+                },
+                Landed {
+                    branch: "gitpulse/shared-b".to_string(),
+                    tip: tip_b.clone(),
+                },
+            ]
+        );
+
+        // 3. A commit already contained in HEAD does not trigger an attempt match.
+        let landed_already =
+            attempts_landed(repo, std::slice::from_ref(&already_landed_commit)).unwrap();
+        assert!(landed_already.is_empty());
+
+        // 4. An unlanded merge commit on an attempt branch triggers that branch.
+        let merge_match = attempts_landed(repo, std::slice::from_ref(&tip_c)).unwrap();
+        assert_eq!(
+            merge_match,
+            vec![Landed {
+                branch: "gitpulse/merged-c".to_string(),
+                tip: tip_c.clone(),
+            }]
+        );
+
+        // 5. Invalid revision mixed with a valid unlanded commit still fails closed.
+        let err = attempts_landed(repo, &[tip_a, "does-not-exist".to_string()]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn attempts_landed_batches_ancestry_checks_with_64_attempt_branches() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git_in(repo, &["add", "a.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let tree = git_cli::git_text(repo, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut updates = String::new();
+        let mut commit_05 = String::new();
+        let mut commit_42 = String::new();
+        let mut commit_63 = String::new();
+        for i in 0..64usize {
+            let msg = format!("attempt {i}");
+            let sha = git_cli::git_text(repo, &["commit-tree", &tree, "-p", &base, "-m", &msg])
+                .unwrap()
+                .trim()
+                .to_string();
+            updates.push_str(&format!("create refs/heads/gitpulse/branch-{i:02} {sha}\n"));
+            match i {
+                5 => commit_05 = sha,
+                42 => commit_42 = sha,
+                63 => commit_63 = sha,
+                _ => {}
+            }
+        }
+        let run =
+            git_cli::git_captured_with_stdin(repo, &["update-ref", "--stdin"], updates.as_bytes())
+                .unwrap();
+        assert_eq!(run.status_code, 0);
+
+        // Single unlanded commit: 1 for-each-ref + 1 rev-parse + 1 merge-base(HEAD) + 1 batched for-each-ref = 4 spawns.
+        let before_single = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let single = attempts_landed(repo, std::slice::from_ref(&commit_42)).unwrap();
+        let single_spawns =
+            crate::engine::process::spawn_log::spawns_in(repo).len() - before_single;
+        assert_eq!(
+            single,
+            vec![Landed {
+                branch: "gitpulse/branch-42".to_string(),
+                tip: commit_42.clone(),
+            }]
+        );
+        assert!(
+            single_spawns <= 4,
+            "expected batched ancestry check to spawn at most 4 git processes, got {single_spawns}"
+        );
+
+        // Three unlanded commits: 1 for-each-ref + 3*(rev-parse + merge-base(HEAD)) + 1 batched for-each-ref = 8 spawns.
+        let before_multi = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let multi = attempts_landed(
+            repo,
+            &[commit_63.clone(), commit_05.clone(), commit_42.clone()],
+        )
+        .unwrap();
+        let multi_spawns = crate::engine::process::spawn_log::spawns_in(repo).len() - before_multi;
+        assert_eq!(
+            multi,
+            vec![
+                Landed {
+                    branch: "gitpulse/branch-05".to_string(),
+                    tip: commit_05,
+                },
+                Landed {
+                    branch: "gitpulse/branch-42".to_string(),
+                    tip: commit_42,
+                },
+                Landed {
+                    branch: "gitpulse/branch-63".to_string(),
+                    tip: commit_63,
+                },
+            ]
+        );
+        assert!(
+            multi_spawns <= 8,
+            "expected batched multi-commit check to spawn at most 8 git processes, got {multi_spawns}"
+        );
+    }
+
+    #[test]
     fn the_payload_binds_the_exact_range() {
         let (dir, tip) = repo_with_attempt();
         let base = git_cli::git_text(dir.path(), &["rev-parse", "main"])
@@ -472,5 +723,70 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_attempts_landed_256_branches() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git_in(repo, &["add", "a.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base = git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let tree = git_cli::git_text(repo, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create 256 distinct attempt commits and branches quickly via commit-tree + update-ref --stdin.
+        let mut updates = String::new();
+        let mut target_commits = Vec::new();
+        for i in 0..256usize {
+            let msg = format!("attempt {i}");
+            let sha = git_cli::git_text(repo, &["commit-tree", &tree, "-p", &base, "-m", &msg])
+                .unwrap()
+                .trim()
+                .to_string();
+            updates.push_str(&format!("create refs/heads/gitpulse/bench-{i:03} {sha}\n"));
+            if i == 10 || i == 128 || i == 250 {
+                target_commits.push(sha);
+            }
+        }
+        let run =
+            git_cli::git_captured_with_stdin(repo, &["update-ref", "--stdin"], updates.as_bytes())
+                .unwrap();
+        assert_eq!(run.status_code, 0);
+
+        // Single unlanded commit
+        let before_1 = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let t0 = std::time::Instant::now();
+        let found_1 = attempts_landed(repo, std::slice::from_ref(&target_commits[0])).unwrap();
+        let dt_1 = t0.elapsed();
+        let spawns_1 = crate::engine::process::spawn_log::spawns_in(repo).len() - before_1;
+        assert_eq!(found_1.len(), 1);
+        assert_eq!(found_1[0].branch, "gitpulse/bench-010");
+
+        // Multi-commit (3 unlanded commits)
+        let before_3 = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let t1 = std::time::Instant::now();
+        let found_3 = attempts_landed(repo, &target_commits).unwrap();
+        let dt_3 = t1.elapsed();
+        let spawns_3 = crate::engine::process::spawn_log::spawns_in(repo).len() - before_3;
+        assert_eq!(found_3.len(), 3);
+
+        println!(
+            "BENCH_256_SINGLE: elapsed_ms={:.2} spawns={}",
+            dt_1.as_secs_f64() * 1000.0,
+            spawns_1
+        );
+        println!(
+            "BENCH_256_MULTI3: elapsed_ms={:.2} spawns={}",
+            dt_3.as_secs_f64() * 1000.0,
+            spawns_3
+        );
     }
 }
