@@ -3072,11 +3072,17 @@
       });
     };
     const pasteImageFile = (imageFile: File, current: XTerm) => {
+      if (!workPath) {
+        if (!disposed) warning = "Couldn't paste the clipboard image: no repository worktree is active.";
+        return;
+      }
+      const targetRepoPath = workPath;
       void clipboardImageToPngBase64(imageFile)
         .then((pngBase64) =>
           invoke<string>("cmd_terminal_save_clipboard_image", {
             tabId,
             pngBase64,
+            repoPath: targetRepoPath,
           }),
         )
         .then((savedPath) => {

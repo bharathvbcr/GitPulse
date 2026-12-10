@@ -545,9 +545,21 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::AwakeStatus { .. }
         | instance::Request::AwakeSession { .. } => {}
         // An agent's `gitpulse_browser_open`. The window opens the repository
-        // and its dock's browser tab (`browseRequests.ts`); the request was
-        // validated (absolute repository, loopback URL) before it got here.
+        // and its dock's browser tab (`browseRequests.ts`); re-validate trust
+        // and registered worktree membership here so forwarded requests always
+        // bind to a verified canonical worktree.
         instance::Request::Browse { repo, url } => {
+            let repo = match crate::repository_trust::authorize_registered_worktree(&repo) {
+                Ok(auth) => auth.worktree_root.to_string_lossy().into_owned(),
+                Err(error) => {
+                    log::warn!(
+                        target: "browser",
+                        "Refused forwarded browser request for unauthorized worktree {repo}: {}",
+                        error.message()
+                    );
+                    return;
+                }
+            };
             if should_queue_for_main(&handle) {
                 handle
                     .state::<DesktopState>()

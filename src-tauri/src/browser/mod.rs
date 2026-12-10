@@ -64,9 +64,10 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    apply_edit_batch, close, close_all, inspect_point, is_open, list_panes_for_repo, open,
-    open_count, open_for_repo, pane_owned_by, read_dom_revision, reset_edits, set_bounds,
-    set_visible, snapshot_png, update_url, with_webview, EventSink,
+    apply_edit_batch, close, close_all, close_for_repository, close_for_worktree, inspect_point,
+    is_open, list_panes_for_repo, open, open_count, open_for_repo, pane_owned_by, pane_scope,
+    read_dom_revision, reset_edits, set_bounds, set_visible, snapshot_png, update_url,
+    with_scoped_webview, with_webview, EventSink,
 };
 
 pub use edits::{
@@ -78,6 +79,8 @@ pub use edits::{
 };
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Whether browser sessions are built for this target; reported to the
 /// frontend as `HostPlatform::browser_sessions`.
@@ -85,6 +88,217 @@ pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
 /// The most panes open at once, across every repository's dock.
 pub const MAX_PANES: usize = 8;
+
+/// The most panes open at once within a single worktree.
+pub const MAX_PANES_PER_WORKTREE: usize = 4;
+
+/// Verified worktree identity bound to a live browser pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneScope {
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub(crate) worktree_key: crate::repository_trust::DirectoryKey,
+    pub(crate) common_dir_key: crate::repository_trust::DirectoryKey,
+}
+
+impl From<&crate::repository_trust::AuthorizedWorktree> for PaneScope {
+    fn from(auth: &crate::repository_trust::AuthorizedWorktree) -> Self {
+        Self {
+            worktree_root: auth.worktree_root.clone(),
+            git_dir: auth.git_dir.clone(),
+            worktree_key: auth.worktree_key.clone(),
+            common_dir_key: auth.common_dir_key.clone(),
+        }
+    }
+}
+
+/// Validates `repo_path` via `repository_trust::authorize_registered_worktree`
+/// and returns its [`PaneScope`].
+pub fn resolve_pane_scope(repo_path: &str) -> Result<PaneScope, String> {
+    let auth = crate::repository_trust::authorize_registered_worktree(repo_path)
+        .map_err(|e| e.into_message())?;
+    Ok(PaneScope::from(&auth))
+}
+
+/// A registered browser pane entry pairing a native view handle with its
+/// verified worktree scope.
+#[derive(Debug)]
+pub struct PaneEntry<T> {
+    pub handle: T,
+    pub scope: PaneScope,
+}
+
+/// Worktree-scoped registry of open browser panes enforcing unique IDs,
+/// per-worktree [`MAX_PANES_PER_WORKTREE`], and global [`MAX_PANES`] limits.
+#[derive(Debug)]
+pub struct PaneRegistry<T> {
+    panes: HashMap<String, PaneEntry<T>>,
+}
+
+impl<T> Default for PaneRegistry<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl<T> PaneRegistry<T> {
+    pub fn new() -> Self {
+        Self {
+            panes: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.panes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.panes.contains_key(id)
+    }
+
+    pub(crate) fn count_for_worktree(
+        &self,
+        worktree_key: &crate::repository_trust::DirectoryKey,
+    ) -> usize {
+        self.panes
+            .values()
+            .filter(|entry| entry.scope.worktree_key == *worktree_key)
+            .count()
+    }
+
+    pub fn can_open(&self, id: &str, scope: &PaneScope) -> Result<(), BrowserError> {
+        if self.panes.contains_key(id) {
+            return Err(BrowserError::AlreadyOpen);
+        }
+        if self.panes.len() >= MAX_PANES {
+            return Err(BrowserError::TooMany);
+        }
+        if self.count_for_worktree(&scope.worktree_key) >= MAX_PANES_PER_WORKTREE {
+            return Err(BrowserError::TooManyForWorktree);
+        }
+        Ok(())
+    }
+
+    pub fn insert(&mut self, id: String, handle: T, scope: PaneScope) {
+        self.panes.insert(id, PaneEntry { handle, scope });
+    }
+
+    pub fn get(&self, id: &str) -> Option<&PaneEntry<T>> {
+        self.panes.get(id)
+    }
+
+    /// Every registered pane with its id, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &PaneEntry<T>)> {
+        self.panes.iter()
+    }
+
+    pub(crate) fn get_scoped(
+        &self,
+        id: &str,
+        worktree_key: &crate::repository_trust::DirectoryKey,
+    ) -> Result<&PaneEntry<T>, BrowserError> {
+        let entry = self.panes.get(id).ok_or(BrowserError::NotOpen)?;
+        if entry.scope.worktree_key != *worktree_key {
+            return Err(BrowserError::ScopeMismatch);
+        }
+        Ok(entry)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<PaneEntry<T>> {
+        self.panes.remove(id)
+    }
+
+    pub fn remove_all(&mut self) -> Vec<PaneEntry<T>> {
+        self.panes.drain().map(|(_, entry)| entry).collect()
+    }
+
+    pub(crate) fn remove_for_repository(
+        &mut self,
+        common_dir_key: &crate::repository_trust::DirectoryKey,
+    ) -> Vec<(String, PaneEntry<T>)> {
+        let ids: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|(_, entry)| entry.scope.common_dir_key == *common_dir_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.panes.remove(&id).map(|entry| (id, entry)))
+            .collect()
+    }
+
+    pub(crate) fn remove_for_worktree(
+        &mut self,
+        worktree_key: &crate::repository_trust::DirectoryKey,
+    ) -> Vec<(String, PaneEntry<T>)> {
+        let ids: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|(_, entry)| entry.scope.worktree_key == *worktree_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.panes.remove(&id).map(|entry| (id, entry)))
+            .collect()
+    }
+}
+
+#[cfg(feature = "gui")]
+static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// Registers the Tauri `AppHandle` so trust revocation from background threads
+/// can dispatch native browser-pane teardown to the AppKit main thread.
+#[cfg(feature = "gui")]
+pub fn set_app_handle(handle: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(handle);
+}
+
+/// Closes every open browser pane bound to the repository identified by
+/// `common_dir_key`. On macOS GUI builds this runs immediately if already on
+/// the main thread, or dispatches to the AppKit main thread via `APP_HANDLE`.
+pub(crate) fn close_for_repository_async(common_dir_key: crate::repository_trust::DirectoryKey) {
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    {
+        if let Ok(closed) = close_for_repository(&common_dir_key) {
+            if !closed.is_empty() {
+                log::info!(
+                    target: "browser",
+                    "closed {} browser pane(s) after repository trust revocation",
+                    closed.len()
+                );
+            }
+            return;
+        }
+        if let Some(app) = APP_HANDLE.get() {
+            let key = common_dir_key.clone();
+            if let Err(err) = app.run_on_main_thread(move || {
+                if let Ok(closed) = close_for_repository(&key) {
+                    if !closed.is_empty() {
+                        log::info!(
+                            target: "browser",
+                            "closed {} browser pane(s) after repository trust revocation",
+                            closed.len()
+                        );
+                    }
+                }
+            }) {
+                log::warn!(
+                    target: "browser",
+                    "could not schedule browser pane teardown on main thread: {err}"
+                );
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "gui")))]
+    {
+        let _ = common_dir_key;
+    }
+}
 
 /// The event every pane's page activity is emitted as.
 pub const EVENT: &str = "browser-pane";
@@ -2630,8 +2844,12 @@ pub enum BrowserError {
     Refused(String),
     /// A pane with this id is already open.
     AlreadyOpen,
-    /// [`MAX_PANES`] are open.
+    /// [`MAX_PANES`] are open globally.
     TooMany,
+    /// [`MAX_PANES_PER_WORKTREE`] are open in this worktree.
+    TooManyForWorktree,
+    /// Pane is bound to a different worktree than the caller's `repo_path`.
+    ScopeMismatch,
     /// No pane with this id is open.
     NotOpen,
     /// Called off the main thread; AppKit views may only be touched there.
@@ -2649,6 +2867,13 @@ impl std::fmt::Display for BrowserError {
                 f,
                 "{MAX_PANES} browser sessions are open, the most there can be; close one to open another"
             ),
+            Self::TooManyForWorktree => write!(
+                f,
+                "{MAX_PANES_PER_WORKTREE} browser sessions are already open in this worktree; close one to open another"
+            ),
+            Self::ScopeMismatch => {
+                f.write_str("this browser session belongs to a different worktree")
+            }
             Self::NotOpen => f.write_str("this browser session is not open"),
             Self::NotMainThread => {
                 f.write_str("a browser session can only be changed on the main thread")
@@ -3217,5 +3442,93 @@ mod tests {
             pick.matched_rules[0].declarations[0].value,
             "url([redacted])"
         );
+    }
+
+    #[test]
+    fn pane_registry_enforces_per_worktree_and_global_limits_and_cleanup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_a = tmp.path().join("repo-a");
+        let wt_a = tmp.path().join("repo-a-wt");
+        let repo_b = tmp.path().join("repo-b");
+        for dir in [&repo_a, &wt_a, &repo_b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let git_a = repo_a.join(".git");
+        let git_a_wt = git_a.join("worktrees").join("wt");
+        let git_b = repo_b.join(".git");
+        for dir in [&git_a, &git_a_wt, &git_b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let scope_a_main = PaneScope {
+            worktree_root: repo_a.clone(),
+            git_dir: git_a.clone(),
+            worktree_key: crate::repository_trust::directory_key(&repo_a).unwrap(),
+            common_dir_key: crate::repository_trust::directory_key(&git_a).unwrap(),
+        };
+        let scope_a_wt = PaneScope {
+            worktree_root: wt_a.clone(),
+            git_dir: git_a_wt.clone(),
+            worktree_key: crate::repository_trust::directory_key(&wt_a).unwrap(),
+            common_dir_key: crate::repository_trust::directory_key(&git_a).unwrap(),
+        };
+        let scope_b_main = PaneScope {
+            worktree_root: repo_b.clone(),
+            git_dir: git_b.clone(),
+            worktree_key: crate::repository_trust::directory_key(&repo_b).unwrap(),
+            common_dir_key: crate::repository_trust::directory_key(&git_b).unwrap(),
+        };
+
+        let mut reg: PaneRegistry<&'static str> = PaneRegistry::new();
+
+        // Fill per-worktree quota on repo A main.
+        for i in 0..MAX_PANES_PER_WORKTREE {
+            let id = format!("a-main-{i}");
+            reg.can_open(&id, &scope_a_main).unwrap();
+            reg.insert(id, "wv", scope_a_main.clone());
+        }
+        assert!(matches!(
+            reg.can_open("a-main-0", &scope_a_main),
+            Err(BrowserError::AlreadyOpen)
+        ));
+        assert!(matches!(
+            reg.can_open("a-main-overflow", &scope_a_main),
+            Err(BrowserError::TooManyForWorktree)
+        ));
+
+        // Scope check rejects mismatched worktree key.
+        assert!(reg
+            .get_scoped("a-main-0", &scope_a_main.worktree_key)
+            .is_ok());
+        assert!(matches!(
+            reg.get_scoped("a-main-0", &scope_a_wt.worktree_key),
+            Err(BrowserError::ScopeMismatch)
+        ));
+
+        // Fill remaining global quota on repo A linked worktree.
+        let remaining = MAX_PANES - reg.len();
+        for i in 0..remaining {
+            let id = format!("a-wt-{i}");
+            reg.can_open(&id, &scope_a_wt).unwrap();
+            reg.insert(id, "wv", scope_a_wt.clone());
+        }
+        assert_eq!(reg.len(), MAX_PANES);
+        assert!(matches!(
+            reg.can_open("b-overflow", &scope_b_main),
+            Err(BrowserError::TooMany)
+        ));
+
+        // Remove linked worktree panes only.
+        let removed_wt = reg.remove_for_worktree(&scope_a_wt.worktree_key);
+        assert_eq!(removed_wt.len(), remaining);
+        assert_eq!(reg.len(), MAX_PANES_PER_WORKTREE);
+
+        // Open a pane in repo B, then revoke repo A and verify only repo A panes close.
+        reg.can_open("b-main-0", &scope_b_main).unwrap();
+        reg.insert("b-main-0".into(), "wv", scope_b_main.clone());
+        let removed_repo_a = reg.remove_for_repository(&scope_a_main.common_dir_key);
+        assert_eq!(removed_repo_a.len(), MAX_PANES_PER_WORKTREE);
+        assert_eq!(reg.len(), 1);
+        assert!(reg.contains_key("b-main-0"));
     }
 }
