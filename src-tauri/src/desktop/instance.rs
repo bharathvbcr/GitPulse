@@ -224,6 +224,10 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_caller_id: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -460,6 +464,8 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_token,
+                external_caller_id,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -512,6 +518,26 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if tok.is_empty()
+                        || tok.len() > MAX_NATIVE_ID
+                        || tok.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver caller_token is empty, too long or not printable".into()
+                        );
+                    }
+                }
+                if let Some(ext) = external_caller_id.as_deref() {
+                    if ext.is_empty()
+                        || ext.len() > MAX_NATIVE_ID
+                        || ext.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver external_caller_id is empty, too long or not printable".into(),
+                        );
                     }
                 }
                 Ok(())
