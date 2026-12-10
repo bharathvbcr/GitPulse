@@ -19,6 +19,7 @@ export type HostWorkbenchMethod =
   | "queue.verify_combined"
   | "queue.sweep"
   | "queue.cancel"
+  | "github_sync.fetch_issue"
   | "github_sync.link"
   | "github_sync.get"
   | "github_sync.list"

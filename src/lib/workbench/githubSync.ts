@@ -16,6 +16,90 @@ export interface IssueSnapshot {
   updated_at?: string | null;
 }
 
+export interface GitHubIssueDetail {
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  url: string;
+  labels: string[];
+  updated_at: string;
+}
+
+export interface FetchedGitHubIssue {
+  repo_slug: string;
+  issue: GitHubIssueDetail;
+}
+
+/**
+ * Extracts `owner/repo` from a GitHub HTTPS or SSH remote URL, or null when
+ * the URL does not identify an `owner/repo` repository.
+ */
+export function parseGitHubRepoSlug(remoteUrl: string | null | undefined): string | null {
+  if (typeof remoteUrl !== "string") return null;
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return null;
+
+  // SCP-style SSH: git@github.com:owner/repo(.git)?
+  const scp = /^[^@\s]+@[^:\s/]+:([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i.exec(trimmed);
+  if (scp) {
+    const [, owner, repo] = scp;
+    if (owner && repo && !owner.includes("..") && !repo.includes("..")) {
+      return `${owner}/${repo}`;
+    }
+    return null;
+  }
+
+  // URL-style: https://github.com/owner/repo(.git)? or ssh://git@github.com/owner/repo(.git)?
+  try {
+    const parsed = new URL(trimmed);
+    if (!["http:", "https:", "ssh:", "git:"].includes(parsed.protocol)) return null;
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, "");
+    if (!owner || !repo || owner.includes("..") || repo.includes("..")) return null;
+    return `${owner}/${repo}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchGitHubIssue(input: {
+  repo_path: string;
+  issue_number: number;
+  repo_slug?: string;
+}): Promise<FetchedGitHubIssue> {
+  const payload: Record<string, unknown> = {
+    repo_path: input.repo_path,
+    issue_number: input.issue_number,
+  };
+  if (input.repo_slug !== undefined) payload.repo_slug = input.repo_slug;
+  const response = await hostRequest("github_sync.fetch_issue", payload);
+  const repo_slug = typeof response.repo_slug === "string" ? response.repo_slug.trim() : "";
+  if (!repo_slug) {
+    throw new WorkbenchError("protocol_error", "GitHub issue fetch omitted the repository slug.");
+  }
+  const issue = expectObject<GitHubIssueDetail>(response.issue, "github_sync.fetch_issue");
+  if (typeof issue.number !== "number" || issue.number <= 0) {
+    throw new WorkbenchError("protocol_error", "GitHub issue fetch omitted a valid issue number.");
+  }
+  return {
+    repo_slug,
+    issue: {
+      number: issue.number,
+      title: typeof issue.title === "string" ? issue.title : "",
+      body: typeof issue.body === "string" ? issue.body : "",
+      state: typeof issue.state === "string" ? issue.state : "open",
+      url: typeof issue.url === "string" ? issue.url : "",
+      labels: Array.isArray(issue.labels)
+        ? issue.labels.filter((label): label is string => typeof label === "string")
+        : [],
+      updated_at: typeof issue.updated_at === "string" ? issue.updated_at : "",
+    },
+  };
+}
+
 export interface InboundProposal {
   observed_at: number;
   remote: IssueSnapshot;

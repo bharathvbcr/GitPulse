@@ -18,6 +18,25 @@ vi.mock("./client", async (orig) => {
     }),
   };
 });
+vi.mock("./githubSync", async (orig) => {
+  const actual = await orig<typeof import("./githubSync")>();
+  return {
+    ...actual,
+    fetchGitHubIssue: vi.fn(async ({ issue_number }: { issue_number: number }) => ({
+      repo_slug: "acme/r",
+      issue: {
+        number: issue_number,
+        title: "Existing issue",
+        body: "Hydrated body",
+        state: "OPEN",
+        url: `https://example.invalid/${issue_number}`,
+        labels: [],
+        updated_at: "",
+      },
+    })),
+    linkGitHubIssue: vi.fn(async () => ({ id: "sync-1", revision: 1 })),
+  };
+});
 
 const issues = [{ number: 1, title: "Existing issue", url: "https://example.invalid/1", labels: [], state: "OPEN", author: "a", created_at: "", updated_at: "", body: "" }];
 

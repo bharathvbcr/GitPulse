@@ -727,6 +727,9 @@ impl WorkbenchState {
         if method == "queue.verify_combined" {
             return queue_driver::verify_combined(self, input);
         }
+        if method == "github_sync.fetch_issue" {
+            return github_sync::fetch_issue(input);
+        }
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }

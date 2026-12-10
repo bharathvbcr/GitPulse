@@ -20,6 +20,7 @@
 import { outcomeUnknown } from "../async/deferral";
 import { clipUtf8 } from "../terminal/agentPromptText";
 import { explainError, putTask, taskDraft, taskWrite, type Task, type TaskCard } from "./client";
+import type { OutboxEntry, OutboxPreview } from "./githubSync";
 import { issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 
@@ -169,13 +170,16 @@ export function taskIssueConfirmation(input: {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  payloadDigest?: string;
 }): string {
   const clipped = input.draft.clipped ? "\n\nThe description is too long for an issue and will be clipped." : "";
+  const digest = input.payloadDigest ? `\n\nPayload digest: ${input.payloadDigest.slice(0, 12)}` : "";
   return (
     `${input.draft.title}\n\n` +
     `Create this issue on the GitHub remote of ${input.repositoryName}, read from ${checkoutPhrase(input.checkout, input.derived)}? ` +
     CARRIES +
-    clipped
+    clipped +
+    digest
   );
 }
 
@@ -195,6 +199,8 @@ export interface TaskIssueTarget {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  /** Canonical GitHub `owner/repo` slug when known, for durable outbox preview & enqueue. */
+  repoSlug?: string;
 }
 
 /** A task read, drafted and ready to file. */
@@ -202,6 +208,15 @@ export interface PreparedTaskIssue {
   task: Task;
   target: TaskIssueTarget;
   draft: TaskIssueDraft;
+  /** Previewed durable outbox write carrying `payload_digest` for confirmation. */
+  preview?: OutboxPreview;
+}
+
+/** Deterministic 8..128 ASCII idempotency key for a task's outbound issue creation. */
+export function taskIssueIdempotencyKey(taskId: string, revision: number): string {
+  const cleanId = taskId.replace(/[^a-zA-Z0-9-_:.]/g, "-").slice(0, 80) || "task";
+  const key = `task-${cleanId}-r${Math.max(0, Math.floor(revision))}-create`;
+  return key.length >= 8 ? key.slice(0, 128) : `${key}-00000000`.slice(0, 16);
 }
 
 /** A task the run will not file, and why — said in the confirmation and the summary. */
@@ -230,6 +245,8 @@ export async function prepareTaskIssues(
      * file it a second time.
      */
     unlinked?: (id: string) => number | null;
+    /** Optional durable outbox previewer; populates `preview.payload_digest` for confirmation. */
+    preview?: (task: Task, target: TaskIssueTarget) => Promise<OutboxPreview>;
   },
 ): Promise<{ ready: PreparedTaskIssue[]; skipped: SkippedTaskIssue[] }> {
   const ready: PreparedTaskIssue[] = [];
@@ -253,7 +270,20 @@ export async function prepareTaskIssues(
     }
     const linked = linkedIssueNumber(task);
     if (linked !== null) { skipped.push({ title: task.title, reason: `already linked to #${linked}` }); continue; }
-    ready.push({ task, target, draft: taskIssueDraft(task) });
+    let preview: OutboxPreview | undefined;
+    if (io.preview) {
+      try {
+        preview = await bounded(io.preview(task, target));
+        if (!preview.payload_digest?.trim()) {
+          skipped.push({ title: task.title, reason: "outbox preview omitted payload digest" });
+          continue;
+        }
+      } catch (cause) {
+        skipped.push({ title: task.title, reason: `outbox preview failed: ${explainError(cause)}` });
+        continue;
+      }
+    }
+    ready.push({ task, target, draft: taskIssueDraft(task), preview });
   }
   return { ready, skipped };
 }
@@ -266,13 +296,18 @@ export async function prepareTaskIssues(
 export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skipped: readonly SkippedTaskIssue[]): string {
   if (ready.length === 1 && skipped.length === 0) {
     const [only] = ready;
-    return taskIssueConfirmation({ draft: only.draft, ...only.target });
+    return taskIssueConfirmation({
+      draft: only.draft,
+      ...only.target,
+      payloadDigest: only.preview?.payload_digest,
+    });
   }
   const groups = new Map<string, { target: TaskIssueTarget; titles: string[] }>();
   for (const entry of ready) {
     const key = `${entry.target.repositoryName}\u0000${entry.target.checkout}`;
     const group = groups.get(key) ?? { target: entry.target, titles: [] };
-    group.titles.push(entry.draft.title);
+    const digestTag = entry.preview?.payload_digest ? ` [${entry.preview.payload_digest.slice(0, 8)}]` : "";
+    group.titles.push(`${entry.draft.title}${digestTag}`);
     groups.set(key, group);
   }
   const lines = [ready.length === 1 ? "Create 1 issue on GitHub?" : `Create ${ready.length} issues on GitHub?`];
@@ -363,6 +398,146 @@ export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: T
     const linked = await link(entry.task, number);
     if (!linked.ok) {
       results.push({ state: "unlinked", title, taskId: entry.task.id, number, url, reason: linked.reason });
+      halted = true;
+      continue;
+    }
+    results.push({ state: "linked", title, number, url, task: linked.task });
+  }
+  return results;
+}
+
+export interface TaskOutboxRunIO {
+  enqueueAndDeliver: (input: {
+    task_id: string;
+    op: "create_issue";
+    repo_slug: string;
+    repo_path: string;
+    outbound_opt_in: true;
+    confirmed: true;
+    confirm_payload_digest: string;
+    idempotency_key: string;
+  }) => Promise<OutboxEntry>;
+  link?: typeof linkTaskToIssue;
+  stopped?: () => boolean;
+  progress?: (index: number, total: number, title: string) => void;
+}
+
+/**
+ * File prepared tasks through the durable outbox (`outbox.enqueue` with
+ * confirmed `payload_digest` -> `outbox.deliver`), linking each task label
+ * once delivered. Interrupted deliveries land in `outcome_unknown` so the
+ * Sync & Outbox drawer reconciles them by marker without creating duplicates.
+ */
+export async function runOutboxTaskIssues(
+  entries: readonly PreparedTaskIssue[],
+  io: TaskOutboxRunIO,
+): Promise<TaskIssueResult[]> {
+  const link = io.link ?? linkTaskToIssue;
+  const results: TaskIssueResult[] = [];
+  let halted = false;
+  for (const [index, entry] of entries.entries()) {
+    const title = entry.task.title;
+    if (halted || io.stopped?.()) {
+      halted = true;
+      results.push({ state: "not_attempted", title });
+      continue;
+    }
+    if (!entry.preview?.payload_digest?.trim()) {
+      results.push({
+        state: "refused",
+        title,
+        reason: "Outbound write requires a previewed payload digest before enqueueing.",
+      });
+      halted = true;
+      continue;
+    }
+    io.progress?.(index + 1, entries.length, title);
+    let delivered: OutboxEntry;
+    try {
+      delivered = await io.enqueueAndDeliver({
+        task_id: entry.task.id,
+        op: "create_issue",
+        repo_slug: entry.preview.repo_slug,
+        repo_path: entry.target.checkout,
+        outbound_opt_in: true,
+        confirmed: true,
+        confirm_payload_digest: entry.preview.payload_digest,
+        idempotency_key: taskIssueIdempotencyKey(entry.task.id, entry.task.revision),
+      });
+    } catch (cause) {
+      const reason = explainError(cause);
+      results.push(
+        outcomeUnknown(reason)
+          ? { state: "unknown", title, issueTitle: entry.draft.title, reason }
+          : { state: "refused", title, reason },
+      );
+      halted = true;
+      continue;
+    }
+
+    if (delivered.state === "outcome_unknown") {
+      results.push({
+        state: "unknown",
+        title,
+        issueTitle: delivered.payload.title || entry.draft.title,
+        reason:
+          delivered.last_error?.trim() ||
+          "Delivery outcome is unknown. Open Sync & Outbox to reconcile safely before retrying.",
+      });
+      halted = true;
+      continue;
+    }
+
+    if (delivered.state === "conflict") {
+      results.push({
+        state: "refused",
+        title,
+        reason: "3-way conflict detected on GitHub. Review in Sync & Outbox.",
+      });
+      halted = true;
+      continue;
+    }
+
+    if (delivered.state !== "delivered") {
+      results.push({
+        state: "refused",
+        title,
+        reason:
+          delivered.last_error?.trim() ||
+          `Outbox entry is ${delivered.state}. Review in Sync & Outbox.`,
+      });
+      halted = true;
+      continue;
+    }
+
+    const number = delivered.issue_number;
+    const url =
+      number !== null && delivered.repo_slug
+        ? `https://github.com/${delivered.repo_slug}/issues/${number}`
+        : null;
+    if (number === null || number <= 0) {
+      results.push({
+        state: "unlinked",
+        title,
+        taskId: entry.task.id,
+        number: null,
+        url,
+        reason: "Outbox completed without an issue number",
+      });
+      halted = true;
+      continue;
+    }
+
+    const linked = await link(entry.task, number);
+    if (!linked.ok) {
+      results.push({
+        state: "unlinked",
+        title,
+        taskId: entry.task.id,
+        number,
+        url,
+        reason: linked.reason,
+      });
       halted = true;
       continue;
     }
