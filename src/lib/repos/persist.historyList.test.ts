@@ -97,20 +97,27 @@ describe("restoring a session left on regression suspects", () => {
     expect(load({ viewTab: "history", viewSections: { history: "diff" }, historyList: "suspects" }).historyList).toBe("suspects");
   });
 
-  it("round-trips the Suspects list", () => {
+  it("round-trips the Suspects and Agent ops lists", () => {
     const first = openTab(emptyWorkspace(), "/r/a", opts);
     if (!first.ok) throw new Error("open");
-    const persisted = workspaceToPersisted(first.workspace, {
+    const second = openTab(first.workspace, "/r/b", opts);
+    if (!second.ok) throw new Error("open");
+    const persisted = workspaceToPersisted(second.workspace, {
       [first.id]: { activeTab: "history", historyList: "suspects" },
+      [second.id]: { activeTab: "history", historyList: "ops" },
     });
     expect(persisted.tabs[0].historyList).toBe("suspects");
+    expect(persisted.tabs[1].historyList).toBe("ops");
     expect(load({ viewTab: "history", historyList: "suspects" }).historyList).toBe("suspects");
+    expect(load({ viewTab: "history", historyList: "ops" }).historyList).toBe("ops");
   });
 });
 
 describe("historyList helpers", () => {
   it("narrows strictly", () => {
     expect(sanitizeHistoryList("moves")).toBe("moves");
+    expect(sanitizeHistoryList("ops")).toBe("ops");
+    expect(sanitizeHistoryList("OPS")).toBe("commits");
     expect(sanitizeHistoryList("commits")).toBe("commits");
     expect(sanitizeHistoryList(undefined)).toBe("commits");
     expect(sanitizeHistoryList("reflog")).toBe("commits");

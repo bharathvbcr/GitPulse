@@ -167,9 +167,10 @@ describe("CommitTable failed and loading reloads", () => {
     expect(source).toContain("aria-busy={$graphStore.isLoading}");
   });
 
-  it("retries the failed request at its own page size", () => {
-    expect(source).toContain("$graphStore.errorRequest?.limit");
-    expect(source).toContain("{ forceLimit: limit }");
+  it("retries the failed request through graphStore.retry", () => {
+    expect(source).toContain("graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch)");
+    expect(source).toContain("<HistoryPaneStatus");
+    expect(source).not.toContain("inset-0 flex items-center justify-center pointer-events-none");
   });
 
   it("dims the previous filter's rows and says so when a refining reload failed", () => {
@@ -220,8 +221,10 @@ describe("CommitTable single current commit", () => {
     const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')));
+    const reflogBranch = history.indexOf('{#if list === "moves" || list === "ops"}');
+    expect(reflogBranch).toBeGreaterThan(-1);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(reflogBranch);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", reflogBranch));
     const start = reconciler.indexOf("let reconcileSeen");
     expect(start).toBeGreaterThan(-1);
     const effect = reconciler.slice(start, reconciler.indexOf("</script>"));

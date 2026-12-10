@@ -25,10 +25,9 @@
   import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
   import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
-  import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
-  import SettingSegment from "./SettingSegment.svelte";
-  import Skeleton from "./Skeleton.svelte";
+  import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
+  import { resolveHistoryPaneState } from "../history/paneState";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -37,15 +36,11 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
 
   type ReflogMode = "reflog" | "ops";
-  const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
-    { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
-  ];
 
   const REFLOG_ENTRY_LIMIT = 200;
   const OP_LIST_LIMIT = 50;
 
-  let mode: ReflogMode = $state("reflog");
+  let { mode = "reflog" }: { mode?: ReflogMode } = $props();
   let entries: ReflogEntry[] = $state([]);
   let loading = $state(false);
   let errorMsg = $state<string | null>(null);
@@ -80,6 +75,23 @@
         snap.refs.some((r) => r.refname.toLowerCase().includes(q)),
     );
   });
+  let hasSearchFilter = $derived($filterStore.searchQuery.trim().length > 0);
+  let reflogPaneState = $derived(
+    resolveHistoryPaneState({
+      isLoading: loading && entries.length === 0,
+      error: errorMsg,
+      rowCount: shown.length,
+      hasActiveFilter: hasSearchFilter && entries.length > 0,
+    }),
+  );
+  let opsPaneState = $derived(
+    resolveHistoryPaneState({
+      isLoading: opLoading && opEntries.length === 0,
+      error: opErrorMsg,
+      rowCount: shownOps.length,
+      hasActiveFilter: hasSearchFilter && opEntries.length > 0,
+    }),
+  );
   let selectedCommitId = $derived($graphStore.selectedCommit?.id ?? null);
   // Commits the Suspects list ranked, marked here too: a HEAD move that is
   // also a suspect is the recovery point worth reading first.
@@ -124,19 +136,6 @@
       opTotal = 0;
     } finally {
       if (guard.isLive()) opLoading = false;
-    }
-  }
-
-  function selectMode(next: ReflogMode) {
-    if (mode === next) return;
-    mode = next;
-    if (next === "ops") {
-      const repo = $repoStore.currentPath;
-      if (repo) {
-        const cached = opCache.get(repo);
-        if (cached) opEntries = cached;
-        void loadOps();
-      }
     }
   }
 
@@ -295,16 +294,29 @@
       if (cached) entries = cached;
       void load();
       const started = inflight;
-      if (mode === "ops") {
-        const cachedOps = opCache.get(repo);
-        if (cachedOps) opEntries = cachedOps;
-        void loadOps();
-      }
       return () => {
         if (inflight === started) {
           started?.cancel();
         }
-        opInflight?.cancel();
+      };
+    });
+  });
+
+  // Load agent op snapshots whenever the active tab mode is "ops" or the
+  // repository switches while viewing "ops".
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const currentMode = mode;
+    return untrack(() => {
+      if (!repo || currentMode !== "ops") return undefined;
+      const cachedOps = opCache.get(repo);
+      if (cachedOps) opEntries = cachedOps;
+      void loadOps();
+      const started = opInflight;
+      return () => {
+        if (opInflight === started) {
+          started?.cancel();
+        }
       };
     });
   });
@@ -312,13 +324,6 @@
 
 <div class="flex-1 flex flex-col bg-background min-h-0 text-xs font-sans overflow-hidden">
   <div class="gp-header">
-    <SettingSegment
-      ariaLabel="Reflog source"
-      size="sm"
-      options={MODE_OPTIONS}
-      value={mode}
-      onselect={selectMode}
-    />
     <span class="min-w-0 flex-1 truncate text-textMuted" role="status">
       {#if mode === "ops"}
         {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
@@ -337,27 +342,18 @@
 
   <div class="flex-1 min-h-0 flex flex-col">
     {#if mode === "reflog"}
-    {#if loading && entries.length === 0}
-      <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
-    {:else if errorMsg}
-      <div class="p-4">
-        <div class="gp-notice" data-tone="unknown" role="alert">
-          <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-          <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>Try again</button>
-        </div>
-      </div>
-    {:else if entries.length === 0}
-      <EmptyState
+    {#if reflogPaneState.kind !== "ready"}
+      <HistoryPaneStatus
+        state={reflogPaneState}
         icon={History}
-        title="No reflog entries"
-        hint="Reference updates (commits, checkouts, resets, merges) will appear here."
-      />
-    {:else if shown.length === 0}
-      <EmptyState
-        icon={History}
-        title="No reflog entries match"
-        hint="The commit filter narrows the entries already loaded. Clear it to see them all."
+        loadingLabel="Loading reflog"
+        emptyTitle="No reflog entries"
+        emptyHint="Reference updates (commits, checkouts, resets, merges) will appear here."
+        filteredTitle="No reflog entries match"
+        filteredHint="The commit filter narrows the entries already loaded. Clear it to see them all."
+        clearLabel="Clear filter"
+        onRetry={load}
+        onClearFilter={() => filterStore.clear()}
       />
     {:else}
       {#if entries.length >= REFLOG_ENTRY_LIMIT}
@@ -474,27 +470,18 @@
           />
         </div>
       {/if}
-      {#if opLoading && opEntries.length === 0}
-        <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
-      {:else if opErrorMsg}
-        <div class="p-4">
-          <div class="gp-notice" data-tone="unknown" role="alert">
-            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-            <span class="min-w-0 flex-1 break-words">{opErrorMsg}</span>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadOps}>Try again</button>
-          </div>
-        </div>
-      {:else if opEntries.length === 0}
-        <EmptyState
+      {#if opsPaneState.kind !== "ready"}
+        <HistoryPaneStatus
+          state={opsPaneState}
           icon={RotateCcw}
-          title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
-        />
-      {:else if shownOps.length === 0}
-        <EmptyState
-          icon={RotateCcw}
-          title="No agent ops match"
-          hint="The filter narrows the snapshots already loaded. Clear it to see them all."
+          loadingLabel="Loading agent operations"
+          emptyTitle="No agent op snapshots"
+          emptyHint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          filteredTitle="No agent ops match"
+          filteredHint="The filter narrows the snapshots already loaded. Clear it to see them all."
+          clearLabel="Clear filter"
+          onRetry={loadOps}
+          onClearFilter={() => filterStore.clear()}
         />
       {:else}
         <div class="flex-1 min-h-0 overflow-auto">

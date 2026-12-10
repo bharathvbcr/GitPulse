@@ -225,6 +225,15 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
         repoStore.setHistoryList("moves");
       },
     }, {
+      id: "history:agent-ops", label: "Open Agent ops — pre-write snapshots and undo",
+      description: "History → Graph → Agent ops · Pre-write ref snapshots recorded under refs/gitpulse/ops, with restorable undo.",
+      keywords: "History Graph reflog agent ops snapshots undo restore", category: "Views", icon: icons.history, disabledReason: unavailable,
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("history", "graph");
+        repoStore.setHistoryList("ops");
+      },
+    }, {
       // Suspects folded the same way, as Graph's third list. The id is the
       // one the registry derived for it as a section, so a remembered command
       // still finds it. The list is set after the section: naming Graph

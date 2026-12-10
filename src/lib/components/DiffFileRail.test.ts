@@ -377,6 +377,35 @@ describe("DiffHistoryGraph", () => {
     expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
     expect(scoped).not.toContain('id="diff-history-');
   });
+
+  it("renders loading skeleton, error alert with Try again, filtered-empty with Clear filters, and true-empty via HistoryPaneStatus", () => {
+    const loading = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], isLoading: true }),
+    }).body;
+    expect(loading).toContain('role="status"');
+    expect(loading).toContain("data-skeleton-shown");
+    expect(loading).not.toContain("No commits loaded yet.");
+
+    const failed = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], error: "git rev-list failed", onRetry: () => {} }),
+    }).body;
+    expect(failed).toContain('role="alert"');
+    expect(failed).toContain("Couldn't load commits.");
+    expect(failed).toContain("git rev-list failed");
+    expect(failed).toContain("Try again");
+
+    const filteredEmpty = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], hasActiveFilter: true, onClearFilter: () => {} }),
+    }).body;
+    expect(filteredEmpty).toContain("No commits match the filters");
+    expect(filteredEmpty).toContain("Clear filters");
+
+    const trueEmpty = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], hasActiveFilter: false }),
+    }).body;
+    expect(trueEmpty).toContain("No commits yet");
+    expect(trueEmpty).not.toContain("Clear filters");
+  });
 });
 
 describe("DiffFileRail resize handle", () => {
