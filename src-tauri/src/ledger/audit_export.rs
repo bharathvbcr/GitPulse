@@ -435,6 +435,7 @@ pub fn verify_audit_chain(repo_path: &str) -> Result<LocalChainVerification, Com
 mod tests {
     use super::*;
     use crate::ledger::{append, ledger_path, ActorKind, Draft, Outcome};
+    use crate::procguard::LockedSpawn;
 
     #[test]
     fn primary_local_audit_export_supports_all_siem_formats_and_verifies_hash_chain() {
@@ -528,5 +529,89 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("tampered"));
+    }
+
+    fn init_temp_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(status.success());
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        (dir, repo_str)
+    }
+
+    #[test]
+    fn local_json_and_csv_export_work_offline_and_redact_secrets_and_formulas() {
+        let (_dir, repo_str) = init_temp_repo();
+
+        let secret = format!("ghp_{}", "1234567890abcdefghijklmnopqrstuvwxyz");
+        append(Draft {
+            repo_path: repo_str.clone(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("=cmd|' /C calc'!A0".into()),
+            action: "policy.check".into(),
+            object: Some("src/main.rs".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "note": secret,
+                    "formula": "+SUM(A1:A2)"
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .expect("append ledger event");
+
+        let json_report = build_audit_export(&AuditExportRequest {
+            repo_path: repo_str.clone(),
+            since_ts: None,
+            limit: Some(50),
+            format: AuditExportFormat::Json,
+        })
+        .expect("json export");
+
+        assert_eq!(json_report.event_count, 1);
+        assert!(!json_report.truncated);
+        assert_eq!(json_report.sha256.len(), 64);
+        assert!(!json_report.content.contains(&secret));
+        assert!(json_report.content.contains("gitpulse-audit-export/1"));
+
+        let csv_report = build_audit_export(&AuditExportRequest {
+            repo_path: repo_str,
+            since_ts: None,
+            limit: Some(50),
+            format: AuditExportFormat::Csv,
+        })
+        .expect("csv export");
+
+        assert_eq!(csv_report.event_count, 1);
+        assert_eq!(csv_report.sha256.len(), 64);
+        assert!(csv_report.content.starts_with(
+            "id,ulid,ts_utc,repo_path,worktree_path,actor_kind,actor_id,session_id,task_id,action,object,argv_json,outcome,verdict_json,before_ref,after_ref,duration_ms,detail_json,chain_seq,prev_sha256,row_sha256\n"
+        ));
+        // Formula cell must be neutralized with a leading apostrophe.
+        assert!(
+            csv_report.content.contains("\"'=cmd|' /C calc'!A0\""),
+            "CSV formula was not neutralized: {}",
+            csv_report.content
+        );
+        assert!(!csv_report.content.contains(&secret));
+    }
+
+    #[test]
+    fn csv_cell_neutralizes_all_owasp_formula_prefixes() {
+        for prefix in ["=1+1", "+1+1", "-1+1", "@SUM(1,2)", "\t=1", "\r=1", "\n=1"] {
+            let cell = csv_cell(prefix);
+            assert!(
+                cell.starts_with("\"'"),
+                "expected neutralized cell for {prefix:?}, got {cell}"
+            );
+        }
+        assert_eq!(csv_cell("normal\"val"), "\"normal\"\"val\"");
     }
 }
