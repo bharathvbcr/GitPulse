@@ -152,3 +152,26 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel native GitLab and Bitbucket parity", () => {
+  it("routes non-GitHub remotes natively via discoverForgeRemote and loadForgeContext without the modal redirect banner", () => {
+    expect(source).toContain("discoverForgeRemote(repo)");
+    expect(source).toContain("loadForgeContext(forge)");
+    expect(source).not.toContain("non-github-forge-banner");
+  });
+
+  it("adapts PR/MR prefixes, headings, and inline token setup guidance for non-GitHub forges", () => {
+    expect(source).toContain("forgePrPrefix");
+    expect(source).toContain("forgePrNoun");
+    expect(source).toContain("forgeTokenEnvHint");
+    expect(source).toContain("forge-auth-setup-hint");
+    expect(source).toContain("WAYLODE_GITLAB_HOSTS");
+    expect(source).toContain("Pipelines");
+  });
+
+  it("skips GitHub-only workflows and releases sections when viewing a non-GitHub forge", () => {
+    const workflowsFn = source.slice(source.indexOf("async function loadWorkflowsFor"), source.indexOf("async function loadAll"));
+    expect(workflowsFn).toContain('if (forge && forge.kind !== "git_hub")');
+    expect(source).toContain("{#if !isNonGitHubForge}");
+  });
+});

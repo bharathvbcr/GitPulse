@@ -1,5 +1,13 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  GitHubContext,
+  PrMergeMethod,
+  PrReviewVerdict,
+  PullRequestDetail,
+  PullRequestDiff,
+} from "../github/types";
+import type { PrWorktreeOpened } from "../github/prActions";
+import type { Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +25,20 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+export interface ForgePullRequest {
+  number: number;
+  title: string;
+  state: string;
+  head_ref: string;
+  base_ref: string;
+  url: string;
+  is_draft: boolean;
+  ci_status: string;
+  created_at: string;
+  updated_at: string;
+  author: string;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -61,6 +83,22 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrPrefix(kind: ForgeKind): "!" | "#" {
+  return kind === "git_lab" ? "!" : "#";
+}
+
+export function forgeTokenEnvHint(kind: ForgeKind): string {
+  switch (kind) {
+    case "git_lab":
+      return "GITLAB_TOKEN";
+    case "bitbucket":
+      return "BITBUCKET_TOKEN";
+    case "git_hub":
+    default:
+      return "GITHUB_TOKEN";
+  }
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
@@ -78,6 +116,102 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function getForgePullRequestDetail(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDetail> {
+  return invoke<PullRequestDetail>("cmd_forge_pr_detail", { repo, prNumber });
+}
+
+export function getForgePullRequestDiff(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_forge_pr_diff", { repo, prNumber });
+}
+
+export function createForgePullRequest(params: {
+  repoPath: string;
+  repo: ForgeRepoRef;
+  title: string;
+  body: string;
+  base: string;
+  draft: boolean;
+}): Promise<ForgePullRequest> {
+  return invoke<ForgePullRequest>("cmd_forge_pr_create", {
+    repoPath: params.repoPath,
+    repo: params.repo,
+    title: params.title,
+    body: params.body,
+    base: params.base,
+    draft: params.draft,
+  });
+}
+
+export function submitForgeReview(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  verdict: PrReviewVerdict,
+  body: string,
+): Promise<string> {
+  return invoke<string>("cmd_forge_pr_review", {
+    repo,
+    prNumber,
+    verdict,
+    body,
+  });
+}
+
+export function mergeForgePullRequest(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  method: PrMergeMethod,
+  deleteBranch: boolean,
+  headOid: string,
+): Promise<string> {
+  return invoke<string>("cmd_forge_pr_merge", {
+    repo,
+    prNumber,
+    method,
+    deleteBranch,
+    headOid,
+  });
+}
+
+export function openForgePullRequestWorktree(
+  repoPath: string,
+  repo: ForgeRepoRef,
+  number: number,
+  headRef: string,
+  headOwner: string,
+  cowCaches = true,
+  runHooks = false,
+): Promise<Guarded<PrWorktreeOpened>> {
+  return invoke<Guarded<PrWorktreeOpened>>("cmd_forge_open_pr_worktree", {
+    repoPath,
+    repo,
+    number,
+    headRef,
+    headOwner,
+    cowCaches,
+    runHooks,
+  });
+}
+
+export function checkoutForgePullRequestInPlace(
+  repoPath: string,
+  repo: ForgeRepoRef,
+  number: number,
+  headRef: string,
+): Promise<Guarded<string>> {
+  return invoke<Guarded<string>>("cmd_forge_checkout_pr", {
+    repoPath,
+    repo,
+    number,
+    headRef,
   });
 }
 

@@ -23,6 +23,14 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import {
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPrefix,
+    getForgePullRequestDetail,
+    getForgePullRequestDiff,
+    type ForgeRepoRef,
+  } from "../../forge/client";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -44,6 +52,9 @@
     repoPath,
     number,
     slug,
+    forge = null,
+    headRef = "",
+    headOwner = "",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +64,9 @@
     repoPath: string;
     number: number;
     slug: string;
+    forge?: ForgeRepoRef | null;
+    headRef?: string;
+    headOwner?: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -90,21 +104,33 @@
     return () => onBusyChange?.(false);
   });
 
+  const isNonGitHub = $derived(!!forge && forge.kind !== "git_hub");
+  const forgeKind = $derived(forge?.kind ?? "git_hub");
+  const forgeName = $derived(forgeKindLabel(forgeKind));
+  const prNounLower = $derived(forgePrNoun(forgeKind).toLowerCase());
+  const prPrefix = $derived(forgePrPrefix(forgeKind));
+  const supportsRequestChanges = $derived(forgeKind !== "git_lab");
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next =
+        forge && forge.kind !== "git_hub"
+          ? await getForgePullRequestDetail(forge, number)
+          : await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${prPrefix}${number}`, error);
     }
   }
 
   $effect(() => {
     void number;
+    void forge?.kind;
+    void forge?.full_path;
     void load();
     return () => inflight?.cancel();
   });
@@ -116,7 +142,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail, forge });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -125,7 +151,7 @@
       await load();
     } catch (error) {
       actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
+        ? failure("merge", `${prPrefix}${number}`, error)
         : failure("submit", "the review", error);
     } finally {
       busy = false;
@@ -137,10 +163,15 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      const result = await checkoutPullRequestInPlace(repoPath, number, {
+        forge,
+        headRef: detail?.head_ref || headRef,
+      });
+      onCheckedOut(
+        withVerdict(result.output || `Checked out ${prNounLower} ${prPrefix}${number} in place.`, result.policy),
+      );
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = failure("check out", `${prPrefix}${number}`, error);
     } finally {
       busy = false;
     }
@@ -151,10 +182,14 @@
     busy = true;
     actionError = null;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
+      const result = await openPullRequestWorktree(repoPath, number, {
+        forge,
+        headRef: detail?.head_ref || headRef,
+        headOwner: detail?.author || headOwner,
+      });
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      actionError = failure("open", `${prPrefix}${number} in a worktree`, error);
     } finally {
       busy = false;
     }
@@ -168,7 +203,7 @@
     if (!detail) return;
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
-      `Merged #${number}.`,
+      `Merged ${prPrefix}${number}.`,
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
@@ -223,13 +258,16 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next =
+        forge && forge.kind !== "git_hub"
+          ? await getForgePullRequestDiff(forge, number)
+          : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = failure("load", `${prPrefix}${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -367,7 +405,7 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
+          emptyMessage={`No textual file changes in this ${prNounLower}.`}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
@@ -377,7 +415,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeName} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
@@ -404,24 +442,30 @@
       <div class="space-y-1.5">
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
+          placeholder={supportsRequestChanges
+            ? "Review comment (required to comment or request changes)"
+            : "Review comment (required to comment)"}
+          aria-label={`Review comment for ${prPrefix}${number}`}
           bind:value={reviewBody}
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          {#if supportsRequestChanges}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          {/if}
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label={`Merge method for ${prPrefix}${number}`}>
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
+            {#if !isNonGitHub || forgeKind === "bitbucket"}
+              <option value="rebase">{forgeKind === "bitbucket" ? "fast-forward" : "rebase"}</option>
+            {/if}
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-meta text-textMuted">

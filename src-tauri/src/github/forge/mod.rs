@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PrMergeMethod, PrReviewVerdict,
+    PullRequestDetail, PullRequestDiff, PullRequestInfo, WorkflowRunInfo, PR_BODY_DISPLAY_BYTES,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -191,6 +192,16 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// Request payload for opening a new merge request or pull request on a non-GitHub forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCreatePrRequest {
+    pub title: String,
+    pub body: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: bool,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -206,6 +217,36 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        req: &ForgeCreatePrRequest,
+    ) -> Result<ForgePullRequest, CommandError>;
+    fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError>;
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -596,12 +637,37 @@ pub(crate) fn lookup_forge_token(
     None
 }
 
+/// Bounds a PR/MR description to [`PR_BODY_DISPLAY_BYTES`] on a UTF-8 char boundary.
+pub(crate) fn truncate_pr_body(raw: &str) -> (String, bool) {
+    if raw.len() <= PR_BODY_DISPLAY_BYTES {
+        return (raw.to_string(), false);
+    }
+    let mut cut = PR_BODY_DISPLAY_BYTES;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (raw[..cut].to_string(), true)
+}
+
+/// Validates a head commit SHA passed for SHA-pinned merges (7..=64 ASCII hex chars so both
+/// Bitbucket 12-char short hashes and full 40/64-char Git SHAs are accepted).
+pub(crate) fn validate_forge_head_oid(head_oid: &str) -> Result<&str, CommandError> {
+    let trimmed = head_oid.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CommandError::from(
+            "Merge needs the head commit SHA the request was reviewed at",
+        ));
+    }
+    Ok(trimmed)
+}
+
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
 /// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
 /// verification never disabled), so the forge client and the relay share one TLS stack.
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub truncated: bool,
 }
 
 pub(crate) fn forge_http_request(
@@ -610,11 +676,37 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    forge_http_request_inner(method, url, headers, json_body, false)
+}
+
+/// Like [`forge_http_request`], but stops reading at [`MAX_FORGE_RESPONSE_BYTES`] and sets
+/// `truncated = true` instead of returning an error. Used for plain-text unified diff streams
+/// so large diffs never exhaust memory and the UI can surface a truncation notice.
+pub(crate) fn forge_http_request_truncating(
+    method: Method,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+) -> Result<ForgeHttpResponse, CommandError> {
+    forge_http_request_inner(method, url, headers, json_body, true)
+}
+
+fn forge_http_request_inner(
+    method: Method,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+    truncate_at_cap: bool,
+) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let has_accept = headers
+        .iter()
+        .any(|&(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    let mut req = client.request(method, url);
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -638,19 +730,30 @@ pub(crate) fn forge_http_request(
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
         let mut buf = Vec::new();
+        let mut truncated = false;
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|_| CommandError::from("Failed reading forge HTTP response stream"))?
         {
             if buf.len().saturating_add(chunk.len()) > MAX_FORGE_RESPONSE_BYTES {
+                if truncate_at_cap {
+                    let remaining = MAX_FORGE_RESPONSE_BYTES.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
                 return Err(CommandError::from(
                     "Forge HTTP response exceeded 512 KiB safety cap",
                 ));
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            truncated,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
