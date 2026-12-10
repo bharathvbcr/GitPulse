@@ -22,6 +22,8 @@ describe("HealthPanel rendering", () => {
     expect(body).not.toContain("Dependabot not checked");
     expect(body).not.toContain("Code scanning not checked");
     expect(body).toContain("Open a repository to scan dependency health");
+    expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain('data-health-section="host-load"');
   });
 
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
