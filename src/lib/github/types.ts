@@ -244,6 +244,109 @@ export type PrAction =
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
+/** Mirrors `ReviewThreadComment` in src-tauri/src/github/review_sync.rs. */
+export interface ReviewThreadComment {
+  id: string;
+  database_id: number | null;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  is_pending: boolean;
+  url: string;
+}
+
+/** Mirrors `ReviewThread` in src-tauri/src/github/review_sync.rs. */
+export interface ReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  is_collapsed: boolean;
+  comments: ReviewThreadComment[];
+}
+
+/** Mirrors `PendingReviewDraft` in src-tauri/src/github/review_sync.rs. */
+export interface PendingReviewDraft {
+  comment_id: string;
+  thread_id: string | null;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Mirrors `PendingReview` in src-tauri/src/github/review_sync.rs. */
+export interface PendingReview {
+  id: string;
+  body: string;
+  commit_oid: string;
+  drafts: PendingReviewDraft[];
+}
+
+/** Mirrors `PullRequestReviewState` in src-tauri/src/github/review_sync.rs. */
+export interface PullRequestReviewState {
+  pull_request_id: string;
+  number: number;
+  viewer_login: string;
+  head_oid: string;
+  threads: ReviewThread[];
+  pending_review: PendingReview | null;
+  synced_at: string;
+  has_more_threads: boolean;
+}
+
+/** Mirrors `ReviewSyncState` in src-tauri/src/github/review_sync.rs. */
+export interface ReviewSyncState {
+  state: PullRequestReviewState;
+  message: string;
+  conflict_reconciled: boolean;
+}
+
+/** Mirrors the `ReviewSyncAction` enum `cmd_github_pr_review_sync_action` takes. */
+export type ReviewSyncAction =
+  | {
+      kind: "add_draft_comment";
+      number: number;
+      pull_request_id: string;
+      pending_review_id: string | null;
+      path: string;
+      line: number;
+      start_line: number | null;
+      side: string;
+      body: string;
+      commit_oid: string | null;
+    }
+  | { kind: "update_draft_comment"; number: number; comment_id: string; body: string }
+  | { kind: "delete_draft_comment"; number: number; comment_id: string }
+  | {
+      kind: "submit_pending_review";
+      number: number;
+      pull_request_review_id: string;
+      verdict: PrReviewVerdict;
+      body: string;
+    }
+  | {
+      kind: "reply_to_thread";
+      number: number;
+      thread_id: string;
+      pull_request_review_id: string | null;
+      body: string;
+    }
+  | { kind: "resolve_thread"; number: number; thread_id: string }
+  | { kind: "unresolve_thread"; number: number; thread_id: string };
+
+export type ReviewThreadFilter = "all" | "unresolved" | "pending" | "outdated";
+
+export type ReviewSyncStatus = "idle" | "loading" | "syncing" | "synced" | "error" | "conflict";
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
