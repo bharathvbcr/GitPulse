@@ -148,7 +148,9 @@ export interface VerifyApprovalDecisionParams {
 }
 
 export interface TunnelInitiatorParams {
-  readonly remote_cert_json: string;
+  readonly remote_cert_json?: string;
+  /** Opaque Keychain/Keystore handle resolved natively when `remote_cert_json` is omitted. */
+  readonly cert_handle?: string;
   readonly revocations_json: string;
   readonly min_revocation_version: number;
   readonly now_sec: number;
@@ -162,8 +164,59 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+/**
+ * Result of native Rust `verify_pairing_qr` (Opus M2/M4).
+ * `safety_code` is ALWAYS derived in Rust from `host_x25519_pub_b64`, never trusted from QR JSON.
+ */
+export interface VerifiedPairingQr {
+  readonly host_id: string;
+  readonly host_label?: string;
+  readonly relay_url: string;
+  readonly host_x25519_pub_b64: string;
+  readonly pairing_token: string;
+  readonly safety_code: string;
+  readonly expires_at_ms: number;
+  readonly verified_in_native: true;
+}
+
+export type EnrollmentStep =
+  | "verifying_qr"
+  | "registering_device"
+  | "publishing_enc_key"
+  | "creating_enrolment"
+  | "awaiting_approval"
+  | "verifying_certificate"
+  | "saving_keychain"
+  | "enrolled";
+
+export interface CompleteEnrollmentRequest {
+  readonly raw_qr_payload: string;
+  readonly device_name?: string;
+  readonly session_token?: string;
+}
+
+/**
+ * Public-only summary of the paired desktop host persisted in iOS Keychain / Android Keystore.
+ * Raw certificates, identity keys, and private secrets remain inside native storage (Opus M2).
+ */
+export interface PairedHostSummary {
+  readonly host_id: string;
+  readonly host_label: string;
+  readonly relay_url: string;
+  readonly safety_code: string;
+  readonly cert_handle: string;
+  readonly cert_version: number;
+  readonly paired_at_ms: number;
+  readonly cert_expires_at_sec: number;
+  readonly storage_backend: "ios_keychain" | "android_keystore";
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  verifyPairingQr(rawQrPayload: string, nowMs?: number): Promise<VerifiedPairingQr>;
+  completeEnrollment(request: CompleteEnrollmentRequest): Promise<PairedHostSummary>;
+  getPairedHost(): Promise<PairedHostSummary | null>;
+  clearPairedHost(): Promise<void>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(

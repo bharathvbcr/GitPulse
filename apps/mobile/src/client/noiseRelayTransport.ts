@@ -23,7 +23,9 @@ export interface PairedRelayHost {
   readonly hostId: string;
   readonly hostLabel?: string;
   readonly relayUrl?: string;
-  readonly remoteCertJson: string;
+  readonly remoteCertJson?: string;
+  /** Opaque Keychain/Keystore handle resolved natively when `remoteCertJson` is not exposed to JS. */
+  readonly certHandle?: string;
   readonly deviceCertJson?: string;
 }
 
@@ -409,7 +411,7 @@ export function createNoiseRelayTransport(
         }
 
         const pairedHost = options.getPairedHost();
-        if (!pairedHost?.remoteCertJson) {
+        if (!pairedHost?.remoteCertJson && !pairedHost?.certHandle) {
           failClosedClose(
             1008,
             "unpaired_no_remote_cert",
@@ -456,7 +458,7 @@ export function createNoiseRelayTransport(
           if (closed) return;
           const activeHost = options.getPairedHost();
           const setupTunnel = async () => {
-            if (!activeHost?.remoteCertJson) {
+            if (!activeHost?.remoteCertJson && !activeHost?.certHandle) {
               throw new Error(
                 "Fail-closed: Missing paired host DeviceCertificate v2 during Noise IK setup.",
               );
@@ -476,6 +478,7 @@ export function createNoiseRelayTransport(
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
+              cert_handle: activeHost.certHandle,
               revocations_json: JSON.stringify(revocations),
               min_revocation_version: revocations.version,
               now_sec: Math.floor(now() / 1000),

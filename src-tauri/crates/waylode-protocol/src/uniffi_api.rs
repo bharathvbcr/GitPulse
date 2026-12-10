@@ -21,9 +21,10 @@ use crate::canonical::{
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
+use crate::pairing::{self, VerifiedPairingQr};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
-    SignedSteeringConfirm,
+    ApprovalDecisionKind, DeviceCertificate, DeviceKind, SignedApprovalDecision,
+    SignedRevocationList, SignedSteeringConfirm,
 };
 
 /// Computes lowercase hex `input_sha256` from `tool_name`, JSON-encoded `tool_input_json`,
@@ -324,6 +325,119 @@ pub fn tunnel_encrypt(session: &mut TunnelSession, plaintext: &[u8]) -> Result<V
 pub fn tunnel_decrypt(session: &mut TunnelSession, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let plain = session.decrypt(ciphertext)?;
     Ok(plain.to_vec())
+}
+
+/// Derives the deterministic 6-digit (`NNN-NNN`) pairing safety code directly
+/// from a standard base64-encoded 32-byte host X25519 public key.
+pub fn derive_pairing_safety_code(host_x25519_pub_b64: &str) -> Result<String> {
+    pairing::derive_safety_code_from_b64(host_x25519_pub_b64)
+}
+
+/// Validates a raw pairing QR JSON string in Rust, derives the safety code from
+/// `host_x25519_pub_b64`, rejects tampered safety codes before any network call,
+/// and returns JSON-encoded [`pairing::VerifiedPairingQr`].
+pub fn verify_pairing_qr(raw_qr_json: &str, now_ms: i64) -> Result<String> {
+    let verified = pairing::verify_pairing_qr(raw_qr_json, now_ms)?;
+    serde_json::to_string(&verified).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Builds the `POST /v1/devices` JSON registration body for a mobile device.
+pub fn build_enrollment_register_body(device_name: &str, ed25519_pub_b64: &str) -> Result<String> {
+    pairing::build_register_device_body(device_name, DeviceKind::Mobile, ed25519_pub_b64)
+}
+
+/// Builds and signs the `PUT /v1/devices/me/enc-key` enrollment request, returning
+/// JSON-encoded [`pairing::SignedRelayHttpRequest`].
+pub fn build_enrollment_enc_key_request(
+    device_id: &str,
+    ed25519_seed: &[u8],
+    x25519_pub_b64: &str,
+    timestamp_ms: i64,
+) -> Result<String> {
+    let seed = slice_to_array32(ed25519_seed, "ed25519_seed")?;
+    let req =
+        pairing::build_publish_enc_key_request(device_id, &seed, x25519_pub_b64, timestamp_ms)?;
+    serde_json::to_string(&req).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Builds and signs the `POST /v1/enrolments` enrollment request, returning
+/// JSON-encoded [`pairing::SignedRelayHttpRequest`].
+pub fn build_enrollment_create_request(
+    device_id: &str,
+    ed25519_seed: &[u8],
+    x25519_pub_b64: &str,
+    approval_pub_p256_b64: Option<&str>,
+    pairing_token: &str,
+    timestamp_ms: i64,
+) -> Result<String> {
+    let seed = slice_to_array32(ed25519_seed, "ed25519_seed")?;
+    let req = pairing::build_create_enrolment_request(
+        device_id,
+        &seed,
+        x25519_pub_b64,
+        approval_pub_p256_b64,
+        pairing_token,
+        timestamp_ms,
+    )?;
+    serde_json::to_string(&req).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Builds and signs the `GET /v1/enrolments/self` enrollment poll request, returning
+/// JSON-encoded [`pairing::SignedRelayHttpRequest`].
+pub fn build_enrollment_poll_request(
+    device_id: &str,
+    ed25519_seed: &[u8],
+    timestamp_ms: i64,
+) -> Result<String> {
+    let seed = slice_to_array32(ed25519_seed, "ed25519_seed")?;
+    let req = pairing::build_poll_enrolment_request(device_id, &seed, timestamp_ms)?;
+    serde_json::to_string(&req).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Verifies the `GET /v1/enrolments/self` JSON response, validates the returned
+/// `DeviceCertificate` v2 against the Account `IdentityKey` and optional revocation list,
+/// and returns JSON-encoded [`pairing::VerifiedEnrollment`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_enrollment_response(
+    response_json: &str,
+    verified_qr_json: &str,
+    expected_mobile_device_id: &str,
+    expected_mobile_ed25519_pub_b64: &str,
+    expected_mobile_x25519_pub_b64: &str,
+    expected_mobile_p256_pub_b64: Option<&str>,
+    pinned_identity_pub_ed25519: Option<&[u8]>,
+    revocations_json: Option<&str>,
+    min_revocation_version: u64,
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<String> {
+    let verified_qr: VerifiedPairingQr = serde_json::from_str(verified_qr_json)
+        .map_err(|e| ProtocolError::Json(format!("verified_qr_json: {e}")))?;
+    let pinned_arr: Option<[u8; 32]> = match pinned_identity_pub_ed25519 {
+        Some(slice) => Some(slice_to_array32(slice, "pinned_identity_pub_ed25519")?),
+        None => None,
+    };
+    let revocations: Option<SignedRevocationList> = match revocations_json {
+        Some(raw) => Some(
+            serde_json::from_str(raw)
+                .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?,
+        ),
+        None => None,
+    };
+    let verified = pairing::verify_enrolment_self_response(
+        response_json,
+        &verified_qr,
+        expected_mobile_device_id,
+        expected_mobile_ed25519_pub_b64,
+        expected_mobile_x25519_pub_b64,
+        expected_mobile_p256_pub_b64,
+        pinned_arr.as_ref(),
+        revocations.as_ref(),
+        min_revocation_version,
+        now_sec,
+        now_ms,
+    )?;
+    serde_json::to_string(&verified).map_err(|e| ProtocolError::Json(e.to_string()))
 }
 
 fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {

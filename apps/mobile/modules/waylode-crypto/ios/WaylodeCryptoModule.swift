@@ -25,12 +25,42 @@ public final class WaylodeCryptoModule: Module {
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
+    static let pairedHostAccount = "gitpulse.paired_host.v1"
 
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
 
         AsyncFunction("ensureDeviceKeys") { () throws -> [String: Any] in
             return try self.ensureOrCreateDeviceKeys()
+        }
+
+        AsyncFunction("verifyPairingQr") { (rawQrPayload: String, nowMs: Int64?) throws -> [String: Any] in
+            let tsMs = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+            let verifiedJson = try WaylodeRustBridge.shared.verifyPairingQr(
+                rawQrJson: rawQrPayload,
+                nowMs: tsMs
+            )
+            guard
+                let data = verifiedJson.data(using: .utf8),
+                let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1010, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to decode VerifiedPairingQr JSON",
+                ])
+            }
+            return parsed
+        }
+
+        AsyncFunction("completeEnrollment") { (request: [String: Any]) throws -> [String: Any] in
+            return try self.runNativeEnrollment(request: request)
+        }
+
+        AsyncFunction("getPairedHost") { () throws -> [String: Any]? in
+            return try self.loadPairedHostSummary()
+        }
+
+        AsyncFunction("clearPairedHost") { () in
+            self.deleteSharedKeychainItem(account: Self.pairedHostAccount)
         }
 
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in
@@ -93,7 +123,6 @@ public final class WaylodeCryptoModule: Module {
 
         AsyncFunction("tunnelInitiatorNew") { (params: [String: Any]) throws -> [String: String] in
             guard
-                let remoteCertJson = params["remote_cert_json"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
                 let minRevVersion = params["min_revocation_version"] as? Int,
                 let nowSec = params["now_sec"] as? Int64,
@@ -102,6 +131,17 @@ public final class WaylodeCryptoModule: Module {
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1004, userInfo: [
                     NSLocalizedDescriptionKey: "Malformed tunnelInitiatorNew params",
+                ])
+            }
+
+            let remoteCertJson: String
+            if let explicitCert = params["remote_cert_json"] as? String, !explicitCert.isEmpty {
+                remoteCertJson = explicitCert
+            } else if let certHandle = params["cert_handle"] as? String, !certHandle.isEmpty {
+                remoteCertJson = try self.resolveRemoteCertJson(forHandle: certHandle)
+            } else {
+                throw NSError(domain: "WaylodeCrypto", code: 1004, userInfo: [
+                    NSLocalizedDescriptionKey: "tunnelInitiatorNew requires remote_cert_json or cert_handle",
                 ])
             }
 
@@ -467,5 +507,293 @@ public final class WaylodeCryptoModule: Module {
             throw NSError(domain: "WaylodeCrypto", code: Int(status))
         }
         return generated
+    }
+
+    // MARK: - Native Pairing, Enrollment & Keychain Paired-Host Persistence (Opus M2/M4)
+
+    private func saveSharedKeychainSecret(account: String, data: Data) throws {
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        SecItemDelete(addQuery as CFDictionary)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to persist Keychain item \(account) (OSStatus \(status))",
+            ])
+        }
+    }
+
+    private func deleteSharedKeychainItem(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private func loadPairedHostRecord() throws -> [String: Any]? {
+        guard let data = try? loadSharedKeychainSecret(account: Self.pairedHostAccount) else {
+            return nil
+        }
+        return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private func loadPairedHostSummary() throws -> [String: Any]? {
+        guard let record = try loadPairedHostRecord() else {
+            return nil
+        }
+        return [
+            "host_id": record["host_id"] as? String ?? "",
+            "host_label": record["host_label"] as? String ?? "",
+            "relay_url": record["relay_url"] as? String ?? "",
+            "safety_code": record["safety_code"] as? String ?? "",
+            "cert_handle": record["cert_handle"] as? String ?? "",
+            "cert_version": record["cert_version"] as? Int ?? 2,
+            "paired_at_ms": record["paired_at_ms"] as? Int64 ?? 0,
+            "cert_expires_at_sec": record["cert_expires_at_sec"] as? Int64 ?? 0,
+            "storage_backend": "ios_keychain",
+        ]
+    }
+
+    private func resolveRemoteCertJson(forHandle certHandle: String) throws -> String {
+        guard
+            let record = try loadPairedHostRecord(),
+            let storedHandle = record["cert_handle"] as? String,
+            storedHandle == certHandle,
+            let remoteCert = record["remote_cert_json"] as? String,
+            !remoteCert.isEmpty
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 1011, userInfo: [
+                NSLocalizedDescriptionKey: "Paired host certificate not found in iOS Keychain for handle \(certHandle)",
+            ])
+        }
+        return remoteCert
+    }
+
+    private func relayHttpBaseUrl(fromWsUrl wsUrl: String) throws -> String {
+        var base = wsUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.lowercased().hasPrefix("wss://") {
+            base = "https://" + base.dropFirst(6)
+        } else {
+            throw NSError(domain: "WaylodeCrypto", code: 1012, userInfo: [
+                NSLocalizedDescriptionKey: "Enrollment requires a wss:// relay URL",
+            ])
+        }
+        if let range = base.range(of: "/v1/tunnel/ws", options: .caseInsensitive) {
+            base = String(base[..<range.lowerBound])
+        }
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
+        return base
+    }
+
+    private func performSyncHttp(
+        method: String,
+        urlString: String,
+        headers: [String: String],
+        body: Data?
+    ) throws -> (Int, Data) {
+        guard let url = URL(string: urlString) else {
+            throw NSError(domain: "WaylodeCrypto", code: 1013, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed relay URL: \(urlString)",
+            ])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.httpBody = body
+
+        let sem = DispatchSemaphore(value: 0)
+        var outStatus = 0
+        var outData = Data()
+        var outErr: Error?
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            outErr = err
+            if let http = resp as? HTTPURLResponse {
+                outStatus = http.statusCode
+            }
+            if let data = data {
+                outData = data
+            }
+            sem.signal()
+        }.resume()
+        sem.wait()
+
+        if let err = outErr {
+            throw err
+        }
+        return (outStatus, outData)
+    }
+
+    private func executeSignedRustRequest(baseHttpUrl: String, reqJson: String) throws -> (Int, Data) {
+        guard
+            let data = reqJson.data(using: .utf8),
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let method = obj["method"] as? String,
+            let uri = obj["request_uri"] as? String,
+            let headers = obj["headers"] as? [String: String]
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 1014, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed SignedRelayHttpRequest from Rust",
+            ])
+        }
+        let bodyData = (obj["body_json"] as? String)?.data(using: .utf8)
+        return try performSyncHttp(
+            method: method,
+            urlString: baseHttpUrl + uri,
+            headers: headers,
+            body: bodyData
+        )
+    }
+
+    private func runNativeEnrollment(request: [String: Any]) throws -> [String: Any] {
+        guard let rawQr = request["raw_qr_payload"] as? String, !rawQr.isEmpty else {
+            throw NSError(domain: "WaylodeCrypto", code: 1015, userInfo: [
+                NSLocalizedDescriptionKey: "completeEnrollment requires raw_qr_payload",
+            ])
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let verifiedQrJson = try WaylodeRustBridge.shared.verifyPairingQr(rawQrJson: rawQr, nowMs: nowMs)
+        guard
+            let qrData = verifiedQrJson.data(using: .utf8),
+            let qrObj = try JSONSerialization.jsonObject(with: qrData) as? [String: Any],
+            let relayUrl = qrObj["relay_url"] as? String,
+            let pairingToken = qrObj["pairing_token"] as? String
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 1016, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid VerifiedPairingQr JSON",
+            ])
+        }
+
+        let baseHttp = try relayHttpBaseUrl(fromWsUrl: relayUrl)
+        let keys = try ensureOrCreateDeviceKeys()
+        let edPubB64 = keys["ed25519_pub_b64"] as? String ?? ""
+        let xPubB64 = keys["x25519_pub_b64"] as? String ?? ""
+        let p256PubB64 = keys["approval_pub_p256_b64"] as? String
+        let deviceName = (request["device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+
+        // Step 1: POST /v1/devices
+        let regBody = try WaylodeRustBridge.shared.buildEnrollmentRegisterBody(
+            deviceName: resolvedName,
+            ed25519PubB64: edPubB64
+        )
+        var regHeaders: [String: String] = [:]
+        if let token = request["session_token"] as? String, !token.isEmpty {
+            regHeaders["Authorization"] = "Bearer \(token)"
+        }
+        let (regStatus, regRespData) = try performSyncHttp(
+            method: "POST",
+            urlString: baseHttp + "/v1/devices",
+            headers: regHeaders,
+            body: regBody.data(using: .utf8)
+        )
+        guard regStatus == 200 || regStatus == 201 else {
+            throw NSError(domain: "WaylodeCrypto", code: regStatus, userInfo: [
+                NSLocalizedDescriptionKey: "POST /v1/devices failed with HTTP \(regStatus)",
+            ])
+        }
+        var deviceId = try ensureDeviceId()
+        if let regJson = try? JSONSerialization.jsonObject(with: regRespData) as? [String: Any],
+           let assignedId = regJson["device_id"] as? String,
+           !assignedId.isEmpty {
+            deviceId = assignedId
+            try saveSharedKeychainSecret(account: Self.deviceIdAccount, data: Data(assignedId.utf8))
+        }
+
+        var edSeed = try loadSharedKeychainSecret(account: Self.ed25519KeyAccount)
+        defer { edSeed.resetBytes(in: 0..<edSeed.count) }
+
+        // Step 2: PUT /v1/devices/me/enc-key
+        let encReqJson = try WaylodeRustBridge.shared.buildEnrollmentEncKeyRequest(
+            deviceId: deviceId,
+            ed25519Seed: edSeed,
+            x25519PubB64: xPubB64,
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        let (encStatus, _) = try executeSignedRustRequest(baseHttpUrl: baseHttp, reqJson: encReqJson)
+        guard encStatus == 200 || encStatus == 204 else {
+            throw NSError(domain: "WaylodeCrypto", code: encStatus, userInfo: [
+                NSLocalizedDescriptionKey: "PUT /v1/devices/me/enc-key failed with HTTP \(encStatus)",
+            ])
+        }
+
+        // Step 3: POST /v1/enrolments
+        let createReqJson = try WaylodeRustBridge.shared.buildEnrollmentCreateRequest(
+            deviceId: deviceId,
+            ed25519Seed: edSeed,
+            x25519PubB64: xPubB64,
+            approvalPubP256B64: p256PubB64,
+            pairingToken: pairingToken,
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        let (createStatus, _) = try executeSignedRustRequest(baseHttpUrl: baseHttp, reqJson: createReqJson)
+        guard createStatus == 200 || createStatus == 201 else {
+            throw NSError(domain: "WaylodeCrypto", code: createStatus, userInfo: [
+                NSLocalizedDescriptionKey: "POST /v1/enrolments failed with HTTP \(createStatus)",
+            ])
+        }
+
+        // Step 4: GET /v1/enrolments/self
+        let pollReqJson = try WaylodeRustBridge.shared.buildEnrollmentPollRequest(
+            deviceId: deviceId,
+            ed25519Seed: edSeed,
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        let (pollStatus, pollData) = try executeSignedRustRequest(baseHttpUrl: baseHttp, reqJson: pollReqJson)
+        guard pollStatus == 200, let pollJsonStr = String(data: pollData, encoding: .utf8) else {
+            throw NSError(domain: "WaylodeCrypto", code: pollStatus, userInfo: [
+                NSLocalizedDescriptionKey: "GET /v1/enrolments/self failed with HTTP \(pollStatus)",
+            ])
+        }
+
+        let pinnedIdentity = try? loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let verifiedEnrolJson = try WaylodeRustBridge.shared.verifyEnrollmentResponse(
+            responseJson: pollJsonStr,
+            verifiedQrJson: verifiedQrJson,
+            expectedMobileDeviceId: deviceId,
+            expectedMobileEd25519PubB64: edPubB64,
+            expectedMobileX25519PubB64: xPubB64,
+            expectedMobileP256PubB64: p256PubB64,
+            pinnedIdentityPubEd25519: pinnedIdentity,
+            revocationsJson: nil,
+            minRevocationVersion: 0,
+            nowSec: nowSec,
+            nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        guard
+            let enrolData = verifiedEnrolJson.data(using: .utf8),
+            let enrolObj = try JSONSerialization.jsonObject(with: enrolData) as? [String: Any],
+            let record = enrolObj["record"] as? [String: Any]
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 1017, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to parse VerifiedEnrollment from Rust",
+            ])
+        }
+
+        // Persist pinned Account IdentityKey + full PairedRelayHostRecord in iOS Keychain
+        if let idPubB64 = record["identity_pub_ed25519_b64"] as? String,
+           let idPubData = Data(base64Encoded: idPubB64),
+           idPubData.count == 32 {
+            try saveSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount, data: idPubData)
+        }
+        let recordBytes = try JSONSerialization.data(withJSONObject: record)
+        try saveSharedKeychainSecret(account: Self.pairedHostAccount, data: recordBytes)
+
+        return try loadPairedHostSummary() ?? [:]
     }
 }

@@ -269,4 +269,111 @@ final class WaylodeRustBridge {
         tunnelHandles.removeValue(forKey: sessionId)
         lock.unlock()
     }
+
+    func verifyPairingQr(rawQrJson: String, nowMs: Int64) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.verifyPairingQr(rawQrJson: rawQrJson, nowMs: nowMs)
+        #else
+        throw BridgeError.frameworkUnavailable("verify_pairing_qr")
+        #endif
+    }
+
+    func buildEnrollmentRegisterBody(deviceName: String, ed25519PubB64: String) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.buildEnrollmentRegisterBody(
+            deviceName: deviceName,
+            ed25519PubB64: ed25519PubB64
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("build_enrollment_register_body")
+        #endif
+    }
+
+    func buildEnrollmentEncKeyRequest(
+        deviceId: String,
+        ed25519Seed: Data,
+        x25519PubB64: String,
+        timestampMs: Int64
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.buildEnrollmentEncKeyRequest(
+            deviceId: deviceId,
+            ed25519Seed: ed25519Seed,
+            x25519PubB64: x25519PubB64,
+            timestampMs: timestampMs
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("build_enrollment_enc_key_request")
+        #endif
+    }
+
+    func buildEnrollmentCreateRequest(
+        deviceId: String,
+        ed25519Seed: Data,
+        x25519PubB64: String,
+        approvalPubP256B64: String?,
+        pairingToken: String,
+        timestampMs: Int64
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.buildEnrollmentCreateRequest(
+            deviceId: deviceId,
+            ed25519Seed: ed25519Seed,
+            x25519PubB64: x25519PubB64,
+            approvalPubP256B64: approvalPubP256B64,
+            pairingToken: pairingToken,
+            timestampMs: timestampMs
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("build_enrollment_create_request")
+        #endif
+    }
+
+    func buildEnrollmentPollRequest(
+        deviceId: String,
+        ed25519Seed: Data,
+        timestampMs: Int64
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.buildEnrollmentPollRequest(
+            deviceId: deviceId,
+            ed25519Seed: ed25519Seed,
+            timestampMs: timestampMs
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("build_enrollment_poll_request")
+        #endif
+    }
+
+    func verifyEnrollmentResponse(
+        responseJson: String,
+        verifiedQrJson: String,
+        expectedMobileDeviceId: String,
+        expectedMobileEd25519PubB64: String,
+        expectedMobileX25519PubB64: String,
+        expectedMobileP256PubB64: String?,
+        pinnedIdentityPubEd25519: Data?,
+        revocationsJson: String?,
+        minRevocationVersion: UInt64,
+        nowSec: Int64,
+        nowMs: Int64
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.verifyEnrollmentResponse(
+            responseJson: responseJson,
+            verifiedQrJson: verifiedQrJson,
+            expectedMobileDeviceId: expectedMobileDeviceId,
+            expectedMobileEd25519PubB64: expectedMobileEd25519PubB64,
+            expectedMobileX25519PubB64: expectedMobileX25519PubB64,
+            expectedMobileP256PubB64: expectedMobileP256PubB64,
+            pinnedIdentityPubEd25519: pinnedIdentityPubEd25519,
+            revocationsJson: revocationsJson,
+            minRevocationVersion: minRevocationVersion,
+            nowSec: nowSec,
+            nowMs: nowMs
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("verify_enrollment_response")
+        #endif
+    }
 }

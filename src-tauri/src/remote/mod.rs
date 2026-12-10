@@ -20,10 +20,22 @@ use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use revocations::{
+    PlatformTrustAnchor, RevocationCache, TrustAnchorError, TrustAnchorProvider,
+    DEFAULT_REVOCATION_STALE_TTL,
+};
 use serde::Serialize;
 use std::path::Path;
-use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use tunnel::{
+    now_unix_ms, now_unix_secs, relay_http_base_url, run_host_tunnel_once, sign_relay_request,
+    write_remote_approval_state, HostNoiseManager, HostTunnelParams, InboxSnapshotProvider,
+    ReconnectBackoff, RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
+    DEVICE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+};
+use waylode_protocol::crypto::ed25519_public_from_secret;
+use waylode_protocol::wire::SignedRevocationList;
 
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.
@@ -161,8 +173,23 @@ pub fn run_relay_with_trust_anchor(
         }
     };
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let snapshot_provider = StaticInboxSnapshotProvider::new(Vec::new());
+
     rt.block_on(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let ctrl_c_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = ctrl_c_tx.send(true);
+        });
+        run_relay_supervisor(
+            config_dir,
+            effective,
+            trust,
+            &snapshot_provider,
+            shutdown_rx,
+        )
+        .await;
     });
     let _ = write_remote_approval_state(
         config_dir,
@@ -172,4 +199,171 @@ pub fn run_relay_with_trust_anchor(
         },
     );
     0
+}
+
+fn derive_host_device_id(trust: &dyn TrustAnchorProvider) -> Result<String, TrustAnchorError> {
+    let seed = trust.host_device_ed25519_seed()?;
+    let pub_key = ed25519_public_from_secret(&seed);
+    let mut suffix = String::with_capacity(16);
+    for b in &pub_key[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    Ok(format!("host-{suffix}"))
+}
+
+async fn refresh_revocation_cache(
+    relay_url: &str,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+) -> Result<(), String> {
+    let seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| format!("load host ed25519 seed: {e}"))?;
+    let request_uri = "/v1/identity/revocations";
+    let headers = sign_relay_request(
+        host_device_id,
+        &seed,
+        "GET",
+        request_uri,
+        now_unix_ms(),
+        &[],
+    )
+    .map_err(|e| format!("sign revocation request: {e}"))?;
+
+    let url = format!("{}{request_uri}", relay_http_base_url(relay_url));
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&url)
+        .header(DEVICE_HEADER, headers.device_id)
+        .header(TIMESTAMP_HEADER, headers.timestamp_ms)
+        .header(SIGNATURE_HEADER, headers.signature_b64)
+        .send()
+        .await
+        .map_err(|e| format!("GET {request_uri}: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GET {request_uri} returned {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read SignedRevocationList body: {e}"))?;
+    let list: SignedRevocationList =
+        serde_json::from_str(&body).map_err(|e| format!("decode SignedRevocationList: {e}"))?;
+    let mut guard = revocations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .update(list, now_unix_secs())
+        .map_err(|e| format!("verify SignedRevocationList: {e}"))
+}
+
+/// Long-running outbound relay tunnel supervisor for `wayloded --relay`.
+///
+/// Refreshes the signed revocation list, runs [`run_host_tunnel_once`] with
+/// jittered exponential backoff (`250ms` -> `15s`), handles inbound
+/// `noise_ik_init` -> `noise_ik_resp` -> `inbox_snapshot` handshakes, and
+/// terminates cleanly on shutdown or `4003` revocation/downgrade.
+pub async fn run_relay_supervisor(
+    config_dir: &Path,
+    effective: &EffectiveRelayConfig,
+    trust: &dyn TrustAnchorProvider,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let identity_pub = match trust.pinned_identity_key_ed25519() {
+        Ok(pk) => pk,
+        Err(err) => {
+            log::error!(target: "wayloded", "relay supervisor missing identity key: {err}");
+            return;
+        }
+    };
+    let host_device_id = match derive_host_device_id(trust) {
+        Ok(id) => id,
+        Err(err) => {
+            log::error!(target: "wayloded", "relay supervisor missing host ed25519 seed: {err}");
+            return;
+        }
+    };
+
+    let revocations = Arc::new(Mutex::new(RevocationCache::new(
+        identity_pub,
+        DEFAULT_REVOCATION_STALE_TTL,
+    )));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(&host_device_id, 1)));
+    let params = HostTunnelParams {
+        relay_url: effective.relay_url.clone(),
+        host_device_id: host_device_id.clone(),
+        state_dir: config_dir.to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+    let mut backoff = ReconnectBackoff::default();
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let needs_refresh = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_bypass_remote_holds(now_unix_secs());
+        if needs_refresh {
+            if let Err(err) =
+                refresh_revocation_cache(&effective.relay_url, &host_device_id, trust, &revocations)
+                    .await
+            {
+                log::warn!(target: "wayloded", "failed to refresh revocation list: {err}");
+            }
+        }
+
+        let outcome = run_host_tunnel_once(
+            &params,
+            trust,
+            &revocations,
+            &noise_mgr,
+            snapshot_provider,
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await;
+
+        match outcome {
+            TunnelSessionEnd::Shutdown => break,
+            TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "relay closed tunnel with 4003 (revoked/downgraded): {reason}"
+                );
+                break;
+            }
+            TunnelSessionEnd::GoingAway(reason) => {
+                log::info!(target: "wayloded", "relay going away ({reason}); reconnecting");
+                backoff.reset();
+            }
+            TunnelSessionEnd::RevocationStale => {
+                log::warn!(target: "wayloded", "revocation cache stale; retrying after backoff");
+            }
+            TunnelSessionEnd::KeychainLocked(reason) => {
+                log::warn!(target: "wayloded", "keychain locked ({reason}); retrying after backoff");
+            }
+            TunnelSessionEnd::TransportError(err) => {
+                log::warn!(target: "wayloded", "relay transport error ({err}); reconnecting");
+            }
+        }
+
+        let delay = backoff.next_delay();
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
 }

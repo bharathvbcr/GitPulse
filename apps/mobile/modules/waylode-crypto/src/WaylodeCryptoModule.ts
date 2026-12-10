@@ -4,6 +4,7 @@ import {
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
+  type CompleteEnrollmentRequest,
   type DecryptedPushPreview,
   type DenyOnlySignRequest,
   type DevicePublicKeys,
@@ -12,9 +13,11 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PairedHostSummary,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
+  type VerifiedPairingQr,
   type VerifyApprovalDecisionParams,
 } from "./WaylodeCrypto.types";
 
@@ -59,6 +62,65 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
     return result;
+  },
+
+  /**
+   * Parses and verifies a raw Desktop pairing QR payload strictly inside Rust UniFFI.
+   * Derives `safety_code` from `host_x25519_pub_b64` and rejects tampered payloads
+   * before any network call (Opus M2/M4).
+   */
+  async verifyPairingQr(rawQrPayload: string, nowMs?: number): Promise<VerifiedPairingQr> {
+    if (!rawQrPayload || rawQrPayload.trim().length === 0) {
+      throw new Error("Invalid QR code: payload must be non-empty.");
+    }
+    const result = await resolveNativeBinding().verifyPairingQr(rawQrPayload, nowMs);
+    assertNoRawKeyMaterial(result, "verifyPairingQr");
+    if (result.verified_in_native !== true || !/^\d{3}-\d{3}$/.test(result.safety_code)) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M4): Pairing QR verification must return a native-derived safety code.",
+      );
+    }
+    return result;
+  },
+
+  /**
+   * Executes the four-step relay enrollment (`POST /v1/devices`, `PUT /v1/devices/me/enc-key`,
+   * `POST /v1/enrolments`, `GET /v1/enrolments/self`), validates the returned `DeviceCertificate` v2
+   * in Rust, persists `PairedRelayHost` in iOS Keychain / Android Keystore, and returns ONLY
+   * public summary fields to JS (Opus M2/M4).
+   */
+  async completeEnrollment(request: CompleteEnrollmentRequest): Promise<PairedHostSummary> {
+    if (!request.raw_qr_payload || request.raw_qr_payload.trim().length === 0) {
+      throw new Error("completeEnrollment requires a non-empty raw_qr_payload.");
+    }
+    const summary = await resolveNativeBinding().completeEnrollment(request);
+    assertNoRawKeyMaterial(summary, "completeEnrollment");
+    if (!summary.host_id || !summary.cert_handle || !summary.relay_url) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M2): Native enrollment returned an incomplete PairedHostSummary.",
+      );
+    }
+    return summary;
+  },
+
+  /**
+   * Loads the public-only summary of the paired desktop host from iOS Keychain / Android Keystore.
+   * Returns `null` when no host is paired.
+   */
+  async getPairedHost(): Promise<PairedHostSummary | null> {
+    const summary = await resolveNativeBinding().getPairedHost();
+    if (summary === null || summary === undefined) {
+      return null;
+    }
+    assertNoRawKeyMaterial(summary, "getPairedHost");
+    return summary;
+  },
+
+  /**
+   * Removes the persisted paired desktop host record from iOS Keychain / Android Keystore.
+   */
+  async clearPairedHost(): Promise<void> {
+    await resolveNativeBinding().clearPairedHost();
   },
 
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {
