@@ -1,7 +1,7 @@
 import { formatCoveragePercent } from "./format";
 import { coverageCommandsAreCumulative } from "./scripts";
 import { observedTotal } from "../scan/limits";
-import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
+import { boundAgentPrompt, clipUtf8, safeBlock, safeText } from "../terminal/agentPromptText";
 import type {
   CoverageArtifact,
   CoverageFamilyStatus,
@@ -13,6 +13,7 @@ import type {
 const MAX_FILES_LISTED = 30;
 const MAX_ARTIFACTS_LISTED = 40;
 const MAX_ISSUE_BODY_BYTES = 60 * 1024;
+const MAX_PROMPT_FAILURE_OUTPUT_BYTES = 1500;
 const ISSUE_CLIP_NOTE = "\n\n[Waylode clipped this draft to stay below GitHub's body limit.]";
 
 /**
@@ -340,12 +341,39 @@ export interface CoverageAgentFocus {
   partial: boolean;
 }
 
+function formatPromptFailureSection(
+  unsuccessfulScripts: readonly FailedCoverageScript[] | undefined,
+): string[] {
+  const valid = (unsuccessfulScripts ?? []).filter(
+    (item): item is FailedCoverageScript =>
+      Boolean(item && typeof item === "object" && typeof item.label === "string" && item.label.trim().length > 0),
+  );
+  if (valid.length === 0) return [];
+  const lines: string[] = ["", `UNSUCCESSFUL COVERAGE COMMANDS (${valid.length})`];
+  for (const script of valid) {
+    lines.push(`- Command: ${safeText(script.label)}`);
+    lines.push(`  ${statusLine(script.status)}`);
+    const hint = coverageFailureHint(script.label, script.detail);
+    if (hint) lines.push(`  Hint: ${safeText(hint)}`);
+    const trimmed = typeof script.detail === "string" ? script.detail.trim() : "";
+    if (!trimmed) {
+      lines.push("  Output: (no output recorded)");
+    } else {
+      const clipped = clipUtf8(safeBlock(trimmed), MAX_PROMPT_FAILURE_OUTPUT_BYTES, "\n[output clipped]");
+      lines.push("  Output:");
+      lines.push(...clipped.text.split("\n").map((line) => `    ${line}`));
+    }
+  }
+  return lines;
+}
+
 export function formatCoverageAgentPrompt(
   report: CoverageReport | null,
   repoPath: string,
   exclusions: readonly CoverageExclusionNotice[] = [],
   scanFailed = false,
   focus?: CoverageAgentFocus,
+  unsuccessfulScripts: readonly FailedCoverageScript[] = [],
 ): string {
   const instructions = [
     focus ? "Improve test coverage for the selected file, then generate artifacts that Waylode can read." : "Generate test coverage artifacts that Waylode can read for this repository.",
@@ -380,6 +408,7 @@ export function formatCoverageAgentPrompt(
     ...(families.length ? [] : ["No language plan is available. Discover languages from source and manifests before choosing a compatible exporter."]),
     "",
     report ? formatCoverageReport(report, repoPath, exclusions) : "No scan snapshot is available. Coverage is unmeasured.",
+    ...formatPromptFailureSection(unsuccessfulScripts),
   ].join("\n");
   return boundAgentPrompt(instructions, context,
     "\n\n[Waylode context clipped; inspect the repository for the remaining languages, paths and coverage details.]");

@@ -383,6 +383,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           const { runCoverageChecks } = await import("./coverageChecks.js");
           await runCoverageChecks({
             check, wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs,
+            launch, spawned, emitExit,
             setMode: next => { mode = next; }, setRunDelay: ms => { runDelay = ms; }, scans: () => scans,
           });
           button("Hide the dock").click();
