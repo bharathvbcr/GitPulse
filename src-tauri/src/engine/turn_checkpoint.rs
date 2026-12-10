@@ -1682,6 +1682,126 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+// ── fork ──────────────────────────────────────────────────────────────────────
+
+/// Target mode when forking a recorded turn checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCheckpointForkMode {
+    Branch,
+    Worktree,
+}
+
+impl TurnCheckpointForkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnCheckpointForkMode::Branch => "branch",
+            TurnCheckpointForkMode::Worktree => "worktree",
+        }
+    }
+}
+
+/// Result of forking a turn checkpoint into a new local branch or linked worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFork {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub mode: TurnCheckpointForkMode,
+    pub branch: String,
+    pub worktree_path: Option<String>,
+}
+
+fn local_branch_exists(repo: &Path, branch_name: &str) -> Result<bool, String> {
+    let full_ref = format!("refs/heads/{branch_name}");
+    let finished = run(repo, &["for-each-ref", "--format=%(refname)", &full_ref])?;
+    if !finished.success {
+        return Err(format!(
+            "git for-each-ref failed: {}",
+            stderr_text(&finished)
+        ));
+    }
+    let out = String::from_utf8_lossy(&finished.stdout);
+    Ok(out.lines().any(|line| line.trim() == full_ref))
+}
+
+/// Forks a recorded turn checkpoint under `refs/gitpulse/turns/` into either a
+/// new local branch or a linked worktree without altering the current working tree.
+///
+/// Validates `checkpoint_ref`, `branch_name`, existing branch collisions, and
+/// colliding worktree paths before mutating repository state.
+pub fn fork_turn_checkpoint(
+    repo: &Path,
+    checkpoint_ref: &str,
+    branch_name: &str,
+    mode: TurnCheckpointForkMode,
+    worktree_path: Option<&str>,
+) -> Result<TurnCheckpointFork, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+
+    let branch = branch_name.trim();
+    GitWriter::create_branch_argv(branch, None).map_err(|e| e.message().to_string())?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let repo_canon_str = repo_canon
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    if local_branch_exists(&repo_canon, branch)? {
+        return Err(format!("branch '{branch}' already exists"));
+    }
+
+    match mode {
+        TurnCheckpointForkMode::Branch => {
+            GitWriter::create_branch(repo_canon_str, branch, Some(&commit))
+                .map_err(|e| e.message().to_string())?;
+            Ok(TurnCheckpointFork {
+                checkpoint_ref: checkpoint_ref.to_string(),
+                commit,
+                mode,
+                branch: branch.to_string(),
+                worktree_path: None,
+            })
+        }
+        TurnCheckpointForkMode::Worktree => {
+            let explicit_target = worktree_path.map(str::trim).filter(|s| !s.is_empty());
+            let target_path = crate::engine::worktree::resolve_worktree_path_for_branch(
+                repo_canon_str,
+                branch,
+                explicit_target,
+            )
+            .map_err(|e| e.message().to_string())?;
+            if target_path.exists() {
+                return Err(format!(
+                    "worktree target path already exists: {}",
+                    target_path.display()
+                ));
+            }
+            let target_str = target_path
+                .to_str()
+                .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+            let created_path = crate::engine::worktree::add_worktree(
+                repo_canon_str,
+                target_str,
+                Some(branch),
+                Some(&commit),
+                false,
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(TurnCheckpointFork {
+                checkpoint_ref: checkpoint_ref.to_string(),
+                commit,
+                mode,
+                branch: branch.to_string(),
+                worktree_path: Some(created_path),
+            })
+        }
+    }
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside

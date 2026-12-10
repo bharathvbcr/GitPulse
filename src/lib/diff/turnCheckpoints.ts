@@ -67,6 +67,33 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+/** Mirrors `TurnCheckpointForkMode` in src-tauri/src/engine/turn_checkpoint.rs. */
+export type TurnCheckpointForkMode = "branch" | "worktree";
+
+/** Mirrors `TurnCheckpointFork` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnCheckpointFork {
+  checkpoint_ref: string;
+  commit: string;
+  mode: TurnCheckpointForkMode;
+  branch: string;
+  worktree_path: string | null;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function setTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_set_turn_checkpoint_settings", { settings });
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -93,6 +120,63 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function forkTurnCheckpoint(
+  repoPath: string,
+  checkpointRef: string,
+  branchName: string,
+  options: { mode?: TurnCheckpointForkMode; worktreePath?: string | null } = {},
+): Promise<TurnCheckpointFork> {
+  return invoke<TurnCheckpointFork>("cmd_fork_turn_checkpoint", {
+    repoPath,
+    checkpointRef,
+    branchName,
+    mode: options.mode ?? "branch",
+    worktreePath: options.worktreePath ?? null,
+  });
+}
+
+/**
+ * Validates a short local Git branch name before invoking `cmd_fork_turn_checkpoint`.
+ * Returns a user-facing error message or `null` when valid.
+ */
+export function validateForkBranchName(raw: string): string | null {
+  const name = raw.trim();
+  if (!name) return "Enter a branch name.";
+  if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".")) {
+    return "Branch name cannot start with '-' or '/', or end with '/' or '.'.";
+  }
+  if (
+    name === "refs" ||
+    name.startsWith("refs/") ||
+    name.startsWith("heads/refs/") ||
+    name.startsWith("tags/refs/") ||
+    name.startsWith("remotes/refs/")
+  ) {
+    return "Enter a short branch name without a 'refs/' prefix.";
+  }
+  if (name.includes("..") || name.includes("//") || name.includes("@{") || name.endsWith(".lock")) {
+    return "Branch name contains a disallowed Git ref sequence.";
+  }
+  if (/[\s~^:?*[\]\\]/.test(name)) {
+    return "Branch name cannot contain spaces or Git ref metacharacters.";
+  }
+  return null;
+}
+
+/**
+ * Returns true when an error from `cmd_restore_turn_checkpoint` indicates the
+ * working tree has uncommitted changes and requires `force: true` to overwrite.
+ */
+export function isDirtyWorkingTreeError(err: unknown): boolean {
+  const text =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+        ? err.message
+        : String(err ?? "");
+  return /uncommitted changes|became dirty|pass force=true/i.test(text);
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

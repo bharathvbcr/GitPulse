@@ -2904,7 +2904,12 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              onMutated: () => {
+                if ($repoStore.currentPath) void repoStore.refresh($repoStore.currentPath);
+              },
+            }}
           />
         {/snippet}
       </DiffFileRail>

@@ -6792,6 +6792,48 @@ pub fn record_turn_checkpoint_restore_event(
     })
 }
 
+/// The action recorded by [`record_turn_checkpoint_fork_event`].
+pub const TURN_CHECKPOINT_FORK_ACTION: &str = "turn.checkpoint.fork";
+
+/// Appends one row when a turn checkpoint is forked into a new branch or linked worktree.
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_checkpoint_fork_event(
+    repo_path: &str,
+    checkpoint_ref: &str,
+    commit: &str,
+    mode: &str,
+    branch: &str,
+    worktree_path: Option<&str>,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, resolved_task, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail_json = serde_json::to_string(&serde_json::json!({
+        "source": "turn_checkpoint",
+        "kind": "fork",
+        "checkpoint_ref": checkpoint_ref,
+        "commit": commit,
+        "mode": mode,
+        "branch": branch,
+        "worktree_path": worktree_path,
+    }))
+    .ok();
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::Human),
+        actor_id: Some("waylode-turn-checkpoint-fork".to_string()),
+        task_id: resolved_task,
+        action: TURN_CHECKPOINT_FORK_ACTION.to_string(),
+        object: Some(checkpoint_ref.to_string()),
+        outcome: Some(Outcome::Ok),
+        before_ref: Some(commit.to_string()),
+        after_ref: Some(format!("refs/heads/{branch}")),
+        detail_json,
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends the restore row when snapshot `seq` is restored via CAS `update-ref`,
 /// recording `before_ref` and `after_ref` beside `occurred_at`.
 pub fn record_op_undo_event(

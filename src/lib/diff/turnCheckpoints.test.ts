@@ -9,11 +9,16 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 import {
   diffTurnCheckpoint,
   filterTurnCheckpoints,
+  forkTurnCheckpoint,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorkingTreeError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  setTurnCheckpointSettings,
   totalOmittedFiles,
+  validateForkBranchName,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -80,6 +85,63 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls settings and fork commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await setTurnCheckpointSettings({ enabled: true });
+    await forkTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", "fork/turn-001");
+    await forkTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", "fork/wt-001", {
+      mode: "worktree",
+      worktreePath: "/tmp/wt-fork",
+    });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_set_turn_checkpoint_settings", { settings: { enabled: true } }],
+      [
+        "cmd_fork_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          branchName: "fork/turn-001",
+          mode: "branch",
+          worktreePath: null,
+        },
+      ],
+      [
+        "cmd_fork_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          branchName: "fork/wt-001",
+          mode: "worktree",
+          worktreePath: "/tmp/wt-fork",
+        },
+      ],
+    ]);
+  });
+});
+
+describe("turnCheckpoints validation and error helpers", () => {
+  it("validates short fork branch names", () => {
+    expect(validateForkBranchName("fork/turn-1")).toBeNull();
+    expect(validateForkBranchName("feat/my_branch.v2")).toBeNull();
+    expect(validateForkBranchName("")).not.toBeNull();
+    expect(validateForkBranchName("   ")).not.toBeNull();
+    expect(validateForkBranchName("-leading")).not.toBeNull();
+    expect(validateForkBranchName("refs/heads/main")).not.toBeNull();
+    expect(validateForkBranchName("bad..range")).not.toBeNull();
+    expect(validateForkBranchName("has space")).not.toBeNull();
+    expect(validateForkBranchName("branch.lock")).not.toBeNull();
+  });
+
+  it("detects dirty working tree restore refusals", () => {
+    expect(
+      isDirtyWorkingTreeError("working tree has uncommitted changes; pass force=true to overwrite them"),
+    ).toBe(true);
+    expect(isDirtyWorkingTreeError(new Error("working tree became dirty before restore"))).toBe(true);
+    expect(isDirtyWorkingTreeError("checkpoint ref does not exist")).toBe(false);
   });
 });
 
