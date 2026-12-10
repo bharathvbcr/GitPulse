@@ -30,6 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod build_cache;
 #[cfg(target_os = "macos")]
 pub(crate) mod clone_size;
 pub mod commit_graph;
