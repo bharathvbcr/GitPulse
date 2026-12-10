@@ -15,10 +15,18 @@ export function ProbeGapCard({ gap }: { gap: ProbeGap }) {
       ]}
     >
       <View style={styles.header}>
-        <Text style={[styles.badge, { color: isBlocking ? colors.danger : colors.warning }]}>
+        <Text
+          style={[
+            styles.badge,
+            { color: isBlocking ? colors.dangerText : colors.warning },
+          ]}
+          numberOfLines={1}
+        >
           PROBE GAP • {gap.kind.toUpperCase()}
         </Text>
-        <Text style={styles.repo}>{gap.label}</Text>
+        <Text style={styles.repo} numberOfLines={1} ellipsizeMode="middle">
+          {gap.label}
+        </Text>
       </View>
       <Text style={styles.reason}>{gap.reason}</Text>
       <Text style={styles.footnote}>
@@ -39,17 +47,21 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    flexWrap: "wrap",
+    gap: spacing.xs,
     marginBottom: spacing.xs,
   },
   badge: {
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.4,
+    flexShrink: 0,
   },
   repo: {
     fontSize: 12,
     fontWeight: "600",
     color: colors.text,
+    flexShrink: 1,
   },
   reason: {
     fontSize: 13,

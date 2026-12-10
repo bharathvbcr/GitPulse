@@ -95,3 +95,31 @@ export function parseUnifiedDiffToFlatLines(
 
   return parsed;
 }
+
+export interface DiffSummaryStats {
+  readonly fileCount: number;
+  readonly totalAdditions: number;
+  readonly totalDeletions: number;
+  readonly previewPaths: readonly string[];
+  readonly hiddenFileCount: number;
+}
+
+export function summarizeDiffFiles(
+  files: readonly { readonly path: string; readonly additions: number; readonly deletions: number }[],
+  maxPreviewFiles = 5,
+): DiffSummaryStats {
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  for (const file of files) {
+    totalAdditions += file.additions;
+    totalDeletions += file.deletions;
+  }
+  const previewPaths = files.slice(0, maxPreviewFiles).map((file) => file.path);
+  return {
+    fileCount: files.length,
+    totalAdditions,
+    totalDeletions,
+    previewPaths,
+    hiddenFileCount: Math.max(0, files.length - previewPaths.length),
+  };
+}

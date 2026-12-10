@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import {
   parsePairingQrPayload,
@@ -7,6 +7,7 @@ import {
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
+import { Button, MonoText, ScreenLayout } from "@/ui";
 
 export default function PairAndDevicesScreen() {
   const { state, deviceKeys, revokeDevice } = useControlPlane();
@@ -29,23 +30,23 @@ export default function PairAndDevicesScreen() {
   };
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenLayout>
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
         {deviceKeys ? (
           <>
-            <Text style={styles.mono}>Device ID: {deviceKeys.device_id}</Text>
-            <Text style={styles.mono}>
+            <MonoText style={styles.mono}>Device ID: {deviceKeys.device_id}</MonoText>
+            <MonoText style={styles.mono}>
               Backend: {deviceKeys.key_storage_backend} (
               {deviceKeys.hardware_backed ? "Hardware-Backed" : "TEE Fallback"})
-            </Text>
-            <Text style={styles.mono}>
+            </MonoText>
+            <MonoText style={styles.mono}>
               P-256 Approval Pub: {deviceKeys.approval_pub_p256_b64.slice(0, 24)}…
-            </Text>
-            <Text style={styles.mono}>
+            </MonoText>
+            <MonoText style={styles.mono}>
               Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…
-            </Text>
+            </MonoText>
             <Text style={styles.hint}>
               Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore
               and never cross the JS bridge.
@@ -62,17 +63,18 @@ export default function PairAndDevicesScreen() {
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>Pair Desktop Host (Safety-Code Verified)</Text>
         {!scannerOpen ? (
-          <Pressable
+          <Button
+            variant="primary"
+            fullWidth
             style={styles.primaryBtn}
+            label="Scan Desktop Pairing QR"
             onPress={async () => {
               if (!permission?.granted) {
                 await requestPermission();
               }
               setScannerOpen(true);
             }}
-          >
-            <Text style={styles.btnText}>Scan Desktop Pairing QR</Text>
-          </Pressable>
+          />
         ) : (
           <View style={styles.cameraWrap}>
             <CameraView
@@ -80,9 +82,13 @@ export default function PairAndDevicesScreen() {
               barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
               onBarcodeScanned={(event: { data: string }) => handleParsedQr(event.data)}
             />
-            <Pressable style={styles.cancelBtn} onPress={() => setScannerOpen(false)}>
-              <Text style={styles.btnText}>Close Scanner</Text>
-            </Pressable>
+            <Button
+              variant="danger"
+              fullWidth
+              style={styles.cancelBtn}
+              label="Close Scanner"
+              onPress={() => setScannerOpen(false)}
+            />
           </View>
         )}
 
@@ -91,33 +97,35 @@ export default function PairAndDevicesScreen() {
           value={manualInput}
           onChangeText={setManualInput}
           placeholder="Or paste pairing JSON payload..."
-          placeholderTextColor={colors.textDim}
+          placeholderTextColor={colors.textMuted}
         />
-        <Pressable
+        <Button
+          variant="secondary"
+          fullWidth
           style={styles.secondaryBtn}
+          label="Verify Pairing Payload"
           onPress={() => handleParsedQr(manualInput)}
           disabled={!manualInput.trim()}
-        >
-          <Text style={styles.btnText}>Verify Pairing Payload</Text>
-        </Pressable>
+        />
 
         {pendingPair && (
           <View style={styles.safetyBox}>
             <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
-            <Text style={styles.safetyCode}>{pendingPair.safety_code}</Text>
-            <Text style={styles.mono}>Host: {pendingPair.host_id}</Text>
-            <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
-            <Pressable
+            <MonoText style={styles.safetyCode}>{pendingPair.safety_code}</MonoText>
+            <MonoText style={styles.mono}>Host: {pendingPair.host_id}</MonoText>
+            <MonoText style={styles.mono}>Relay: {pendingPair.relay_url}</MonoText>
+            <Button
+              variant="success"
+              fullWidth
               style={styles.confirmBtn}
+              label="Safety Code Matches — Complete Pairing"
               onPress={() => {
                 setStatusMessage(
                   `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
                 );
                 setPendingPair(null);
               }}
-            >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
-            </Pressable>
+            />
           </View>
         )}
 
@@ -136,33 +144,33 @@ export default function PairAndDevicesScreen() {
           state.pairedDevices.map((device) => (
             <View key={device.device_id} style={styles.deviceRow}>
               <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName}>
+                <Text style={styles.deviceName} numberOfLines={1}>
                   {device.name} ({device.kind})
                 </Text>
-                <Text style={styles.mono}>{device.device_id}</Text>
+                <MonoText style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
+                  {device.device_id}
+                </MonoText>
                 <Text style={styles.hint}>
                   {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
                 </Text>
               </View>
               {!device.revoked && (
-                <Pressable
-                  style={styles.revokeBtn}
+                <Button
+                  size="sm"
+                  variant="danger"
+                  label="Revoke"
                   onPress={() => void revokeDevice(device.device_id)}
-                >
-                  <Text style={styles.revokeText}>Revoke</Text>
-                </Pressable>
+                />
               )}
             </View>
           ))
         )}
       </View>
-    </ScrollView>
+    </ScreenLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg, paddingBottom: 48 },
   card: {
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -178,39 +186,12 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     marginBottom: spacing.sm,
   },
-  mono: { fontFamily: "Courier", fontSize: 12, color: colors.text, marginBottom: 3 },
+  mono: { fontSize: 12, color: colors.text, marginBottom: 3 },
   hint: { fontSize: 12, color: colors.textMuted, marginTop: 4, lineHeight: 17 },
-  primaryBtn: {
-    backgroundColor: colors.accent,
-    paddingVertical: spacing.md,
-    borderRadius: radii.sm,
-    alignItems: "center",
-    marginBottom: spacing.sm,
-  },
-  secondaryBtn: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radii.sm,
-    alignItems: "center",
-    marginTop: spacing.xs,
-  },
-  cancelBtn: {
-    backgroundColor: colors.danger,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
-    alignItems: "center",
-    marginTop: spacing.xs,
-  },
-  confirmBtn: {
-    backgroundColor: colors.success,
-    paddingVertical: spacing.md,
-    borderRadius: radii.sm,
-    alignItems: "center",
-    marginTop: spacing.sm,
-  },
-  btnText: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  primaryBtn: { marginBottom: spacing.sm },
+  secondaryBtn: { marginTop: spacing.sm },
+  cancelBtn: { marginTop: spacing.sm },
+  confirmBtn: { marginTop: spacing.sm },
   cameraWrap: { marginBottom: spacing.sm },
   camera: { height: 220, borderRadius: radii.md, overflow: "hidden" },
   input: {
@@ -219,8 +200,9 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radii.sm,
     color: colors.text,
-    padding: spacing.sm,
+    padding: spacing.md,
     fontSize: 13,
+    minHeight: 48,
   },
   safetyBox: {
     marginTop: spacing.md,
@@ -232,7 +214,6 @@ const styles = StyleSheet.create({
   },
   safetyTitle: { color: colors.info, fontWeight: "800", fontSize: 13 },
   safetyCode: {
-    fontFamily: "Courier",
     fontSize: 26,
     fontWeight: "800",
     color: colors.text,
@@ -240,24 +221,16 @@ const styles = StyleSheet.create({
     marginVertical: spacing.sm,
   },
   success: { color: colors.success, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
-  error: { color: colors.danger, fontSize: 12, marginTop: spacing.sm },
+  error: { color: colors.dangerText, fontSize: 12, marginTop: spacing.sm },
   deviceRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
     paddingVertical: spacing.sm,
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  deviceInfo: { flex: 1 },
+  deviceInfo: { flex: 1, flexShrink: 1 },
   deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },
-  revokeBtn: {
-    backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
-    borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-  },
-  revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
 });
