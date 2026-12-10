@@ -587,7 +587,7 @@
            as a live seam. -->
       <span
         data-commit-split-divider
-        class="w-px shrink-0 self-stretch bg-white/40 {commitDisabled ? 'opacity-40' : ''}"
+        class="w-px shrink-0 self-stretch bg-onAccent/40 {commitDisabled ? 'opacity-40' : ''}"
         aria-hidden="true"
       ></span>
       <div class="flex shrink-0 self-stretch">

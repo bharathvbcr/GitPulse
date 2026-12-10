@@ -341,7 +341,9 @@
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <div class="mx-3 mt-2 shrink-0">
+        <p class="gp-notice text-meta" data-tone="danger" role="alert">Mavi couldn't reach its host: {initError}</p>
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}

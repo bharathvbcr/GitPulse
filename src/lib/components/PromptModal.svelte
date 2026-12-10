@@ -115,14 +115,15 @@
             {options.cancelLabel ?? "Cancel"}
           </button>
           {#if options.mode === "confirm" && options.alternateLabel}
-            <button type="button" onclick={() => completePrompt(ALTERNATE_ANSWER)} class="gp-btn-danger">
+            <button type="button" onclick={() => completePrompt(ALTERNATE_ANSWER)} class="gp-btn" data-variant="danger">
               {options.alternateLabel}
             </button>
           {/if}
           <button
             bind:this={confirmEl}
             type="submit"
-            class={isConfirm && options.mode === "confirm" && options.destructive ? "gp-btn-danger" : "gp-btn-primary"}
+            class="gp-btn"
+            data-variant={isConfirm && options.mode === "confirm" && options.destructive ? "danger" : "primary"}
           >
             {options.confirmLabel ?? "OK"}
           </button>

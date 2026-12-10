@@ -1164,7 +1164,7 @@
           type="button"
           onclick={saveChanges}
           disabled={isSaving || !hasUnsavedChanges}
-          class="gp-btn-primary px-3! flex items-center gap-1 text-meta" data-size="sm"
+          class="gp-btn gap-1 text-meta" data-variant="primary" data-size="sm"
         >
           {#if isSaving}
             <Loader2 size={12} class="animate-spin" />

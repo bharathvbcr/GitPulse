@@ -40,7 +40,49 @@
       "file": "src/lib/components/HarnessBadge.svelte",
       "term": "<select>",
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/WallpaperSettings.svelte",
+      "reason": "Media overlay badge ('Video') drawn over arbitrary user-supplied video thumbnails needs fixed white text on a dark translucent pill regardless of theme."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/Toggle.svelte",
+      "reason": "The switch knob's fixed bg-white is an intentional physical thumb color on both light and dark tracks (pinned by Toggle.test.ts)."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/RepoLogo.svelte",
+      "reason": "Repository initials sit over fixed saturated TAB_COLOR_INK tile backgrounds that require fixed white text in both themes."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/RepoLogoChoices.svelte",
+      "reason": "Repository initials choice swatch sits over fixed saturated TAB_COLOR_INK backgrounds that require fixed white text in both themes."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/CommitRow.svelte",
+      "reason": "AuthorAvatar initials sit over deterministic saturated avatar colors that require fixed white text in both themes."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/CommitDetails.svelte",
+      "reason": "AuthorAvatar initials sit over deterministic saturated avatar colors that require fixed white text in both themes."
+    },
+    {
+      "rule": 3,
+      "file": "src/lib/components/GraphNodeTooltip.svelte",
+      "reason": "AuthorAvatar initials sit over deterministic saturated avatar colors that require fixed white text in both themes."
     }
   ],
-  "deferred": []
+  "deferred": [
+    {
+      "file": "src/app.css",
+      "rules": [18],
+      "owner": "Wave 2 cleanup",
+      "reason": "Legacy Wave 1 aliases (gp-btn-primary, gp-btn-danger, gp-notice-error, gp-notice-warn) have all call sites migrated and remain defined in src/app.css until a dedicated cleanup removes them and updates Wave 1 contract tests."
+    }
+  ]
 }
