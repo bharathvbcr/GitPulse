@@ -5,8 +5,8 @@
 //! path as the canonical tool: same schema, same refusals, same answer,
 //! nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
 //! listing all 80 `gitpulse_*` aliases and 5 `waylode_codeintel_*` aliases
-//! alongside the 92 canonical tools, and `WAYLODE_MCP_NO_DEVMAP=1` suppressing
-//! both the 12 embedded `devmap_*` tools and the 5 overlapping
+//! alongside the 95 canonical tools, and `WAYLODE_MCP_NO_DEVMAP=1` suppressing
+//! both the 15 embedded `devmap_*` tools and the 5 overlapping
 //! `waylode_codeintel_*` aliases.
 
 use super::*;
