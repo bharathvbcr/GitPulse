@@ -157,6 +157,31 @@ function countLive(rows: readonly AgentRow[]): number {
   return live;
 }
 
+function countAttention(rows: readonly AgentRow[]): number {
+  let count = 0;
+  const walk = (row: AgentRow) => {
+    if (row.attention.some((reason) => ASKS.has(reason))) count += 1;
+    for (const child of row.children) walk(child);
+  };
+  for (const row of rows) walk(row);
+  return count;
+}
+
+/** Number of agent rows asking for the reader in a specific repository. */
+export function repoAttentionCount(
+  plane: AgentPlane,
+  repoPath: string,
+  paths: PathIdentityOptions,
+): number {
+  if (!repoPath) return 0;
+  return countAttention(scopeToRepository(plane.roots, repoPath, paths));
+}
+
+/** Number of agent rows asking for the reader across all repositories. */
+export function totalAttentionCount(plane: AgentPlane): number {
+  return countAttention(plane.roots);
+}
+
 /**
  * The probe that read `repoPath`: the one for its own path, or the one for the
  * repository it is a worktree of (a sweep reads each repository once, at its

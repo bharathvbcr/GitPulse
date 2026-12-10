@@ -9,7 +9,6 @@
   const view = "work" as const;
   import WorkOverviewPane from "./WorkOverviewPane.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
-  const loadTasks = () => import("./RepositoryTasks.svelte");
 
   /**
    * Work: everything in flight, and the surfaces that act on it.
@@ -62,10 +61,7 @@
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>
-
-    {#if section === "tasks"}
-      <LazyView load={loadTasks} name="repository tasks" props={{ active: section === "tasks" }} />
-    {:else if section === "remote"}
+    {#if section === "remote"}
       <LazyView load={loadGitHub} name="GitHub" />
     {:else if section === "stack"}
       <LazyView load={loadStack} name="the code stack" />

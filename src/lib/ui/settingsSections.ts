@@ -128,3 +128,99 @@ export function isSettingsSectionId(value: unknown): value is SettingsSectionId 
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
 }
+
+/**
+ * The five top-level Settings rail categories.
+ *
+ * Each category groups related sub-sections (`SETTINGS_SECTIONS`) so the left
+ * rail stays scannable in five entries while sub-navigation pills inside each
+ * category give one-click access to every sub-section and preserve all 16
+ * deep-linkable section anchors.
+ */
+export const SETTINGS_CATEGORY_IDS = [
+  "appearance-layout",
+  "views-features",
+  "git-code",
+  "agents-terminal",
+  "system-security",
+] as const;
+
+export type SettingsCategoryId = (typeof SETTINGS_CATEGORY_IDS)[number];
+
+export interface SettingsCategory {
+  readonly id: SettingsCategoryId;
+  readonly label: string;
+  readonly summary: string;
+  readonly sections: readonly SettingsSectionId[];
+}
+
+export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
+  {
+    id: "appearance-layout",
+    label: "Appearance & Layout",
+    summary: "Theme, colors, typography, window chrome, and portable workspace profiles.",
+    sections: ["appearance", "layout", "profiles"],
+  },
+  {
+    id: "views-features",
+    label: "Views & Features",
+    summary: "Header views, disabled features, declarative mods, and custom keybindings.",
+    sections: ["views", "features", "mods", "keybindings"],
+  },
+  {
+    id: "git-code",
+    label: "Git & Code",
+    summary: "Commit graph layout, diff rendering, code display, and automatic repository analysis.",
+    sections: ["graph", "diff", "analysis"],
+  },
+  {
+    id: "agents-terminal",
+    label: "Agents & Terminal",
+    summary: "Coding agents, MCP, Manvi policy, local models, and integrated terminal settings.",
+    sections: ["agents", "terminal"],
+  },
+  {
+    id: "system-security",
+    label: "System & Security",
+    summary: "Privacy, macOS permissions, repository hygiene, Keep Awake, and app updates.",
+    sections: ["permissions", "hygiene", "awake", "updates"],
+  },
+];
+
+export type SettingsTargetId = SettingsSectionId | SettingsCategoryId;
+
+const SECTION_TO_CATEGORY = new Map<SettingsSectionId, SettingsCategory>(
+  SETTINGS_CATEGORIES.flatMap((category) =>
+    category.sections.map((section) => [section, category] as const),
+  ),
+);
+
+export function isSettingsCategoryId(value: unknown): value is SettingsCategoryId {
+  return (
+    typeof value === "string" &&
+    (SETTINGS_CATEGORY_IDS as readonly string[]).includes(value)
+  );
+}
+
+export function categoryForSection(section: SettingsSectionId): SettingsCategory {
+  return SECTION_TO_CATEGORY.get(section) ?? SETTINGS_CATEGORIES[0];
+}
+
+/**
+ * Resolves either a top-level category id or any legacy 16-section id to its
+ * consolidated `{ category, section }` pair so `openSettingsSection` deep links
+ * and native events continue to land on the exact preference card.
+ */
+export function resolveSettingsTarget(
+  value: unknown,
+): { category: SettingsCategoryId; section: SettingsSectionId } | null {
+  if (isSettingsSectionId(value)) {
+    return { category: categoryForSection(value).id, section: value };
+  }
+  if (isSettingsCategoryId(value)) {
+    const category = SETTINGS_CATEGORIES.find((entry) => entry.id === value);
+    if (!category || category.sections.length === 0) return null;
+    return { category: category.id, section: category.sections[0] };
+  }
+  return null;
+}

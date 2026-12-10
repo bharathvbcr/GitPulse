@@ -99,12 +99,6 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "Pull requests, issues, Actions runs and releases from GitHub, and the commits about to be pushed.",
         paletteCommand: "Open GitHub — pull requests, issues, runs and releases",
       },
-      {
-        id: "tasks",
-        label: "Tasks",
-        summary: "Track this repository's issues, bugs, features and shared tasks on a Kanban board.",
-        paletteCommand: "Open repository Tasks — issues, bugs and features",
-      },
     ],
   },
   mavi: {
@@ -330,9 +324,10 @@ export function resolveSection(id: ViewTab, candidate: unknown): string | null {
 export const RETIRED_SECTIONS: Readonly<Partial<Record<ViewTab, Readonly<Record<string, string>>>>> = {
   // Resolve leads Overview while a merge or rebase is parked. Policy's cards
   // moved to the surfaces that own their subject; the nearest whole page is
-  // Overview, where cleanup and the policy journal live. Both ids point at the
-  // destination directly, because this lookup does not chain.
-  work: { resolve: "overview", policy: "overview" },
+  // Overview, where cleanup and the policy journal live. Tasks consolidated
+  // into the single workspace Tasks tab with a repository/workspace scope toggle.
+  // All ids point at the destination directly, because this lookup does not chain.
+  work: { resolve: "overview", policy: "overview", tasks: "overview" },
   // Secrets became a section of Health: one verdict, one agent bar.
   insights: { secrets: "health" },
   // Search and Blame became toggles inside Explorer (`files/explorerLens.ts`):

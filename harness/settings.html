@@ -504,6 +504,15 @@
         }, 45000);
         const panel = (id) => document.getElementById(`settings-panel-${id}`);
         const tab = (id) => document.getElementById(`settings-tab-${id}`);
+        const category = (id) => document.getElementById(`settings-category-${id}`);
+        const selectSection = async (id, doc = document) => {
+          const { categoryForSection } = await import("../src/lib/ui/settingsSections");
+          const catId = categoryForSection(id).id;
+          doc.getElementById(`settings-category-${catId}`)?.click();
+          await wait(30);
+          doc.getElementById(`settings-tab-${id}`)?.click();
+          await wait(30);
+        };
         const row = (id) => document.querySelector(`[data-setting="${id}"]`);
         const shownRow = (id) => {
           const el = row(id);
@@ -539,20 +548,20 @@
           await until(() => document.querySelector('[role="dialog"]'));
           await harnessStore.refresh();
           check("the settings dialog opens", document.querySelector('[role="dialog"]'));
-          // With no filter typed every category is on the rail, in catalog order
-          // (settingsSections.ts owns the list; a literal count went stale twice).
-          const { SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
-          const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
-          check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_SECTION_IDS.join(","));
-          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
+          // With no filter typed the 5 primary categories are on the rail, in
+          // catalog order (settingsSections.ts owns the list).
+          const { SETTINGS_CATEGORY_IDS } = await import("../src/lib/ui/settingsSections");
+          const railIds = [...document.querySelectorAll('[id^="settings-category-"]')].map((el) => el.id.slice("settings-category-".length));
+          check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_CATEGORY_IDS.join(","));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
-          tab("permissions").click();
+          await selectSection("permissions");
           await wait(60);
+          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
           check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
-          tab("agents").click();
+          await selectSection("agents");
           await wait(60);
           check("selecting Agents shows its panel and hides Appearance", !panel("agents").hidden && panel("appearance").hidden);
           const agents = panel("agents");
@@ -660,7 +669,7 @@
             window.__gpClaudeStatus = status;
             await open(false);
             await open(true);
-            tab("agents").click();
+            await selectSection("agents");
             await wait(120);
           };
           await remountWith({
@@ -850,7 +859,7 @@
           document.body.appendChild(frame);
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
-          inner.getElementById("settings-tab-agents").click();
+          await selectSection("agents", inner);
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
           const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
@@ -904,7 +913,7 @@
           await until(() => window.__gpSteward?.runs === 1 && stewardCard.textContent.includes("Host load and storage are clear") && !stewardRunBtn.disabled);
           check("Run check on the steward card invokes cmd_manvi_steward_run_now and renders the latest check", window.__gpSteward?.runs === 1 && stewardCard.textContent.includes("Host load and storage are clear"));
 
-          tab("appearance").click();
+          await selectSection("appearance");
           await wait(60);
           requestManviFocus("steward");
           await wait(500);
@@ -912,7 +921,7 @@
           await wait(1500);
 
           // Deep links: from another section with a search hiding the card.
-          tab("appearance").click();
+          await selectSection("appearance");
           await typeSearch("dock");
           requestManviFocus("model");
           await wait(500);
@@ -927,7 +936,7 @@
           check("the flash clears by itself", !model.classList.contains("gp-focus-flash"));
 
           // A second request while the dialog is already open.
-          tab("appearance").click();
+          await selectSection("appearance");
           await wait(60);
           requestManviFocus("harness");
           await wait(500);
@@ -936,7 +945,7 @@
           check("only one card flashes at a time", document.querySelectorAll(".gp-focus-flash").length === 1);
 
           // Group pills: what a page holds, before any scrolling.
-          tab("agents").click();
+          await selectSection("agents");
           await wait(60);
           const pillBar = () => document.querySelector("[data-settings-groups]");
           const currentPill = () => pills().find((b) => b.getAttribute("aria-current") === "true");
@@ -955,7 +964,10 @@
           check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
-          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          await selectSection("graph");
+          check("a sub-navigation tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          await selectSection("agents");
+          await wait(60);
           body().scrollTop = 0;
           pill("Host load").click();
           await wait(400);
@@ -990,10 +1002,10 @@
           check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
           await typeSearch("");
           check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
+          await selectSection("updates");
           await wait(60);
           check("a page that is one group has no bar", !pillBar());
-          tab("terminal").click();
+          await selectSection("terminal");
           await wait(400);
           check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
@@ -1002,10 +1014,10 @@
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
-          tab("profiles").click();
+          await selectSection("profiles");
           await wait(400);
           check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
-          tab("agents").click();
+          await selectSection("agents");
           await wait(60);
           await wait(1500);
 
