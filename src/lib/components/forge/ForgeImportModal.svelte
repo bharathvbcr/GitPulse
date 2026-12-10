@@ -9,12 +9,14 @@
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgeListPage,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import { dedupeByKey, formatRemoteCount, formatRemoteSummary } from "../../github/pagination";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -51,6 +53,8 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgePaging = $state(false);
+  let forgePagingError = $state<string | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -63,6 +67,11 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerHasMore = $state(false);
+  let trackerNextCursor = $state<string | null>(null);
+  let trackerTotal = $state<number | null>(null);
+  let trackerPaging = $state(false);
+  let trackerPagingError = $state<string | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
 
   $effect(() => {
@@ -123,6 +132,7 @@
     busy = true;
     error = null;
     notice = null;
+    forgePagingError = null;
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
@@ -131,6 +141,31 @@
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreForgePrs() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || forgePaging) return;
+    forgePaging = true;
+    forgePagingError = null;
+    try {
+      const page = await loadForgeListPage({
+        repo: ref,
+        section: "prs",
+        cursor: forgeContext.prs_next_cursor ?? null,
+      });
+      forgeContext = {
+        ...forgeContext,
+        pull_requests: dedupeByKey(forgeContext.pull_requests, page.pull_requests, (pr) => pr.number),
+        prs_truncated: page.has_more,
+        prs_total: page.total_count ?? forgeContext.prs_total ?? null,
+        prs_next_cursor: page.next_cursor,
+      };
+    } catch (err) {
+      forgePagingError = formatError(err);
+    } finally {
+      forgePaging = false;
     }
   }
 
@@ -157,8 +192,9 @@
     busy = true;
     error = null;
     notice = null;
+    trackerPagingError = null;
     try {
-      const items =
+      const page =
         trackerKind === "linear"
           ? await importLinearIssues(linearTeamKey || null, fetchLimit)
           : await importJiraIssues({
@@ -167,13 +203,48 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = page.items;
+      trackerHasMore = page.has_more;
+      trackerNextCursor = page.next_cursor;
+      trackerTotal = page.total_count;
+      selectedIds = new Set(page.items.map((item) => item.id));
+      notice = `Fetched ${page.items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreTrackerIssues() {
+    if (trackerPaging || !trackerHasMore) return;
+    trackerPaging = true;
+    trackerPagingError = null;
+    try {
+      const page =
+        trackerKind === "linear"
+          ? await importLinearIssues(linearTeamKey || null, fetchLimit, trackerNextCursor)
+          : await importJiraIssues({
+              siteBaseUrl: jiraBaseUrl,
+              jql: jiraJql,
+              email: jiraEmail || null,
+              limit: fetchLimit,
+              cursor: trackerNextCursor,
+            });
+      const prevIds = new Set(fetchedTasks.map((t) => t.id));
+      fetchedTasks = dedupeByKey(fetchedTasks, page.items, (t) => t.id);
+      trackerHasMore = page.has_more;
+      trackerNextCursor = page.next_cursor;
+      trackerTotal = page.total_count ?? trackerTotal;
+      const nextSelected = new Set(selectedIds);
+      for (const item of page.items) {
+        if (!prevIds.has(item.id)) nextSelected.add(item.id);
+      }
+      selectedIds = nextSelected;
+    } catch (err) {
+      trackerPagingError = formatError(err);
+    } finally {
+      trackerPaging = false;
     }
   }
 
@@ -314,7 +385,7 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {formatRemoteCount(forgeContext.pull_requests.length, forgeContext.prs_total, forgeContext.prs_truncated ?? false)} open · {formatRemoteCount(forgeContext.issues.length, forgeContext.issues_total, forgeContext.issues_truncated)} issue(s) · {formatRemoteCount(forgeContext.workflow_runs.length, forgeContext.runs_total, forgeContext.runs_truncated ?? false)} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -341,6 +412,43 @@
                     </li>
                   {/each}
                 </ul>
+                {#if forgeContext.prs_truncated || forgePagingError}
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="forge-prs-pagination-footer">
+                    <span class="font-mono">
+                      {formatRemoteSummary(forgeContext.pull_requests.length, forgeContext.prs_total, forgeContext.prs_truncated ?? false)} {forgePrNoun(manualKind).toLowerCase()}s
+                    </span>
+                    {#if forgePagingError}
+                      <div class="flex min-w-0 items-center gap-2 text-danger" role="alert">
+                        <span class="min-w-0 truncate">{forgePagingError}</span>
+                        <button
+                          type="button"
+                          class="gp-btn shrink-0"
+                          data-size="sm"
+                          disabled={forgePaging}
+                          onclick={() => void handleLoadMoreForgePrs()}
+                          data-testid="forge-retry-more-prs"
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    {:else}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={forgePaging}
+                        onclick={() => void handleLoadMoreForgePrs()}
+                        data-testid="forge-load-more-prs"
+                      >
+                        {#if forgePaging}
+                          <span class="inline-flex items-center gap-1.5"><LoaderCircle size={11} class="animate-spin" /> Loading…</span>
+                        {:else}
+                          Load more
+                        {/if}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
@@ -397,7 +505,7 @@
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
                 <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <input type="number" min="1" max="100" class="gp-field w-16" bind:value={fetchLimit} />
               </label>
             </div>
 
@@ -470,6 +578,43 @@
                   </li>
                 {/each}
               </ul>
+              {#if trackerHasMore || trackerPagingError}
+                <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="tracker-pagination-footer">
+                  <span class="font-mono">
+                    {formatRemoteSummary(fetchedTasks.length, trackerTotal, trackerHasMore)} issues
+                  </span>
+                  {#if trackerPagingError}
+                    <div class="flex min-w-0 items-center gap-2 text-danger" role="alert">
+                      <span class="min-w-0 truncate">{trackerPagingError}</span>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-size="sm"
+                        disabled={trackerPaging}
+                        onclick={() => void handleLoadMoreTrackerIssues()}
+                        data-testid="tracker-retry-more-btn"
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  {:else}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={trackerPaging}
+                      onclick={() => void handleLoadMoreTrackerIssues()}
+                      data-testid="tracker-load-more-btn"
+                    >
+                      {#if trackerPaging}
+                        <span class="inline-flex items-center gap-1.5"><LoaderCircle size={11} class="animate-spin" /> Loading…</span>
+                      {:else}
+                        Load more
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         {/if}

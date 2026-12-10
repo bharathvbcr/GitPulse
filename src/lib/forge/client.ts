@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestInfo, WorkflowRunInfo } from "../github/types";
+import type { IssueInfo } from "../ops/model";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -45,6 +46,25 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+export type ForgeListSection = "prs" | "issues" | "runs";
+
+export interface ForgeListPage {
+  section: ForgeListSection;
+  pull_requests: PullRequestInfo[];
+  issues: IssueInfo[];
+  workflow_runs: WorkflowRunInfo[];
+  total_count: number | null;
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+export interface TrackerIssuePage {
+  items: WorkbenchImportedTask[];
+  has_more: boolean;
+  next_cursor: string | null;
+  total_count: number | null;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -69,6 +89,20 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
+export function loadForgeListPage(params: {
+  repo: ForgeRepoRef;
+  section: ForgeListSection;
+  cursor?: string | null;
+  pageSize?: number;
+}): Promise<ForgeListPage> {
+  return invoke<ForgeListPage>("cmd_forge_list_page", {
+    repo: params.repo,
+    section: params.section,
+    cursor: params.cursor ?? null,
+    pageSize: params.pageSize ?? null,
+  });
+}
+
 export function postForgeNote(
   repo: ForgeRepoRef,
   prNumber: number,
@@ -84,10 +118,12 @@ export function postForgeNote(
 export function importLinearIssues(
   teamKey: string | null | undefined,
   limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+  cursor?: string | null,
+): Promise<TrackerIssuePage> {
+  return invoke<TrackerIssuePage>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
+    cursor: cursor?.trim() ? cursor.trim() : null,
   });
 }
 
@@ -96,12 +132,14 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+  cursor?: string | null;
+}): Promise<TrackerIssuePage> {
+  return invoke<TrackerIssuePage>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,
     limit: params.limit ?? 20,
+    cursor: params.cursor?.trim() ? params.cursor.trim() : null,
   });
 }
 

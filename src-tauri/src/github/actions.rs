@@ -44,6 +44,10 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
 
@@ -54,9 +58,28 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error,
         }
     }
+}
+
+/// One page of GitHub Actions workflows returned by the REST listing endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowsPage {
+    pub items: Vec<WorkflowInfo>,
+    pub total_count: Option<u64>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowRestResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +94,7 @@ struct GhWorkflow {
 }
 
 /// Leading argv for `gh workflow list`, before the repo-pinning flags.
+#[allow(dead_code)]
 fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "workflow",
@@ -118,10 +142,76 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
-    let mut args = workflow_list_leading_args(&fetch_limit);
-    args.extend(super::gh_repo_flags(remote));
+/// Parses a REST `GET /repos/{owner}/{name}/actions/workflows` response into a
+/// [`WorkflowsPage`] carrying GitHub's `total_count` and next page number cursor.
+pub fn parse_workflow_rest_page(
+    stdout: &[u8],
+    page: u32,
+    page_size: usize,
+) -> Result<WorkflowsPage, String> {
+    let parsed: GhWorkflowRestResponse = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflow API output: {error}"))?;
+    let items: Vec<WorkflowInfo> = parsed
+        .workflows
+        .into_iter()
+        .map(|wf| WorkflowInfo {
+            id: wf.id,
+            name: if wf.name.trim().is_empty() {
+                workflow_file_label(&wf.path)
+            } else {
+                wf.name
+            },
+            path: wf.path,
+            state: wf.state,
+        })
+        .collect();
+    let loaded_so_far = u64::from(page.saturating_sub(1))
+        .saturating_mul(page_size as u64)
+        .saturating_add(items.len() as u64);
+    let has_more = match parsed.total_count {
+        Some(total) => !items.is_empty() && loaded_so_far < total,
+        None => items.len() >= page_size,
+    };
+    let next_cursor = has_more.then(|| (page.saturating_add(1)).to_string());
+    Ok(WorkflowsPage {
+        items,
+        total_count: parsed.total_count,
+        has_more,
+        next_cursor,
+    })
+}
+
+/// Parses a REST page cursor (positive 1-based page integer) for GitHub Actions listings.
+pub(crate) fn parse_rest_page_cursor(cursor: Option<&str>) -> Result<u32, CommandError> {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1);
+    };
+    let page: u32 = raw.parse().map_err(|_| {
+        CommandError::from("Invalid pagination cursor: expected positive page number")
+    })?;
+    if page == 0 {
+        return Err(CommandError::from(
+            "Invalid pagination cursor: page number must be at least 1",
+        ));
+    }
+    Ok(page)
+}
+
+/// Fetches one page of GitHub Actions workflows via `gh api` REST so `total_count`
+/// and subsequent pages are available.
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<WorkflowsPage, CommandError> {
+    let page = parse_rest_page_cursor(cursor)?;
+    let cap = page_size.clamp(1, 100);
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={cap}&page={page}",
+        remote.owner, remote.name
+    );
+    let mut args = vec!["api".to_string(), endpoint];
+    args.extend(super::api_host_flags(remote));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[])?;
     if !stdout.success {
@@ -132,7 +222,12 @@ pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool
             err.trim().to_string().into()
         });
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_rest_page(&stdout.stdout, page, cap).map_err(CommandError::from)
+}
+
+pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let page = list_workflows_page(remote, None, WORKFLOW_DISPLAY_LIMIT)?;
+    Ok((page.items, page.has_more))
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -292,12 +387,14 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+    match list_workflows_page(&remote, None, WORKFLOW_DISPLAY_LIMIT) {
+        Ok(page) => WorkflowsReport {
             available: true,
             cli_present: true,
-            workflows,
-            truncated,
+            workflows: page.items,
+            truncated: page.has_more,
+            total_count: page.total_count,
+            next_cursor: page.next_cursor,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
@@ -443,5 +540,48 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn rest_workflow_page_parses_total_count_and_next_cursor() {
+        let body = serde_json::json!({
+            "total_count": 75,
+            "workflows": [
+                { "id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active" },
+                { "id": 2, "name": "", "path": ".github/workflows/release.yml", "state": "active" }
+            ]
+        });
+        let page = parse_workflow_rest_page(&serde_json::to_vec(&body).unwrap(), 1, 50).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[1].name, "release.yml");
+        assert_eq!(page.total_count, Some(75));
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+
+        let last = parse_workflow_rest_page(&serde_json::to_vec(&body).unwrap(), 2, 50).unwrap();
+        assert!(last.has_more);
+        assert_eq!(last.next_cursor.as_deref(), Some("3"));
+
+        let done_body = serde_json::json!({
+            "total_count": 52,
+            "workflows": [
+                { "id": 51, "name": "A", "path": ".github/workflows/a.yml", "state": "active" },
+                { "id": 52, "name": "B", "path": ".github/workflows/b.yml", "state": "active" }
+            ]
+        });
+        let done =
+            parse_workflow_rest_page(&serde_json::to_vec(&done_body).unwrap(), 2, 50).unwrap();
+        assert!(!done.has_more);
+        assert_eq!(done.next_cursor, None);
+    }
+
+    #[test]
+    fn rest_page_cursor_rejects_zero_and_non_numeric() {
+        assert_eq!(parse_rest_page_cursor(None).unwrap(), 1);
+        assert_eq!(parse_rest_page_cursor(Some("  ")).unwrap(), 1);
+        assert_eq!(parse_rest_page_cursor(Some("3")).unwrap(), 3);
+        assert!(parse_rest_page_cursor(Some("0")).is_err());
+        assert!(parse_rest_page_cursor(Some("-1")).is_err());
+        assert!(parse_rest_page_cursor(Some("abc")).is_err());
     }
 }
