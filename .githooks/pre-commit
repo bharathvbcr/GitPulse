@@ -38,3 +38,143 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+repo_root=$(git rev-parse --show-toplevel)
+
+# 1. Scan staged added lines for high-confidence credentials (pure POSIX/bash so
+#    unrelated commits never spawn bun, node, or rustfmt).
+secret_pattern='-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|xox[baprs]-[0-9A-Za-z-]{10,}|[sr]k_live_[0-9A-Za-z]{24,}|AIza[0-9A-Za-z_-]{35}|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}'
+
+check_staged_secrets() {
+  local diff_output
+  diff_output=$(git diff --cached --unified=0 --no-color --diff-filter=ACMR || true)
+  [ -z "$diff_output" ] && return 0
+
+  # Fast path: extract added lines (excluding +++ headers) and check for matches.
+  # Avoid `grep -q` in a pipeline under `set -o pipefail` (SIGPIPE on large diffs).
+  local added_lines
+  added_lines=$(printf '%s\n' "$diff_output" | grep -E '^\+([^+]|$)' || true)
+  [ -z "$added_lines" ] && return 0
+  if ! printf '%s\n' "$added_lines" | grep -E -e "$secret_pattern" >/dev/null; then
+    return 0
+  fi
+
+  local current_file=""
+  local line clean_line
+  local -a matched_files=()
+  while IFS= read -r line; do
+    clean_line=${line%$'\r'}
+    case "$clean_line" in
+      "+++ b/"*)
+        current_file=${clean_line#"+++ b/"}
+        ;;
+      "+++"*)
+        ;;
+      "+"*)
+        if printf '%s\n' "${clean_line#+}" | grep -E -e "$secret_pattern" >/dev/null; then
+          local seen=0
+          local existing
+          if [ "${#matched_files[@]}" -gt 0 ]; then
+            for existing in "${matched_files[@]}"; do
+              if [ "$existing" = "$current_file" ]; then
+                seen=1
+                break
+              fi
+            done
+          fi
+          if [ "$seen" -eq 0 ]; then
+            matched_files+=("${current_file:-<staged diff>}")
+          fi
+        fi
+        ;;
+    esac
+  done <<< "$diff_output"
+
+  echo "pre-commit: refusing commit — high-confidence secret pattern detected in staged diff:" >&2
+  local f
+  for f in "${matched_files[@]}"; do
+    echo "  - $f" >&2
+  done
+  echo "Remove the credential from staged changes (and rotate it if exposed), then restage." >&2
+  echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+  return 1
+}
+
+check_staged_secrets
+
+# 2. Classify staged files (excluding deletions) to run only matching checks.
+rs_files=()
+has_frontend=0
+has_workflows=0
+
+while IFS= read -r -d '' file; do
+  [ -z "$file" ] && continue
+  base=${file##*/}
+  case "$file" in
+    *.rs)
+      rs_files+=("$file")
+      ;;
+    .github/workflows/*.yml | .github/workflows/*.yaml)
+      has_workflows=1
+      ;;
+  esac
+  case "$file" in
+    *.ts | *.svelte | *.js | *.css)
+      has_frontend=1
+      ;;
+  esac
+  case "$base" in
+    tsconfig*.json)
+      has_frontend=1
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+# 3. Rust formatting check on staged .rs files.
+if [ "${#rs_files[@]}" -gt 0 ]; then
+  if ! command -v rustfmt >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt is required to check staged .rs files." >&2
+    echo "Install it with: rustup component add rustfmt" >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+  if ! (cd "$repo_root" && rustfmt --check --edition 2021 "${rs_files[@]}"); then
+    echo "pre-commit: Rust formatting check failed for staged .rs files." >&2
+    echo "Run 'cargo fmt --manifest-path src-tauri/Cargo.toml' (or 'rustfmt <files>') and restage." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+fi
+
+# 4. Frontend typecheck and design-lint gate when package.json is present.
+if [ "$has_frontend" -eq 1 ] && [ -f "$repo_root/package.json" ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "pre-commit: bun is required to run frontend checks for staged files." >&2
+    echo "Install Bun or bypass deliberately with: git commit --no-verify" >&2
+    exit 1
+  fi
+  if ! (cd "$repo_root" && bun run check); then
+    echo "pre-commit: frontend check failed ('bun run check'). Fix the errors above and restage." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+  if ! (cd "$repo_root" && bun run design:gate); then
+    echo "pre-commit: design lint gate failed ('bun run design:gate'). Fix the violations above and restage." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+fi
+
+# 5. GitHub Actions workflow check when package.json is present.
+if [ "$has_workflows" -eq 1 ] && [ -f "$repo_root/package.json" ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "pre-commit: bun is required to run workflow checks for staged workflow files." >&2
+    echo "Install Bun or bypass deliberately with: git commit --no-verify" >&2
+    exit 1
+  fi
+  if ! (cd "$repo_root" && bun run check:workflows); then
+    echo "pre-commit: workflow check failed ('bun run check:workflows'). Fix the workflow issues above and restage." >&2
+    echo "Bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+fi

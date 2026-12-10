@@ -100,6 +100,22 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Git hooks and local pre-commit checks
+
+`bun install --frozen-lockfile` (via `prepare`) and `.devcontainer/setup.sh`
+automatically run `scripts/install-git-hooks.mjs` to set local
+`core.hooksPath` to `.githooks` (skipping CI, non-Git builds, and custom
+`core.hooksPath` overrides). Run `bun run hooks:install` to configure hooks
+manually in any local checkout.
+
+`.githooks/pre-commit` validates non-fixture author/committer identities, scans
+staged diffs for high-confidence secrets, and runs staged-file-scoped checks.
+Run them directly when debugging a hook failure:
+
+- Staged Rust files (`.rs`): `rustfmt --check --edition 2021 <files>` (format with `cargo fmt --manifest-path src-tauri/Cargo.toml`)
+- Staged frontend files (`.ts`, `.svelte`, `.js`, `.css`, `tsconfig*.json`): `bun run check` and `bun run design:gate`
+- Staged workflow files (`.github/workflows/*.yml`): `bun run check:workflows`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
