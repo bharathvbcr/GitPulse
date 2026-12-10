@@ -1,7 +1,7 @@
 <script lang="ts">
   import { repoStore } from "../stores/repoStore";
   import type { ViewTab } from "../repos/persist";
-  import { activeSectionFor, sectionsFor, VIEW_REGISTRY } from "../views/viewRegistry";
+  import { activeSectionFor, sectionsFor, viewLabel } from "../views/viewRegistry";
   import { visibleSectionsFor } from "../views/viewVisibility";
   import { interfaceStore } from "../stores/interfaceStore";
   import { destinationGuide, tipGuideDescId, tipGuideKey } from "../views/viewGuide";
@@ -69,7 +69,7 @@
   });
   const active = $derived(activeSectionFor(view, $repoStore.viewSections));
   const activeIndex = $derived(Math.max(0, sections.findIndex((s) => s.id === active)));
-  const groupLabel = $derived(VIEW_REGISTRY[view].label);
+  const groupLabel = $derived(viewLabel(view, $interfaceStore.terminologyMode));
 
   let list: HTMLDivElement | undefined = $state();
 

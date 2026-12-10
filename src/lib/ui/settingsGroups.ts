@@ -1,5 +1,6 @@
 import { SETTINGS_CATALOG, type SettingEntry } from "./settingsCatalog";
 import type { SettingsSectionId } from "./settingsSections";
+import { productCopy } from "./copy/productCopy";
 
 /**
  * The groups each Settings page is laid out in, in page order.
@@ -54,7 +55,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-scrollback",
     ],
   },
-  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+  { section: "appearance", label: "Interface", settings: ["terminology-mode", "timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
   {
     section: "layout",
@@ -127,7 +128,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: productCopy().settingsMeta.externalToolsGroupLabel, settings: ["external-tools"] },
 
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },

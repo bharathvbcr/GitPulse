@@ -30,13 +30,13 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
     concept: "The indexed code graph",
     say: "code map",
     never: ["code graph", "repo map", "devmap", "codeintel"],
-    note: 'The Code → Map section keeps the label "Map". "DevMap" names the CLI only in Settings → Agents.',
+    note: 'The Code → Map section keeps the label "Map". Technical mode in src/lib/ui/copy/productCopy.ts reveals the DevMap CLI name in place; raw codenames are blocked outside productCopy.ts by scripts/product-vocabulary-contract.test.ts.',
   },
   {
     concept: "The policy tool",
-    say: "Manvi",
+    say: "Policy checks",
     never: ["MANVI"],
-    note: 'Written "Manvi policy" in sentences.',
+    note: 'Plain mode says "Policy checks"; Technical mode in src/lib/ui/copy/productCopy.ts reveals "Manvi".',
   },
   {
     concept: "Waylode's own gate",

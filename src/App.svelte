@@ -16,6 +16,7 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
+  import { productCopy } from "./lib/ui/copy/productCopy";
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
@@ -2022,13 +2023,14 @@
     />
 
     {#if $showFirstRunCard}
+      {@const firstRunCopy = productCopy($interfaceStore.terminologyMode).onboarding}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
+        <div class="text-xs font-semibold text-textPrimary mb-1">{firstRunCopy.firstRunTitle}</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          {firstRunCopy.firstRunBody}
         </p>
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">
@@ -2037,7 +2039,7 @@
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "explain")}
           >
-            Install DevCouncil &amp; Manvi
+            {firstRunCopy.firstRunInstallCta}
           </button>
           <button
             type="button"

@@ -19,7 +19,9 @@
    *   instead of showing an empty, reassuring list.
    */
   import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { productCopy } from "../ui/copy/productCopy";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";
   import {
@@ -43,6 +45,7 @@
   let loading = $state(false);
 
   const health = $derived(report ? healthSummary(report) : null);
+  const panelCopy = $derived(productCopy($interfaceStore.terminologyMode).analysisSuitePanel);
 
   async function refresh() {
     if (loading) return;
@@ -52,7 +55,7 @@
       loadError = null;
     } catch (error) {
       report = null;
-      const copy = describeFailure({ verb: "check", object: "the DevCouncil components" }, error);
+      const copy = describeFailure({ verb: "check", object: panelCopy.checkFailureObject }, error);
       loadError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
     } finally {
       loading = false;
@@ -75,7 +78,7 @@
 
 <div class="space-y-2" data-testid="devcouncil-suite">
   <div class="flex items-center justify-between gap-2">
-    <h4 class="text-textPrimary text-meta font-medium">DevCouncil components</h4>
+    <h4 class="text-textPrimary text-meta font-medium">{panelCopy.heading}</h4>
     <div class="flex items-center gap-1.5">
       {#if report && !report.suite.complete}
         <button

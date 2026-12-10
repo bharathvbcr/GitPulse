@@ -22,6 +22,8 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { productCopy } from "../ui/copy/productCopy";
   import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
   import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
@@ -37,10 +39,15 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
 
   type ReflogMode = "reflog" | "ops";
-  const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
-    { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
-  ];
+  const reflogCopy = $derived(productCopy($interfaceStore.terminologyMode).reflog);
+  const modeOptions = $derived<readonly { value: ReflogMode; label: string; title: string }[]>([
+    {
+      value: "reflog",
+      label: $interfaceStore.terminologyMode === "technical" ? "HEAD moves" : "Branch moves",
+      title: reflogCopy.headerPrefix,
+    },
+    { value: "ops", label: "Agent ops", title: reflogCopy.agentOpsTooltip },
+  ]);
 
   const REFLOG_ENTRY_LIMIT = 200;
   const OP_LIST_LIMIT = 50;
@@ -315,7 +322,7 @@
     <SettingSegment
       ariaLabel="Reflog source"
       size="sm"
-      options={MODE_OPTIONS}
+      options={modeOptions}
       value={mode}
       onselect={selectMode}
     />
@@ -329,7 +336,7 @@
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        {reflogCopy.headerPrefix} · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -350,20 +357,20 @@
     {:else if entries.length === 0}
       <EmptyState
         icon={History}
-        title="No reflog entries"
+        title={reflogCopy.emptyTitle}
         hint="Reference updates (commits, checkouts, resets, merges) will appear here."
       />
     {:else if shown.length === 0}
       <EmptyState
         icon={History}
-        title="No reflog entries match"
+        title={reflogCopy.emptyFilterTitle}
         hint="The commit filter narrows the entries already loaded. Clear it to see them all."
       />
     {:else}
       {#if entries.length >= REFLOG_ENTRY_LIMIT}
         <div class="shrink-0 px-3 pt-2">
           <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
+            {reflogCopy.truncatedNotice}
           </div>
         </div>
       {/if}
@@ -488,7 +495,7 @@
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          hint={reflogCopy.agentOpsEmptyHint}
         />
       {:else if shownOps.length === 0}
         <EmptyState

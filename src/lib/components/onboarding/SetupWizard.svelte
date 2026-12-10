@@ -50,9 +50,11 @@
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { copyText } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { bundleInstallTip } from "../../ui/platformCopy";
+  import { productCopy } from "../../ui/copy/productCopy";
   import { t } from "../../i18n/translate";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
@@ -136,6 +138,8 @@
   );
 
   const repoPath = $derived($currentRepoPath);
+  const copy = $derived(productCopy($interfaceStore.terminologyMode));
+  const wizardCopy = $derived(copy.setupWizard);
 
   async function copyInstallCommand() {
     if (!installSpec?.runnable || !installSpec.command) return;
@@ -290,7 +294,7 @@
               {/if}
               <span class="font-mono font-medium">{t}</span>
               <span class="text-micro font-sans opacity-75">
-                {t === "devmap" ? "DevCouncil" : "Agent & Policy"}
+                {t === "devmap" ? wizardCopy.codeMapTabSubtitle : "Agent & Policy"}
               </span>
               {#if rowStatus}
                 <span
@@ -309,7 +313,7 @@
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
-            <p class="gp-label">DevCouncil components</p>
+            <p class="gp-label">{wizardCopy.componentsHeading}</p>
             <div class="grid gap-2 sm:grid-cols-3">
               {#each DEVCOUNCIL_PRESETS as p (p.id)}
                 <button
@@ -331,9 +335,9 @@
           <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
+                <div class="text-meta font-semibold text-textPrimary">{wizardCopy.quickInstallTitle}</div>
                 <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                  {wizardCopy.quickInstallDetail}
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
@@ -368,7 +372,7 @@
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-ok text-meta inline-flex items-center gap-1.5">
                   <Check size={13} />
-                  DevCouncil Analysis suite and Manvi are ready.
+                  {wizardCopy.quickInstallReady}
                 </span>
                 <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("connect")}>
                   Connect agent
@@ -384,7 +388,7 @@
                 >
                   <Download size={12} />
                   {!$status?.devmap?.installed && !$status?.manvi?.installed
-                    ? "Install DevCouncil & Manvi"
+                    ? wizardCopy.quickInstallCta
                     : "Install missing components"}
                 </button>
                 <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
@@ -416,7 +420,7 @@
           <div class="grid gap-2.5">
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
-                <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
+                <div class="font-medium text-textPrimary">{wizardCopy.codeMapCardTitle}</div>
                 <div class="flex items-center gap-1.5">
                   <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
                     {$status?.devmap?.installed ? "Installed" : "Code map"}
@@ -493,8 +497,8 @@
             {:else}
               <div class="text-meta font-medium text-textPrimary">No sibling checkout detected</div>
               <p class="text-meta text-textMuted leading-relaxed">
-                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
-                Clone below only if you want a local checkout (or the full DevCouncil Go host with Gusset beside it).
+                {wizardCopy.sourceNoClonePrefix} (<span class="font-mono">manvi</span>) — Cargo and Go can build from Git directly in the Install step.
+                {wizardCopy.sourceCloneNote}
               </p>
             {/if}
           </div>
@@ -662,7 +666,7 @@
           {#if $wizard.tool === "manvi"}
             <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
               <span>
-                Manvi's profile workbench and verification gates also use <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from DevCouncil's Analysis suite.
+                {wizardCopy.policyAnalysisNotePrefix} <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from the {copy.names.analysisSuite}.
               </span>
               <button
                 type="button"
@@ -683,7 +687,7 @@
               <div class="flex items-center justify-between gap-2">
                 <span class="font-medium text-textPrimary text-meta">
                   {#if $wizard.tool === "devmap" && $wizard.preset === "all"}
-                    Terminal install (Full DevCouncil)
+                    {wizardCopy.terminalInstallFullLabel}
                   {:else}
                     Shell / terminal alternative
                   {/if}

@@ -1,7 +1,13 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
+  import {
+    noSymbolDefinitionMessage,
+    outlineToggleTitle,
+    productCopy,
+  } from "../../ui/copy/productCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { densityStore } from "../../stores/densityStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
@@ -185,7 +191,7 @@
     if (!repo || !symbolName) return;
     const resolved = await resolveSymbolDefinition(repo, symbolName, filePath);
     if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      toastStore.info(noSymbolDefinitionMessage(symbolName, $interfaceStore.terminologyMode));
       return;
     }
     if (resolved.filePath === filePath) {
@@ -1096,7 +1102,7 @@
         aria-pressed={outlineOpen}
         data-testid="code-outline-toggle"
         class="gp-btn py-0.5! px-2! flex items-center gap-1 text-meta {outlineOpen ? 'text-accent bg-accent/15 border-accent/35' : 'text-textMuted hover:text-textPrimary'}"
-        title="Toggle DevMap symbol outline rail ({symbolIntel?.entries.length ?? 0} symbols)"
+        title={outlineToggleTitle(symbolIntel?.entries.length ?? 0, $interfaceStore.terminologyMode)}
       >
         <ListTree size={12} />
         <span>Outline{#if symbolIntel && symbolIntel.entries.length > 0} ({symbolIntel.entries.length}){/if}</span>
@@ -1359,7 +1365,7 @@
             <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
               {#if !symbolIntel || !symbolIntel.available}
                 <p class="px-2 py-2 text-micro text-textMuted">
-                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+                  {symbolIntel?.reason ?? productCopy($interfaceStore.terminologyMode).codeMapIntel.noSymbolsIndexed}
                 </p>
               {:else if symbolIntel.entries.length === 0}
                 <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>

@@ -5,9 +5,11 @@
    * Governs progressive Stage 1 shedding (releasing off-screen GPU terminal
    * contexts, inactive repository graphs, listings, and hidden surfaces) and
    * Stage 2 WebView hibernation while keeping terminal shells and agents alive
-   * inside `gitpulse-ptyd`.
+   * inside the background terminal host.
    */
   import SettingSegment from "./SettingSegment.svelte";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { productCopy } from "../ui/copy/productCopy";
   import { explainError } from "../workbench/client";
   import { loadOnce } from "../settings/loadOnce";
   import type { IdleMemoryMode } from "../runtime/idleShedder";
@@ -80,6 +82,8 @@
   $effect(() => {
     if (active) loader.request();
   });
+
+  const copy = $derived(productCopy($interfaceStore.terminologyMode));
 </script>
 
 <div class="space-y-1.5 text-meta" data-testid="idle-memory-settings">
@@ -95,10 +99,7 @@
     }}
   />
   <p class="text-textMuted text-micro leading-snug" data-testid="idle-memory-note">
-    Balanced (default) frees off-screen GPU contexts and repository caches when unfocused or hidden
-    (Stage 1), then hibernates the idle window after 10 minutes while keeping shells and agent
-    sessions alive in <code>gitpulse-ptyd</code> (Stage 2). Off keeps the window resident;
-    Aggressive sheds faster and hibernates under critical memory pressure.
+    {copy.terminalHostSettings.idleMemoryPrefix}{#if copy.names.terminalHostCode}<code>{copy.names.terminalHostCode}</code>{/if}{copy.terminalHostSettings.idleMemorySuffix}
   </p>
   {#if status && (status.hibernate_count ?? 0) > 0}
     <p class="text-textMuted text-micro leading-snug" data-testid="idle-memory-status">

@@ -28,25 +28,34 @@
     runInstallStack,
   } from "../../tools/onboardingStore";
   import {
-    AGENT_TOOL_HIGHLIGHTS,
+    agentToolHighlights,
     powerTips,
     privacyLayers,
     READY_REPLAY_PATH,
     TASKS_BOARD_COLUMNS,
     TASKS_QUICK_ADD_SAMPLE,
     TOUR_CHAPTERS,
-    WELCOME_PILLARS,
+    welcomePillars,
     workspaceSurfaces,
   } from "../../tools/productTourContent";
   import { observeTourTarget, type TourRect } from "../../tools/productTourTarget";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { hostPlatform } from "../../stores/platformStore";
   import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
+  import {
+    analysisSuiteStatusChip,
+    codeMapStatusChip,
+    policyStatusChip,
+    productCopy,
+    TERMINOLOGY_OPTIONS,
+    TERMINOLOGY_SETTING_COPY,
+  } from "../../ui/copy/productCopy";
   import { fade } from "svelte/transition";
   import { backdropFadeOut } from "../../ui/transitions";
   import { trapFocus } from "../../ui/focusTrap";
   import { LAYERS } from "../../ui/layers";
   import { scrollEdgeFade } from "../../ui/scrollEdgeFade";
-  import { VIEW_REGISTRY } from "../../views/viewRegistry";
+  import { VIEW_REGISTRY, viewLabel, viewSummary } from "../../views/viewRegistry";
   import { featureStore } from "../../features/featureStore";
   import { enabledSectionIds, enabledViews } from "../../features/clamp";
   import type { ViewTab } from "../../repos/persist";
@@ -59,6 +68,7 @@
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
+  import SettingSegment from "../SettingSegment.svelte";
 
   let {
     tour = productTour,
@@ -189,9 +199,18 @@
     const on = new Set(enabledSectionIds(activeView, $featureStore.disabled));
     return (activeViewMeta.sections ?? []).filter((section) => on.has(section.id));
   });
-  const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
+  const terminologyMode = $derived($interfaceStore.terminologyMode);
+  const copy = $derived(productCopy(terminologyMode));
+  const tourTerminologyOptions = TERMINOLOGY_OPTIONS.map((option) => ({
+    value: option.value,
+    label: option.compactLabel,
+    title: option.title,
+  }));
+  const pillars = $derived(welcomePillars(terminologyMode));
+  const toolHighlights = $derived(agentToolHighlights(terminologyMode));
+  const surfaces = $derived(workspaceSurfaces($hostPlatform.os, terminologyMode));
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
-  const tipCards = $derived(powerTips($hostPlatform.os));
+  const tipCards = $derived(powerTips($hostPlatform.os, terminologyMode));
   const notifEntry = $derived(
     permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null,
   );
@@ -480,12 +499,24 @@
             Fleet and Agents, and review local-first permissions.
           </p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {#each WELCOME_PILLARS as pillar (pillar.id)}
+            {#each pillars as pillar (pillar.id)}
               <div class="tour-tile">
                 <div class="text-xs font-semibold text-textPrimary">{pillar.title}</div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{pillar.detail}</p>
               </div>
             {/each}
+          </div>
+          <div class="space-y-1" data-testid="tour-terminology-preference">
+            <div class="tour-tile flex flex-wrap items-center justify-between gap-2 py-2">
+              <span class="text-xs font-semibold text-textPrimary">{TERMINOLOGY_SETTING_COPY.label}</span>
+              <SettingSegment
+                ariaLabel={TERMINOLOGY_SETTING_COPY.walkthroughAriaLabel}
+                options={tourTerminologyOptions}
+                value={terminologyMode}
+                onselect={(mode) => interfaceStore.setTerminologyMode(mode)}
+              />
+            </div>
+            <p class="text-meta text-textMuted">{TERMINOLOGY_SETTING_COPY.walkthroughHint}</p>
           </div>
           <p class="text-xs">
             Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
@@ -521,17 +552,17 @@
                 aria-pressed={!!repositoryPath && repositoryVisible && activeView === view.id}
                 onclick={() => selectView(view.id)}
               >
-                {view.label}
+                {viewLabel(view, terminologyMode)}
               </button>
             {/each}
           </div>
           {#if repositoryPath && repositoryVisible}
             <p role="status">
-              <strong class="text-textPrimary">{activeViewMeta.label}</strong> — {activeViewMeta.summary}
+              <strong class="text-textPrimary">{viewLabel(activeViewMeta, terminologyMode)}</strong> — {viewSummary(activeViewMeta, terminologyMode)}
             </p>
             {#if activeViewSections.length > 0}
-              <div class="space-y-1.5" aria-label="{activeViewMeta.label} sections">
-                <div class="text-xs font-medium text-textPrimary">{activeViewMeta.label} lenses</div>
+              <div class="space-y-1.5" aria-label="{viewLabel(activeViewMeta, terminologyMode)} sections">
+                <div class="text-xs font-medium text-textPrimary">{viewLabel(activeViewMeta, terminologyMode)} lenses</div>
                 <div class="flex flex-wrap gap-1.5">
                   {#each activeViewSections as section (section.id)}
                     <span class="gp-chip" title={section.summary}>{section.label}</span>
@@ -621,7 +652,7 @@
             </p>
           {/if}
           <p class="text-xs">
-            The code map adds code intelligence; Manvi provides policy and agent workflows. Configure either when you need it.
+            {copy.onboarding.tasksFooterNote}
           </p>
         {:else if step === "agents-setup"}
           <p>
@@ -630,20 +661,20 @@
           </p>
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <span class="text-xs font-semibold text-textPrimary">{copy.onboarding.agentsInstallTitle}</span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevCouncil {analysisReadyCount}/4
+                    {analysisSuiteStatusChip(analysisReadyCount, 4, terminologyMode)}
                   </span>
                 {:else if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevMap {devcouncilReady ? "Ready" : "Missing"}
+                    {codeMapStatusChip(devcouncilReady, terminologyMode)}
                   </span>
                 {/if}
                 {#if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"}>
-                    manvi {manviReady ? "Ready" : "Missing"}
+                    {policyStatusChip(manviReady, terminologyMode)}
                   </span>
                 {/if}
               </div>
@@ -660,7 +691,7 @@
               {/if}
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
+                <Check size={15} /> {copy.onboarding.agentsReadyNotice}
               </p>
             {:else}
               <div class="flex flex-wrap items-center gap-2">
@@ -670,7 +701,7 @@
                   disabled={!anyInstallable}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
-                  <Download size={14} /> Install DevCouncil &amp; Manvi
+                  <Download size={14} /> {copy.onboarding.agentsInstallCta}
                 </button>
                 <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
               </div>
@@ -680,7 +711,7 @@
             {/if}
           </div>
           <div class="space-y-2">
-            {#each AGENT_TOOL_HIGHLIGHTS as tool (tool.id)}
+            {#each toolHighlights as tool (tool.id)}
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
               {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}

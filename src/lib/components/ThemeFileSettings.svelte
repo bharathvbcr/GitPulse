@@ -5,6 +5,7 @@
   import { copyText } from "../desktop/clipboard";
   import { saveExport } from "../desktop/saveFile";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { productCopy } from "../ui/copy/productCopy";
   import { sameTheme } from "../ui/appearance/presets";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
   import {
@@ -35,6 +36,7 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
+  const themeFileCopy = $derived(productCopy(prefs.terminologyMode).themeFiles);
   const active = $derived(prefs.customTheme);
   const chosenName = $derived(name.trim() === "" ? "My theme" : name.trim());
 
@@ -243,7 +245,6 @@
   {/if}
 
   <p class="text-micro text-textMuted">
-    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> (and legacy <code>.gitpulse-theme.json</code>) and VS Code
-    <code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering are refused.
+    {themeFileCopy.importPrefix}<code>{themeFileCopy.primaryExtension}</code>{themeFileCopy.legacyCompatibilityPrefix}<code>{themeFileCopy.legacyExtension}</code>{themeFileCopy.importSuffix}<code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering are refused.
   </p>
 </div>

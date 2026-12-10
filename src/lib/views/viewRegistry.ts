@@ -1,4 +1,9 @@
 import type { ViewTab } from "../repos/persist";
+import {
+  DEFAULT_TERMINOLOGY_MODE,
+  productCopy,
+  type TerminologyMode,
+} from "../ui/copy/productCopy";
 
 /**
  * One lens within a view.
@@ -109,10 +114,10 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   },
   mavi: {
     id: "mavi",
-    label: "Mavi",
+    label: productCopy().views.maviLabel,
     summary:
       "Coding agents as conversations: what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
-    paletteCommand: "Open Mavi — agent conversations and their live changes",
+    paletteCommand: productCopy().views.maviPaletteCommand,
     // One pane, no sections: the thread rail, the conversation and the
     // changes column are one subject (a thread) read three ways.
   },
@@ -147,9 +152,8 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   history: {
     id: "history",
     label: "History",
-    summary:
-      "What happened in this repository. The graph, HEAD's moves (the reflog), regression suspects and the selected commit's diff share one selection.",
-    paletteCommand: "Open History — the commit graph, the reflog, suspects and diffs",
+    summary: productCopy().views.historySummary,
+    paletteCommand: productCopy().views.historyPaletteCommand,
     // Renderings of one subject: what happened to this repository. They were
     // separate tabs, and the split cost more than it saved — the Diff view
     // had to grow its own commit picker and file rail purely so the user
@@ -172,8 +176,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "graph",
         label: "Graph",
-        summary:
-          "The commit graph, every movement of HEAD (the reflog) with its recovery points, or the commits ranked as suspects for a symptom. The commit you select is described below whichever list is showing.",
+        summary: productCopy().views.historyGraphSummary,
       },
       {
         id: "diff",
@@ -256,10 +259,45 @@ export function sectionsFor(id: ViewTab): readonly ViewSection[] {
  * every promise made about it. An unknown section id degrades to the view's
  * own name instead of inventing one.
  */
-export function describeDestination(id: ViewTab, section?: string | null): string {
-  const view = VIEW_REGISTRY[id];
+/** View label in the requested terminology mode (defaults to plain language). */
+export function viewLabel(
+  view: ViewTab | ViewDefinition,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): string {
+  const id = typeof view === "string" ? view : view.id;
+  if (id === "mavi") return productCopy(mode).views.maviLabel;
+  return VIEW_REGISTRY[id].label;
+}
+
+/** View summary in the requested terminology mode (defaults to plain language). */
+export function viewSummary(
+  view: ViewTab | ViewDefinition,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): string {
+  const id = typeof view === "string" ? view : view.id;
+  if (id === "history") return productCopy(mode).views.historySummary;
+  return VIEW_REGISTRY[id].summary;
+}
+
+/** View palette command label in the requested terminology mode. */
+export function viewPaletteCommand(
+  view: ViewTab | ViewDefinition,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): string | undefined {
+  const id = typeof view === "string" ? view : view.id;
+  if (id === "mavi") return productCopy(mode).views.maviPaletteCommand;
+  if (id === "history") return productCopy(mode).views.historyPaletteCommand;
+  return VIEW_REGISTRY[id].paletteCommand;
+}
+
+export function describeDestination(
+  id: ViewTab,
+  section?: string | null,
+  mode: TerminologyMode = DEFAULT_TERMINOLOGY_MODE,
+): string {
+  const label = viewLabel(id, mode);
   const found = section ? sectionsFor(id).find((entry) => entry.id === section) : undefined;
-  return found ? `${view.label} → ${found.label}` : view.label;
+  return found ? `${label} → ${found.label}` : label;
 }
 
 /**

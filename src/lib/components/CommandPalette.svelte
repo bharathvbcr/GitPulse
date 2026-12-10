@@ -23,7 +23,7 @@
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
-  import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
+  import { paletteModes, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
 
   /**
@@ -76,7 +76,8 @@
   let parsed = $derived(parsePaletteQuery(query));
   let mode = $derived.by(() => parsed.mode);
   let effectiveSearchText = $derived(parsed.text);
-  let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
+  let activePaletteModes = $derived(paletteModes($interfaceStore.terminologyMode));
+  let currentMode = $derived(activePaletteModes.find(entry => entry.mode === mode) ?? activePaletteModes[0]);
   let repoPath = $derived($currentRepoPath);
   let commands = $derived([
     ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
@@ -108,7 +109,7 @@
   });
 
   function changeMode(next: PaletteMode) {
-    setQuery(PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ">");
+    setQuery(activePaletteModes.find(entry => entry.mode === next)?.prefix ?? ">");
     actionError = null;
     actionNotice = null;
     focusInput();
@@ -331,7 +332,7 @@
 
 {#snippet modesNav()}
   <nav class="palette-modes" aria-label="Search mode">
-    {#each PALETTE_MODES as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
+    {#each activePaletteModes as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
   </nav>
 {/snippet}
 

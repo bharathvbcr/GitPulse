@@ -22,6 +22,11 @@
     brandGradientCss,
   } from "../ui/appearance/brandLogo";
   import { liquidGlassRequirement, shortcutTextLabel } from "../ui/platformCopy";
+  import {
+    TERMINOLOGY_OPTIONS,
+    TERMINOLOGY_SETTING_COPY,
+    type TerminologyMode,
+  } from "../ui/copy/productCopy";
   import { formatTimestamp, type TimestampStyle } from "../ui/timestampStyle";
   import type { BranchRowLayout } from "../sidebar/metrics";
   import Logo from "./Logo.svelte";
@@ -95,6 +100,13 @@
       value: String(rows),
       label: rows.toLocaleString("en-US"),
       title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
+    }));
+
+  const TERMINOLOGY_SEGMENT_OPTIONS: readonly { value: TerminologyMode; label: string; title: string }[] =
+    TERMINOLOGY_OPTIONS.map((option) => ({
+      value: option.value,
+      label: option.label,
+      title: option.title,
     }));
 
   const TIMESTAMP_OPTIONS: readonly { value: TimestampStyle; label: string; title: string }[] = [
@@ -840,10 +852,23 @@
   <!-- Interface -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"])}
+    hidden={!any(["terminology-mode", "timestamps", "branch-rows", "coach-marks", "walkthrough-replay"])}
     data-group="interface"
   >
     <h3 class="gp-label">Interface</h3>
+    <div data-setting="terminology-mode" hidden={!shown("terminology-mode")} class="flex flex-col gap-1.5">
+      <div class="text-meta text-textMuted">{TERMINOLOGY_SETTING_COPY.label}</div>
+      <SettingSegment
+        ariaLabel={TERMINOLOGY_SETTING_COPY.ariaLabel}
+        options={TERMINOLOGY_SEGMENT_OPTIONS}
+        value={prefs.terminologyMode}
+        onselect={(mode) => interfaceStore.setTerminologyMode(mode)}
+      />
+      <p class="text-micro text-textMuted">
+        {TERMINOLOGY_SETTING_COPY.description}
+      </p>
+    </div>
+
     <div data-setting="timestamps" hidden={!shown("timestamps")} class="flex flex-col gap-1.5">
       <div class="flex items-center justify-between">
         <span class="text-meta text-textMuted">Timestamps</span>

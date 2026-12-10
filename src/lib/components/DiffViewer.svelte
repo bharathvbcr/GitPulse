@@ -12,6 +12,7 @@
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { noSymbolDefinitionMessage, symbolCallersTooltip } from "../ui/copy/productCopy";
   import { rowHeight, scaledRowHeight } from "../ui/density";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
@@ -1585,7 +1586,7 @@
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
     if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      toastStore.info(noSymbolDefinitionMessage(symbolName, $interfaceStore.terminologyMode));
       return;
     }
     requestReveal(resolved.filePath, resolved.line, 1);
@@ -2924,7 +2925,7 @@
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
               {#if currentHunkCounts}
-                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
+                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title={symbolCallersTooltip(currentHunkSymbol, $interfaceStore.terminologyMode)}>
                   ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
                 </span>
               {/if}

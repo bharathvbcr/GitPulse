@@ -3,6 +3,7 @@ import {
   type SettingsSectionId,
 } from "./settingsSections";
 import type { InterfacePrefs } from "../stores/interfaceStore";
+import { productCopy, TERMINOLOGY_SETTING_COPY } from "./copy/productCopy";
 
 /**
  * A host capability a setting cannot work without.
@@ -392,6 +393,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
       "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
   },
   {
+    id: "terminology-mode",
+    section: "appearance",
+    label: TERMINOLOGY_SETTING_COPY.label,
+    keywords:
+      "terminology language plain technical git cli names jargon reflog threads mavi code map devmap policy manvi commit type helper lappi odb proposals",
+  },
+  {
     id: "timestamps",
     section: "appearance",
     label: "Timestamps",
@@ -609,7 +617,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "lappi",
     section: "agents",
-    label: "Lappi",
+    label: productCopy().settingsMeta.commitHelperCatalogLabel,
     keywords: "lappi decision model commit type conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
   },
   {
@@ -700,7 +708,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "external-tools",
     section: "agents",
-    label: "DevMap and Manvi",
+    label: productCopy().settingsMeta.externalToolsCatalogLabel,
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {

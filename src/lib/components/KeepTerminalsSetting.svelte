@@ -16,7 +16,9 @@
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
+  import { productCopy } from "../ui/copy/productCopy";
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";
   import { readTerminalBackend, type TerminalBackendStatus } from "../terminal/quitChoice";
   import { formatError } from "../ui/formatError";
@@ -89,6 +91,7 @@
   }
 
   const runningInHost = $derived(backend?.backend === "host");
+  const copy = $derived(productCopy($interfaceStore.terminologyMode));
 </script>
 
 <div>
@@ -102,12 +105,9 @@
     {#if $hostPlatform.os === "windows" && !runningInHost}
       On Windows, terminal sessions run inside Waylode and end when Waylode quits.
     {:else if backend && !runningInHost}
-      The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
-      Waylode and end when Waylode quits.
+      {copy.terminalHostSettings.inactivePrefix}{#if copy.names.terminalHostCode} (<code>{copy.names.terminalHostCode}</code>){/if}{copy.terminalHostSettings.inactiveSuffix}
     {:else}
-      Terminal sessions run in a separate host process (<code>waylode-ptyd</code>), so quitting Waylode — or Waylode
-      crashing — does not end them. The next launch lists them, replays buffered output, and reconciles any that
-      finished; quitting asks whether to stop them or leave them running.
+      {copy.terminalHostSettings.activePrefix}{#if copy.names.terminalHostCode} (<code>{copy.names.terminalHostCode}</code>){/if}{copy.terminalHostSettings.activeSuffix}
     {/if}
     {#if backend}
       Terminals now: {runningInHost ? "held by the terminal host (survive quit and crash)" : "held in-process (end when Waylode quits)"}.

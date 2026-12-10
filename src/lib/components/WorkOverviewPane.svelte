@@ -13,6 +13,8 @@
   } from "../ui/workConflicts";
   import { promptState } from "../stores/modalStore";
   import { harnessStore } from "../stores/harnessStore";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { productCopy } from "../ui/copy/productCopy";
   import { manviFocusHint } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
@@ -205,7 +207,7 @@
         data-testid="work-blocked-verdict"
         role="status"
       >
-        <span>Manvi blocked the last action.</span>
+        <span>{productCopy($interfaceStore.terminologyMode).workOverview.blockedByPolicy}</span>
         <button type="button" class="gp-btn ml-auto" title={manviFocusHint("activity")} onclick={() => openManviFocus("activity")}>
           Show activity
         </button>
