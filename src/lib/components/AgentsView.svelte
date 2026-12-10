@@ -106,6 +106,7 @@
     attentionTrayHeading,
     collectAttentionAndDoneRows,
     countAgentFilters,
+    excludeAgentRootsById,
     groupAgentTreeByRepo,
     isRowActivelyRunning,
     isRowDone,
@@ -136,22 +137,32 @@
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+  let peerBusError = $state<string>("");
+  let peerBusRefreshSeq = $state(0);
 
   $effect(() => {
     const repo = activeRepoPath;
+    void peerBusRefreshSeq;
     if (!showing || !repo) {
       peerBusCounts = { peers: 0, handoffs: 0 };
+      peerBusError = "";
       return;
     }
     let cancelled = false;
     void fetchAgentPeers(repo)
       .then((snap) => {
         if (!cancelled) {
+          peerBusError = "";
           // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
           peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          peerBusCounts = { peers: 0, handoffs: 0 };
+          peerBusError = failure("load", "agent peers", err);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -253,7 +264,13 @@
     return { blocking, error, done };
   });
   const trayInformationalRows = $derived(attentionTrayRows.filter((row) => isInformationalRow(row)));
-  const repoGroups = $derived(effectiveGrouped ? groupAgentTreeByRepo(visible, pathOpts) : []);
+  const attentionTrayIds = $derived(new Set(attentionTrayRows.map((row) => row.id)));
+  const tableVisibleRoots = $derived(
+    showAttentionTray && !trayCollapsed
+      ? excludeAgentRootsById(visible, attentionTrayIds)
+      : visible,
+  );
+  const repoGroups = $derived(effectiveGrouped ? groupAgentTreeByRepo(tableVisibleRoots, pathOpts) : []);
 
   type NavItem =
     | { kind: "group"; id: string; group: AgentRepoGroup; expanded: boolean; posInSet: number; setSize: number }
@@ -295,14 +312,16 @@
     return items;
   });
 
-  /** Every drawn row by id, so a child process's actions can name its parent. */
-  const rowsById = $derived(
-    new Map(
-      navItems
-        .filter((item): item is Extract<NavItem, { kind: "row" }> => item.kind === "row")
-        .map((item) => [item.id, item.entry.row]),
-    ),
-  );
+  /** Every visible row by id, so tray and child process actions can name their parent. */
+  const rowsById = $derived.by(() => {
+    const map = new Map<string, AgentRow>();
+    const walk = (row: AgentRow): void => {
+      map.set(row.id, row);
+      row.children.forEach(walk);
+    };
+    visible.forEach(walk);
+    return map;
+  });
   const maviClause = $derived(maviHeadline(maviRows));
   const headline = $derived(
     maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
@@ -313,7 +332,7 @@
     navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null),
   );
   const visibleColumnCount = $derived(
-    1 +
+    2 +
       (columnVisible("checkout") ? 1 : 0) +
       (columnVisible("presence") ? 1 : 0) +
       (columnVisible("attention") ? 1 : 0) +
@@ -465,6 +484,7 @@
   function refresh() {
     agentDirectories.refresh();
     registered.refresh();
+    peerBusRefreshSeq += 1;
     void agentPlaneStore.refresh(targets());
   }
 
@@ -803,7 +823,20 @@
         >
           <Inbox size={12} />
           <span>Inbox</span>
-          {#if peerBusCounts.peers + peerBusCounts.handoffs > 0}
+          {#if peerBusError}
+            <span
+              class="gp-chip"
+              data-kind="count"
+              data-size="inline"
+              data-tone="warn"
+              data-testid="agents-peer-bus-error"
+              title={peerBusError}
+              aria-label={peerBusError}
+            >
+              <AlertCircle size={10} aria-hidden="true" />
+              <span>!</span>
+            </span>
+          {:else if peerBusCounts.peers + peerBusCounts.handoffs > 0}
             <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">
               {peerBusCounts.peers}/{peerBusCounts.handoffs}
             </span>
@@ -1301,7 +1334,7 @@
           <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
         {/if}
       </div>
-    {:else if visible.length > 0}
+    {:else if visible.length > 0 && navItems.length > 0}
       <!-- A table whose rows nest is a treegrid (ARIA authoring practices); the
            rows carry their level and open state, and the arrow keys move through
            them (harness/agents.html drives them). -->
@@ -1322,6 +1355,7 @@
             {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
             {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
             {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
+            <th scope="col" class="px-4 py-2 font-medium text-right">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -1461,26 +1495,6 @@
                     <span class="truncate">{row.repoLabel}</span>
                   {/if}
                 </span>
-                <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
-                  {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
-                      data-action={action.kind}
-                      aria-label={action.ariaLabel}
-                      title={action.title}
-                      disabled={action.kind === "start" && starting !== null}
-                      onclick={() => runAction(action)}
-                    >
-                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if action.kind === "task"}<ListChecks size={11} />
-                      {:else if action.kind === "start"}<Play size={11} />
-                      {:else if action.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
-                    </button>
-                  {/each}
-                </span>
                   </span>
                 </span>
               </th>
@@ -1613,6 +1627,28 @@
                   {row.dirtyKnown ? row.dirtyFiles : "Not read"}
                 </td>
               {/if}
+              <td class="px-4 py-2 align-middle text-right whitespace-nowrap">
+                <span class="inline-flex items-center justify-end gap-1.5 flex-nowrap" data-testid="agents-row-actions">
+                  {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
+                    <button
+                      type="button"
+                      class="gp-btn" data-size="sm"
+                      data-action={action.kind}
+                      aria-label={action.ariaLabel}
+                      title={action.title}
+                      disabled={action.kind === "start" && starting !== null}
+                      onclick={() => runAction(action)}
+                    >
+                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
+                      {:else if action.kind === "task"}<ListChecks size={11} />
+                      {:else if action.kind === "start"}<Play size={11} />
+                      {:else if action.kind === "review"}<FileDiff size={11} />
+                      {:else}<FolderOpen size={11} />{/if}
+                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
+                    </button>
+                  {/each}
+                </span>
+              </td>
             </tr>
             {/if}
           {/each}

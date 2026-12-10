@@ -74,6 +74,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
@@ -108,6 +109,8 @@
     initialPeers?: ReconciledPeer[];
     initialPeersHidden?: HiddenPeerCounts;
     initialSelectedKeys?: string[];
+    initialBusy?: boolean;
+    initialError?: string;
     focusThreadKey?: string | null;
     focusSeq?: number;
     onopenTask?: (taskId: string) => Promise<void>;
@@ -122,6 +125,8 @@
     initialPeers,
     initialPeersHidden,
     initialSelectedKeys,
+    initialBusy = false,
+    initialError = "",
     focusThreadKey = null,
     focusSeq = 0,
     onopenTask,
@@ -213,8 +218,8 @@
   let statusFilter = $state<"all" | "open" | "answered" | "withdrawn">("all");
   let searchQuery = $state<string>("");
   let replyText = $state<string>("");
-  let busy = $state<boolean>(false);
-  let error = $state<string>("");
+  let busy = $state<boolean>(untrack(() => initialBusy));
+  let error = $state<string>(untrack(() => initialError));
   let notice = $state<string>("");
 
   // Ask-specific interactive states
@@ -1543,6 +1548,17 @@
       <div class="gp-notice" data-tone="danger" role="alert">
         <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{error}</span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          onclick={() => void refreshInbox()}
+          disabled={busy}
+          data-testid="inbox-retry-btn"
+        >
+          <RefreshCw class="w-3 h-3 {busy ? 'animate-spin' : ''}" />
+          <span>Retry</span>
+        </button>
         <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (error = "")} aria-label="Dismiss error">
           <X class="w-3.5 h-3.5" />
         </button>
@@ -1633,15 +1649,21 @@
           />
         </div>
       {/if}
-      {#if filteredThreads.length === 0}
-        <div data-testid="empty-threads">
-          <EmptyState
-            compact
-            icon={MessageSquare}
-            title="No threads found"
-            hint={statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`}
-          />
+      {#if busy && threads.length === 0}
+        <div class="p-2" data-testid="inbox-loading-skeleton">
+          <Skeleton variant="card" count={4} />
         </div>
+      {:else if filteredThreads.length === 0}
+        {#if !busy && !error}
+          <div data-testid="empty-threads">
+            <EmptyState
+              compact
+              icon={MessageSquare}
+              title="No threads found"
+              hint={statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`}
+            />
+          </div>
+        {/if}
       {:else}
         <ul class="threads-list" role="list">
           {#each filteredThreads as thread (thread.thread_key)}

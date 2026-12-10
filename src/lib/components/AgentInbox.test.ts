@@ -561,5 +561,43 @@ describe("AgentInbox", () => {
     expect(replyHtml).toContain('data-testid="timeline-mobile-origin-badge"');
     expect(replyHtml).toContain("Selected option: Option A");
   });
+
+  it("renders a card skeleton and hides EmptyState while busy with no threads", () => {
+    const html = render(AgentInbox, {
+      props: { initialThreads: [], initialBusy: true },
+    }).body;
+    expect(html).toContain('data-testid="inbox-loading-skeleton"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-busy="true"');
+    expect(html).not.toContain('data-testid="empty-threads"');
+    expect(html).not.toContain("No threads found");
+  });
+
+  it("renders an inline Retry button beside Dismiss error and hides EmptyState when error is set", () => {
+    const html = render(AgentInbox, {
+      props: {
+        initialThreads: [],
+        initialError: "Couldn't load inbox threads. Network timeout.",
+      },
+    }).body;
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Couldn't load inbox threads. Network timeout.");
+    expect(html).toContain('data-testid="inbox-retry-btn"');
+    expect(html).toContain("Retry");
+    expect(html).toContain('aria-label="Dismiss error"');
+    expect(html).not.toContain('data-testid="empty-threads"');
+    expect(html).not.toContain("No threads found");
+
+    // Retry disables while a refresh is in flight.
+    const busyErrorHtml = render(AgentInbox, {
+      props: {
+        initialThreads: [],
+        initialBusy: true,
+        initialError: "Couldn't load inbox threads.",
+      },
+    }).body;
+    expect(busyErrorHtml).toMatch(/disabled[^>]*data-testid="inbox-retry-btn"|data-testid="inbox-retry-btn"[^>]*disabled/);
+    expect(busyErrorHtml).not.toContain('data-testid="empty-threads"');
+  });
 });
 

@@ -190,6 +190,19 @@ function summarizeGroupCounts(roots: readonly AgentRow[]): { running: number; at
 }
 
 /**
+ * Excludes root rows whose `id` is in `excludedIds` (for example, rows already
+ * surfaced in an expanded Needs attention tray) so they are not duplicated in
+ * the repository-grouped table below.
+ */
+export function excludeAgentRootsById(
+  roots: readonly AgentRow[],
+  excludedIds: ReadonlySet<string>,
+): AgentRow[] {
+  if (excludedIds.size === 0) return [...roots];
+  return roots.filter((row) => !excludedIds.has(row.id));
+}
+
+/**
  * Groups visible root rows by normalized repository identity, sorted
  * deterministically alphabetically by `repoLabel` (and then `key`).
  */

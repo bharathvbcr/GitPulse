@@ -114,6 +114,7 @@
       // What cmd_inbox_read and cmd_agent_peers report as the default peer listing.
       const NO_HIDDEN_PEERS = { exited: 0, dormant: 0, stale_resumable: 0 };
       let peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
+      let failPeerFetch = false;
       const fixtures = {
         cmd_resolve_repo: (args) => ({
           path: args.repoPath,
@@ -190,9 +191,12 @@
         cmd_inbox_answer: (args) => t5InboxHandler ? t5InboxHandler.answer(args) : null,
         // A terminal kickoff asks whether the checkout is approved before it launches (taskTerminal).
         cmd_repository_trust: (args) => ({ path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 }),
-        cmd_agent_peers: (args) => (args.includeHidden
-          ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
-          : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] }),
+        cmd_agent_peers: (args) => {
+          if (failPeerFetch) throw new Error("peer registry unavailable");
+          return (args.includeHidden
+            ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
+            : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] });
+        },
         cmd_inbox_decompose_task: (args) => t5InboxHandler ? t5InboxHandler.decompose(args) : null,
         cmd_terminal_context: (args) => (
           args.sessionId === "pty-alpha"
@@ -243,6 +247,7 @@
       });
       const row = (name) => [...root().querySelectorAll("[data-testid=agents-row]")].find((node) => node.textContent.includes(name));
       const rows = () => [...root().querySelectorAll("[data-testid=agents-row]")];
+      const trayItem = (name) => [...root().querySelectorAll("[data-testid=agents-attention-item]")].find((node) => node.textContent.includes(name));
       const wait = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
       const settle = async () => { await tick(); await wait(); await tick(); };
       const until = async (test, label) => {
@@ -279,7 +284,30 @@
 
         holding = false;
         releaseHold();
-        await until(() => row("alpha") && row("Fix the gate"), "sessions did not arrive");
+        await until(() => row("alpha") && trayItem("Fix the gate"), "sessions did not arrive");
+
+        check("expanded attention tray deduplicates urgent rows from the repository table", () =>
+          !!trayItem("Fix the gate")
+          && trayItem("Fix the gate").textContent.includes("GitPulse")
+          && !!trayItem("gamma")
+          && !row("Fix the gate")
+          && !row("gamma")
+          && rows().length === 3);
+        check("row actions live in a right-aligned non-wrapping Actions column", () => {
+          const actionsHeader = [...root().querySelectorAll("thead th")].at(-1);
+          const firstRow = row("alpha");
+          const actionsSpan = firstRow?.querySelector("[data-testid=agents-row-actions]");
+          return actionsHeader?.textContent.trim() === "Actions"
+            && actionsHeader.classList.contains("text-right")
+            && actionsSpan?.closest("td") !== null
+            && actionsSpan?.closest("th") === null;
+        });
+
+        // Collapse the attention tray so all 5 rows appear in the table for the treegrid checks below.
+        root().querySelector("[data-testid=agents-attention-tray-toggle]").click();
+        await until(() => rows().length === 5 && row("Fix the gate") && row("gamma"), "collapsing tray did not restore rows to table");
+        check("collapsing the attention tray restores urgent rows to the table", () =>
+          rows().length === 5 && !!row("Fix the gate") && !!row("gamma"));
 
         const presence = (name) => row(name).querySelectorAll("td")[1];
         check("a checkout on disk is not called a running process", () =>
@@ -301,7 +329,7 @@
           && !text().includes("session") && !text().includes("at least"));
         check("an attempt is placed in the repository its id names, not the directory it runs in", () =>
           !!root().querySelector("[data-testid=agents-repo-group]")?.textContent.includes("GitPulse")
-          && !!root().querySelector("[data-testid=agents-attention-tray]")?.textContent.includes("GitPulse")
+          && !!root().querySelector("[data-testid=agents-attention-tray]")
           && row("Fix the gate").querySelectorAll("td")[3].textContent.trim() === "5");
         check("parallel counts agree across the repository's rows", () =>
           ["alpha", "beta", "gamma", "bad name"].every((name) => row(name).querySelectorAll("td")[3].textContent.trim() === "5"));
@@ -583,6 +611,27 @@
         button("Refresh").click();
         await until(() => row("beta") && !row("beta").textContent.includes("Collisions not fully read"), "ready refresh did not clear unscanned");
 
+        // Peer fetch errors surface a warning indicator on the Inbox switch and clear on recovery.
+        failPeerFetch = true;
+        button("Refresh").click();
+        await until(() => root().querySelector("[data-testid=agents-peer-bus-error]"), "peer fetch error did not surface warning chip");
+        check("peer fetch failure surfaces a warning chip on the Inbox switch", () => {
+          const chip = root().querySelector("[data-testid=agents-peer-bus-error]");
+          return !!chip && chip.getAttribute("data-tone") === "warn" && (chip.getAttribute("title") ?? "").includes("agent peers");
+        });
+        failPeerFetch = false;
+        peerListing = {
+          peers: [{ peer_id: "claude:live-peer-1", provider: "claude", surface: "cli", worktree_path: MAIN, turn_state: "idle", auto_wake: false, updated_at_ms: Date.now(), liveness: "live" }],
+          hidden: NO_HIDDEN_PEERS,
+          hiddenPeers: [],
+        };
+        button("Refresh").click();
+        await until(() => !root().querySelector("[data-testid=agents-peer-bus-error]") && root().querySelector("[data-testid=agents-view-mode-inbox]")?.textContent.includes("1/0"), "peer fetch recovery did not clear warning chip");
+        check("peer fetch recovery clears warning chip and restores peers/handoffs count", () =>
+          !root().querySelector("[data-testid=agents-peer-bus-error]")
+          && root().querySelector("[data-testid=agents-view-mode-inbox]").textContent.includes("1/0"));
+        peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
+
         const runBetaSlot = terminalSessions.reserve({
           key: "live-run-beta", repoPath: MAIN, label: "Antigravity", launcher: "agy", title: "beta", status: "running",
           sessionId: "pty-agy-beta", close: async () => {},
@@ -857,10 +906,24 @@
           && !root().querySelector("[data-testid=confirm-decision-btn]")
           && !button("Withdraw ask")
           && sendCalls.every((c) => c.repoPath !== REPO_ERR));
+        check("AgentInbox error banner exposes inline Retry and hides EmptyState", () =>
+          !!root().querySelector("[data-testid=inbox-retry-btn]")
+          && !root().querySelector("[data-testid=empty-threads]"));
+        failRepoErr = false;
+        repoThreads.set(REPO_ERR, [makeAskThread("ask-Err", "Recovered Repo Err", "decide")]);
+        root().querySelector("[data-testid=inbox-retry-btn]").click();
+        await until(() => text().includes("Recovered Repo Err") && !text().includes("DB offline"), "Retry button did not reload inbox");
+        check("clicking Retry in AgentInbox reloads threads and clears the error banner", () =>
+          text().includes("Recovered Repo Err") && !root().querySelector("[data-testid=inbox-retry-btn]"));
+        failRepoErr = true;
+        repoThreads.delete(REPO_ERR);
 
         // G2-01 out-of-order slow response cannot overwrite active repo:
         requestInboxFocus("ask-SlowA", REPO_SLOW);
         await until(() => slowReadIssued, "SlowA read was not issued");
+        check("AgentInbox renders card skeleton and hides EmptyState while initial fetch is in flight", () =>
+          !!root().querySelector("[data-testid=inbox-loading-skeleton]")
+          && !root().querySelector("[data-testid=empty-threads]"));
         requestInboxFocus("ask-B", REPO_B);
         await until(() => text().includes("Deploy Repo B"), "Repo B did not render while SlowA was in flight");
         resolveSlowRead?.();
