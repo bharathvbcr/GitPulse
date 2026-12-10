@@ -1,10 +1,11 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { TAB_COLORS, TAB_COLOR_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -124,6 +125,34 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps muted text at 4.5:1 on 10% and 12% accent tints over every surface", () => {
+      const muted = triplet(theme, "c-text-muted");
+      const accent = triplet(theme, "c-accent");
+      for (const surface of surfaces) {
+        for (const alpha of [0.1, 0.12]) {
+          expect(
+            contrastRatio(muted, over(accent, surface, alpha)),
+            `${theme} muted on ${alpha * 100}% accent over rgb(${surface.join(" ")})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    });
+
+    if (theme === "light") {
+      it("keeps light faint text at 4.5:1 on 10% and 12% accent tints over every surface", () => {
+        const faint = triplet(theme, "c-text-faint");
+        const accent = triplet(theme, "c-accent");
+        for (const surface of surfaces) {
+          for (const alpha of [0.1, 0.12]) {
+            expect(
+              contrastRatio(faint, over(accent, surface, alpha)),
+              `light faint on ${alpha * 100}% accent over rgb(${surface.join(" ")})`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        }
+      });
+    }
+
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
       expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
     });
@@ -237,6 +266,23 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
+    });
+  });
+
+  describe("TAB_COLOR_INK badge swatches", () => {
+    const white: Rgb = [255, 255, 255];
+    const darkSurface = triplet("dark", "c-surface");
+
+    it.each(TAB_COLORS)("keeps %s at 4.5:1 against white badge initials", (color) => {
+      const swatch = parseHex(TAB_COLOR_INK[color]);
+      expect(swatch, `${color} must be a valid hex colour`).not.toBeNull();
+      expect(contrastRatio(white, swatch!)).toBeGreaterThanOrEqual(TEXT_MIN);
+    });
+
+    it.each(TAB_COLORS)("keeps %s at 3:1 against dark --c-surface", (color) => {
+      const swatch = parseHex(TAB_COLOR_INK[color]);
+      expect(swatch, `${color} must be a valid hex colour`).not.toBeNull();
+      expect(contrastRatio(swatch!, darkSurface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
     });
   });
 });

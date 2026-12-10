@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
@@ -99,5 +99,57 @@ describe("stylesheet carries no rules the shipped webviews cannot reach", () => 
     // how a stale copy misleads the next person to touch it.
     expect(css).not.toContain("-moz-range-track");
     expect(css).not.toContain("-moz-range-thumb");
+  });
+});
+
+describe("muted text elements use opaque tokens rather than fractional opacity", () => {
+  function walkSvelteFiles(dir: URL): URL[] {
+    const files: URL[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
+      if (entry.isDirectory()) files.push(...walkSvelteFiles(child));
+      else if (entry.name.endsWith(".svelte")) files.push(child);
+    }
+    return files;
+  }
+
+  it("applies no fractional opacity to muted text rules in Svelte component stylesheets", () => {
+    // Dimming muted text with CSS opacity drops it below 4.5:1 and causes
+    // double-dimming in forced-colors / prefers-contrast modes. Quieter text
+    // must use the opaque --c-text-faint token instead.
+    const offenders: string[] = [];
+    const componentsRoot = new URL("../components/", import.meta.url);
+    for (const file of walkSvelteFiles(componentsRoot)) {
+      const source = readFileSync(file, "utf8");
+      const styleMatch = source.match(/<style\b[^>]*>([\s\S]*?)<\/style>/);
+      if (!styleMatch) continue;
+      // Strip comments and @keyframes blocks before inspecting declaration rules.
+      const style = styleMatch[1]
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/@keyframes\s+[^{]+\{[\s\S]*?\}\s*\}/g, "");
+      const hasMutedSummary = /(?:^|[}\s])summary\s*\{[^}]*(?:--c-text-muted|--color-textMuted)[^}]*\}/.test(style);
+      const ruleRe = /([^{}@]+)\{([^{}]+)\}/g;
+      for (const match of style.matchAll(ruleRe)) {
+        const selector = match[1].trim();
+        const body = match[2];
+        if (!/\bopacity\s*:\s*0?\.\d+\b/.test(body)) continue;
+        // Skip disabled/state dimming and hover-revealed icon buttons.
+        if (/:disabled\b|\.disabled\b|\.dragging\b|\.dimmed\b|\.dismissed\b/.test(selector)) continue;
+        const primaryClass = selector.match(/\.[\w-]+$/)?.[0];
+        if (
+          primaryClass &&
+          new RegExp(`(?::hover|:focus-visible)[^{]*\\${primaryClass}[^{]*\\{[^}]*opacity\\s*:\\s*1\\b|\\${primaryClass}(?::hover|:focus-visible)[^{]*\\{[^}]*opacity\\s*:\\s*1\\b`).test(style)
+        ) {
+          continue;
+        }
+        const setsMutedColor = /\bcolor\s*:[^;]*(?:--c-text-muted|--color-textMuted)/.test(body);
+        const dimsMutedSummaryDescendant = hasMutedSummary && /\bsummary\s+[\w.#:-]+/.test(selector);
+        if (setsMutedColor || dimsMutedSummaryDescendant) {
+          const rel = file.pathname.slice(componentsRoot.pathname.length);
+          offenders.push(`${rel}: ${selector}`);
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });
