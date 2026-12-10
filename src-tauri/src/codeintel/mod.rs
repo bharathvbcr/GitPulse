@@ -3597,6 +3597,45 @@ pub fn ask_evidence_with(
     }
 }
 
+/// Documentation drift report over indexed Markdown files against the latest
+/// DevMap generation and working tree.
+pub fn doc_drift(
+    repo_path: &str,
+    paths: &[String],
+    exclude: &[String],
+    default_excludes: bool,
+    token_budget: Option<u32>,
+) -> devmap_query::DocDriftReport {
+    let unavailable = |reason: String| devmap_query::DocDriftReport {
+        available: false,
+        docs_scanned: 0,
+        docs_total: 0,
+        default_excludes: Vec::new(),
+        docs_excluded_by_default: 0,
+        scope_note: None,
+        references: 0,
+        checked: std::collections::BTreeMap::new(),
+        skipped: std::collections::BTreeMap::new(),
+        findings: Vec::new(),
+        shown: 0,
+        hidden: 0,
+        total: 0,
+        truncated: false,
+        tokens_used: 0,
+        walk_incomplete: Some(reason),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => return unavailable(e.into_message()),
+    };
+    let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    match engine.doc_drift(paths, exclude, budget, default_excludes) {
+        Ok(report) => report,
+        Err(e) => unavailable(format!("doc_drift failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

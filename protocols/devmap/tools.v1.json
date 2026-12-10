@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
+  "profiles": {
+    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 24 `devmap_*` tools.",
+    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 7 core navigation tools; the `devmap` CLI answers the rest.",
+    "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
+  },
+  "guide_recommended": [
+    "devmap_explore",
+    "devmap_search",
+    "devmap_ask_evidence",
+    "devmap_impact",
+    "devmap_trace",
+    "devmap_neighbors",
+    "devmap_dead_symbols",
+    "devmap_affected_tests",
+    "devmap_blast",
+    "devmap_suspects"
+  ],
+  "tools": [
+    {
+      "name": "devmap_status",
+      "ipc_cmd": "status",
+      "cli": "devmap status",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": []
+    },
+    {
+      "name": "devmap_search",
+      "ipc_cmd": "search",
+      "cli": "devmap search <name>",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["query", "budget", "path", "paths", "language", "languages", "kind", "kinds"]
+    },
+    {
+      "name": "devmap_ask",
+      "ipc_cmd": "ask",
+      "cli": "devmap ask \"<question>\"",
+      "profiles": ["all"],
+      "key_params": ["query", "budget", "min_confidence", "paths", "languages"]
+    },
+    {
+      "name": "devmap_ask_evidence",
+      "ipc_cmd": "ask_evidence",
+      "cli": "devmap ask --evidence \"<question>\"",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["query", "budget", "min_confidence", "paths", "languages"]
+    },
+    {
+      "name": "devmap_dependencies",
+      "ipc_cmd": "deps",
+      "cli": "devmap deps <target>",
+      "profiles": ["all", "waylode"],
+      "key_params": ["target", "budget", "min_confidence", "min_rung"]
+    },
+    {
+      "name": "devmap_impact",
+      "ipc_cmd": "impact",
+      "cli": "devmap impact <target>",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["target", "budget", "depth", "min_rung", "layers"]
+    },
+    {
+      "name": "devmap_trace",
+      "ipc_cmd": "trace",
+      "cli": "devmap trace <a> <b>",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["from", "to", "budget", "depth", "min_rung"]
+    },
+    {
+      "name": "devmap_neighbors",
+      "ipc_cmd": "neighbors",
+      "cli": "devmap neighbors <targets...>",
+      "profiles": ["all", "waylode"],
+      "key_params": ["targets", "budget", "depth", "min_confidence"]
+    },
+    {
+      "name": "devmap_dead_symbols",
+      "ipc_cmd": "dead",
+      "cli": "devmap dead",
+      "profiles": ["all", "waylode"],
+      "key_params": ["budget"]
+    },
+    {
+      "name": "devmap_skeleton",
+      "ipc_cmd": "skeleton",
+      "cli": "devmap skeleton <file>",
+      "profiles": ["all"],
+      "key_params": ["file", "budget"]
+    },
+    {
+      "name": "devmap_clones",
+      "ipc_cmd": "clones",
+      "cli": "devmap clones",
+      "profiles": ["all", "waylode"],
+      "key_params": ["budget"]
+    },
+    {
+      "name": "devmap_preview",
+      "ipc_cmd": "preview",
+      "cli": "devmap preview <file>",
+      "profiles": ["all", "waylode"],
+      "key_params": ["file", "content", "budget"]
+    },
+    {
+      "name": "devmap_explore",
+      "ipc_cmd": "explore",
+      "cli": "devmap explore <name>",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["query", "budget", "limit", "depth", "min_confidence", "path", "paths", "language", "languages", "kind", "kinds"]
+    },
+    {
+      "name": "devmap_literals",
+      "ipc_cmd": "literals",
+      "cli": "devmap literals <query>",
+      "profiles": ["all"],
+      "key_params": ["query", "exact", "budget"]
+    },
+    {
+      "name": "devmap_doc_drift",
+      "ipc_cmd": "doc_drift",
+      "cli": "devmap doc-drift",
+      "profiles": ["all", "waylode"],
+      "key_params": ["paths", "exclude", "default_excludes", "budget"]
+    },
+    {
+      "name": "devmap_affected_tests",
+      "ipc_cmd": "affected",
+      "cli": "devmap affected <target>",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["targets", "budget", "depth", "min_confidence"]
+    },
+    {
+      "name": "devmap_suspects",
+      "ipc_cmd": "suspects",
+      "cli": "devmap suspects <symptom> --since <rev>",
+      "profiles": ["all", "waylode"],
+      "key_params": ["symptom", "since", "depth"]
+    },
+    {
+      "name": "devmap_blast",
+      "ipc_cmd": "blast",
+      "cli": "devmap blast --since <rev>",
+      "profiles": ["all", "waylode"],
+      "key_params": ["since", "at", "depth"]
+    },
+    {
+      "name": "devmap_routes",
+      "ipc_cmd": "routes",
+      "cli": "devmap routes",
+      "profiles": ["all"],
+      "key_params": ["filter", "budget"]
+    },
+    {
+      "name": "devmap_api_impact",
+      "ipc_cmd": "api_impact",
+      "cli": "devmap api-impact <route>",
+      "profiles": ["all"],
+      "key_params": ["route"]
+    },
+    {
+      "name": "devmap_cypher",
+      "ipc_cmd": "cypher",
+      "cli": "devmap cypher \"<query>\"",
+      "profiles": ["all"],
+      "key_params": ["query", "limit"]
+    },
+    {
+      "name": "devmap_workspace_search",
+      "ipc_cmd": "workspace_search",
+      "cli": "devmap workspace search <query>",
+      "profiles": ["all"],
+      "key_params": ["query", "budget"]
+    },
+    {
+      "name": "devmap_workspace_links",
+      "ipc_cmd": "workspace_links",
+      "cli": "devmap workspace links",
+      "profiles": ["all"],
+      "key_params": ["limit"]
+    },
+    {
+      "name": "devmap_federate_impact",
+      "ipc_cmd": "federate_impact",
+      "cli": "devmap federate impact <symbol>",
+      "profiles": ["all"],
+      "key_params": ["symbol", "source_repo", "limit"]
+    }
+  ]
+}

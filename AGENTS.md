@@ -47,7 +47,8 @@ workspace tabs.
   results never justify skipping the full required checks.
 - Prefer the full `devmap_*` tool set on `waylode-mcp` (status, search,
   dependencies, impact, trace, neighbors, dead_symbols, clones, preview,
-  explore, affected_tests), or pair `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
+  explore, affected_tests, ask_evidence, doc_drift, suspects, blast), or pair
+  `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
   Preview needs the parse frontend: when `waylode-mcp` reports it unavailable,
   use `devmap preview` or the global `devmap mcp` server.
 - If DevMap is unavailable or stale, state the reason and use source inspection

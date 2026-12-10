@@ -15695,6 +15695,9 @@ mod tests {
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
             ("devmap_ask_evidence", dm::AskEvidenceArgs),
+            ("devmap_doc_drift", dm::DocDriftArgs),
+            ("devmap_suspects", dm::SuspectsArgs),
+            ("devmap_blast", dm::BlastArgs),
         ]
     }
 
@@ -15849,6 +15852,9 @@ mod tests {
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
                 ("devmap_ask_evidence", dm::AskEvidenceArgs),
+                ("devmap_doc_drift", dm::DocDriftArgs),
+                ("devmap_suspects", dm::SuspectsArgs),
+                ("devmap_blast", dm::BlastArgs),
             ]
         }
 
