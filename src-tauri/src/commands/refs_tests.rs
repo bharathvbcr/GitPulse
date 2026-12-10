@@ -120,6 +120,45 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         )
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
+
+    // Selective file restore restores only requested paths and leaves other edits intact.
+    std::fs::write(repo.join("keep.txt"), "keep-v1\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v1\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "keep.txt", "revert.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "add two files"]);
+    std::fs::write(repo.join("keep.txt"), "keep-v2\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v2\n").unwrap();
+    let selective_cap = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        repo.to_str().unwrap(),
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-sel"),
+            label: Some("selective turn"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let selective_ref = selective_cap.ref_name.expect("selective checkpoint ref");
+    std::fs::write(repo.join("keep.txt"), "keep-v3-keep-this\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v3-broken\n").unwrap();
+
+    let sel_res = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint_files(
+        repo.to_str().unwrap().to_string(),
+        None,
+        selective_ref.clone(),
+        vec!["revert.txt".into()],
+        Some(true),
+    ))
+    .expect("cmd_restore_turn_checkpoint_files");
+    assert_eq!(sel_res.restored_paths, vec!["revert.txt"]);
+    assert!(sel_res.op_snapshot_ref.starts_with("refs/gitpulse/ops/"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("revert.txt")).unwrap(),
+        "revert-v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("keep.txt")).unwrap(),
+        "keep-v3-keep-this\n"
+    );
 }
 
 #[test]

@@ -52,6 +52,47 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
     let mut cfg = ToolConfig::default();
     cfg.turn_checkpoints.enabled = true;
     let text = serde_json::to_string(&cfg).unwrap();
+    assert!(
+        !text.contains("\"repos\""),
+        "empty repos map omitted: {text}"
+    );
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
     assert!(back.turn_checkpoints.enabled);
+    assert!(back.turn_checkpoints.repos.is_empty());
+}
+
+#[test]
+fn per_repo_overrides_precedence_and_round_trip() {
+    let json = r#"{
+        "version": 1,
+        "turn_checkpoints": {
+            "enabled": false,
+            "repos": {
+                "/repos/service/.git": true,
+                "/repos/monorepo/.git": false
+            }
+        }
+    }"#;
+    let dir = dir_with(Some(json));
+    let settings = turn_checkpoint_settings_in(dir.path());
+    assert!(!settings.enabled);
+    assert!(settings.any_enabled());
+    assert!(settings.effective_for(Some("/repos/service/.git")));
+    assert!(!settings.effective_for(Some("/repos/monorepo/.git")));
+    assert!(!settings.effective_for(Some("/repos/other/.git")));
+    assert!(!settings.effective_for(None));
+
+    // When global default is true, an explicit false override still disables that repo.
+    let mut global_on = settings.clone();
+    global_on.enabled = true;
+    assert!(global_on.effective_for(Some("/repos/service/.git")));
+    assert!(!global_on.effective_for(Some("/repos/monorepo/.git")));
+    assert!(global_on.effective_for(Some("/repos/other/.git")));
+    assert!(global_on.effective_for(None));
+
+    // View helper reflects override and effective state accurately.
+    let view = turn_checkpoint_policy_view_from(settings, Some("/repos/service/.git".into()));
+    assert!(!view.default_enabled);
+    assert_eq!(view.repo_override, Some(true));
+    assert!(view.effective_enabled);
 }

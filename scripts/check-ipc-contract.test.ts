@@ -416,8 +416,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // post, comment, bundle, and the two safe-mode ones.
     // 475 with the two turn-checkpoint settings commands:
     // cmd_turn_checkpoint_settings and cmd_turn_checkpoint_settings_save.
+    // 478 with the per-repository checkpoint policy and selective restore:
+    // cmd_turn_checkpoint_policy, cmd_turn_checkpoint_policy_save and
+    // cmd_restore_turn_checkpoint_files.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(475);
+    expect(found.size).toBe(478);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const isoCmd of [

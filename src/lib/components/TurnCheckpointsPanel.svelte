@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, Maximize2, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
@@ -25,9 +25,10 @@
 
   interface Props {
     repoPath: string | null;
+    onOpenTimeline?: (turnId?: string) => void;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onOpenTimeline }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -213,13 +214,28 @@
         <ArrowLeft size={11} />
         <span>Turns</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
-        {:else}
-          {shortHash(selected.commit)}
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="font-mono text-micro text-textMuted truncate">
+          {#if diffData}
+            {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+          {:else}
+            {shortHash(selected.commit)}
+          {/if}
+        </span>
+        {#if onOpenTimeline}
+          <button
+            type="button"
+            class="gp-btn text-micro! shrink-0"
+            data-size="sm"
+            data-testid="turns-panel-open-timeline"
+            onclick={() => onOpenTimeline?.(selected?.id)}
+            title="Open Checkpoint Timeline drawer with restore controls"
+          >
+            <Maximize2 size={11} />
+            <span>Timeline</span>
+          </button>
         {/if}
-      </span>
+      </div>
       <button
         type="button"
         class="gp-btn-primary text-micro! shrink-0"
@@ -340,6 +356,19 @@
       >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
       </button>
+      {#if onOpenTimeline}
+        <button
+          type="button"
+          class="gp-btn text-micro! shrink-0"
+          data-size="sm"
+          data-testid="turns-panel-open-timeline"
+          onclick={() => onOpenTimeline?.()}
+          title="Open Checkpoint Timeline drawer"
+        >
+          <Maximize2 size={11} />
+          <span>Timeline</span>
+        </button>
+      {/if}
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">

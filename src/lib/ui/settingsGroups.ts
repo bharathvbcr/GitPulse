@@ -98,7 +98,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
-  { section: "agents", label: "Turn checkpoints", settings: ["turn-checkpoints"] },
+  { section: "agents", label: "Turn checkpoints", settings: ["turn-checkpoints", "turn-checkpoint-policy"] },
   {
     section: "agents",
     label: "Sessions and limits",

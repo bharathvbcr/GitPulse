@@ -294,6 +294,7 @@
   const loadImageDiffViewer = () => import("./ImageDiffViewer.svelte");
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
+  import CheckpointTimelineDrawer from "./CheckpointTimelineDrawer.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -459,6 +460,13 @@
   let railWidth = $state(248);
   /** Owned here so the rail's tab survives a file switch and ⌥H can flip it. */
   let railTab = $state<RailTab>("files");
+  let timelineDrawerOpen = $state(false);
+  let timelineInitialTurnId = $state<string | null>(null);
+
+  function openTimelineDrawer(turnId?: string): void {
+    timelineInitialTurnId = turnId ?? null;
+    timelineDrawerOpen = true;
+  }
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
   interface LoadedImageSide {
@@ -2555,6 +2563,19 @@
         <History size={13} />
         <span class="hidden sm:inline">Turns</span>
       </button>
+      <button
+        type="button"
+        class="gp-btn {timelineDrawerOpen ? `${PRESSED} font-semibold` : 'text-textMuted'}"
+        data-size="sm"
+        aria-pressed={timelineDrawerOpen}
+        onclick={() => openTimelineDrawer()}
+        aria-label="Open Checkpoint Timeline drawer"
+        title="Open Checkpoint Timeline drawer with selective file restore and per-repository policy"
+        data-testid="diff-checkpoint-timeline-btn"
+      >
+        <History size={13} />
+        <span class="hidden md:inline">Timeline</span>
+      </button>
     {/if}
 
     {#if !showingImage}
@@ -2904,7 +2925,7 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{ repoPath: $repoStore.currentPath, onOpenTimeline: openTimelineDrawer }}
           />
         {/snippet}
       </DiffFileRail>
@@ -3135,6 +3156,14 @@
       </div>
     </div>
   {/if}
+
+  <CheckpointTimelineDrawer
+    open={timelineDrawerOpen}
+    repoPath={$repoStore.currentPath}
+    branchName={$repoStore.currentBranch}
+    initialTurnId={timelineInitialTurnId}
+    onClose={() => (timelineDrawerOpen = false)}
+  />
 
   <!-- Review comments drawer across files -->
   {#if commentsDrawerOpen && reviewComments.length > 0}
