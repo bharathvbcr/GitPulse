@@ -2,13 +2,13 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
+import MaviReviewDrawer from "./MaviReviewDrawer.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
-import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
 
-describe("MaviApproval keyboard triage", () => {
+describe("MaviReviewDrawer modal triage and inline MaviApproval status card", () => {
   const sampleTool: ToolItem = {
     kind: "tool",
     id: "tool-1",
@@ -23,42 +23,139 @@ describe("MaviApproval keyboard triage", () => {
     approval: {
       requestId: "req-1",
       state: "open",
-      reason: null,
+      reason: "Check working tree status",
+      rule: "shell.exec",
+      severity: "high",
+      grantable: true,
+      arrivedAt: 1_000,
     },
     background: false,
-    startedAt: null,
+    startedAt: 1_000,
+  };
+
+  const sampleQuestion: ToolItem = {
+    kind: "tool",
+    id: "tool-q1",
+    turn: 1,
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          header: "Database",
+          question: "Which database should we target?",
+          options: [
+            { label: "PostgreSQL", description: "Primary production DB" },
+            { label: "SQLite", description: "Local embedded DB" },
+          ],
+          multiSelect: false,
+        },
+      ],
+    },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-q1",
+      state: "open",
+      reason: null,
+      arrivedAt: 2_000,
+    },
+    background: false,
+    startedAt: 2_000,
   };
 
   afterEach(() => resetHostPlatformForTests());
 
-  // The keycaps follow the host platform, so each OS is pinned rather than
-  // inherited from whatever machine runs the suite: a Linux runner reads
-  // "Ctrl+↵", which a macOS-only expectation never saw.
-  it.each<[HostOS, string, string]>([
-    ["macos", "⌘↵", "⌘⌫"],
-    ["linux", "Ctrl+↵", "Ctrl+⌫"],
-    ["windows", "Ctrl+↵", "Ctrl+⌫"],
-  ])("renders guarded modifier keycaps for Allow and Deny on %s", (os, allowKeys, denyKeys) => {
-    resetHostPlatformForTests({ ...fallbackHostPlatform(), os });
+  it("renders MaviReviewDrawer with FIFO queue position, rule, severity, wait time, and Deny-first options", () => {
+    const { body } = render(MaviReviewDrawer, {
+      props: {
+        approvals: [sampleTool, sampleQuestion],
+        root: "/repo",
+        active: true,
+        onAnswer: async () => {},
+        clock: () => 16_000,
+      },
+    });
+    expect(body).toContain('data-testid="mavi-review-drawer"');
+    expect(body).toContain('data-request="req-1"');
+    expect(body).toContain("shell.exec");
+    expect(body).toContain("high");
+    expect(body).toContain("1 of 2");
+    expect(body).toContain("15s");
+    expect(body).toContain("Deny — refuse this operation [Esc]");
+    expect(body).toContain("Allow once — record a reasoned grant [Enter]");
+    expect(body).toContain("Esc");
+    expect(body).toContain("Enter");
+  });
+
+  it("renders AskUserQuestion inside MaviReviewDrawer with options and write-in row", () => {
+    const { body } = render(MaviReviewDrawer, {
+      props: {
+        approvals: [sampleQuestion],
+        root: "/repo",
+        active: true,
+        onAnswer: async () => {},
+        clock: () => 7_000,
+      },
+    });
+    expect(body).toContain("Agent question");
+    expect(body).toContain("Which database should we target?");
+    expect(body).toContain("PostgreSQL");
+    expect(body).toContain("SQLite");
+    expect(body).toContain("Write in a different answer");
+    expect(body).toContain("1 of 1");
+    expect(body).toContain("5s");
+  });
+
+  it("renders hiddenBytes warning and disarms Allow in MaviReviewDrawer", () => {
+    const hiddenTool: ToolItem = {
+      ...sampleTool,
+      approval: {
+        ...sampleTool.approval!,
+        hiddenBytes: 128_000,
+      },
+    };
+    const { body } = render(MaviReviewDrawer, {
+      props: {
+        approvals: [hiddenTool],
+        root: "/repo",
+        active: true,
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain('data-testid="mavi-review-hidden-warning"');
+    expect(body).toContain("Allow is disarmed");
+  });
+
+  it("renders inline MaviApproval as a read-only status card with Focus in queue and no window keymap listeners", () => {
     const { body } = render(MaviApproval, {
       props: {
         tool: sampleTool,
         root: "/repo",
-        onAnswer: async () => {},
+        queuePosition: 1,
+        queueTotal: 3,
+        onFocusQueue: () => {},
       },
     });
-    expect(body).toContain("Allow");
-    expect(body).toContain("Deny");
-    expect(body).toContain(allowKeys);
-    expect(body).toContain(denyKeys);
+    expect(body).toContain('data-readonly="true"');
+    expect(body).toContain("Queued 1 of 3");
+    expect(body).toContain("Focus in queue");
+
+    const inlineSource = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(inlineSource).not.toContain("KEYMAP_ACTION_EVENT");
+    expect(inlineSource).not.toContain("window.addEventListener");
+
+    const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+    expect(paneSource).not.toContain("IntersectionObserver");
+    expect(paneSource).toContain("<MaviReviewDrawer");
   });
 
-  it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
-    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
-    expect(source).toContain("const mod = event.metaKey || event.ctrlKey;");
-    expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
-    expect(source).toContain('void answer(denying ? "deny" : "allow");');
-    expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
+  it("removes the Scoped operator grant fallback in PolicyActivity.svelte", () => {
+    const policySource = readFileSync(new URL("../PolicyActivity.svelte", import.meta.url), "utf8");
+    expect(policySource).not.toContain("Scoped operator grant");
+    expect(policySource).toContain("validateGrantReason");
   });
 });
 

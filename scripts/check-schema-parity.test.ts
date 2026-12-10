@@ -8,6 +8,7 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
+  APPROVAL_SAFETY_CONTRACT,
   SERVE_CONTRACT,
   contractRow,
   devmapReading,
@@ -389,6 +390,21 @@ describe("contractRow", () => {
     const { copy, owner } = fixture("{}\n", null);
     expect(contractRow("serve", copy, owner).verdict).toBe("unverifiable");
     expect(contractRow("serve", copy, null).verdict).toBe("absent");
+  });
+
+  it("verifies approval safety contract parity against Manvi", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-approval-contract-"));
+    tempDirs.push(root);
+    const copy = path.join(root, "ours.json");
+    const owner = path.join(root, "manvi");
+    mkdirSync(path.join(owner, "contracts"), { recursive: true });
+    const body = '{"schema_version":1,"quiet_gate_ms":400}\n';
+    writeFileSync(copy, body);
+    writeFileSync(path.join(owner, APPROVAL_SAFETY_CONTRACT), body);
+    expect(contractRow("approval safety", copy, owner, APPROVAL_SAFETY_CONTRACT).verdict).toBe("match");
+
+    writeFileSync(path.join(owner, APPROVAL_SAFETY_CONTRACT), '{"schema_version":1,"quiet_gate_ms":500}\n');
+    expect(contractRow("approval safety", copy, owner, APPROVAL_SAFETY_CONTRACT).verdict).toBe("stale");
   });
 });
 

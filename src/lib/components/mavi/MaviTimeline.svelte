@@ -29,7 +29,7 @@
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
-  import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
+  import { openApprovals } from "../../mavi/reduce";
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
@@ -66,6 +66,7 @@
     summarizing = false,
     summaryError = null,
     onAnswer,
+    onFocusQueue,
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
@@ -84,7 +85,8 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
-    onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer?: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onFocusQueue?: (requestId: string) => void;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
@@ -98,6 +100,7 @@
   let openThinking = $state<Record<string, boolean>>({});
 
   let rows = $derived(toRows(thread.items, root));
+  let openQueue = $derived(openApprovals(thread));
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -328,21 +331,17 @@
             />
           </div>
         {:else if row.kind === "approval"}
+          {@const queueIdx = openQueue.findIndex((item) => item.approval?.requestId === row.tool.approval?.requestId)}
           <div class="mavi-row">
-            {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
-              <MaviQuestion
-                tool={row.tool}
-                onSubmit={(answers) => onAnswer(row.tool.approval!.requestId, "allow", encodeAnswers(answers))}
-                onDecline={() => onAnswer(row.tool.approval!.requestId, "deny")}
-              />
-            {:else}
-              <MaviApproval
-                tool={row.tool}
-                {root}
-                bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
-                onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
-              />
-            {/if}
+            <MaviApproval
+              tool={row.tool}
+              {root}
+              bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+              queuePosition={queueIdx >= 0 ? queueIdx + 1 : null}
+              queueTotal={openQueue.length > 0 ? openQueue.length : null}
+              {onFocusQueue}
+              onAnswer={onAnswer ? (decision, message) => onAnswer(row.tool.approval!.requestId, decision, message) : undefined}
+            />
           </div>
         {:else if row.kind === "question"}
           <div class="mavi-row"><MaviQuestion tool={row.tool} /></div>

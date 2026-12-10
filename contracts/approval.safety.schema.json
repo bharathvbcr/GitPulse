@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "owner": "Manvi",
+  "quiet_gate_ms": 400,
+  "default_option": "deny",
+  "require_non_empty_allow_reason": true,
+  "require_non_empty_write_in": true,
+  "reject_blank_grant_reason": true,
+  "disarm_allow_on_hidden_bytes": true,
+  "disarm_allow_on_unread_subject": true,
+  "subject_row_budget": 8,
+  "diff_preview_collapsed_lines": 8,
+  "diff_preview_expanded_lines": 40,
+  "leave_resets_quiet_gate": true,
+  "return_drops_first_input": true,
+  "multi_select_requires_explicit_tick": true,
+  "modal_keys": {
+    "confirm": ["enter"],
+    "deny": ["esc"],
+    "next_option": ["down", "j"],
+    "prev_option": ["up", "k"],
+    "toggle_select": ["space"],
+    "toggle_diff": ["v"],
+    "scroll_subject_up": ["pgup"],
+    "scroll_subject_down": ["pgdn"],
+    "direct_pick_range": ["1", "9"]
+  }
+}

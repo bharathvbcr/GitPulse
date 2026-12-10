@@ -71,10 +71,10 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(codeSource).toContain('keymapStore.resolveSequence("g", e, "view:code")');
     expect(codeSource).toContain("KEYMAP_ACTION_EVENT");
 
-    // 4. WorktreesPanel and MaviApproval consume dispatched surface keymap actions
+    // 4. WorktreesPanel and MaviReviewDrawer consume dispatched surface keymap actions
     const worktreesSource = readFileSync(join(here, "WorktreesPanel.svelte"), "utf8");
-    const maviApprovalSource = readFileSync(join(here, "mavi", "MaviApproval.svelte"), "utf8");
+    const maviReviewDrawerSource = readFileSync(join(here, "mavi", "MaviReviewDrawer.svelte"), "utf8");
     expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
-    expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
+    expect(maviReviewDrawerSource).toContain("KEYMAP_ACTION_EVENT");
   });
 });

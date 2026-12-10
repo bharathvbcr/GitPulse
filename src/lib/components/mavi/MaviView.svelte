@@ -164,13 +164,19 @@
     }
   }
 
+  let viewInert = $state(false);
+
   onMount(() => {
     maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
     const covered = () => !!viewEl?.closest("[inert]");
-    const visible = () => maviStore.setViewing(document.visibilityState === "visible" && !covered());
+    const visible = () => {
+      const isCovered = covered();
+      viewInert = isCovered;
+      maviStore.setViewing(document.visibilityState === "visible" && !isCovered);
+    };
     visible();
     document.addEventListener("visibilitychange", visible);
     const pane = viewEl?.closest(".gp-view");
@@ -350,6 +356,7 @@
           paneId={pane.id}
           threadKey={pane.key}
           focused={pane.id === maviStore.focusedPaneId}
+          {viewInert}
           paneCount={maviStore.panes.length}
           showRailToggle={index === 0}
           {railOpen}

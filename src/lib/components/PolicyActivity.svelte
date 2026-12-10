@@ -33,6 +33,7 @@
   } from "../harness/policySimulator";
   import { LAYERS } from "../ui/layers";
   import { trapFocus } from "../ui/focusTrap";
+  import { validateGrantReason } from "../mavi/approvalSafety";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -237,7 +238,12 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || grantSubmitting) return;
-    const reason = grantReason.trim() || "Scoped operator grant";
+    const reason = grantReason.trim();
+    const reasonError = validateGrantReason(reason);
+    if (reasonError) {
+      grantError = reasonError;
+      return;
+    }
     const pathGlobs = parseScopeList(grantPathGlobs);
     const argvPrefixes = parseScopeList(grantArgvPrefixes);
     if (argvPrefixes.length === 0 && pathGlobs.length === 0) {
@@ -725,10 +731,11 @@
       </label>
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>Reason</span>
+        <span>Reason (required)</span>
         <input
           type="text"
           class="gp-field text-xs"
+          aria-required="true"
           bind:value={grantReason}
           placeholder="Why this scoped capability is granted"
           data-testid="policy-grant-reason"

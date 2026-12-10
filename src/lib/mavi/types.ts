@@ -194,6 +194,14 @@ export interface ToolItem {
     requestId: string;
     state: ApprovalState;
     reason: string | null;
+    /** Optional policy rule identifier (e.g. "shell.exec"), when provided by the host. */
+    rule?: string | null;
+    /** Optional policy severity (e.g. "high", "medium", "low"), when provided by the host. */
+    severity?: string | null;
+    /** Whether the rule can be granted by an operator (defaults to true when omitted). */
+    grantable?: boolean;
+    /** Unix ms timestamp when the approval request arrived. */
+    arrivedAt?: number | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
   } | null;
