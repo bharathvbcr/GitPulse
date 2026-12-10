@@ -145,7 +145,7 @@
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
         <button type="button" class="gp-btn" data-variant="primary" disabled={!gate.ok} onclick={launch}>
-          {busy ? "Preparing…" : pending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+          {busy ? "Preparing…" : pending ? "Try preparing again" : settings.kind === "mavi" ? "Start in Mavi" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
         </button>
       {/if}
     </footer>

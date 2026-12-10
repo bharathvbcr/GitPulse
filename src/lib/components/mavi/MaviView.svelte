@@ -412,7 +412,9 @@
         <MaviChanges
           {thread}
           {root}
+          threadKey={record.key}
           sessionId={record.sessionId}
+          remote={record.target.kind === "ssh"}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}

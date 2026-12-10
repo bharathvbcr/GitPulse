@@ -416,4 +416,60 @@ describe("FileViewer", () => {
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
     expect(persist).toContain("if (isExplorerBrowseFolder(repo)) return;");
   });
+
+  it("toggles an in-place docked Changes drawer from Diff and keeps Open in History Diff inside the drawer", () => {
+    const drawerSource = readFileSync(join(here, "FileDiffDrawer.svelte"), "utf8");
+    expect(source).toContain("onclick={toggleDiffDrawer}");
+    expect(source).toContain("data-diff-drawer-toggle");
+    expect(source).toContain("<FileDiffDrawer");
+    expect(source).toContain("onOpenHistoryDiff={inspectInDiff}");
+    expect(drawerSource).toContain("Open in History Diff");
+    expect(drawerSource).toContain('invoke<DiffPayload>("cmd_get_file_diff"');
+    expect(drawerSource).toContain("parseUnifiedDiff");
+    expect(drawerSource).toContain("buildFilePatchForHunk");
+    expect(drawerSource).toContain("repoStore.stageSelectivePatch(patch, isStaging)");
+    expect(drawerSource).toContain("requestReveal(filePath, hunk.revealLine, 1)");
+  });
+
+  it("keeps MediaViewer mounted beside the docked Diff or Blame split instead of unmounting it", () => {
+    const editorPanel = source.slice(source.indexOf("id={EDITOR_PANE_ID}"), source.indexOf("{#if paneLayout.dashboardVisible}"));
+    // MediaViewer must not sit in an {:else} branch behind $explorerLens.lens === "blame".
+    const mediaIdx = editorPanel.indexOf("<MediaViewer");
+    const asideIdx = editorPanel.indexOf("<aside");
+    const blameIdx = editorPanel.indexOf("<LazyView load={loadBlame}");
+    expect(mediaIdx).toBeGreaterThan(-1);
+    expect(asideIdx).toBeGreaterThan(mediaIdx);
+    expect(blameIdx).toBeGreaterThan(asideIdx);
+  });
+
+  it("renders split S·M badges for partially staged MM files and severity-weighted folder chips", () => {
+    const treeSource = readFileSync(join(here, "FileTreePanel.svelte"), "utf8");
+    expect(source).toContain('activeKind === "partial"');
+    expect(source).toContain('data-status-badge="partial"');
+    expect(treeSource).toContain('changeKind === "partial"');
+    expect(treeSource).toContain('data-status-badge="partial"');
+    expect(treeSource).toContain("dirtyAncestorCounts(effectiveStatuses)");
+    expect(treeSource).toContain("data-tone={dirtyInfo.tone}");
+  });
+
+  it("synchronizes open tabs, documents, and selection when ExplorerRail reports moves or deletes", () => {
+    expect(source).toContain("onPathMoved={(from, to) => handlePathMoved(from, to)}");
+    expect(source).toContain("onPathDeleted={(path) => handlePathDeleted(path)}");
+    const movedStart = source.indexOf("function handlePathMoved(");
+    const deletedStart = source.indexOf("function handlePathDeleted(");
+    const closeStart = source.indexOf("async function closeTab(", deletedStart);
+    expect(movedStart).toBeGreaterThan(-1);
+    expect(deletedStart).toBeGreaterThan(movedStart);
+    expect(closeStart).toBeGreaterThan(deletedStart);
+    const moved = source.slice(movedStart, deletedStart);
+    expect(moved).toContain("remapDocuments(repo, from, to)");
+    expect(moved).toContain("remapEditorTabs(tabState, from, to)");
+    expect(moved).toContain("syncSelectedFilePath()");
+    expect(moved).toContain("persistTabs(repo, true)");
+    const deleted = source.slice(deletedStart, closeStart);
+    expect(deleted).toContain("evictDocuments(repo, path)");
+    expect(deleted).toContain("closeEditorTabsUnder(tabState, path)");
+    expect(deleted).toContain("syncSelectedFilePath()");
+    expect(deleted).toContain("persistTabs(repo, true)");
+  });
 });

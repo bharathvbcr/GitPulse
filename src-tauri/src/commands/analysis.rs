@@ -81,13 +81,27 @@ where
 }
 
 #[tauri::command(async)]
-pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
+pub async fn cmd_scan_coverage(
+    repo_path: String,
+    diff_base: Option<String>,
+) -> Result<CoverageReport, IpcError> {
     off_thread(move || {
-        scan_coverage_once(coverage_flights(), &repo_path, || {
-            CoverageScanner::scan(&repo_path)
+        let key = coverage_flight_key(&repo_path, diff_base.as_deref());
+        scan_coverage_once(coverage_flights(), &key, || {
+            CoverageScanner::scan_with_base(&repo_path, diff_base.as_deref())
         })
     })
     .await
+}
+
+/// Single-flight key for a coverage scan: scans of one repository against
+/// different diff baselines produce different reports and must not coalesce.
+/// NUL cannot appear in a path or a Git ref, so the key is unambiguous.
+fn coverage_flight_key(repo_path: &str, diff_base: Option<&str>) -> String {
+    match diff_base {
+        Some(base) => format!("{repo_path}\0{base}"),
+        None => repo_path.to_string(),
+    }
 }
 
 type FileCoverageFlights =

@@ -30,9 +30,12 @@ mod runner_tests;
 pub use error::{Code, RunnerError, RunnerRefusal};
 pub use provision::BudgetCapConfig;
 pub use registry::{Origin, Runner, Session, SessionState, SshRef};
-pub use service::{start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec};
+pub use service::{
+    start_tick, AddPins, AttemptLink, BootstrapRequest, RunnerService, StartRequest, TabSpec,
+};
 pub use types::{
-    ApprovalList, ApprovalView, CheckStatus, CloudVmView, EndedApproval, ProbeCheck,
-    ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
+    ApprovalList, ApprovalView, BootstrapOutcome, CheckStatus, CloudPreflight, CloudPreflightCheck,
+    CloudVmView, EndedApproval, IncrementalSyncResult, ProbeCheck, ProvisionBudgetView,
+    RunnerAliasPreflight, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
     StopOutcome, TeardownOutcome, TickReport,
 };

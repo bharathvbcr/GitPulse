@@ -17,12 +17,12 @@ use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -57,6 +57,17 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default maximum consecutive automatic resume attempts per rate-limit stall.
+pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+/// Minimum exponential backoff floor when provider omits a reset timestamp (30s).
+const RATE_LIMIT_BACKOFF_FLOOR_MS: u64 = 30_000;
+/// Maximum exponential backoff ceiling when provider omits a reset timestamp (15m).
+const RATE_LIMIT_BACKOFF_CEILING_MS: u64 = 900_000;
+/// Continuation prompt sent when auto-resume or manual "Resume now" fires.
+const RATE_LIMIT_CONTINUATION_PROMPT: &str = "Continue where you left off.";
+/// How long an atomic steer (`cmd_mavi_steer`) waits for an interrupted turn to
+/// leave `working`/`approval` before failing with an actionable error.
+const STEER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -73,14 +84,14 @@ pub enum MaviBackend {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
     Local { root: String },
     Ssh { host: String, dir: String },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaviPhase {
     /// Launched; no turn has been sent yet.
@@ -90,16 +101,62 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Paused after a provider usage or rate limit; waiting for reset / auto-resume.
+    RateLimited,
     Ended,
+}
+
+/// Host-owned rate-limit and auto-resume state exposed on [`MaviSummary`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviRateLimit {
+    /// Unix timestamp (ms) when the next automatic resume will fire, if scheduled.
+    pub resume_at_ms: Option<u64>,
+    /// Provider-reported quota reset timestamp (Unix ms), if known.
+    pub reset_at_ms: Option<u64>,
+    /// 1-based retry attempt number for the current stall (e.g. 1 of 3).
+    pub attempt: u32,
+    /// Maximum automatic retry attempts before failing.
+    pub max_attempts: u32,
+    /// Whether automatic resumption is enabled for this thread.
+    pub auto_resume: bool,
+    /// Optional status/reason message from the provider.
+    pub message: Option<String>,
+}
+
+/// Compact context saturation and rate-limit snapshot aggregated by the local
+/// host so both open and unopened background threads report live pressure
+/// immediately after reload without replaying JSONL logs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviContextTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocompact_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocompact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_utilization: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_resets_at: Option<u64>,
 }
 
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
     pub backend: MaviBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -121,6 +178,16 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Active rate-limit cooldown metadata when `phase == MaviPhase::RateLimited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<MaviRateLimit>,
+    /// True while a transient SSH transport drop is actively reconnecting.
+    #[serde(default)]
+    pub reconnecting: bool,
+    /// Host-aggregated context saturation and rate-limit snapshot. Optional on
+    /// deserialization so older persisted records remain backward compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_telemetry: Option<MaviContextTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,10 +212,20 @@ struct PendingModeSwitch {
 
 struct LineOutcome {
     entry: MaviEntry,
+    kept: bool,
     mode_entry: Option<MaviEntry>,
+    rate_limit_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    schedule_rate_limit: Option<(u64, Duration)>,
+}
+
+/// Git ODB tree OIDs recorded at the start and end of one local Mavi turn.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnTrees {
+    pub start_tree_oid: String,
+    pub end_tree_oid: Option<String>,
 }
 
 struct Core {
@@ -161,10 +238,16 @@ struct Core {
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    /// Cumulative USD cost from prior transcript history on a resumed session.
+    cost_base: f64,
+    /// Whether the first positive `result` has been checked for CLI-side cumulative cost.
+    cost_base_checked: bool,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
     baseline: Option<Fingerprint>,
+    /// Per-turn Git ODB tree OIDs for local sessions (`turn -> (start_tree_oid, end_tree_oid)`).
+    turn_trees: HashMap<u32, TurnTrees>,
     /// The thread's remote directory is outside Git, so its turns have no
     /// fingerprint by design: no "not tracked" note each turn.
     no_repo: bool,
@@ -189,6 +272,19 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Active rate-limit pause metadata, if paused on a provider limit.
+    rate_limit: Option<MaviRateLimit>,
+    /// Consecutive automatic retry attempts already dispatched during this stall.
+    rate_limit_attempts: u32,
+    /// Whether automatic resumption is enabled for this session (default `true`).
+    auto_resume_enabled: bool,
+    /// Monotonic generation token for the active auto-resume timer.
+    rate_limit_gen: u64,
+    /// Host-aggregated context window and rate-limit telemetry.
+    context_telemetry: Option<MaviContextTelemetry>,
+    /// An atomic `cmd_mavi_steer` operation is currently interrupting and
+    /// waiting to dispatch a priority prompt.
+    steering: bool,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -203,15 +299,20 @@ pub(crate) type ReconnectFactory =
 #[derive(Clone)]
 pub(crate) struct ReconnectPolicy {
     pub delays: Vec<Duration>,
+    /// Minimum child uptime before consecutive reconnect attempts reset to 0.
+    pub stable_after: Duration,
     pub factory: ReconnectFactory,
 }
 
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
+    pub launcher_id: Option<String>,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Stable key for the local Mavi transcript archive (Codex / ACP).
+    archive_key: Mutex<Option<String>>,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
     /// never through a pid that could already name another process.
@@ -226,14 +327,23 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
+    /// The page's stable thread key (used as the disk replay cache key).
+    thread_key: Mutex<Option<String>>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
+    /// Notified whenever `core.phase` changes (e.g. `Working -> Idle` or `Ended`)
+    /// so atomic steering wakes immediately without polling.
+    phase_cv: Condvar,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Condvar pair waking any sleeping auto-resume timer thread on cancellation or exit.
+    rate_limit_wake: Arc<(Mutex<u64>, Condvar)>,
+    #[cfg(test)]
+    rate_limit_test_delay_ms: Mutex<Option<u64>>,
     emit: Emit,
 }
 
@@ -318,14 +428,17 @@ impl Session {
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
+            launcher_id: None,
             target,
             model,
             started_at_ms: now,
+            archive_key: Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            thread_key: Mutex::new(None),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -339,9 +452,12 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                cost_base: 0.0,
+                cost_base_checked: false,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_trees: HashMap::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -356,8 +472,18 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                rate_limit_attempts: 0,
+                auto_resume_enabled: true,
+                rate_limit_gen: 0,
+                context_telemetry: None,
+                steering: false,
             }),
+            phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            rate_limit_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            #[cfg(test)]
+            rate_limit_test_delay_ms: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -366,6 +492,10 @@ impl Session {
         {
             let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
             core.turns = history.turns;
+            if history.cost_usd.is_finite() && history.cost_usd > 0.0 {
+                core.cost_usd = history.cost_usd;
+                core.cost_base = history.cost_usd;
+            }
             for line in history.lines {
                 Self::push(&mut core, line, true);
             }
@@ -399,48 +529,60 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        transport: super::codex::CodexTransport,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        archive_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let resumed = history.resumed.clone();
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Codex,
+            None,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            resumed.clone(),
+            history,
+            archive_key,
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(config, transport, mode, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
+        launcher_id: Option<String>,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        transport: super::codex::AcpTransport,
         cwd: String,
         emit: Emit,
+        history: super::history::History,
+        archive_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Acp,
+            launcher_id,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            None,
+            history,
+            archive_key,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, transport, mode, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -448,25 +590,31 @@ impl Session {
     fn new_backend_session(
         id: String,
         backend: MaviBackend,
+        launcher_id: Option<String>,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        archive_key: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let resumed = history.resumed.clone();
         let session = Arc::new(Session {
             id,
             backend,
+            launcher_id,
             target,
             model,
             started_at_ms: now,
+            archive_key: Mutex::new(archive_key),
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            thread_key: Mutex::new(None),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -480,9 +628,12 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                cost_base: 0.0,
+                cost_base_checked: false,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_trees: HashMap::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -497,10 +648,31 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                rate_limit_attempts: 0,
+                auto_resume_enabled: true,
+                rate_limit_gen: 0,
+                context_telemetry: None,
+                steering: false,
             }),
+            phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            rate_limit_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            #[cfg(test)]
+            rate_limit_test_delay_ms: Mutex::new(None),
             emit,
         });
+        {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            if history.cost_usd.is_finite() && history.cost_usd > 0.0 {
+                core.cost_usd = history.cost_usd;
+                core.cost_base = history.cost_usd;
+            }
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
@@ -567,8 +739,10 @@ impl Session {
         reconnect: Option<ReconnectPolicy>,
     ) {
         let mut attempts = 0usize;
+        let mut spawned_at = std::time::Instant::now();
         loop {
             let reaped = reap(&self.child, &current_reg);
+            let lived = spawned_at.elapsed();
             let deadline = std::time::Instant::now() + READER_DRAIN;
             for _ in 0..readers {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -580,6 +754,13 @@ impl Session {
                 Ok(status) => (status.code(), (describe_exit(status), status.success())),
                 Err(e) => (None, (format!("could not be waited on: {e}"), false)),
             };
+
+            if reconnect
+                .as_ref()
+                .is_some_and(|policy| lived >= policy.stable_after)
+            {
+                attempts = 0;
+            }
 
             let should_retry = reconnect.as_ref().is_some_and(|policy| {
                 !self.stopped.load(std::sync::atomic::Ordering::Acquire)
@@ -693,6 +874,7 @@ impl Session {
                         readers = new_readers;
                         done_rx = new_done_rx;
                         current_reg = new_reg_arc;
+                        spawned_at = std::time::Instant::now();
                         let _ = wait_tx.send(Msg::Reconnected { attempt: attempts });
                         break;
                     }
@@ -714,6 +896,7 @@ impl Session {
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
+            launcher_id: self.launcher_id.clone(),
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
@@ -729,6 +912,78 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            rate_limit: core.rate_limit.clone(),
+            reconnecting: core.reconnecting,
+            context_telemetry: core.context_telemetry.clone(),
+        }
+    }
+
+    pub(crate) fn set_thread_key(&self, key: Option<String>) {
+        *self.thread_key.lock().unwrap_or_else(|p| p.into_inner()) = key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| super::cache::valid_thread_key(k));
+    }
+
+    /// Snapshots the session's replay ring to `<config dir>/mavi-cache/<thread_key>.jsonl`.
+    pub(crate) fn persist_cache(&self) {
+        let Some(key) = self
+            .thread_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let (conversation_id, turns, entries) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let entries: Vec<MaviEntry> = core.ring.iter().cloned().collect();
+            (core.conversation_id.clone(), core.turns, entries)
+        };
+        if let Err(err) =
+            super::cache::save_snapshot(&key, conversation_id.as_deref(), turns, &entries)
+        {
+            log::warn!(target: "mavi", "Could not persist Mavi replay cache for {key}: {err}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persist_cache_in(&self, dir: &std::path::Path) -> Result<(), String> {
+        let Some(key) = self
+            .thread_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let (conversation_id, turns, entries) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let entries: Vec<MaviEntry> = core.ring.iter().cloned().collect();
+            (core.conversation_id.clone(), core.turns, entries)
+        };
+        super::cache::save_snapshot_in(
+            dir,
+            &key,
+            conversation_id.as_deref(),
+            turns,
+            &entries,
+            super::cache::MAX_THREAD_CACHE_BYTES,
+            super::cache::MAX_CACHED_THREADS,
+            super::cache::MAX_TOTAL_CACHE_BYTES,
+        )
+    }
+
+    fn drain_processor(&self) {
+        let sender = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = sender {
+            let (taken_tx, taken_rx) = mpsc::channel();
+            if tx.send(Msg::Drained(taken_tx)).is_ok() {
+                let _ = taken_rx.recv_timeout(Duration::from_millis(500));
+            }
         }
     }
 
@@ -861,6 +1116,15 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
+        self.send_with_attachments_inner(text, attachments, false)
+    }
+
+    fn send_with_attachments_inner(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        allow_during_steer: bool,
+    ) -> Result<u64, String> {
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
         if self.has_backend_ctrl() && !attachments.is_empty() {
@@ -878,12 +1142,21 @@ impl Session {
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.steering && !allow_during_steer {
+                return Err("A priority steer is in progress; try again in a moment.".into());
+            }
             match core.phase {
                 MaviPhase::Ended => {
                     return Err("The agent has ended. Start or resume the thread.".into())
                 }
                 MaviPhase::Working | MaviPhase::Approval => {
                     return Err("A turn is still running; send this when it ends.".into())
+                }
+                MaviPhase::RateLimited => {
+                    return Err(
+                        "This thread is paused for a usage limit; wait for auto-resume or click Resume now."
+                            .into(),
+                    )
                 }
                 MaviPhase::Ready | MaviPhase::Idle => {
                     if core.reconnecting {
@@ -900,22 +1173,47 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let start_tree_oid = capture_local_turn_tree(&self.target);
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.steering && !allow_during_steer {
+                return Err("A priority steer is in progress; try again in a moment.".into());
+            }
             if matches!(
                 core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+                MaviPhase::Working
+                    | MaviPhase::Approval
+                    | MaviPhase::RateLimited
+                    | MaviPhase::Ended
             ) {
                 return Err("The thread changed state; try again.".into());
             }
             core.turns += 1;
             core.phase = MaviPhase::Working;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
             core.baseline = baseline;
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
-            core.turns
+            let turn = core.turns;
+            if let Some(tree_oid) = start_tree_oid {
+                core.turn_trees.insert(
+                    turn,
+                    TurnTrees {
+                        start_tree_oid: tree_oid,
+                        end_tree_oid: None,
+                    },
+                );
+            }
+            turn
         };
+        if baseline_note != Some("no_repo") {
+            self.capture_local_turn_checkpoint(
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+                turn,
+            );
+        }
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -939,6 +1237,7 @@ impl Session {
             // landed meanwhile stays ended.
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Idle;
+                self.phase_cv.notify_all();
             }
             drop(core);
             self.emit_status();
@@ -946,6 +1245,109 @@ impl Session {
         }
         self.emit_status();
         Ok(u64::from(turn))
+    }
+
+    /// Atomically interrupts a running turn (when active), waits up to
+    /// [`STEER_TIMEOUT`] for the session to leave `Working`/`Approval`, and
+    /// dispatches the priority prompt exactly once.
+    pub(crate) fn steer_with_attachments(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+    ) -> Result<u64, String> {
+        self.steer_with_attachments_timeout(text, attachments, STEER_TIMEOUT)
+    }
+
+    pub(crate) fn steer_with_attachments_timeout(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        // Validate up front so an invalid prompt never interrupts a running turn.
+        if self.has_backend_ctrl() && !attachments.is_empty() {
+            return Err(
+                "Attachments reach only Claude threads; this thread's agent cannot receive them."
+                    .into(),
+            );
+        }
+        let local_root = match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let _ = wire::user_message_with_attachments(text, attachments, local_root)?;
+
+        struct SteerGuard<'a>(&'a Session);
+        impl Drop for SteerGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .steering = false;
+            }
+        }
+
+        let need_interrupt = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            if core.steering {
+                return Err("Another steer is already in progress on this thread.".into());
+            }
+            core.steering = true;
+            matches!(core.phase, MaviPhase::Working | MaviPhase::Approval)
+        };
+        let _guard = SteerGuard(self);
+
+        if need_interrupt {
+            // Only send a fresh interrupt if one is not already in flight.
+            let already_interrupting = self
+                .core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .interrupting;
+            if !already_interrupting {
+                if let Err(err) = self.interrupt() {
+                    // The turn may have finished between our check and `interrupt()`.
+                    let phase = self.core.lock().unwrap_or_else(|p| p.into_inner()).phase;
+                    if matches!(phase, MaviPhase::Working | MaviPhase::Approval) {
+                        return Err(err);
+                    }
+                }
+            }
+
+            let deadline = std::time::Instant::now() + timeout;
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            while matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "Timed out waiting for the active turn to stop; prompt kept in queue."
+                            .into(),
+                    );
+                }
+                let (next_core, wait_res) = self
+                    .phase_cv
+                    .wait_timeout(core, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                core = next_core;
+                if wait_res.timed_out()
+                    && matches!(core.phase, MaviPhase::Working | MaviPhase::Approval)
+                {
+                    return Err(
+                        "Timed out waiting for the active turn to stop; prompt kept in queue."
+                            .into(),
+                    );
+                }
+            }
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent ended before the steered prompt could be sent.".into());
+            }
+        }
+
+        self.send_with_attachments_inner(text, attachments, true)
     }
 
     /// Answers one open permission request.
@@ -1001,7 +1403,32 @@ impl Session {
 
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
+    /// If the thread is paused on a rate limit, aborts the auto-resume timer
+    /// and returns the thread to idle.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
+        let was_rate_limited = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::RateLimited {
+                core.rate_limit = None;
+                core.rate_limit_attempts = 0;
+                core.rate_limit_gen = core.rate_limit_gen.wrapping_add(1);
+                core.phase = MaviPhase::Idle;
+                core.last_turn = Some("interrupted".to_owned());
+                core.last_activity_ms = now_ms();
+                true
+            } else {
+                false
+            }
+        };
+        if was_rate_limited {
+            self.bump_rate_limit_wake();
+            self.note(
+                "mavi_rate_limit_cancelled",
+                json!({"reason": "interrupted"}),
+            );
+            self.emit_status();
+            return Ok(());
+        }
         let request_id = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
@@ -1026,6 +1453,74 @@ impl Session {
         }
         self.note("mavi_interrupt", json!({"request_id": request_id}));
         Ok(())
+    }
+
+    /// Changes a Codex or ACP thread's permission mode via controlled
+    /// restart-and-resume on its backend driver.
+    pub(crate) fn set_backend_mode(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Choose the mode and resume.".into());
+            }
+            if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                return Err(
+                    "Wait for the current turn to finish before changing permission mode.".into(),
+                );
+            }
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
+            if core.mode == mavi_mode {
+                return Ok(self.summary_of(&core));
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        self.send_backend(super::codex::BackendControl::SetMode {
+            mode: mavi_mode.clone(),
+            acknowledged,
+            reply: tx,
+        })?;
+        match rx.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(Ok(())) => {
+                let (mode_entry, summary) = {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    let mode_entry = Self::apply_confirmed_mode(&mut core, &mavi_mode);
+                    (mode_entry, self.summary_of(&core))
+                };
+                if let Some(entry) = mode_entry {
+                    self.archive_line(&entry.line);
+                    self.emit_entries(vec![entry]);
+                }
+                self.emit_status();
+                Ok(summary)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(RecvTimeoutError::Timeout) => {
+                Err("The agent did not confirm the permission mode change in time.".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("The agent ended before confirming the permission mode change.".into())
+            }
+        }
+    }
+
+    fn archive_line(&self, line: &str) {
+        if self.backend == MaviBackend::Claude {
+            return;
+        }
+        let key = self
+            .archive_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(key) = key {
+            super::history::append_archive_line(&key, line);
+        }
     }
 
     /// Changes the running agent's permission mode via `control_request`
@@ -1107,6 +1602,7 @@ impl Session {
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        self.bump_rate_limit_wake();
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -1179,6 +1675,227 @@ impl Session {
         }
     }
 
+    fn bump_rate_limit_wake(&self) -> u64 {
+        let (lock, cvar) = &*self.rate_limit_wake;
+        let mut gen = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *gen = gen.wrapping_add(1);
+        let current = *gen;
+        cvar.notify_all();
+        current
+    }
+
+    fn compute_delay(
+        &self,
+        now: u64,
+        reset_at_ms: Option<u64>,
+        retry_after_ms: Option<u64>,
+        attempt: u32,
+    ) -> (u64, u64) {
+        #[cfg(test)]
+        if let Some(override_ms) = *self
+            .rate_limit_test_delay_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return (override_ms, now.saturating_add(override_ms));
+        }
+        compute_rate_limit_delay_ms(now, reset_at_ms, retry_after_ms, attempt)
+    }
+
+    fn spawn_rate_limit_timer(self: &Arc<Self>, expected_gen: u64, delay: Duration) {
+        let me = Arc::clone(self);
+        let wake = Arc::clone(&self.rate_limit_wake);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-rate-limit", SUBSYSTEM, move || {
+            let deadline = std::time::Instant::now() + delay;
+            let (lock, cvar) = &*wake;
+            let mut gen = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if *gen != expected_gen
+                    || me.stopped.load(std::sync::atomic::Ordering::Acquire)
+                    || me.has_exited()
+                {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_gen, _) = cvar
+                    .wait_timeout(gen, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                gen = next_gen;
+            }
+            drop(gen);
+            me.auto_resume_fire(expected_gen);
+        });
+    }
+
+    fn auto_resume_fire(&self, expected_gen: u64) {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) || self.has_exited() {
+            return;
+        }
+        let attempt = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::RateLimited
+                || !core.auto_resume_enabled
+                || core.pending.len() > 0
+                || core.rate_limit_gen != expected_gen
+            {
+                return;
+            }
+            core.rate_limit_attempts = core.rate_limit_attempts.saturating_add(1);
+            core.rate_limit = None;
+            core.phase = MaviPhase::Idle;
+            core.rate_limit_attempts
+        };
+        self.note(
+            "mavi_rate_limit_resumed",
+            json!({"attempt": attempt, "manual": false}),
+        );
+        if let Err(err) = self.send_continuation_turn() {
+            log::warn!(target: "mavi", "auto-resume continuation failed for {}: {err}", self.id);
+        }
+    }
+
+    /// Sends a continuation turn without resetting `rate_limit_attempts` (used by
+    /// host auto-resume so retry cap tracking persists across consecutive stalls).
+    fn send_continuation_turn(&self) -> Result<u64, String> {
+        let local_root = match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let (line, _) =
+            wire::user_message_with_attachments(RATE_LIMIT_CONTINUATION_PROMPT, &[], local_root)?;
+        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let turn = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(
+                core.phase,
+                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+            ) || core.pending.len() > 0
+            {
+                return Err("The thread is not ready to resume.".into());
+            }
+            core.turns += 1;
+            core.phase = MaviPhase::Working;
+            core.rate_limit = None;
+            core.baseline = baseline;
+            core.no_repo = baseline_note == Some("no_repo");
+            core.interrupting = false;
+            core.last_activity_ms = now_ms();
+            core.turns
+        };
+        self.note(
+            "mavi_user",
+            json!({
+                "text": RATE_LIMIT_CONTINUATION_PROMPT,
+                "turn": turn,
+                "at": now_ms(),
+                "baseline": baseline_note,
+            }),
+        );
+        let deliver = if self.has_backend_ctrl() {
+            self.send_backend(super::codex::BackendControl::SendTurn {
+                text: RATE_LIMIT_CONTINUATION_PROMPT.to_owned(),
+            })
+        } else {
+            self.write(line)
+        };
+        if let Err(e) = deliver {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Working {
+                core.phase = MaviPhase::Idle;
+            }
+            drop(core);
+            self.emit_status();
+            return Err(e);
+        }
+        self.emit_status();
+        Ok(u64::from(turn))
+    }
+
+    /// Immediately sends a continuation turn for a rate-limited session and clears its timer.
+    pub(crate) fn resume_rate_limit(&self) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            if core.phase == MaviPhase::Approval || core.pending.len() > 0 {
+                return Err("Answer the open approval request before resuming.".into());
+            }
+            if core.phase != MaviPhase::RateLimited {
+                return Ok(self.summary_of(&core));
+            }
+            core.rate_limit_gen = new_gen;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
+            core.phase = MaviPhase::Idle;
+        }
+        self.note("mavi_rate_limit_resumed", json!({"manual": true}));
+        self.send_continuation_turn()?;
+        Ok(self.summary())
+    }
+
+    /// Cancels the pending auto-resume timer and leaves the thread idle.
+    pub(crate) fn cancel_rate_limit(&self) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            core.rate_limit_gen = new_gen;
+            core.rate_limit = None;
+            core.rate_limit_attempts = 0;
+            if core.phase == MaviPhase::RateLimited {
+                core.phase = MaviPhase::Idle;
+                core.last_turn = Some("interrupted".to_owned());
+                core.last_activity_ms = now_ms();
+            }
+            self.summary_of(&core)
+        };
+        self.note("mavi_rate_limit_cancelled", json!({"reason": "cancelled"}));
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Toggles automatic resumption on rate limits for this thread.
+    pub(crate) fn set_auto_resume(self: &Arc<Self>, enabled: bool) -> Result<MaviSummary, String> {
+        let new_gen = self.bump_rate_limit_wake();
+        let mut schedule: Option<(u64, Duration)> = None;
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            core.auto_resume_enabled = enabled;
+            core.rate_limit_gen = new_gen;
+            if core.phase == MaviPhase::RateLimited {
+                if let Some(rl) = core.rate_limit.as_mut() {
+                    rl.auto_resume = enabled;
+                    if enabled {
+                        let now = now_ms();
+                        let (delay_ms, resume_at_ms) =
+                            self.compute_delay(now, rl.reset_at_ms, None, rl.attempt);
+                        rl.resume_at_ms = Some(resume_at_ms);
+                        schedule = Some((new_gen, Duration::from_millis(delay_ms)));
+                    } else {
+                        rl.resume_at_ms = None;
+                    }
+                }
+            }
+            self.summary_of(&core)
+        };
+        if let Some((gen, delay)) = schedule {
+            self.spawn_rate_limit_timer(gen, delay);
+        }
+        self.emit_status();
+        Ok(summary)
+    }
+
     fn process(self: Arc<Self>, rx: mpsc::Receiver<Msg>) {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
@@ -1194,10 +1911,20 @@ impl Session {
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
+                    if outcome.kept {
+                        self.archive_line(&outcome.entry.line);
+                    }
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.rate_limit_entry.is_some()
+                        || outcome.schedule_rate_limit.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
+                        self.archive_line(&mode_entry.line);
                         batch.push(mode_entry);
+                    }
+                    if let Some(rl_entry) = outcome.rate_limit_entry {
+                        batch.push(rl_entry);
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
@@ -1207,11 +1934,15 @@ impl Session {
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
                     }
+                    if let Some((gen, delay)) = outcome.schedule_rate_limit {
+                        self.spawn_rate_limit_timer(gen, delay);
+                    }
                     if let Some((tx, reply)) = outcome.mode_reply {
                         let _ = tx.send(reply);
                     }
                 }
                 Some(Msg::Note(line)) => {
+                    self.archive_line(&line);
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         Self::push(&mut core, line, true)
@@ -1251,6 +1982,7 @@ impl Session {
                             core.finishing = baseline.is_some();
                             core.last_turn = Some("interrupted".to_owned());
                             core.phase = MaviPhase::Idle;
+                            self.phase_cv.notify_all();
                             Some((baseline, core.turns))
                         } else {
                             None
@@ -1313,6 +2045,8 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.rate_limit = None;
+                        self.phase_cv.notify_all();
                         core.pending.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
@@ -1341,6 +2075,7 @@ impl Session {
                         )
                     };
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.bump_rate_limit_wake();
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1352,6 +2087,7 @@ impl Session {
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
+                    self.persist_cache();
                     break;
                 }
                 Some(Msg::Drained(taken)) => {
@@ -1413,12 +2149,17 @@ impl Session {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
-        core.reconnecting = false;
         let mut dirty = false;
+        if core.reconnecting {
+            core.reconnecting = false;
+            dirty = true;
+        }
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut rate_limit_entry: Option<MaviEntry> = None;
+        let mut schedule_rate_limit: Option<(u64, Duration)> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1434,9 +2175,6 @@ impl Session {
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Idle;
-                }
                 core.pending.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
@@ -1445,17 +2183,33 @@ impl Session {
                         .and_then(|v| v.get("is_error"))
                         .and_then(Value::as_bool)
                         != Some(true);
-                core.last_turn = Some(
-                    if succeeded {
-                        "ok"
-                    } else if core.interrupting {
-                        "interrupted"
-                    } else {
-                        "failed"
+                if succeeded {
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Idle;
                     }
-                    .to_owned(),
-                );
+                    core.rate_limit = None;
+                    core.rate_limit_attempts = 0;
+                    core.last_turn = Some("ok".to_owned());
+                } else if core.phase == MaviPhase::RateLimited && core.rate_limit.is_some() {
+                    // Preserve active rate-limit pause when a failed `result` accompanies
+                    // a `rate_limit_event` so alerts do not fire a false error.
+                    core.last_turn = Some("rate_limited".to_owned());
+                } else {
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Idle;
+                    }
+                    core.last_turn = Some(
+                        if core.interrupting {
+                            "interrupted"
+                        } else {
+                            "failed"
+                        }
+                        .to_owned(),
+                    );
+                }
                 core.interrupting = false;
+                // Wake an atomic steer waiting for the turn to leave `Working`/`Approval`.
+                self.phase_cv.notify_all();
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
                 let baseline = core.baseline.take();
@@ -1466,15 +2220,88 @@ impl Session {
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
                 {
-                    core.cost_usd = cost;
+                    if core.cost_base > 0.0 && !core.cost_base_checked && cost > 0.0 {
+                        core.cost_base_checked = true;
+                        // If a resumed CLI already includes prior transcript cost in
+                        // total_cost_usd, reset cost_base to avoid double-counting.
+                        if cost > core.cost_base {
+                            core.cost_base = 0.0;
+                        }
+                    }
+                    core.cost_usd = core.cost_base + cost;
                 }
                 dirty = true;
+            }
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+                message,
+                ..
+            } => {
+                // Never bypass an open approval prompt or transition an ended session.
+                if core.phase != MaviPhase::Ended
+                    && core.phase != MaviPhase::Approval
+                    && core.pending.len() == 0
+                {
+                    let new_gen = self.bump_rate_limit_wake();
+                    core.rate_limit_gen = new_gen;
+                    if core.rate_limit_attempts >= MAX_RATE_LIMIT_RETRIES {
+                        let attempts = core.rate_limit_attempts;
+                        core.rate_limit = None;
+                        core.phase = MaviPhase::Idle;
+                        core.last_turn = Some("failed".to_owned());
+                        rate_limit_entry = Some(Self::push(
+                            &mut core,
+                            wire::synthetic(
+                                "mavi_rate_limit_exhausted",
+                                json!({
+                                    "attempts": attempts,
+                                    "max_attempts": MAX_RATE_LIMIT_RETRIES,
+                                    "message": message,
+                                }),
+                            ),
+                            true,
+                        ));
+                    } else {
+                        let now = now_ms();
+                        let attempt = core.rate_limit_attempts.saturating_add(1);
+                        let auto_resume = core.auto_resume_enabled;
+                        let resume_at_ms = if auto_resume {
+                            let (delay_ms, at_ms) =
+                                self.compute_delay(now, *reset_at_ms, *retry_after_ms, attempt);
+                            schedule_rate_limit = Some((new_gen, Duration::from_millis(delay_ms)));
+                            Some(at_ms)
+                        } else {
+                            None
+                        };
+                        core.phase = MaviPhase::RateLimited;
+                        core.last_turn = Some("rate_limited".to_owned());
+                        core.rate_limit = Some(MaviRateLimit {
+                            resume_at_ms,
+                            reset_at_ms: *reset_at_ms,
+                            attempt,
+                            max_attempts: MAX_RATE_LIMIT_RETRIES,
+                            auto_resume,
+                            message: message.clone(),
+                        });
+                    }
+                    // The phase left `Working`; wake an atomic steer waiting on it.
+                    self.phase_cv.notify_all();
+                    dirty = true;
+                }
             }
             Signal::Init { session_id } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
+                }
+                if self.backend != MaviBackend::Claude {
+                    let mut guard = self.archive_key.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(session_id.clone());
+                    }
                 }
             }
             Signal::ControlResponse {
@@ -1563,10 +2390,13 @@ impl Session {
         }
         LineOutcome {
             entry,
+            kept: prepared.keep,
             mode_entry,
+            rate_limit_entry,
             dirty,
             turn_ended,
             mode_reply,
+            schedule_rate_limit,
         }
     }
 
@@ -1636,12 +2466,19 @@ impl Session {
                 }
             }
             Some("mavi_codex_usage") => {
-                if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
-                    core.cost_usd = cost;
+                if let Some(cost) = value
+                    .get("cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    core.cost_usd = core.cost_base + cost;
                     dirty = true;
                 }
             }
             _ => {}
+        }
+        if update_context_telemetry(&mut core.context_telemetry, value) {
+            dirty = true;
         }
         dirty
     }
@@ -1656,6 +2493,59 @@ impl Session {
         }
     }
 
+    /// Returns the recorded Git ODB start/end tree OIDs for `turn`, if any.
+    pub(crate) fn turn_trees(&self, turn: u32) -> Option<TurnTrees> {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .turn_trees
+            .get(&turn)
+            .cloned()
+    }
+
+    /// Captures a local turn checkpoint under `refs/gitpulse/turns/` and emits a
+    /// `mavi_turn_checkpoint` marker when a checkpoint ref was recorded or reused.
+    /// Remote SSH sessions are intentionally skipped.
+    fn capture_local_turn_checkpoint(
+        &self,
+        event: crate::engine::turn_checkpoint::TurnEvent,
+        turn: u32,
+    ) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let label = format!(
+            "mavi turn {} {}",
+            turn,
+            match event {
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart => "start",
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd => "end",
+            }
+        );
+        let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+        let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+            root,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event,
+                session_id: Some(&self.id),
+                label: Some(&label),
+            },
+            &cfg,
+        );
+        if let Some(ref_name) = result.ref_name.as_deref() {
+            self.note(
+                "mavi_turn_checkpoint",
+                json!({
+                    "turn": turn,
+                    "event": result.event.as_str(),
+                    "outcome": result.outcome.as_str(),
+                    "ref_name": ref_name,
+                    "commit": result.commit,
+                }),
+            );
+        }
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1664,11 +2554,32 @@ impl Session {
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
             }
+            if !no_repo && matches!(self.target, MaviTarget::Local { .. }) {
+                let me = Arc::clone(self);
+                let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+                    me.capture_local_turn_checkpoint(
+                        crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                        turn,
+                    );
+                });
+            }
+            let me = Arc::clone(self);
+            let _ = crate::supervisor::spawn_one_of_many("mavi-cache", SUBSYSTEM, move || {
+                me.drain_processor();
+                me.persist_cache();
+            });
             return;
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let end_tree_oid = capture_local_turn_tree(&target);
+            if let Some(tree_oid) = end_tree_oid {
+                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = core.turn_trees.get_mut(&turn) {
+                    entry.end_tree_oid = Some(tree_oid);
+                }
+            }
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1686,9 +2597,235 @@ impl Session {
                     );
                 }
             }
+            me.capture_local_turn_checkpoint(
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                turn,
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+            me.drain_processor();
+            me.persist_cache();
         });
     }
+}
+
+/// Computes `(delay_ms, resume_at_ms)` for a rate-limit cooldown.
+///
+/// - When `reset_at_ms` is present: waits until `reset_at_ms` plus small jitter (1.5s–5s).
+/// - When `retry_after_ms` is present: waits `retry_after_ms` plus small jitter (1.5s–5s).
+/// - When neither is present: jittered exponential backoff with a 30s floor and 15m ceiling.
+pub(crate) fn compute_rate_limit_delay_ms(
+    now_ms: u64,
+    reset_at_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
+    attempt: u32,
+) -> (u64, u64) {
+    let small_jitter_ms = 1_500 + (now_ms % 3_500);
+    let delay_ms = if let Some(reset_at) = reset_at_ms {
+        reset_at
+            .saturating_sub(now_ms)
+            .saturating_add(small_jitter_ms)
+    } else if let Some(retry_after) = retry_after_ms {
+        retry_after.saturating_add(small_jitter_ms)
+    } else {
+        let shift = attempt.saturating_sub(1).min(10);
+        let base = RATE_LIMIT_BACKOFF_FLOOR_MS
+            .saturating_mul(1u64 << shift)
+            .min(RATE_LIMIT_BACKOFF_CEILING_MS);
+        let jitter_cap = (base / 10).max(1_000);
+        let jitter = now_ms % jitter_cap;
+        base.saturating_add(jitter)
+            .clamp(RATE_LIMIT_BACKOFF_FLOOR_MS, RATE_LIMIT_BACKOFF_CEILING_MS)
+    };
+    (delay_ms, now_ms.saturating_add(delay_ms))
+}
+
+/// Captures a private-index Git ODB tree OID for a local Mavi worktree.
+/// Returns `None` for SSH remote threads (remote ODB writes are out of scope)
+/// or if capture cannot run (e.g. non-git directory or parked merge).
+fn capture_local_turn_tree(target: &MaviTarget) -> Option<String> {
+    let MaviTarget::Local { root } = target else {
+        return None;
+    };
+    let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+    crate::engine::turn_checkpoint::capture_worktree_tree(std::path::Path::new(root), &cfg)
+        .ok()
+        .map(|cap| cap.tree_oid)
+}
+
+/// Extracts context saturation, per-turn token usage, and rate-limit status
+/// from Claude Code stream-json lines and Codex `mavi_codex_usage` events.
+/// Returns `true` when `slot` changed.
+fn update_context_telemetry(slot: &mut Option<MaviContextTelemetry>, value: &Value) -> bool {
+    let before = slot.clone();
+    fn ensure(slot: &mut Option<MaviContextTelemetry>) -> &mut MaviContextTelemetry {
+        slot.get_or_insert_with(MaviContextTelemetry::default)
+    }
+
+    fn sum_claude_context_tokens(usage: &Value) -> Option<u64> {
+        let input = usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_create = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = input
+            .saturating_add(cache_create)
+            .saturating_add(cache_read);
+        (total > 0).then_some(total)
+    }
+
+    match value.get("type").and_then(Value::as_str) {
+        Some("autocompact_state") => {
+            if let Some(v) = value.get("value").and_then(Value::as_object) {
+                let t = ensure(slot);
+                if let Some(window) = v.get("effective_window").and_then(Value::as_u64) {
+                    t.context_window = Some(window);
+                }
+                if let Some(threshold) = v.get("threshold").and_then(Value::as_u64) {
+                    t.autocompact_threshold = Some(threshold);
+                }
+                if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                    t.autocompact_enabled = Some(enabled);
+                }
+            }
+        }
+        Some("stream_event") => {
+            if let Some(ev) = value.get("event") {
+                let usage = match ev.get("type").and_then(Value::as_str) {
+                    Some("message_start") => ev.pointer("/message/usage"),
+                    Some("message_delta") => ev.get("usage"),
+                    _ => None,
+                };
+                if let Some(usage) = usage {
+                    if let Some(used) = sum_claude_context_tokens(usage) {
+                        ensure(slot).used_tokens = Some(used);
+                    }
+                }
+            }
+        }
+        Some("assistant") => {
+            if let Some(usage) = value.pointer("/message/usage") {
+                if let Some(used) = sum_claude_context_tokens(usage) {
+                    ensure(slot).used_tokens = Some(used);
+                }
+            }
+        }
+        Some("result") => {
+            if let Some(models) = value.get("modelUsage").and_then(Value::as_object) {
+                if let Some(window) = models
+                    .values()
+                    .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                    .find(|&w| w > 0)
+                {
+                    let t = ensure(slot);
+                    // Prefer autocompact effective_window when already known; otherwise set model window.
+                    if t.context_window.is_none() {
+                        t.context_window = Some(window);
+                    }
+                }
+            }
+            if let Some(usage) = value.get("usage") {
+                let t = ensure(slot);
+                // The last iteration reflects the active context occupancy at turn end.
+                let iter_used = usage
+                    .get("iterations")
+                    .and_then(Value::as_array)
+                    .and_then(|iters| iters.last())
+                    .and_then(sum_claude_context_tokens);
+                if let Some(used) = iter_used.or_else(|| sum_claude_context_tokens(usage)) {
+                    t.used_tokens = Some(used);
+                }
+                if let Some(in_tok) = sum_claude_context_tokens(usage) {
+                    t.last_turn_input_tokens = Some(in_tok);
+                }
+                if let Some(out_tok) = usage.get("output_tokens").and_then(Value::as_u64) {
+                    t.last_turn_output_tokens = Some(out_tok);
+                }
+            }
+        }
+        Some("rate_limit_event") => {
+            if let Some(info) = value.get("rate_limit_info").and_then(Value::as_object) {
+                let t = ensure(slot);
+                if let Some(status) = info.get("status").and_then(Value::as_str) {
+                    t.rate_limit_status = Some(status.to_owned());
+                }
+                if let Some(util) = info.get("utilization").and_then(Value::as_f64) {
+                    t.rate_limit_utilization = Some(util);
+                }
+                if let Some(resets) = info
+                    .get("resetsAt")
+                    .or_else(|| info.get("resets_at"))
+                    .and_then(Value::as_u64)
+                {
+                    t.rate_limit_resets_at = Some(resets);
+                }
+            }
+        }
+        Some("mavi_codex_usage") => {
+            if let Some(usage) = value.get("token_usage").filter(|v| v.is_object()) {
+                let t = ensure(slot);
+                if let Some(window) = usage
+                    .get("modelContextWindow")
+                    .or_else(|| usage.get("model_context_window"))
+                    .or_else(|| usage.get("contextWindow"))
+                    .or_else(|| usage.get("context_window"))
+                    .and_then(Value::as_u64)
+                    .filter(|&w| w > 0)
+                {
+                    t.context_window = Some(window);
+                }
+                let last_bucket = usage
+                    .get("last")
+                    .or_else(|| usage.get("last_token_usage"))
+                    .or_else(|| usage.get("lastTokenUsage"))
+                    .or_else(|| usage.get("total"))
+                    .or_else(|| usage.get("total_token_usage"))
+                    .or_else(|| usage.get("totalTokenUsage"))
+                    .unwrap_or(usage);
+                let input = last_bucket
+                    .get("inputTokens")
+                    .or_else(|| last_bucket.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cached = last_bucket
+                    .get("cachedInputTokens")
+                    .or_else(|| last_bucket.get("cached_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output = last_bucket
+                    .get("outputTokens")
+                    .or_else(|| last_bucket.get("output_tokens"))
+                    .and_then(Value::as_u64);
+                let total = last_bucket
+                    .get("totalTokens")
+                    .or_else(|| last_bucket.get("total_tokens"))
+                    .or_else(|| last_bucket.get("usedTokens"))
+                    .or_else(|| last_bucket.get("used_tokens"))
+                    .and_then(Value::as_u64);
+                let context_used = if input > 0 || cached > 0 {
+                    Some(input.saturating_add(cached))
+                } else {
+                    total
+                };
+                if let Some(used) = context_used.filter(|&u| u > 0) {
+                    t.used_tokens = Some(used);
+                    t.last_turn_input_tokens = Some(used);
+                }
+                if let Some(out_tok) = output {
+                    t.last_turn_output_tokens = Some(out_tok);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    *slot != before
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -2212,6 +3349,7 @@ read hold
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new(make_cmd),
         };
         let session = Session::spawn_with_reconnect(
@@ -2264,6 +3402,148 @@ read hold
 
     #[cfg(unix)]
     #[test]
+    fn ssh_reconnect_emits_reconnecting_summary_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("reconnecting-flag.txt");
+        let marker_first = marker.clone();
+        let make_cmd = move |conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+            let marker_path = marker_first.to_string_lossy().into_owned();
+            let conv = conv_id.unwrap_or("none").to_owned();
+            let script = format!(
+                r#"
+count=$(wc -l < "{marker_path}" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "attempt:$count conv:{conv}" >> "{marker_path}"
+if [ "$count" -eq 1 ]; then
+  read first
+  echo '{{"type":"system","subtype":"init","session_id":"1d235a3d-03cf-44a9-ad04-effb59321456","tools":[]}}'
+  echo 'Connection closed by remote host' >&2
+  exit 255
+fi
+read hold
+"#
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]).current_dir(dir.path());
+            Ok(cmd)
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-reconnecting-flag".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        assert!(!session.summary().reconnecting);
+        session.send("hello before drop").unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+
+        let saw_reconnecting_true = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(n, v)| *n == STATUS_EVENT && v["reconnecting"].as_bool() == Some(true));
+        assert!(
+            saw_reconnecting_true,
+            "expected STATUS_EVENT with reconnecting=true during SSH flap"
+        );
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || !session.summary().reconnecting
+        ));
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert!(!session.summary().reconnecting);
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_cache_in_round_trips_turn_files_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read hold"]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "mavi-cache-rt".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.set_thread_key(Some("thread-roundtrip".into()));
+        session.note(
+            "mavi_user",
+            json!({
+                "turn": 1,
+                "text": "token ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+                "at": 100
+            }),
+        );
+        session.note(
+            "mavi_turn_files",
+            json!({
+                "turn": 1,
+                "available": true,
+                "partial": false,
+                "moved": [{ "path": "src/lib.rs", "code": " M" }]
+            }),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_turn_files")
+        });
+
+        session.persist_cache_in(dir.path()).unwrap();
+
+        let loaded = super::super::cache::load_history_in(dir.path(), "thread-roundtrip", None)
+            .expect("expected cached history to load");
+        assert!(loaded
+            .lines
+            .iter()
+            .any(|l| l.contains("mavi_turn_files") && l.contains("src/lib.rs")));
+        assert!(
+            loaded
+                .lines
+                .iter()
+                .all(|l| !l.contains("ghp_0123456789abcdefghijklmnopqrstuvwxyz")),
+            "credentials must be redacted before writing replay cache"
+        );
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ssh_reconnect_is_built_in_the_mode_the_thread_is_in_now() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("reconnect-modes.txt");
@@ -2283,6 +3563,7 @@ exit 255
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let marker = marker.clone();
@@ -2337,6 +3618,7 @@ exit 255
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 move |_, _| {
@@ -2379,6 +3661,7 @@ exit 255
         let (emit2, seen2) = collector();
         let policy2 = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 move |_, _| {
@@ -2457,6 +3740,7 @@ exit 255
         let retried = Mutex::new(retried);
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10)],
+            stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let retries = Arc::clone(&retries);
@@ -2508,6 +3792,137 @@ exit 255
                 .iter()
                 .any(|l| l["type"] == "mavi_reconnecting"),
             "a permanent refusal was announced as a reconnect"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_session_resets_reconnect_attempts_after_stable_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let make_cmd = {
+            let root = dir.path().to_path_buf();
+            let runs = Arc::clone(&runs);
+            move |_: Option<&str>, _: &str| {
+                let run = runs.fetch_add(1, Ordering::SeqCst);
+                let script = if run < 4 {
+                    // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
+                    "sleep 0.15; echo 'Connection reset by peer' >&2; exit 255"
+                } else {
+                    "read hold"
+                };
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]).current_dir(&root);
+                Ok(cmd)
+            }
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_millis(50),
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-multi-flap".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .filter(|l| l["type"] == "mavi_reconnected")
+                .count()
+                >= 4
+        });
+        assert_ne!(
+            session.summary().phase,
+            MaviPhase::Ended,
+            "separated transient flaps after stable windows should not end the session"
+        );
+        let reconnecting_attempts: Vec<u64> = lines_of(&seen.lock().unwrap())
+            .into_iter()
+            .filter(|l| l["type"] == "mavi_reconnecting")
+            .filter_map(|l| l["attempt"].as_u64())
+            .collect();
+        assert_eq!(
+            reconnecting_attempts,
+            vec![1, 1, 1, 1],
+            "each flap after a stable window should restart at attempt 1"
+        );
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_session_exhausts_retries_on_rapid_drops_shorter_than_stable_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_cmd = {
+            let root = dir.path().to_path_buf();
+            move |_: Option<&str>, _: &str| {
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    "sleep 0.02; echo 'Connection closed by remote host' >&2; exit 255",
+                ])
+                .current_dir(&root);
+                Ok(cmd)
+            }
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+            stable_after: Duration::from_secs(5),
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-rapid-drop".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(
+            session.summary().phase,
+            MaviPhase::Ended,
+            "rapid drops shorter than stable_after must exhaust retries and end the session"
+        );
+        let reconnecting_attempts: Vec<u64> = lines_of(&seen.lock().unwrap())
+            .into_iter()
+            .filter(|l| l["type"] == "mavi_reconnecting")
+            .filter_map(|l| l["attempt"].as_u64())
+            .collect();
+        assert_eq!(
+            reconnecting_attempts,
+            vec![1, 2],
+            "rapid drops must increment attempts through exhaustion without resetting"
         );
     }
 
@@ -3256,6 +4671,7 @@ done
             program: script,
             args: vec![],
             cwd: root.clone(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
@@ -3269,7 +4685,9 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            crate::mavi::codex::CodexTransport::Local,
             emit,
+            crate::mavi::history::History::default(),
             None,
         )
         .unwrap();
@@ -3320,6 +4738,539 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        let has_turn_checkpoints = crate::test_support::wait_until(Duration::from_secs(5), || {
+            let lines: Vec<String> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| e["line"].as_str().map(str::to_owned))
+                .collect();
+            let has_start = lines
+                .iter()
+                .any(|l| l.contains("mavi_turn_checkpoint") && l.contains("turn_start"));
+            let has_end = lines
+                .iter()
+                .any(|l| l.contains("mavi_turn_checkpoint") && l.contains("turn_end"));
+            has_start && has_end
+        });
+        assert!(has_turn_checkpoints);
+        let listed =
+            crate::engine::turn_checkpoint::list_turn_checkpoints(&root.to_string_lossy(), 10)
+                .unwrap();
+        assert!(
+            !listed.entries.is_empty(),
+            "expected at least one refs/gitpulse/turns/ checkpoint for local turn"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn rate_limit_backoff_respects_floor_ceiling_and_reset_time() {
+        let now = 1_700_000_000_000u64;
+        // Omitted reset time: 30s floor, exponential growth, 15m ceiling.
+        let (d1, _) = compute_rate_limit_delay_ms(now, None, None, 1);
+        assert!(d1 >= 30_000 && d1 <= 33_000, "attempt 1 delay: {d1}");
+        let (d2, _) = compute_rate_limit_delay_ms(now, None, None, 2);
+        assert!(d2 >= 60_000 && d2 <= 66_000, "attempt 2 delay: {d2}");
+        let (d10, _) = compute_rate_limit_delay_ms(now, None, None, 10);
+        assert_eq!(d10, 900_000, "attempt 10 capped at 15m");
+
+        // Explicit reset timestamp: waits until reset + small jitter (1.5s..5s).
+        let reset_at = now + 120_000;
+        let (d_reset, resume_at) = compute_rate_limit_delay_ms(now, Some(reset_at), None, 1);
+        assert!(
+            d_reset >= 121_500 && d_reset <= 125_000,
+            "reset delay: {d_reset}"
+        );
+        assert_eq!(resume_at, now + d_reset);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rate_limit_auto_resumes_cancels_and_exhausts_retry_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-rl.sh");
+        // Emits rate_limit_event + failed result on turn 1, then succeeds on turn 2.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  if [ "$turn" -eq 1 ]; then
+    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795890000,"message":"Limit reached"}}\n'
+    printf '{"type":"result","subtype":"error","is_error":true}\n'
+  else
+    printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Resumed!"}]}}\n'
+    printf '{"type":"result","subtype":"success","is_error":false}\n'
+  fi
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let cmd = Command::new(&script);
+        let session = Session::spawn(
+            "mavi-rl-1".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(60);
+
+        session.send("Run long task").unwrap();
+        // Auto-resume should fire after ~60ms and complete turn 2 with last_turn == "ok".
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 2 && s.last_turn.as_deref() == Some("ok")
+            }
+        ));
+        assert!(session.summary().rate_limit.is_none());
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rate_limit_exhaustion_transitions_to_failed_and_cancel_leaves_idle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-rl-always.sh");
+        // Always responds with a rate_limit_event + error result.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","message":"Hard quota exhausted"}}\n'
+  printf '{"type":"result","subtype":"error","is_error":true}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-rl-exhaust".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(30);
+
+        session.send("Start").unwrap();
+        // After 1 initial turn + 3 auto-resume attempts = 4 turns total, retry cap is exhausted -> Idle + failed.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.last_turn.as_deref() == Some("failed")
+            }
+        ));
+        assert_eq!(session.summary().turns, 4);
+        assert!(session.summary().rate_limit.is_none());
+
+        // Test cancel leaves thread idle without firing timer.
+        *session.rate_limit_test_delay_ms.lock().unwrap() = Some(60_000);
+        session.send("Try again").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::RateLimited
+        ));
+        let cancelled = session.cancel_rate_limit().unwrap();
+        assert_eq!(cancelled.phase, MaviPhase::Idle);
+        assert!(cancelled.rate_limit.is_none());
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[test]
+    fn context_telemetry_updates_from_claude_and_codex_lines_and_deserializes_compatibly() {
+        let mut slot: Option<MaviContextTelemetry> = None;
+
+        // Claude autocompact_state
+        let autocompact = json!({
+            "type": "autocompact_state",
+            "value": {
+                "enabled": true,
+                "effective_window": 980_000,
+                "threshold": 901_600
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &autocompact));
+        assert!(
+            !update_context_telemetry(&mut slot, &autocompact),
+            "unchanged telemetry is not dirty"
+        );
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.context_window, Some(980_000));
+        assert_eq!(t.autocompact_threshold, Some(901_600));
+        assert_eq!(t.autocompact_enabled, Some(true));
+
+        // Claude assistant usage
+        let assistant = json!({
+            "type": "assistant",
+            "message": {
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 21_312,
+                    "cache_read_input_tokens": 29_498,
+                    "output_tokens": 8
+                }
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &assistant));
+        assert_eq!(slot.as_ref().unwrap().used_tokens, Some(50_812));
+
+        // Claude result with modelUsage and iterations
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "usage": {
+                "input_tokens": 6,
+                "cache_creation_input_tokens": 24_430,
+                "cache_read_input_tokens": 133_980,
+                "output_tokens": 317,
+                "iterations": [
+                    { "input_tokens": 2, "cache_creation_input_tokens": 256, "cache_read_input_tokens": 53_672, "output_tokens": 33 }
+                ]
+            },
+            "modelUsage": {
+                "claude-opus-5-5": { "contextWindow": 1_000_000 }
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &result));
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.used_tokens, Some(53_930));
+        assert_eq!(t.last_turn_input_tokens, Some(158_416));
+        assert_eq!(t.last_turn_output_tokens, Some(317));
+        // Existing effective_window from autocompact_state is preserved over raw model contextWindow.
+        assert_eq!(t.context_window, Some(980_000));
+
+        // Claude rate_limit_event with allowed_warning
+        let rate_limit = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "utilization": 0.88,
+                "resetsAt": 1_800_000_000u64
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &rate_limit));
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.rate_limit_status.as_deref(), Some("allowed_warning"));
+        assert_eq!(t.rate_limit_utilization, Some(0.88));
+        assert_eq!(t.rate_limit_resets_at, Some(1_800_000_000));
+
+        // Codex mavi_codex_usage
+        let mut codex_slot: Option<MaviContextTelemetry> = None;
+        let codex_usage = json!({
+            "type": "mavi_codex_usage",
+            "cost_usd": 0.35,
+            "token_usage": {
+                "modelContextWindow": 200_000,
+                "last": {
+                    "inputTokens": 45_000,
+                    "cachedInputTokens": 15_000,
+                    "outputTokens": 420,
+                    "totalTokens": 60_420
+                }
+            }
+        });
+        assert!(update_context_telemetry(&mut codex_slot, &codex_usage));
+        let ct = codex_slot.as_ref().unwrap();
+        assert_eq!(ct.context_window, Some(200_000));
+        assert_eq!(ct.used_tokens, Some(60_000));
+        assert_eq!(ct.last_turn_input_tokens, Some(60_000));
+        assert_eq!(ct.last_turn_output_tokens, Some(420));
+
+        // Backward-compatible deserialization of MaviSummary without context_telemetry
+        let legacy_json = json!({
+            "id": "mavi-1",
+            "target": { "kind": "local", "root": "/repo" },
+            "mode": "ask",
+            "model": null,
+            "phase": "idle",
+            "conversation_id": null,
+            "pending": 0,
+            "turns": 1,
+            "cost_usd": 0.1,
+            "touched": [],
+            "background_tasks": 0,
+            "started_at_ms": 1,
+            "last_activity_ms": 2,
+            "exit": null,
+            "exit_ok": false,
+            "last_turn": "ok"
+        });
+        let parsed: MaviSummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.context_telemetry, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steer_interrupts_running_turn_and_dispatches_priority_prompt_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("received.log");
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"subtype":"interrupt"'*)
+      printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true}}'
+      ;;
+    *'"type":"user"'*)
+      case "$line" in
+        *'urgent priority'*)
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.05}}'
+          ;;
+        *)
+          printf '%s\n' '{{"type":"system","subtype":"status","status":"requesting"}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+                log = log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&script);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-steer-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("long running turn").unwrap();
+        assert_eq!(session.summary().phase, MaviPhase::Working);
+
+        let steered_turn = session
+            .steer_with_attachments_timeout("urgent priority", &[], Duration::from_secs(5))
+            .expect("steer interrupts active turn and sends priority prompt");
+        assert_eq!(steered_turn, 2);
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 2 && s.last_turn.as_deref() == Some("ok")
+            }
+        ));
+
+        let received = std::fs::read_to_string(&log_path).unwrap();
+        let urgent_count = received.matches("urgent priority").count();
+        assert_eq!(
+            urgent_count, 1,
+            "priority prompt sent exactly once: {received}"
+        );
+        assert!(received.contains("\"subtype\":\"interrupt\""));
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steer_times_out_cleanly_when_agent_does_not_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("wedged.sh");
+        std::fs::write(&script, "#!/bin/sh\nwhile IFS= read -r _line; do :; done\n").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&script);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-steer-timeout".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("wedged turn").unwrap();
+        let err = session
+            .steer_with_attachments_timeout("urgent", &[], Duration::from_millis(120))
+            .expect_err("wedged turn must time out");
+        assert!(
+            err.to_lowercase().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        // Steering flag must be cleared after timeout so session is not wedged.
+        assert!(!session.core.lock().unwrap().steering);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_session_seeds_history_cost_and_accumulates_new_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *"first"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.05}'
+      ;;
+    *"second"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.12}'
+      ;;
+  esac
+done
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let history = super::super::history::History {
+            lines: vec![],
+            turns: 2,
+            cost_usd: 0.20,
+            resumed: Some("conv-1".into()),
+        };
+        let session = Session::spawn(
+            "mavi-resume-cost".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            history,
+        )
+        .unwrap();
+
+        assert!((session.summary().cost_usd - 0.20).abs() < 1e-9);
+
+        session.send("first").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 3
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.25).abs() < 1e-9);
+
+        session.send("second").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 4
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.32).abs() < 1e-9);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_session_avoids_double_counting_when_cli_already_includes_history_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *"next"*)
+      echo '{"type":"result","subtype":"success","total_cost_usd":0.25}'
+      ;;
+  esac
+done
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let history = super::super::history::History {
+            lines: vec![],
+            turns: 2,
+            cost_usd: 0.20,
+            resumed: Some("conv-2".into()),
+        };
+        let session = Session::spawn(
+            "mavi-resume-cumulative".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            history,
+        )
+        .unwrap();
+
+        session.send("next").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 3
+            }
+        ));
+        assert!((session.summary().cost_usd - 0.25).abs() < 1e-9);
 
         session.stop();
         assert!(crate::test_support::wait_until(

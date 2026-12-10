@@ -19,11 +19,18 @@ const host = vi.hoisted(() => {
     status: null as null | ((summary: unknown) => void),
     live: [] as unknown[],
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
+    cached: new Map<string, MaviEntry[]>(),
+    forgottenCache: [] as string[],
+    terminalHeld: new Set<string>(),
+    startError: null as null | ((request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => Error | null),
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
+    steers: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
+    failSteer: null as string | null,
     modes: new Map<string, string>(),
+    backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
   };
@@ -32,6 +39,7 @@ const host = vi.hoisted(() => {
 
 vi.mock("./client", () => ({
   MAVI_MODES: [],
+  MAVI_SSH_MODES: ["inspect", "ask", "edit"],
   onMaviEvents: async (handler: (id: string, entries: MaviEntry[]) => void) => {
     host.entries = handler;
     return () => {};
@@ -42,18 +50,31 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
+      const err = host.startError?.(request);
+      if (err) throw err;
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      if (request.backend) host.backends.set(id, request.backend);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
     })),
+    cachedEvents: vi.fn(async (threadKey: string) => host.cached.get(threadKey) ?? []),
+    forgetCache: vi.fn(async (threadKey: string) => {
+      host.forgottenCache.push(threadKey);
+      host.cached.delete(threadKey);
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -67,17 +88,48 @@ vi.mock("./client", () => ({
       return summary(id, { mode, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
+    resumeRateLimit: vi.fn(async (id: string) => summary(id, { phase: "working", rate_limit: null })),
+    cancelRateLimit: vi.fn(async (id: string) => summary(id, { phase: "idle", rate_limit: null })),
+    setAutoResume: vi.fn(async (id: string, enabled: boolean) =>
+      summary(id, {
+        phase: "rate_limited",
+        rate_limit: {
+          reset_at_ms: null,
+          resume_at_ms: enabled ? 50_000 : null,
+          attempt: 0,
+          max_attempts: 3,
+          auto_resume: enabled,
+          message: null,
+          status: "rejected",
+        },
+      }),
+    ),
+    steer: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
+      host.steers.push({ id, text, attachments });
+      if (host.failSteer) throw new Error(host.failSteer);
+    }),
     stop: vi.fn(async () => {}),
   },
 }));
 
-const closed = vi.hoisted(() => ({ keys: [] as string[] }));
+const closed = vi.hoisted(() => ({ keys: [] as string[], waiting: new Map<string, number>() }));
 vi.mock("./childTabs.svelte", () => ({
-  childTabs: { forget: () => {} },
+  childTabs: {
+    forget: (key: string) => {
+      closed.waiting.delete(key);
+    },
+    waiting: (key: string) => closed.waiting.get(key) ?? 0,
+  },
   closeThreadChildren: vi.fn(async (key: string) => {
     closed.keys.push(key);
     return { closed: 0, skippedProtected: 0 };
   }),
+}));
+
+vi.mock("./terminalGuard", () => ({
+  terminalHolding: vi.fn((convId: string) =>
+    host.terminalHeld.has(convId.toLowerCase()) ? { id: "term-1" } : null,
+  ),
 }));
 
 function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
@@ -99,6 +151,7 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    reconnecting: false,
     ...extra,
   } as MaviSummary;
 }
@@ -134,10 +187,17 @@ beforeEach(() => {
   host.status = null;
   host.live = [];
   host.replays.clear();
+  host.cached.clear();
+  host.forgottenCache = [];
+  host.terminalHeld.clear();
+  host.startError = null;
   host.nextId = 0;
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  host.steers = [];
+  host.failSteer = null;
+  closed.waiting.clear();
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
@@ -609,7 +669,7 @@ describe("maviStore", () => {
     expect(store.record(key)?.mode).toBe("edit");
     resolveOldSession(summary("s3", { phase: "idle", mode: "inspect", last_activity_ms: 55 }));
     await oldInFlight;
-    expect(store.summaries.s3?.phase).toBe("ended");
+    expect(store.summaries.s3).toBeUndefined();
     expect(store.record(key)?.sessionId).toBe("s4");
     expect(store.record(key)?.mode).toBe("edit");
   });
@@ -874,5 +934,644 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("evicts least-recently-used off-pane timelines on pane replacement and transparently replays on reopen", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 3; i++) {
+      const k = await store.create({
+        target: { kind: "ssh", host: `lru-${i}`, dir: "~" },
+        mode: "ask",
+        firstMessage: `msg-${i}`,
+      });
+      const sid = store.record(k)!.sessionId!;
+      host.replays.set(sid, {
+        entries: [{ seq: 1, line: line({ type: "mavi_user", text: `replayed-${i}`, turn: 1 }) }],
+      });
+      keys.push(k);
+    }
+
+    // Active pane holds keys[last]; at most MAX_OFF_PANE_TIMELINES off-pane timelines stay loaded.
+    const activeKey = keys[keys.length - 1]!;
+    expect(store.openKey).toBe(activeKey);
+    expect(store.timelines[activeKey]).toBeDefined();
+    // Oldest two off-pane timelines were evicted.
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+    expect(store.timelines[keys[1]!]).toBeUndefined();
+    const offPaneLoaded = keys.slice(0, -1).filter((k) => store.timelines[k] !== undefined);
+    expect(offPaneLoaded).toHaveLength(MAX_OFF_PANE_TIMELINES);
+
+    // Reopening an evicted thread replays from maviClient.events transparently.
+    await store.open(keys[0]!);
+    expect(store.timelines[keys[0]!]).toBeDefined();
+    expect(store.timelines[keys[0]!]!.items.some((i) => i.kind === "user" && i.text === "replayed-0")).toBe(true);
+  });
+
+  it("evicts off-pane timelines on closePane, clearPane, and shareContext while protecting shown and loading threads", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const paneKeys: string[] = [];
+    // Fill 4 split panes (all protected while shown).
+    const first = await store.create({ target: local, mode: "ask", firstMessage: "p0" });
+    paneKeys.push(first);
+    for (let i = 1; i < MAX_PANES; i++) {
+      await store.split(null);
+      const k = await store.create({ target: { kind: "ssh", host: `p${i}`, dir: "~" }, mode: "ask", firstMessage: `p${i}` });
+      paneKeys.push(k);
+    }
+    // Create 2 more threads in pane 0 so 2 threads go off-pane while 4 panes stay occupied.
+    store.focusPane(store.panes[0]!.id);
+    const extra1 = await store.create({ target: { kind: "ssh", host: "e1", dir: "~" }, mode: "ask", firstMessage: "e1" });
+    const extra2 = await store.create({ target: { kind: "ssh", host: "e2", dir: "~" }, mode: "ask", firstMessage: "e2" });
+    // Currently shown: [extra2, paneKeys[1], paneKeys[2], paneKeys[3]].
+    // Off-pane: [paneKeys[0], extra1] (2 <= 4, all retained).
+    expect(store.timelines[paneKeys[0]!]).toBeDefined();
+    expect(store.timelines[extra1]).toBeDefined();
+
+    // Closing and clearing panes moves those threads off-pane and evicts past the cap.
+    store.closePane(store.panes[3]!.id);
+    store.closePane(store.panes[2]!.id);
+    store.clearPane(store.panes[1]!.id);
+    // Now shown: [extra2]; off-pane candidates were 5 -> oldest (paneKeys[0]) evicted.
+    expect(store.timelines[extra2]).toBeDefined();
+    expect(store.timelines[paneKeys[0]!]).toBeUndefined();
+
+    // Prepare an evicted thread's replay for shareContext (transcript mode).
+    const sid0 = store.record(paneKeys[0]!)!.sessionId!;
+    host.replays.set(sid0, {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "from evicted thread", turn: 1 }) }],
+    });
+    const shared = await store.shareContext(paneKeys[0]!, extra2, "transcript");
+    expect(shared.ok).toBe(true);
+    // shareContext loaded paneKeys[0] (MRU) and ran eviction so off-pane count stays capped.
+    const offPaneAfterShare = Object.keys(store.timelines).filter((k) => !store.paneShowing(k));
+    expect(offPaneAfterShare.length).toBeLessThanOrEqual(MAX_OFF_PANE_TIMELINES);
+    expect(store.timelines[paneKeys[0]!]).toBeDefined();
+  });
+
+  it("never evicts a thread currently replaying in #loading and handles sessionId === null cleanly on reopen", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const { maviClient } = await import("./client");
+    const store = await freshStore();
+
+    // Create MAX_OFF_PANE_TIMELINES + 2 threads so thread 0 gets evicted.
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 2; i++) {
+      keys.push(
+        await store.create({ target: { kind: "ssh", host: `load-${i}`, dir: "~" }, mode: "ask", firstMessage: `t-${i}` })
+      );
+    }
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+
+    // Start replaying keys[0] via a deferred maviClient.events call, then switch away before it resolves.
+    let resolveEvents!: (val: { entries: MaviEntry[]; summary: MaviSummary }) => void;
+    vi.mocked(maviClient.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEvents = resolve;
+        })
+    );
+    const loadingPromise = store.open(keys[0]!);
+    // While keys[0] is in #loading, replace the pane with another thread and clear panes.
+    await store.open(keys[keys.length - 1]!);
+    store.clearPane(store.panes[0]!.id);
+    // Resolve the deferred replay: it must still finish cleanly without throwing.
+    resolveEvents({
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "slow replay", turn: 1 }) }],
+      summary: summary(store.record(keys[0]!)!.sessionId!),
+    });
+    await loadingPromise;
+
+    // A thread with sessionId === null that gets evicted recreates emptyThread() on reopen.
+    const nullKey = keys[1]!;
+    store.record(nullKey)!.sessionId = null;
+    delete store.timelines[nullKey];
+    await store.open(nullKey);
+    expect(store.timelines[nullKey]).toBeDefined();
+    expect(store.timelines[nullKey]!.items).toEqual([]);
+  });
+
+  it("keeps #announceFiles and threadStatus working when a thread timeline is evicted", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const localKey = await store.create({ target: local, mode: "ask", firstMessage: "edit files" });
+    const localSession = store.record(localKey)!.sessionId!;
+
+    // Push localKey out of the off-pane LRU cache.
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 1; i++) {
+      await store.create({ target: { kind: "ssh", host: `other-${i}`, dir: "~" }, mode: "ask", firstMessage: `o-${i}` });
+    }
+    expect(store.timelines[localKey]).toBeUndefined();
+
+    // File-change announcements still fire for evicted threads.
+    const announced: string[] = [];
+    const unsub = store.onFileChanged((_rec, path) => announced.push(path));
+    host.entries!(localSession, [
+      { seq: 10, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/app.ts" } }) },
+    ]);
+    unsub();
+    expect(announced).toContain("src/app.ts");
+    // Timeline remains evicted (not mutated back into memory).
+    expect(store.timelines[localKey]).toBeUndefined();
+
+    // threadStatus falls back to host MaviSummary when timeline is evicted.
+    host.status!(summary(localSession, { phase: "approval", pending: 1 }));
+    expect(store.status(store.record(localKey)!)).toBe("needs_you");
+    host.status!(summary(localSession, { phase: "working", pending: 0 }));
+    expect(store.status(store.record(localKey)!)).toBe("working");
+  });
+
+  it("queues messages while rate_limited, holds them on cancel, and flushes after resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(
+      summary("s1", {
+        phase: "rate_limited",
+        rate_limit: {
+          reset_at_ms: 90_000,
+          resume_at_ms: 91_000,
+          attempt: 0,
+          max_attempts: 3,
+          auto_resume: true,
+          message: "Usage limit reached",
+          status: "rejected",
+        },
+      }),
+    );
+
+    await store.send(key, "follow-up while paused");
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Toggling auto-resume updates summary without flushing the queue.
+    await store.setAutoResume(key, false);
+    expect(store.summaries["s1"]?.rate_limit?.auto_resume).toBe(false);
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Cancelling transitions to idle but suppresses automatic flush of paused queue.
+    await store.cancelRateLimit(key);
+    expect(store.summaries["s1"]?.phase).toBe("idle");
+    await Promise.resolve();
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Re-entering rate_limited and clicking Resume now transitions to working, then idle flushes.
+    host.status!(summary("s1", { phase: "rate_limited" }));
+    await store.resumeRateLimit(key);
+    expect(store.summaries["s1"]?.phase).toBe("working");
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 99 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "follow-up while paused" }));
+    expect(store.queues[key]).toEqual([]);
+  });
+});
+
+describe("maviStore rAF batching, LRU eviction, and summary cleanup", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("batches concurrent multi-pane mavi-event entries into one animation frame while keeping onFileChanged immediate", async () => {
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.fn((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const caf = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", raf);
+    vi.stubGlobal("cancelAnimationFrame", caf);
+
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+
+    const changedFiles: string[] = [];
+    const off = store.onFileChanged((record, path) => changedFiles.push(`${record.key}:${path}`));
+
+    // Multiple batches across two panes within the same frame.
+    host.entries!("s1", [
+      { seq: 1, line: line({ type: "mavi_user", text: "first", turn: 1 }) },
+      { seq: 2, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/a.ts" } }) },
+    ]);
+    host.entries!("s1", [{ seq: 3, line: line({ type: "mavi_user", text: "second", turn: 2 }) }]);
+    host.entries!("s2", [{ seq: 1, line: line({ type: "mavi_user", text: "remote", turn: 1 }) }]);
+
+    // File listeners fire immediately; timeline mutations wait for the single rAF flush.
+    expect(changedFiles).toEqual([`${a}:src/a.ts`]);
+    expect(raf).toHaveBeenCalledTimes(1);
+    expect(store.timelines[a]!.items).toHaveLength(0);
+    expect(store.timelines[b]!.items).toHaveLength(0);
+
+    // Executing the single animation frame applies all buffered entries for both sessions.
+    frames.shift()!(16);
+    expect(store.timelines[a]!.items.filter((i) => i.kind === "user")).toHaveLength(2);
+    expect(store.timelines[b]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+    off();
+  });
+
+  it("flushes buffered entries via a fallback timer when document.hidden is true", async () => {
+    vi.useFakeTimers();
+    const raf = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", raf);
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.stubGlobal("document", { hidden: true });
+
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+
+    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "hidden-tab", turn: 1 }) }]);
+    expect(raf).not.toHaveBeenCalled();
+    expect(store.timelines[a]!.items).toHaveLength(0);
+
+    vi.advanceTimersByTime(20);
+    expect(store.timelines[a]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  });
+
+  it("evicts least-recently-used hidden timelines past the off-pane cap, pins visible panes and in-flight loads, and replays cleanly on reopen", async () => {
+    const store = await freshStore();
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const offPane = () => Object.keys(store.timelines).filter((k) => !store.paneShowing(k));
+    const { maviClient } = await import("./client");
+
+    // Create MAX_OFF_PANE_TIMELINES + 3 threads in the single pane so older ones become hidden.
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 3; i++) {
+      const k = await store.create({
+        target: { kind: "ssh", host: `h${i}`, dir: `~/d${i}` },
+        mode: "ask",
+        firstMessage: `thread ${i}`,
+      });
+      host.replays.set(`s${i + 1}`, {
+        entries: [{ seq: 1, line: line({ type: "mavi_user", text: `replayed ${i}`, turn: 1 }) }],
+      });
+      keys.push(k);
+    }
+
+    // Off-pane timelines are bounded to MAX_OFF_PANE_TIMELINES; oldest hidden threads were evicted.
+    expect(offPane()).toHaveLength(MAX_OFF_PANE_TIMELINES);
+    expect(Object.keys(store.timelines)).toHaveLength(MAX_OFF_PANE_TIMELINES + 1);
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+    expect(store.timelines[keys[1]!]).toBeUndefined();
+    expect(store.timelines[keys[keys.length - 1]!]).toBeDefined();
+
+    // Events for an evicted hidden thread do not recreate or mutate a timeline.
+    host.entries!("s1", [{ seq: 2, line: line({ type: "mavi_user", text: "ignored while evicted", turn: 2 }) }]);
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+
+    // Pin an in-flight load for keys[0] while opening another thread in a second pane.
+    let resolveReplay!: () => void;
+    vi.mocked(maviClient.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReplay = () =>
+            resolve({
+              entries: host.replays.get("s1")!.entries,
+              next_seq: 2,
+              summary: summary("s1", { mode: "ask" }),
+            });
+        }),
+    );
+
+    const reopenPromise = store.open(keys[0]!);
+    // While keys[0] is replaying in #loads, split and open keys[1] in a second pane.
+    await store.split(keys[1]!);
+    resolveReplay();
+    await reopenPromise;
+
+    // Reopened thread replayed cleanly and both visible panes remain loaded.
+    expect(store.timelines[keys[0]!]?.items.some((i) => i.kind === "user")).toBe(true);
+    expect(store.timelines[keys[1]!]?.items.some((i) => i.kind === "user")).toBe(true);
+    expect(offPane().length).toBeLessThanOrEqual(MAX_OFF_PANE_TIMELINES);
+
+    // clearPane and closePane keep the store within the LRU cap.
+    store.clearPane(store.panes[0]!.id);
+    store.closePane(store.panes[1]!.id);
+    expect(offPane().length).toBeLessThanOrEqual(MAX_OFF_PANE_TIMELINES);
+  });
+
+  it("deletes replaced sessionId entries from summaries in resume, adopt, and #start", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "first" });
+    expect(store.summaries.s1).toBeDefined();
+
+    // resume replaces s1 with s2 and deletes s1 from summaries.
+    host.status!(summary("s1", { phase: "ended", conversation_id: "conv-1" }));
+    await store.resume(key);
+    expect(store.record(key)?.sessionId).toBe("s2");
+    expect(store.summaries.s1).toBeUndefined();
+    expect(store.summaries.s2).toBeDefined();
+
+    // adopt replaces s2 with s3 and deletes s2 from summaries.
+    host.status!(summary("s2", { phase: "ended", conversation_id: "conv-1" }));
+    await store.adopt({ root: "/repo", conversationId: "conv-1", mode: "edit" });
+    expect(store.record(key)?.sessionId).toBe("s3");
+    expect(store.summaries.s2).toBeUndefined();
+    expect(store.summaries.s3).toBeDefined();
+
+    // #start prunes dead sessionIds from summaries when host no longer lists them.
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "k-dead",
+          sessionId: "dead-session",
+          title: "Dead",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.live = [];
+    const restarted = await freshStore();
+    expect(restarted.record("k-dead")?.sessionId).toBeNull();
+    expect(restarted.summaries["dead-session"]).toBeUndefined();
+  });
+
+  it("forwards backend and launcherId on create and resume, and preserves them across reloads", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: local,
+      backend: "codex",
+      mode: "ask",
+      firstMessage: "run codex",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "codex",
+      mode: "ask",
+    });
+    expect(store.record(codexKey)?.backend).toBe("codex");
+    // Host reports an opaque non-UUID Codex thread id
+    host.status!(summary("s1", { backend: "codex", conversation_id: "thr_codex_42", phase: "ended", exit_ok: true }));
+
+    const acpKey = await store.create({
+      target: local,
+      backend: "acp",
+      launcherId: "opencode",
+      mode: "edit",
+      firstMessage: "run acp",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+      mode: "edit",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s2", { backend: "acp", conversation_id: "acp-sess-7", phase: "ended", exit_ok: true }));
+
+    // Reload store from storage and resume both threads
+    const reloaded = await freshStore();
+    expect(reloaded.record(codexKey)).toMatchObject({ backend: "codex", conversationId: "thr_codex_42" });
+    expect(reloaded.record(acpKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode",
+      conversationId: "acp-sess-7",
+    });
+
+    await reloaded.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+      resume: "acp-sess-7",
+    });
+  });
+});
+
+describe("SSH reconnect, disk replay cache, and opt-in auto-resume", () => {
+  it("holds queued turns during SSH reconnect without error banners and flushes only after reconnected", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "devbox", dir: "/srv/app" },
+      mode: "ask",
+      firstMessage: "first",
+    });
+    const sessionId = store.record(key)!.sessionId!;
+    host.sent = [];
+
+    // Turn is running, user queues a follow-up prompt.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "working", reconnecting: false }));
+    await store.send(key, "queued before drop");
+    expect(store.queues[key]).toEqual(["queued before drop"]);
+
+    // Transient SSH disconnect: host sets phase="idle" AND reconnecting=true.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "idle", reconnecting: true }));
+    await Promise.resolve();
+    expect(host.sent).toHaveLength(0);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual(["queued before drop"]);
+
+    // User queues another prompt while reconnecting: queued without error.
+    await store.send(key, "queued during drop");
+    expect(host.sent).toHaveLength(0);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual(["queued before drop", "queued during drop"]);
+
+    // SSH reconnects: reconnecting becomes false -> queued turns flush as one turn.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "idle", reconnecting: false }));
+    await vi.waitFor(() => expect(host.sent).toHaveLength(1));
+    expect(host.sent[0]!.text).toBe("queued before drop\n\nqueued during drop");
+    expect(store.queues[key]).toEqual([]);
+    expect(store.errors[key]).toBeUndefined();
+  });
+
+  it("loads cached timeline entries and mavi_turn_files immediately on relaunch and deletes cache on forget", async () => {
+    const store1 = await freshStore();
+    const key = await store1.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "Fix bug" });
+    const convId = "11111111-2222-3333-4444-555555555555";
+    host.status!(summary(store1.record(key)!.sessionId!, { conversation_id: convId, phase: "idle" }));
+
+    // Simulate app restart: host has no live sessions, but disk cache has saved entries.
+    host.live = [];
+    host.cached.set(key, [
+      { seq: 1, line: line({ type: "mavi_user", turn: 1, text: "Fix bug", at: 100 }), at_ms: 100 },
+      {
+        seq: 2,
+        line: line({
+          type: "mavi_turn_files",
+          turn: 1,
+          available: true,
+          partial: false,
+          moved: [{ path: "src/app.ts", code: " M" }],
+        }),
+        at_ms: 200,
+      },
+    ]);
+
+    const store2 = await freshStore();
+    await vi.waitFor(() => expect(store2.timelines[key]?.items.length).toBe(1));
+    expect(store2.timelines[key]!.items[0]).toMatchObject({ kind: "user", text: "Fix bug" });
+    expect(store2.timelines[key]!.turnFiles[1]?.moved).toEqual([{ path: "src/app.ts", code: " M" }]);
+
+    // Forgetting the thread deletes its disk replay cache.
+    store2.forget(key);
+    expect(host.forgottenCache).toContain(key);
+  });
+
+  it("auto-resumes eligible saved threads on startup when opted in, skipping terminal-held, disallowed SSH modes, and untrusted repos", async () => {
+    const convLocal = "11111111-1111-1111-1111-111111111111";
+    const convSshOk = "22222222-2222-2222-2222-222222222222";
+    const convSshBad = "33333333-3333-3333-3333-333333333333";
+    const convTerminal = "44444444-4444-4444-4444-444444444444";
+    const convUntrusted = "55555555-5555-5555-5555-555555555555";
+
+    storage.setItem(
+      "gitpulse.mavi.threads.v1",
+      JSON.stringify([
+        {
+          key: "k-local",
+          sessionId: null,
+          title: "Local ok",
+          target: { kind: "local", root: "/repo-a" },
+          mode: "edit",
+          model: null,
+          conversationId: convLocal,
+          createdAt: 1,
+          lastActivityAt: 500,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-ssh-ok",
+          sessionId: null,
+          title: "SSH ok",
+          target: { kind: "ssh", host: "devbox", dir: "/srv/app" },
+          mode: "ask",
+          model: null,
+          conversationId: convSshOk,
+          createdAt: 1,
+          lastActivityAt: 400,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-ssh-bad",
+          sessionId: null,
+          title: "SSH disallowed mode",
+          target: { kind: "ssh", host: "devbox", dir: "/srv/app2" },
+          mode: "bypass",
+          model: null,
+          conversationId: convSshBad,
+          createdAt: 1,
+          lastActivityAt: 300,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-terminal",
+          sessionId: null,
+          title: "Held in terminal",
+          target: { kind: "local", root: "/repo-b" },
+          mode: "ask",
+          model: null,
+          conversationId: convTerminal,
+          createdAt: 1,
+          lastActivityAt: 200,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-untrusted",
+          sessionId: null,
+          title: "Untrusted repo",
+          target: { kind: "local", root: "/untrusted" },
+          mode: "ask",
+          model: null,
+          conversationId: convUntrusted,
+          createdAt: 1,
+          lastActivityAt: 100,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    storage.setItem("gitpulse.mavi.prefs.v1", JSON.stringify({ autoResumeOnStartup: true }));
+    host.terminalHeld.add(convTerminal);
+    host.startError = (req) =>
+      req.repoPath === "/untrusted" ? new Error("Repository is not trusted.") : null;
+
+    await freshStore();
+    await vi.waitFor(() => expect(host.started).toHaveLength(2));
+
+    expect(host.started).toEqual([
+      expect.objectContaining({ repoPath: "/repo-a", mode: "edit", resume: convLocal, threadKey: "k-local" }),
+      expect.objectContaining({ host: "devbox", dir: "/srv/app", mode: "ask", resume: convSshOk, threadKey: "k-ssh-ok" }),
+    ]);
+  });
+});
+
+describe("maviStore queue drawer, steering, and child-tab triage", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("edits, reorders, and steers queued prompts, restoring on steer failure", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "initial" });
+    host.status!(summary("s1", { phase: "working", last_activity_ms: 10 }));
+
+    const att: MaviAttachmentDraft = {
+      id: "att-1",
+      path: "/repo/a.txt",
+      relativePath: "a.txt",
+      name: "a.txt",
+      kind: "file",
+      mimeType: "text/plain",
+      sizeBytes: 12,
+    };
+
+    await store.send(key, "first queued");
+    await store.send(key, "second queued", [att]);
+    expect(store.queues[key]).toEqual(["first queued", "second queued"]);
+
+    store.updateQueued(key, 0, "first edited");
+    expect(store.queues[key]).toEqual(["first edited", "second queued"]);
+
+    store.moveQueued(key, 1, 0);
+    expect(store.queues[key]).toEqual(["second queued", "first edited"]);
+    expect(store.queuedAttachments[key]?.[0]).toEqual([att]);
+
+    // Steer failure restores item and attachments at original index.
+    host.failSteer = "steer timed out";
+    await expect(store.steerQueued(key, 0)).rejects.toThrow("steer timed out");
+    expect(store.queues[key]).toEqual(["second queued", "first edited"]);
+    expect(store.queuedAttachments[key]?.[0]).toEqual([att]);
+
+    // Steer success invokes maviClient.steer and removes item from queue.
+    host.failSteer = null;
+    host.steers = [];
+    await store.steerQueued(key, 0);
+    expect(host.steers).toHaveLength(1);
+    expect(host.steers[0]).toMatchObject({
+      id: "s1",
+      text: "second queued",
+    });
+    expect(host.steers[0]?.attachments).toHaveLength(1);
+    expect(store.queues[key]).toEqual(["first edited"]);
+  });
+
+  it("elevates thread status and attention count when a child tab is waiting", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "initial" });
+    host.status!(summary("s1", { phase: "working", last_activity_ms: 10 }));
+    const rec = store.record(key)!;
+    expect(store.status(rec)).toBe("working");
+    expect(store.attention().needsYou).toBe(0);
+
+    closed.waiting.set(key, 1);
+    expect(store.status(rec)).toBe("needs_you");
+    expect(store.attention().needsYou).toBe(1);
+    expect(store.attention().firstNeedsYou).toBe(key);
+
+    closed.waiting.delete(key);
+    expect(store.status(rec)).toBe("working");
+    expect(store.attention().needsYou).toBe(0);
   });
 });

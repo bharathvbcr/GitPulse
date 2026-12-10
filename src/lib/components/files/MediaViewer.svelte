@@ -9,6 +9,7 @@
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
+  import type { ViewportDocumentInfo } from "../../files/documentBufferClient";
   import { describeError } from "../../ui/copy/describeFailure";
   import { bytesFromBase64Prefix, hexDumpRows } from "../../files/hexDump";
   import { isHtmlFile } from "../../files/htmlPreview";
@@ -48,6 +49,7 @@
       invalid_utf8_bytes?: number;
       disk_base?: string | null;
       eol?: LineEnding | null;
+      viewport_document?: ViewportDocumentInfo | null;
     };
     repoPath?: string | null;
     readOnly?: boolean;
@@ -318,6 +320,9 @@
   <CodeViewer
     {filePath}
     content={blob.text || ""}
+    repoPath={effectiveRepoPath}
+    {folderMode}
+    viewportDocument={blob.viewport_document ?? null}
     eol={blob.eol ?? null}
     invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
     diskBase={blob.disk_base ?? null}

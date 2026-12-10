@@ -414,8 +414,20 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 476 with Mavi's three rate-limit recovery commands: resume, cancel, set_auto_resume.
+    // 477 with cmd_mavi_backends for Mavi multi-backend capability discovery.
+    // 478 with cmd_mavi_harnesses for the unified Mavi harness registry.
+    // 480 with cmd_mavi_cached_events and cmd_mavi_forget_cache (Mavi replay cache).
+    // 481 with cmd_runner_discover_hosts (SSH config and Tailscale host discovery).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(481);
+    for (const rlCmd of [
+      "cmd_mavi_rate_limit_resume",
+      "cmd_mavi_rate_limit_cancel",
+      "cmd_mavi_rate_limit_set_auto_resume",
+    ]) {
+      expect(found.has(rlCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -442,6 +454,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
+    expect(found.has("cmd_mavi_backends")).toBe(true);
+    expect(found.has("cmd_mavi_harnesses")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

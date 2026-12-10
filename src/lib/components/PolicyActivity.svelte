@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { validateCapabilityGrantForm } from "../mavi/approvalGuard";
   import {
     deriveGovernanceSummary,
     harnessStore,
@@ -162,8 +163,12 @@
     }
   }
 
+  let grantReasonTouched = $state(false);
+  let grantReasonValid = $derived(grantReason.trim().length > 0);
+
   function openGrantModal(prefillCommand?: string) {
     grantError = null;
+    grantReasonTouched = false;
     if (prefillCommand?.trim()) {
       const tokens = prefillCommand.trim().split(/\s+/);
       grantArgvPrefixes = tokens.slice(0, 2).join(" ");
@@ -177,13 +182,19 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || grantSubmitting) return;
-    const reason = grantReason.trim() || "Scoped operator grant";
+    grantReasonTouched = true;
     const pathGlobs = parseScopeList(grantPathGlobs);
     const argvPrefixes = parseScopeList(grantArgvPrefixes);
-    if (argvPrefixes.length === 0 && pathGlobs.length === 0) {
-      grantError = "Provide at least one path glob or argv prefix.";
+    const validation = validateCapabilityGrantForm({
+      reason: grantReason,
+      pathGlobs,
+      argvPrefixes,
+    });
+    if (!validation.ok) {
+      grantError = validation.error;
       return;
     }
+    const reason = validation.reason;
     grantSubmitting = true;
     grantError = null;
     try {
@@ -682,14 +693,26 @@
       </label>
 
       <label class="flex flex-col gap-1 text-micro text-textMuted">
-        <span>Reason</span>
+        <span>Reason (required)</span>
         <input
           type="text"
           class="gp-field text-xs"
           bind:value={grantReason}
+          required
+          aria-invalid={grantReasonTouched && !grantReasonValid ? "true" : undefined}
+          oninput={() => {
+            grantReasonTouched = true;
+            if (grantReason.trim() && grantError?.includes("reason")) grantError = null;
+          }}
+          onblur={() => (grantReasonTouched = true)}
           placeholder="Why this scoped capability is granted"
           data-testid="policy-grant-reason"
         />
+        {#if grantReasonTouched && !grantReasonValid}
+          <span class="text-micro text-danger" role="alert" data-testid="policy-grant-reason-error">
+            Provide a non-empty reason for this capability grant.
+          </span>
+        {/if}
       </label>
 
       {#if grantError}
@@ -705,7 +728,7 @@
           class="gp-btn"
           data-variant="primary"
           data-size="sm"
-          disabled={grantSubmitting}
+          disabled={grantSubmitting || !grantReasonValid}
           data-testid="policy-grant-submit"
         >
           {grantSubmitting ? "Granting…" : "Grant capability"}

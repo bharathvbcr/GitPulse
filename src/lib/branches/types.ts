@@ -20,6 +20,141 @@ export interface BranchInfo {
   deletions: number;
   files_changed: number;
   compared_to?: string | null;
+  worktree_path?: string | null;
+}
+
+/** Default page size for paginated remote branch IPC calls. */
+export const REMOTE_BRANCH_PAGE_SIZE = 50;
+
+/** Fast ref-only branch totals returned by `cmd_count_branches`. */
+export interface BranchCounts {
+  local_total: number;
+  remote_total: number;
+  remote_totals_by_remote: Record<string, number>;
+  ref_generation?: string | null;
+}
+
+/** Paginated response envelope returned by `cmd_list_branches`. */
+export interface BranchPage {
+  branches: BranchInfo[];
+  total: number;
+  has_more: boolean;
+  next_offset: number | null;
+  ref_generation?: string | null;
+}
+
+/** Per-remote pagination progress tracked in `RepoSession` / `RepoState`. */
+export interface RemoteBranchPagination {
+  loadedCount: number;
+  totalCount: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  loadingMore: boolean;
+  error: string | null;
+}
+
+/** Stable identity key for deduplicating branches across paginated fetches. */
+export function branchIdentityKey(branch: Pick<BranchInfo, "name" | "is_remote" | "remote_name">): string {
+  return `${branch.is_remote ? "remote" : "local"}:${branch.remote_name ?? ""}:${branch.name}`;
+}
+
+/**
+ * Merges incoming branches into an existing list, deduplicating by full branch
+ * identity so concurrent `git fetch` updates never create duplicate rows.
+ */
+export function mergeBranchesByIdentity(
+  existing: readonly BranchInfo[],
+  incoming: readonly BranchInfo[],
+): BranchInfo[] {
+  if (incoming.length === 0) return existing.slice();
+  const byKey = new Map<string, number>();
+  const merged = existing.slice();
+  for (let i = 0; i < merged.length; i += 1) {
+    byKey.set(branchIdentityKey(merged[i]), i);
+  }
+  for (const branch of incoming) {
+    const key = branchIdentityKey(branch);
+    const prevIdx = byKey.get(key);
+    if (prevIdx !== undefined) {
+      merged[prevIdx] = branch;
+    } else {
+      byKey.set(key, merged.length);
+      merged.push(branch);
+    }
+  }
+  return merged;
+}
+
+/** Validates a `cmd_count_branches` wire payload; returns null on legacy/missing mocks. */
+export function parseBranchCounts(value: unknown): BranchCounts | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.local_total !== "number" || typeof rec.remote_total !== "number") return null;
+  const rawByRemote = rec.remote_totals_by_remote;
+  if (!rawByRemote || typeof rawByRemote !== "object" || Array.isArray(rawByRemote)) return null;
+  const remote_totals_by_remote: Record<string, number> = {};
+  for (const [remote, count] of Object.entries(rawByRemote as Record<string, unknown>)) {
+    if (typeof count === "number") remote_totals_by_remote[remote] = count;
+  }
+  return {
+    local_total: rec.local_total,
+    remote_total: rec.remote_total,
+    remote_totals_by_remote,
+    ref_generation: typeof rec.ref_generation === "string" ? rec.ref_generation : null,
+  };
+}
+
+/** Normalizes a `cmd_list_branches` response (either `BranchPage` or a legacy `BranchInfo[]` array). */
+export function parseBranchPage(value: unknown): BranchPage {
+  if (Array.isArray(value)) {
+    const branches = value as BranchInfo[];
+    return {
+      branches,
+      total: branches.length,
+      has_more: false,
+      next_offset: null,
+      ref_generation: null,
+    };
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Partial<BranchPage>;
+    if (Array.isArray(rec.branches)) {
+      const total = typeof rec.total === "number" ? rec.total : rec.branches.length;
+      const has_more = typeof rec.has_more === "boolean" ? rec.has_more : false;
+      const next_offset = typeof rec.next_offset === "number" ? rec.next_offset : null;
+      return {
+        branches: rec.branches,
+        total,
+        has_more,
+        next_offset,
+        ref_generation: typeof rec.ref_generation === "string" ? rec.ref_generation : null,
+      };
+    }
+  }
+  return {
+    branches: [],
+    total: 0,
+    has_more: false,
+    next_offset: null,
+    ref_generation: null,
+  };
+}
+
+/** Derives `BranchCounts` from a flat loaded branch list when `cmd_count_branches` is unavailable. */
+export function deriveBranchCounts(branches: readonly BranchInfo[]): BranchCounts {
+  let local_total = 0;
+  let remote_total = 0;
+  const remote_totals_by_remote: Record<string, number> = {};
+  for (const branch of branches) {
+    if (branch.is_remote) {
+      remote_total += 1;
+      const remote = branch.remote_name || "origin";
+      remote_totals_by_remote[remote] = (remote_totals_by_remote[remote] ?? 0) + 1;
+    } else {
+      local_total += 1;
+    }
+  }
+  return { local_total, remote_total, remote_totals_by_remote, ref_generation: null };
 }
 
 export interface DeadbranchConfig {
@@ -106,6 +241,8 @@ export interface TagInfo {
 export interface TagList {
   tags: TagInfo[];
   truncated: boolean;
+  /** True total tag count in the repository before offset/limit slicing. */
+  total_count: number;
 }
 
 /**
@@ -118,19 +255,20 @@ export interface TagList {
 export function parseTagList(value: unknown): {
   tags: TagInfo[];
   truncated: boolean;
+  total_count: number;
   failed: boolean;
 } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { tags: [], truncated: false, failed: true };
+    return { tags: [], truncated: false, total_count: 0, failed: true };
   }
-  const rec = value as { tags?: unknown; truncated?: unknown };
+  const rec = value as { tags?: unknown; truncated?: unknown; total_count?: unknown };
   if (!Array.isArray(rec.tags) || typeof rec.truncated !== "boolean") {
-    return { tags: [], truncated: false, failed: true };
+    return { tags: [], truncated: false, total_count: 0, failed: true };
   }
   const tags: TagInfo[] = [];
   for (const item of rec.tags) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     const t = item as {
       name?: unknown;
@@ -141,7 +279,7 @@ export function parseTagList(value: unknown): {
       compared_to?: unknown;
     };
     if (typeof t.name !== "string" || typeof t.commit_id !== "string") {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     // Present-but-wrong is a corrupt payload, same as a missing name. Absent
     // is a payload from a build that did not measure tags: that must land as
@@ -153,7 +291,7 @@ export function parseTagList(value: unknown): {
       (behind !== undefined && typeof behind !== "number") ||
       (t.compared_to !== undefined && t.compared_to !== null && typeof t.compared_to !== "string")
     ) {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     tags.push({
       name: t.name,
@@ -164,7 +302,20 @@ export function parseTagList(value: unknown): {
       compared_to: typeof t.compared_to === "string" ? t.compared_to : null,
     });
   }
-  return { tags, truncated: rec.truncated, failed: false };
+  // Absent total_count falls back to the slice length for backwards
+  // compatibility; present-but-invalid fails closed.
+  let totalCount = tags.length;
+  if (rec.total_count !== undefined) {
+    if (
+      typeof rec.total_count !== "number" ||
+      !Number.isInteger(rec.total_count) ||
+      rec.total_count < tags.length
+    ) {
+      return { tags: [], truncated: false, total_count: 0, failed: true };
+    }
+    totalCount = rec.total_count;
+  }
+  return { tags, truncated: rec.truncated, total_count: totalCount, failed: false };
 }
 
 export interface BranchFolder {

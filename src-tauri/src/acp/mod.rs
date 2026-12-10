@@ -459,6 +459,24 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        for name in [
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            if !config.env.contains_key(name) {
+                cmd.env_remove(name);
+            }
+        }
+        Self::spawn_command(config, cmd, permission_callback)
+    }
+
+    /// Spawns a pre-built `Command` (local binary or SSH transport wrapper)
+    /// speaking ACP JSON-RPC 2.0 over stdio.
+    pub fn spawn_command(
+        config: AcpLaunchConfig,
+        mut cmd: std::process::Command,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -670,6 +688,16 @@ impl AcpClient {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Non-blocking check for the child's exit code once its stream closes.
+    pub fn try_exit_code(&self) -> Option<i32> {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, _) = guard.as_mut()?;
+        child.try_wait().ok().flatten().and_then(|s| s.code())
     }
 
     /// Shuts down the ACP child process (if spawned) and closes pending calls.

@@ -99,12 +99,21 @@ export function whenDocumentShown(signal?: AbortSignal): Promise<void> {
   });
 }
 
-const wrappers = new WeakMap<() => void, Map<string, { target: EventTarget; wrapped: () => void }>>();
+interface ForegroundDispatcher {
+  listeners: Set<() => void>;
+  dispatch: () => void;
+}
+
+const dispatchers = new WeakMap<EventTarget, Map<string, ForegroundDispatcher>>();
+const targets = new WeakMap<() => void, Map<string, EventTarget>>();
 
 /**
  * Subscribe to one foreground event.
  * Focus and blur land on `frame` (the window). Everything else lands on `doc`.
  * A missing frame skips focus and blur rather than throwing.
+ *
+ * Subscribers sharing a `(target, type)` pair share one DOM listener so dozens
+ * of timers do not each register their own browser event binding.
  */
 export function addForegroundListener(
   doc: EventTarget,
@@ -114,29 +123,57 @@ export function addForegroundListener(
 ): void {
   const target = type === "focus" || type === "blur" ? frame : doc;
   if (target == null) return;
-  let byType = wrappers.get(listener);
-  if (!byType) {
-    byType = new Map();
-    wrappers.set(listener, byType);
+  let byListenerType = targets.get(listener);
+  if (!byListenerType) {
+    byListenerType = new Map();
+    targets.set(listener, byListenerType);
   }
-  if (byType.has(type)) return;
-  const wrapped = () => {
-    if (type === "blur") noteForegroundFocus(false);
-    else if (type === "focus") noteForegroundFocus(true);
-    listener();
-  };
-  byType.set(type, { target, wrapped });
-  target.addEventListener(type, wrapped);
+  if (byListenerType.has(type)) return;
+  byListenerType.set(type, target);
+
+  let byTargetType = dispatchers.get(target);
+  if (!byTargetType) {
+    byTargetType = new Map();
+    dispatchers.set(target, byTargetType);
+  }
+  let entry = byTargetType.get(type);
+  if (!entry) {
+    const listeners = new Set<() => void>();
+    const dispatch = () => {
+      if (type === "blur") noteForegroundFocus(false);
+      else if (type === "focus") noteForegroundFocus(true);
+      for (const fn of [...listeners]) {
+        if (!listeners.has(fn)) continue;
+        try {
+          fn();
+        } catch {
+          // Isolate per-subscriber failures so sibling listeners still run.
+        }
+      }
+    };
+    entry = { listeners, dispatch };
+    byTargetType.set(type, entry);
+    target.addEventListener(type, dispatch);
+  }
+  entry.listeners.add(listener);
 }
 
 /** Remove the subscription added for this listener and event type. */
 export function removeForegroundListener(type: string, listener: () => void): void {
-  const byType = wrappers.get(listener);
-  if (!byType) return;
-  const entry = byType.get(type);
+  const byListenerType = targets.get(listener);
+  if (!byListenerType) return;
+  const target = byListenerType.get(type);
+  if (!target) return;
+  byListenerType.delete(type);
+
+  const byTargetType = dispatchers.get(target);
+  const entry = byTargetType?.get(type);
   if (!entry) return;
-  entry.target.removeEventListener(type, entry.wrapped);
-  byType.delete(type);
+  entry.listeners.delete(listener);
+  if (entry.listeners.size === 0) {
+    target.removeEventListener(type, entry.dispatch);
+    byTargetType!.delete(type);
+  }
 }
 
 /**

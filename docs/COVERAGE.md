@@ -57,10 +57,16 @@ or partial line details remain explicit. Uncheck **Focus on …** to return to t
 repository task. Changing selection updates the focused prompt.
 
 The status strip distinguishes measured, unmeasured, partial and failed scans.
-**Last scanned** is when Waylode read the report. Artifact generation timestamps
-and test outcomes are unavailable to the scanner, so it explicitly shows
-**Artifact age unknown**. A failed rescan retains the previous snapshot with a
-stale label and **Try again** action.
+**Last scanned** is when Waylode read the report, and the adjacent relative report
+age reflects each parsed artifact's modification timestamp on disk. Click the
+status chip to open the **Scan diagnostics** drawer with per-artifact timestamps,
+dropped counts (stale files, unresolved files, and lines past EOF), skip reasons,
+scan limits, and direct links to stale files. Files edited after a report was
+written remain in the sidebar with a **Stale** badge without contributing to
+repository or language totals; opening a stale file shows its current source
+alongside a warning banner, an opt-in **Show prior hits (stale)** muted gutter
+overlay clamped to current EOF, and a regenerate action. A failed rescan retains
+the previous snapshot with a stale label and **Try again** action.
 
 The launch syntax uses the interactive positional prompt supported by
 [Codex](https://developers.openai.com/codex/cli/reference/) and

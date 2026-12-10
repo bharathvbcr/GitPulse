@@ -1946,3 +1946,414 @@ fn a_real_bare_repository_is_still_inert() {
     git_ok(dir.path(), &["init", "-q", "--bare"]);
     assert_eq!(scope_of(dir.path()), TrustScope::Inert);
 }
+
+#[test]
+fn inert_config_and_hooks_caches_hit_when_aged_and_fail_closed_on_mutations() {
+    let dir = repo();
+    let common = dir.path().join(".git");
+    let hooks = common.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("pre-commit.sample"), "#!/bin/sh\n").unwrap();
+
+    // Advance wall clock past the 3s young-file window so config and hooks
+    // stamps are eligible for caching.
+    let _clock = crate::engine::ref_cache::ManualClock::install();
+    let cfg_before = inert::config_eval_count();
+    let hooks_before = inert::hooks_scan_count();
+    require_git_safe(dir.path()).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    assert_eq!(
+        inert::config_eval_count() - cfg_before,
+        1,
+        "aged unchanged config must be parsed once"
+    );
+    assert_eq!(
+        inert::hooks_scan_count() - hooks_before,
+        1,
+        "aged unchanged hooks directory must be scanned once"
+    );
+
+    // 1. Modifying <common>/config to name a program must immediately refuse.
+    let original_config = fs::read_to_string(common.join("config")).unwrap();
+    fs::write(
+        common.join("config"),
+        format!("{original_config}\n[core]\n\tfsmonitor = /bin/true\n"),
+    )
+    .unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+
+    // Restore inert config and re-warm.
+    fs::write(common.join("config"), &original_config).unwrap();
+    require_git_safe(dir.path()).unwrap();
+
+    // 2. Adding a non-sample file to <common>/hooks must immediately refuse.
+    let active_hook = hooks.join("pre-commit");
+    fs::write(&active_hook, "#!/bin/sh\nexit 0\n").unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+    fs::remove_file(&active_hook).unwrap();
+    require_git_safe(dir.path()).unwrap();
+
+    // 3. Creating config.worktree must immediately refuse.
+    let wt_config = common.join("config.worktree");
+    fs::write(&wt_config, "[core]\n\tfsmonitor = /bin/true\n").unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+}
+
+#[test]
+fn persisted_grant_and_folder_caches_hit_when_aged_and_invalidate_on_revoke() {
+    // 1. Persisted grant cache hit + external-process revoke.
+    let dir = repo();
+    name_a_program(dir.path());
+    let preview = inspect(&text(dir.path())).unwrap();
+    grant(&text(dir.path()), &preview.identity, true).unwrap();
+
+    let _clock = crate::engine::ref_cache::ManualClock::install();
+    let reads_before = store_json_read_count();
+    require_git_safe(dir.path()).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    assert_eq!(
+        store_json_read_count() - reads_before,
+        1,
+        "aged unchanged persisted grant must hit the stamped cache without re-reading JSON"
+    );
+
+    // Simulate another process revoking the persisted grant (removing the
+    // repository grant file directly on disk without calling in-process revoke).
+    let root = persistent_root().unwrap();
+    let id = identity(&text(dir.path())).unwrap();
+    for path in repository_records(&root, &id.common_dir.path) {
+        let _ = fs::remove_file(path);
+    }
+    refused_with_required(require_git_safe(dir.path()));
+
+    // 2. Re-grant and verify in-process revoke immediately denies execution
+    //    even while the clock is still aged.
+    let preview2 = inspect(&text(dir.path())).unwrap();
+    grant(&text(dir.path()), &preview2.identity, true).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    revoke(&text(dir.path())).unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+
+    // 3. Folder-trusted repository hits the stamped cache without re-reading JSON,
+    //    and folder revocation immediately invalidates it.
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    let nested = code.join("r");
+    fs::create_dir_all(&nested).unwrap();
+    init(&nested);
+    name_a_program(&nested);
+    trust_folder(&code);
+
+    let folder_reads_before = store_json_read_count();
+    require_git_safe(&nested).unwrap();
+    require_git_safe(&nested).unwrap();
+    assert_eq!(
+        store_json_read_count() - folder_reads_before,
+        1,
+        "aged unchanged trusted folder record must be parsed once"
+    );
+
+    folder::revoke(&text(&code)).unwrap();
+    refused_with_required(require_git_safe(&nested));
+}
+
+// ------------------------------------------------ watcher-vouched admission cache
+
+fn arm_repo_vouchers(
+    checkout: &Path,
+    common: &Path,
+) -> (
+    crate::watcher::vouch::test_seam::Armed,
+    crate::watcher::vouch::test_seam::Armed,
+    crate::watcher::vouch::test_seam::Armed,
+) {
+    let store = persistent_root().unwrap();
+    fs::create_dir_all(&store).unwrap();
+    let store_guard = crate::watcher::vouch::test_seam::arm(&store);
+    let common_guard = crate::watcher::vouch::test_seam::arm(common);
+    let checkout_guard = crate::watcher::vouch::test_seam::arm(checkout);
+    (store_guard, common_guard, checkout_guard)
+}
+
+#[test]
+fn watcher_vouched_admission_cache_hits_on_watched_inert_linked_worktree_and_keeps_code_refused() {
+    let main_repo = repo();
+    fs::write(main_repo.path().join("README.md"), "hi\n").unwrap();
+    git_ok(main_repo.path(), &["add", "README.md"]);
+    git_ok(
+        main_repo.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ],
+    );
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("wt1");
+    git_ok(
+        main_repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt1",
+            wt_path.to_str().unwrap(),
+        ],
+    );
+    let common = main_repo.path().join(".git");
+    let (_store_v, _common_v, _checkout_v) = arm_repo_vouchers(&wt_path, &common);
+
+    let (hits0, misses0) = admission_cache_stats_for_test();
+    require_git_safe(&wt_path).expect("first call admits inert linked worktree");
+    let (hits1, misses1) = admission_cache_stats_for_test();
+    assert_eq!(hits1, hits0);
+    assert_eq!(misses1, misses0 + 1);
+
+    let walks_before = crate::storage::repo_tuning::index_file::index_walk_count();
+    for _ in 0..5 {
+        require_git_safe(&wt_path).expect("warm cached calls admit inert linked worktree");
+    }
+    let (hits2, misses2) = admission_cache_stats_for_test();
+    assert_eq!(
+        hits2,
+        hits1 + 5,
+        "all 5 warm calls must hit the admission cache"
+    );
+    assert_eq!(
+        misses2, misses1,
+        "no cache misses while watch epochs are unchanged"
+    );
+    assert_eq!(
+        crate::storage::repo_tuning::index_file::index_walk_count(),
+        walks_before,
+        "cached admission must skip index walks"
+    );
+
+    // Guardrail: inert admission cached in memory still never admits code execution.
+    refused_with_required(require(&wt_path));
+}
+
+#[test]
+fn watcher_vouched_admission_cache_invalidates_on_config_worktree_hook_and_index_events() {
+    let main_repo = repo();
+    fs::write(main_repo.path().join("README.md"), "hi\n").unwrap();
+    git_ok(main_repo.path(), &["add", "README.md"]);
+    git_ok(
+        main_repo.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ],
+    );
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("wt1");
+    git_ok(
+        main_repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt1",
+            wt_path.to_str().unwrap(),
+        ],
+    );
+    let common = main_repo.path().join(".git");
+    let (_store_v, common_v, _checkout_v) = arm_repo_vouchers(&wt_path, &common);
+
+    // Warm the cache.
+    require_git_safe(&wt_path).unwrap();
+    require_git_safe(&wt_path).unwrap();
+
+    // 1. Adding `<common>/worktrees/<name>/config.worktree` + watch event fails closed.
+    let wt_config = common.join("worktrees/wt1/config.worktree");
+    fs::write(&wt_config, "[core]\n\tfsmonitor = evil\n").unwrap();
+    common_v.filter.skip().event();
+    refused_with_required(require_git_safe(&wt_path));
+    fs::remove_file(&wt_config).unwrap();
+    common_v.filter.skip().event();
+    require_git_safe(&wt_path).unwrap();
+
+    // 2. Adding a non-.sample hook + watch event fails closed.
+    let hook = common.join("hooks/pre-commit");
+    fs::create_dir_all(common.join("hooks")).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    common_v.filter.skip().event();
+    refused_with_required(require_git_safe(&wt_path));
+    fs::remove_file(&hook).unwrap();
+    common_v.filter.skip().event();
+    require_git_safe(&wt_path).unwrap();
+
+    // 3. Editing `<common>/config` + watch event fails closed.
+    name_a_program(main_repo.path());
+    common_v.filter.skip().event();
+    refused_with_required(require_git_safe(&wt_path));
+}
+
+#[test]
+fn watcher_vouched_admission_cache_invalidates_on_index_gitlink_event() {
+    let outer = repo();
+    let common = outer.path().join(".git");
+    let (_store_v, common_v, _checkout_v) = arm_repo_vouchers(outer.path(), &common);
+
+    require_git_safe(outer.path()).unwrap();
+    let (hits0, _) = admission_cache_stats_for_test();
+    require_git_safe(outer.path()).unwrap();
+    let (hits1, _) = admission_cache_stats_for_test();
+    assert_eq!(hits1, hits0 + 1);
+
+    // Stage an embedded repo gitlink into `.git/index` and advance the watch epoch.
+    let sub = outer.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    init(&sub);
+    fs::write(sub.join("f.txt"), "x\n").unwrap();
+    git_ok(&sub, &["add", "f.txt"]);
+    git_ok(
+        &sub,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "sub",
+        ],
+    );
+    git_ok(outer.path(), &["add", "sub"]);
+    common_v.filter.skip().event();
+    refused_with_required(require_git_safe(outer.path()));
+}
+
+#[test]
+fn watcher_vouched_admission_cache_misses_on_overflow_dropped_voucher_and_non_recursive() {
+    let dir = repo();
+    let common = dir.path().join(".git");
+    let (store_v, common_v, checkout_v) = arm_repo_vouchers(dir.path(), &common);
+
+    require_git_safe(dir.path()).unwrap();
+    let (hits0, misses0) = admission_cache_stats_for_test();
+    require_git_safe(dir.path()).unwrap();
+    assert_eq!(admission_cache_stats_for_test(), (hits0 + 1, misses0));
+
+    // Simulating queue overflow immediately forces full re-validation and refuses caching.
+    common_v.filter.skip().note_overflow();
+    require_git_safe(dir.path()).unwrap();
+    let (hits1, misses1) = admission_cache_stats_for_test();
+    assert_eq!(hits1, hits0 + 1);
+    assert_eq!(misses1, misses0 + 1);
+
+    // Clearing overflow still does not resurrect the pre-overflow entry; next call re-caches.
+    common_v
+        .filter
+        .skip()
+        .overflow_flag()
+        .store(false, std::sync::atomic::Ordering::Release);
+    require_git_safe(dir.path()).unwrap();
+    let (hits2, misses2) = admission_cache_stats_for_test();
+    assert_eq!(hits2, hits1);
+    assert_eq!(misses2, misses1 + 1);
+
+    // Dropping any voucher immediately forces full re-validation.
+    drop(checkout_v);
+    require_git_safe(dir.path()).unwrap();
+    let (hits3, misses3) = admission_cache_stats_for_test();
+    assert_eq!(hits3, hits2);
+    assert_eq!(misses3, misses2 + 1);
+
+    // A non-recursive watch never caches or serves cached admissions.
+    let _non_rec = crate::watcher::vouch::test_seam::arm_non_recursive(dir.path());
+    require_git_safe(dir.path()).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    let (hits4, misses4) = admission_cache_stats_for_test();
+    assert_eq!(hits4, hits3);
+    assert_eq!(misses4, misses3 + 2);
+    drop(common_v);
+    drop(store_v);
+}
+
+#[test]
+fn watcher_vouched_admission_cache_invalidates_on_in_process_grant_revoke_and_folder_updates() {
+    let parent = tempfile::tempdir().unwrap();
+    let repo_dir = parent.path().join("r");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init(&repo_dir);
+    let common = repo_dir.join(".git");
+    let (_store_v, _common_v, _checkout_v) = arm_repo_vouchers(&repo_dir, &common);
+
+    // Warm cache with Inert admission.
+    require_git_safe(&repo_dir).unwrap();
+    let (hits0, _) = admission_cache_stats_for_test();
+    require_git_safe(&repo_dir).unwrap();
+    assert_eq!(admission_cache_stats_for_test().0, hits0 + 1);
+
+    // In-process revoke invalidates immediately without any watcher event.
+    revoke(&text(&repo_dir)).unwrap();
+    refused_with_required(require_git_safe(&repo_dir));
+
+    // In-process grant invalidates immediately without any watcher event.
+    let preview = inspect(&text(&repo_dir)).unwrap();
+    grant(&text(&repo_dir), &preview.identity, true).unwrap();
+    require(&repo_dir).expect("persisted grant immediately visible despite unchanged watch epoch");
+
+    // Clean up repo grant, then test folder grant & revoke immediate invalidation.
+    revoke(&text(&repo_dir)).unwrap();
+    // Use a fresh repo inside `parent` (not marked always_ask) for folder trust.
+    let repo2 = parent.path().join("r2");
+    fs::create_dir_all(&repo2).unwrap();
+    init(&repo2);
+    let common2 = repo2.join(".git");
+    let _common2_v = crate::watcher::vouch::test_seam::arm(&common2);
+    let _checkout2_v = crate::watcher::vouch::test_seam::arm(&repo2);
+    assert_eq!(scope_of(&repo2), TrustScope::Inert);
+    assert_eq!(scope_of(&repo2), TrustScope::Inert);
+
+    trust_folder(parent.path());
+    assert_eq!(
+        scope_of(&repo2),
+        TrustScope::Folder,
+        "folder grant must immediately invalidate cached Inert resolution"
+    );
+    folder::revoke_in(&persistent_root().unwrap(), &text(parent.path())).unwrap();
+    assert_eq!(
+        scope_of(&repo2),
+        TrustScope::Inert,
+        "folder revoke must immediately invalidate cached Folder resolution"
+    );
+}
+
+#[test]
+fn watcher_vouched_admission_cache_never_reuses_across_renamed_checkout() {
+    let parent = tempfile::tempdir().unwrap();
+    let first = parent.path().join("first");
+    fs::create_dir_all(&first).unwrap();
+    init(&first);
+    let common = first.join(".git");
+    let (_store_v, _common_v, _first_v) = arm_repo_vouchers(&first, &common);
+
+    // Warm cache for `first`.
+    require_git_safe(&first).unwrap();
+    require_git_safe(&first).unwrap();
+
+    // Rename `first` to `second` and make it hostile (add a hook) without touching `_first_v`.
+    let second = parent.path().join("second");
+    fs::rename(&first, &second).unwrap();
+    let hook = second.join(".git/hooks/pre-commit");
+    fs::create_dir_all(second.join(".git/hooks")).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+
+    refused_with_required(require_git_safe(&second));
+}

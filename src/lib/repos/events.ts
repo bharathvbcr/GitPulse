@@ -16,6 +16,7 @@ export type ChangeKind =
   | "git_state"
   | "worktree"
   | "documents"
+  | "coverage"
   | "unknown";
 
 /**
@@ -41,5 +42,15 @@ export interface RepoChangedPayload {
  * watch has ended. `RepoGonePayload` in `watcher/mod.rs`.
  */
 export interface RepoGonePayload {
+  path: string;
+}
+
+/**
+ * Emitted once when a watched repository's native watch loop exits
+ * unexpectedly (event stream closed or watch thread panicked). Its session
+ * slot has already been reaped; the frontend can repair it on demand.
+ * `WatchEndedPayload` in `watcher/mod.rs`.
+ */
+export interface WatchEndedPayload {
   path: string;
 }

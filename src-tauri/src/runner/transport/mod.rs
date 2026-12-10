@@ -23,7 +23,9 @@
 //!   refuse unattended permission modes (`bypass`, `preapproved`, `auto_review`).
 
 pub(crate) mod config_parse;
+pub mod remote_ops;
 pub mod supervisor;
+pub mod tailscale;
 pub mod via;
 
 use super::error::{Code, RunnerRefusal};

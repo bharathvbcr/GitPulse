@@ -38,6 +38,23 @@
 /// because it builds the command text from the very same slice.
 pub(crate) const PYTEST_PACKAGES: &[&str] = &["pytest", "pytest-cov"];
 
+/// The pytest coverage plugin package, derived from [`PYTEST_PACKAGES`] so a
+/// virtualenv that already has `pytest` can install only the missing plugin.
+pub(crate) const PYTEST_COV_PACKAGE: &str = PYTEST_PACKAGES[1];
+
+/// Subcommands accepted by `coverage`, `<venv python> -m coverage`, `uv run coverage`,
+/// and `poetry run coverage`.
+pub(crate) const PYTHON_COVERAGE_SUBCOMMANDS: &[&str] =
+    &["run", "report", "html", "xml", "json", "lcov"];
+
+/// Bounded coverage tools that `uv run` and `poetry run` may invoke under a
+/// coverage action. Arbitrary Python scripts or shells are refused.
+pub(crate) const PYTHON_RUNNER_TOOLS: &[&str] = &["pytest", "coverage"];
+
+/// Local JavaScript coverage/test runners permitted under `npx --no-install`,
+/// `npm exec --no`, `pnpm exec`, `yarn exec`, and `bun run`.
+pub(crate) const LOCAL_JS_COVERAGE_RUNNERS: &[&str] = &["vitest", "jest", "c8", "nyc"];
+
 /// The tail of `<venv python> -m pip install …`, rendered from
 /// [`PYTEST_PACKAGES`] rather than written out a second time.
 pub(crate) fn pytest_install_arguments() -> String {

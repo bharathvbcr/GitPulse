@@ -1,4 +1,5 @@
 import { diagnostics } from "../diagnostics/diagnostics";
+import { isMacOS as detectMacOS } from "../platform";
 import type { InvokeFn } from "../stores/graphStore";
 import { createForegroundBinding, readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence, readEventLoopDelay, type CadenceDecision } from "../runtime/loadCadence";
@@ -21,17 +22,6 @@ import { needsFullPoll } from "./watchState";
  */
 export const STATUS_UNAVAILABLE_AFTER_FAILURES = 3;
 
-/**
- * How many poll ticks between re-asserting the active repository's watch.
- *
- * A watch can die AFTER it was established — the backend reaps a session
- * whose event stream closes, whose thread panics, or whose repository
- * disappears. Re-asserting repairs rather than merely reports: `cmd_watch_repo`
- * returns immediately when the session is still registered, and creates a fresh
- * watcher when it was reaped.
- */
-export const WATCH_REASSERT_EVERY_MS = 60_000;
-
 export type SessionPatchOrFn =
   | Partial<RepoSession>
   | ((current: RepoSession) => Partial<RepoSession>);
@@ -47,10 +37,12 @@ export interface StatusPollerDeps {
   deletePollRun(id: string): void;
   /** The poll's read is about to be applied; a snapshot read started earlier is now older than it. */
   notePollApplied(id: string): void;
-  acquireWatch(id: string, path: string, foreground: boolean): Promise<void>;
+  /** Retained as optional for tests; healthy watches are no longer re-asserted on a 60 s timer. */
+  acquireWatch?: (id: string, path: string, foreground: boolean) => Promise<void>;
   hydrate(id: string, path: string, generation: number): Promise<void>;
   decideCadence?: (input: { baseMs: number; lagMs: number; paused: boolean }) => CadenceDecision;
   isBackground?: () => boolean;
+  isMacOS?: () => boolean;
   now?: () => number;
 }
 
@@ -63,14 +55,15 @@ export function createStatusPoller(deps: StatusPollerDeps) {
   const { invoke: invokeFn } = deps;
   const now = deps.now ?? (() => Date.now());
   const isBackground = deps.isBackground ?? readBackgroundDocument;
+  const isMacOS = deps.isMacOS ?? detectMacOS;
   const cadence = deps.decideCadence ?? decideCadence;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let wanted = false;
   let inflight = false;
   let sequenceSource = 0;
-  let lastWatchReassertAt = now();
   let lastDurationMs: number | null = null;
+  let unchangedPolls = 0;
 
   const polledChangeListeners = new Set<(path: string, change: RepoChange) => void>();
 
@@ -83,13 +76,24 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       }
       return;
     }
-    arm();
+    // Window focus or visibility resume resets idle backoff immediately.
+    const wasBackedOff = unchangedPolls > 0;
+    unchangedPolls = 0;
+    if (timer !== null) {
+      if (wasBackedOff) rearm();
+    } else {
+      arm();
+    }
   });
 
   function arm(): void {
     if (!wanted || timer !== null || typeof setTimeout === "undefined") return;
     const decision = cadence({
-      baseMs: statusPollRestMs({ lastDurationMs }),
+      baseMs: statusPollRestMs({
+        lastDurationMs,
+        unchangedPolls,
+        isMacOS: isMacOS(),
+      }),
       lagMs: readEventLoopDelay(),
       paused: isBackground(),
     });
@@ -127,6 +131,18 @@ export function createStatusPoller(deps: StatusPollerDeps) {
 
   function resetDuration(): void {
     lastDurationMs = null;
+    unchangedPolls = 0;
+  }
+
+  /**
+   * Resets idle backoff immediately on activity (e.g. `repo-changed`, tab
+   * switch, user mutation, or focus) and rearms an active backed-off timer so
+   * the next poll runs at the 6 s base cadence.
+   */
+  function resetBackoff(): void {
+    const wasBackedOff = unchangedPolls > 0;
+    unchangedPolls = 0;
+    if (wasBackedOff) rearm();
   }
 
   function onPolledChange(listener: (path: string, change: RepoChange) => void): () => void {
@@ -152,12 +168,8 @@ export function createStatusPoller(deps: StatusPollerDeps) {
     const generation = session!.generation;
     const sessionId = session!.id;
 
-    if (now() - lastWatchReassertAt >= WATCH_REASSERT_EVERY_MS) {
-      lastWatchReassertAt = now();
-      void deps.acquireWatch(sessionId, path, true);
-    }
-
     if (needsFullPoll(session!.watch)) {
+      unchangedPolls = 0;
       inflight = true;
       const startedAt = now();
       try {
@@ -180,6 +192,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       try {
         statuses = await invokeFn<FileStatus[]>("cmd_get_status", statusPollRequest(path));
       } catch (error) {
+        unchangedPolls = 0;
         const failed =
           deps.sessionById(sessionId)?.statusPollFailures ?? STATUS_UNAVAILABLE_AFTER_FAILURES;
         if (
@@ -218,8 +231,10 @@ export function createStatusPoller(deps: StatusPollerDeps) {
           live.generation === generation &&
           statusesEqual(statuses, live.statuses)
         ) {
+          unchangedPolls += 1;
           return;
         }
+        unchangedPolls = 0;
         const before = live && live.generation === generation ? live.statuses : [];
         deps.applyToSession(sessionId, generation, { statuses });
         const polled = changeFromStatusPoll(before, statuses);
@@ -240,6 +255,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
     stop,
     run,
     resetDuration,
+    resetBackoff,
     onPolledChange,
   };
 }

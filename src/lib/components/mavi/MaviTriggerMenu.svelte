@@ -13,6 +13,7 @@
     Minimize2,
     Plus,
     Power,
+    Puzzle,
     RefreshCw,
     SlidersHorizontal,
     Sparkles,
@@ -23,7 +24,12 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
+  import { harnessIconKind } from "../../mavi/harnesses";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import { createTriggerComboboxIds } from "../../mavi/triggerCombobox";
+
+  const fallbackUid = $props.id();
+  const fallbackIds = createTriggerComboboxIds(fallbackUid);
 
   let {
     trigger,
@@ -34,6 +40,8 @@
     modelsLoading = false,
     selectedIndex,
     placement = "above",
+    listboxId = fallbackIds.listboxId,
+    optionId = fallbackIds.optionId,
     onSelectCommand,
     onSelectFile,
     onSelectAgentModel,
@@ -48,6 +56,8 @@
     modelsLoading?: boolean;
     selectedIndex: number;
     placement?: "above" | "below";
+    listboxId?: string;
+    optionId?: (index: number) => string;
     onSelectCommand: (cmd: SlashCommandItem) => void;
     onSelectFile: (path: string) => void;
     onSelectAgentModel: (opt: AgentModelOption) => void;
@@ -122,6 +132,7 @@
 
     <div
       bind:this={listEl}
+      id={listboxId}
       class="mavi-trigger-list"
       role="listbox"
       aria-label={categoryTitle}
@@ -134,6 +145,7 @@
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -167,6 +179,7 @@
             {@const parts = splitPath(path)}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -193,8 +206,10 @@
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching agents or models</div>
         {:else}
           {#each agentModels as opt, i (opt.id)}
+            {@const iconKind = harnessIconKind(opt.agent)}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -204,7 +219,11 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              {#if iconKind}
+                <LauncherIcon kind={iconKind} size={13} />
+              {:else}
+                <Puzzle size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {/if}
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

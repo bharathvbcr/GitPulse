@@ -580,6 +580,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tests test suite coverage lcov cpu artifacts run",
   },
   {
+    id: "coverage-thresholds",
+    section: "analysis",
+    label: "Coverage fallback thresholds",
+    keywords: "coverage policy gate floor threshold pass warn percentage default",
+  },
+  {
     id: "mcp-plugin",
     section: "agents",
     label: "Agent plugin surface",
@@ -855,7 +861,7 @@ export const SECTION_RESET_FIELDS: Partial<
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
-  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
+  analysis: ["autoRunCoverage", "coveragePassThreshold", "coverageWarnThreshold", "autoScanGithubAlerts"],
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 

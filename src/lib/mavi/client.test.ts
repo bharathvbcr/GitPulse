@@ -38,13 +38,24 @@ describe("maviClient", () => {
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
+    await maviClient.resumeRateLimit("s");
+    await maviClient.cancelRateLimit("s");
+    await maviClient.setAutoResume("s", false);
+    await maviClient.steer("s", "urgent");
+    await maviClient.steer("s", "urgent with file", [attachment]);
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
     await maviClient.fileDiff("s", "a.ts");
+    await maviClient.fileDiff("s", "a.ts", 2);
+    await maviClient.turnFileContent("s", "a.ts", 2);
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
+    await maviClient.sshProbe("gpu", "~/x", "codex");
+    await maviClient.sshProbe("gpu", "~/x", "acp", "opencode");
+    await maviClient.backends();
     await maviClient.conversationCheck("/r", "c");
+    await maviClient.harnesses();
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -58,13 +69,24 @@ describe("maviClient", () => {
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
+      ["cmd_mavi_rate_limit_resume", { id: "s" }],
+      ["cmd_mavi_rate_limit_cancel", { id: "s" }],
+      ["cmd_mavi_rate_limit_set_auto_resume", { id: "s", enabled: false }],
+      ["cmd_mavi_steer", { id: "s", text: "urgent" }],
+      ["cmd_mavi_steer", { id: "s", text: "urgent with file", attachments: [attachment] }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
+      ["cmd_mavi_file_diff", { id: "s", path: "a.ts", turn: 2 }],
+      ["cmd_mavi_turn_file_content", { id: "s", path: "a.ts", turn: 2 }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
+      ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x", backend: "codex", launcherId: null }],
+      ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x", backend: "acp", launcherId: "opencode" }],
+      ["cmd_mavi_backends", undefined],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
+      ["cmd_mavi_harnesses", undefined],
     ]);
   });
 

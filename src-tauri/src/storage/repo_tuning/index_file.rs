@@ -51,6 +51,8 @@ const MAX_PATH_BYTES: usize = 1 << 16;
 /// Extensions walked before the chain is called corrupt.
 const MAX_EXTENSIONS: usize = 64;
 const CACHE_CAPACITY: usize = 64;
+const CONFIG_CACHE_CAPACITY: usize = 128;
+const YOUNG_FILE_WINDOW_NS: u128 = 3_000_000_000;
 
 /// What the walk found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,18 +65,67 @@ pub struct IndexShape {
     pub skip_hash: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedIndexVerdict {
+    shape: IndexShape,
+    has_gitlink: bool,
+    has_non_utf8: bool,
+}
+
+impl CachedIndexVerdict {
+    fn is_supported(&self) -> bool {
+        !self.shape.split && !self.shape.sparse && !self.has_gitlink && !self.has_non_utf8
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     mtime_ns: u128,
+    ctime_ns: u128,
     inode: u64,
 }
 
-type Cache = Mutex<HashMap<PathBuf, (Stamp, Result<IndexShape, String>)>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+    inode: u64,
+    len: u64,
+    mtime_ns: u128,
+    ctime_ns: u128,
+}
+
+type CacheKey = (PathBuf, usize);
+type Cache = Mutex<HashMap<CacheKey, (Stamp, Result<CachedIndexVerdict, String>)>>;
+type HashLenCache = Mutex<HashMap<PathBuf, (ConfigStamp, Option<usize>)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+fn hash_len_cache() -> &'static HashLenCache {
+    static CACHE: OnceLock<HashLenCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+static INDEX_WALK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static HASH_LEN_PARSE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn index_walk_count() -> usize {
+    INDEX_WALK_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn hash_len_parse_count() -> usize {
+    HASH_LEN_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(unix)]
@@ -93,16 +144,108 @@ fn inode_of(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
+#[cfg(unix)]
+fn ctime_ns_of(meta: &std::fs::Metadata) -> u128 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(secs) = u128::try_from(meta.ctime()) else {
+        return 0;
+    };
+    let Ok(nanos) = u128::try_from(meta.ctime_nsec()) else {
+        return 0;
+    };
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+#[cfg(not(unix))]
+fn ctime_ns_of(_meta: &std::fs::Metadata) -> u128 {
+    0
+}
+
+fn mtime_ns_of(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
 fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
     Stamp {
         len: meta.len(),
-        mtime_ns: meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos()),
+        mtime_ns: mtime_ns_of(meta),
+        ctime_ns: ctime_ns_of(meta),
         inode: inode_of(meta),
     }
+}
+
+fn config_stamp_of(meta: &std::fs::Metadata) -> ConfigStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    ConfigStamp {
+        #[cfg(unix)]
+        uid: meta.uid(),
+        #[cfg(unix)]
+        mode: meta.mode(),
+        inode: inode_of(meta),
+        len: meta.len(),
+        mtime_ns: mtime_ns_of(meta),
+        ctime_ns: ctime_ns_of(meta),
+    }
+}
+
+/// A file written in the last few seconds may be rewritten in the same
+/// timestamp tick, so a young or missing-timestamp entry is never trusted
+/// from or stored into the cache.
+fn is_young(mtime_ns: u128, ctime_ns: u128) -> bool {
+    if mtime_ns == 0 {
+        return true;
+    }
+    #[cfg(unix)]
+    if ctime_ns == 0 {
+        return true;
+    }
+    let newest = mtime_ns.max(ctime_ns);
+    crate::engine::ref_cache::wall_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(true, |now| {
+            let now_ns = now.as_nanos();
+            newest > now_ns || now_ns.saturating_sub(newest) < YOUNG_FILE_WINDOW_NS
+        })
+}
+
+fn lookup_cached_verdict(
+    path: &Path,
+    hash_len: usize,
+    stamp: Stamp,
+) -> Option<Result<CachedIndexVerdict, String>> {
+    if is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        return None;
+    }
+    let key = (path.to_path_buf(), hash_len);
+    let guard = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get(&key)
+        .filter(|(seen, _)| *seen == stamp)
+        .map(|(_, answer)| answer.clone())
+}
+
+fn store_cached_verdict(
+    path: &Path,
+    hash_len: usize,
+    stamp: Stamp,
+    verdict: &Result<CachedIndexVerdict, String>,
+) {
+    if is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        return;
+    }
+    let mut guard = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= CACHE_CAPACITY {
+        guard.clear();
+    }
+    guard.insert((path.to_path_buf(), hash_len), (stamp, verdict.clone()));
 }
 
 /// Opens `path` without following a trailing symlink or blocking on a FIFO,
@@ -137,35 +280,15 @@ pub fn walk(
     hash_len: usize,
 ) -> Result<IndexShape, String> {
     let stamp = stamp_of(meta);
-    // A file written in the last few seconds may be rewritten in the same
-    // timestamp tick, so a young entry is not trusted from the cache.
-    let young = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(true, |now| {
-            now.as_nanos().saturating_sub(stamp.mtime_ns) < 3_000_000_000
-        });
-    if !young {
-        if let Some((seen, answer)) = cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(path)
-        {
-            if *seen == stamp {
-                return answer.clone();
-            }
-        }
+    if let Some(answer) = lookup_cached_verdict(path, hash_len, stamp) {
+        return answer.map(|verdict| verdict.shape);
     }
-    let answer = open_regular_file_no_follow(path)
-        .map_err(|e| format!("the index could not be opened: {e}"))
-        .and_then(|(file, opened_meta)| walk_file(file, opened_meta.len(), header, hash_len));
-    let mut cache = cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= CACHE_CAPACITY {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), (stamp, answer.clone()));
-    answer
+    let (file, opened_meta) = open_regular_file_no_follow(path)
+        .map_err(|e| format!("the index could not be opened: {e}"))?;
+    let opened_stamp = stamp_of(&opened_meta);
+    let verdict = walk_file_verdict(file, opened_meta.len(), header, hash_len);
+    store_cached_verdict(path, hash_len, opened_stamp, &verdict);
+    verdict.map(|v| v.shape)
 }
 
 /// A reader that knows how far into the file it is.
@@ -223,13 +346,30 @@ impl Cursor {
     }
 }
 
-fn walk_file(
+fn walk_file_verdict(
     file: File,
     len: u64,
     header: IndexHeader,
     hash_len: usize,
-) -> Result<IndexShape, String> {
-    walk_entries(file, len, header, hash_len, |_, _| Ok(()))
+) -> Result<CachedIndexVerdict, String> {
+    #[cfg(test)]
+    INDEX_WALK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut has_gitlink = false;
+    let mut has_non_utf8 = false;
+    let shape = walk_entries(file, len, header, hash_len, |mode, raw| {
+        if (mode & GITLINK_MODE_MASK) == GITLINK_MODE {
+            has_gitlink = true;
+        }
+        if !has_non_utf8 && std::str::from_utf8(raw).is_err() {
+            has_non_utf8 = true;
+        }
+        Ok(())
+    })?;
+    Ok(CachedIndexVerdict {
+        shape,
+        has_gitlink,
+        has_non_utf8,
+    })
 }
 
 fn walk_entries(
@@ -472,9 +612,37 @@ pub(crate) fn repo_has_custom_ignore_or_unicode_config(git_dir: &Path, common_di
 /// Object-id hash width (`20` for SHA-1, `32` for SHA-256), or `None` when
 /// the repository config is unreadable or uses an unknown object format.
 pub(crate) fn repo_hash_len(common_dir: &Path) -> Option<usize> {
+    let config_path = common_dir.join("config");
+    let meta = match fs::symlink_metadata(&config_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return None,
+        Ok(meta) if meta.len() > MAX_CONFIG_BYTES => return None,
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(20),
+        Err(_) => return None,
+    };
+    let stamp = config_stamp_of(&meta);
+    if !is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        if let Some((seen, answer)) = hash_len_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&config_path)
+        {
+            if *seen == stamp {
+                return *answer;
+            }
+        }
+    }
+    let (file, opened_meta) = match open_regular_file_no_follow(&config_path) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(20),
+        Err(_) => return None,
+    };
+    let opened_stamp = config_stamp_of(&opened_meta);
+    #[cfg(test)]
+    HASH_LEN_PARSE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hash_len = 20usize;
     let mut valid = true;
-    let parsed = visit_git_config(&common_dir.join("config"), |section, key, value| {
+    let parsed = visit_git_config_file(file, &opened_meta, |section, key, value| {
         if section == "extensions" && key == "objectformat" {
             match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
                 Some("sha256") => hash_len = 32,
@@ -487,7 +655,17 @@ pub(crate) fn repo_hash_len(common_dir: &Path) -> Option<usize> {
         }
         true
     });
-    (parsed.is_ok() && valid).then_some(hash_len)
+    let answer = (parsed.is_ok() && valid).then_some(hash_len);
+    if !is_young(opened_stamp.mtime_ns, opened_stamp.ctime_ns) {
+        let mut guard = hash_len_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= CONFIG_CACHE_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(config_path, (opened_stamp, answer));
+    }
+    answer
 }
 
 /// Lightweight check that `git_dir/index` has no split (`link`), sparse
@@ -498,14 +676,26 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
         return false;
     };
     let index_path = git_dir.join("index");
-    let (mut file, meta) = match open_regular_file_no_follow(&index_path) {
+    let meta = match fs::symlink_metadata(&index_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Ok(meta) if meta.len() > MAX_INDEX_BYTES => return false,
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let stamp = stamp_of(&meta);
+    if let Some(cached) = lookup_cached_verdict(&index_path, hash_len, stamp) {
+        return matches!(cached, Ok(verdict) if verdict.is_supported());
+    }
+    let (mut file, opened_meta) = match open_regular_file_no_follow(&index_path) {
         Ok(pair) => pair,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
-    if meta.len() > MAX_INDEX_BYTES {
+    if opened_meta.len() > MAX_INDEX_BYTES {
         return false;
     }
+    let opened_stamp = stamp_of(&opened_meta);
     let mut head = [0u8; INDEX_HEADER_LEN];
     if file.read_exact(&mut head).is_err() {
         return false;
@@ -513,22 +703,15 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
     let Ok(header) = super::parse_index_header(&head) else {
         return false;
     };
-    if u64::from(header.entries).saturating_mul(MIN_INDEX_ENTRY_BYTES) > meta.len() {
+    if u64::from(header.entries).saturating_mul(MIN_INDEX_ENTRY_BYTES) > opened_meta.len() {
         return false;
     }
     if file.rewind().is_err() {
         return false;
     }
-    let walked = walk_entries(file, meta.len(), header, hash_len, |mode, raw| {
-        if (mode & GITLINK_MODE_MASK) == GITLINK_MODE {
-            return Err("submodule gitlink requires git".to_string());
-        }
-        if std::str::from_utf8(raw).is_err() {
-            return Err("non-utf8 path in index requires git".to_string());
-        }
-        Ok(())
-    });
-    matches!(walked, Ok(shape) if !shape.split && !shape.sparse)
+    let verdict = walk_file_verdict(file, opened_meta.len(), header, hash_len);
+    store_cached_verdict(&index_path, hash_len, opened_stamp, &verdict);
+    matches!(verdict, Ok(verdict) if verdict.is_supported())
 }
 
 /// Reads unique tracked UTF-8 paths from `git_dir/index` when config and index
@@ -682,13 +865,21 @@ fn unquote_config_value(raw: &str) -> Option<String> {
 
 fn visit_git_config(
     path: &Path,
-    mut visit: impl FnMut(&str, &str, Option<&str>) -> bool,
+    visit: impl FnMut(&str, &str, Option<&str>) -> bool,
 ) -> Result<(), ()> {
     let (file, meta) = match open_regular_file_no_follow(path) {
         Ok(pair) => pair,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(()),
     };
+    visit_git_config_file(file, &meta, visit)
+}
+
+fn visit_git_config_file(
+    file: File,
+    meta: &fs::Metadata,
+    mut visit: impl FnMut(&str, &str, Option<&str>) -> bool,
+) -> Result<(), ()> {
     if meta.len() > MAX_CONFIG_BYTES {
         return Err(());
     }
@@ -1118,5 +1309,98 @@ mod tests {
             panic!("conflict stages for 1 unique file must fit under max_unique=1");
         };
         assert_eq!(paths, vec!["conflict.txt"]);
+    }
+
+    #[test]
+    fn index_shape_supported_caches_aged_index_and_invalidates_on_gitlink_addition() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        fs::write(root.join("hello.txt"), "hello\n").unwrap();
+        run_git(root, &["add", "hello.txt"]);
+        run_git(root, &["commit", "-q", "-m", "init"]);
+
+        let git_dir = root.join(".git");
+        let head_oid = {
+            let cmd = crate::engine::process::build_capture_command(
+                "git",
+                &["rev-parse", "HEAD"],
+                Some(root),
+                &[],
+                None,
+                None,
+            );
+            let run = crate::engine::process::run_bounded_capped(
+                cmd,
+                "rev-parse HEAD",
+                Duration::from_secs(10),
+                None,
+                4096,
+            )
+            .unwrap();
+            assert!(run.success);
+            String::from_utf8(run.stdout).unwrap().trim().to_string()
+        };
+
+        // Young index (< 3s old) must bypass cache on every call.
+        let before_young = index_walk_count();
+        assert!(index_shape_supported(&git_dir, &git_dir));
+        assert!(index_shape_supported(&git_dir, &git_dir));
+        assert_eq!(
+            index_walk_count() - before_young,
+            2,
+            "young index must not be served from cache"
+        );
+
+        // Once aged past the 3-second young-file window, the first call walks
+        // and populates the cache, and the second call hits without walking.
+        let _clock = crate::engine::ref_cache::ManualClock::install();
+        let before_aged = index_walk_count();
+        assert!(index_shape_supported(&git_dir, &git_dir));
+        assert!(index_shape_supported(&git_dir, &git_dir));
+        assert_eq!(
+            index_walk_count() - before_aged,
+            1,
+            "aged unchanged index must be walked only once"
+        );
+
+        // Adding a gitlink entry to .git/index must immediately invalidate and return false.
+        let cacheinfo = format!("160000,{head_oid},submod");
+        run_git(root, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        assert!(
+            !index_shape_supported(&git_dir, &git_dir),
+            "modifying .git/index to add a gitlink must immediately return false"
+        );
+    }
+
+    #[test]
+    fn repo_hash_len_caches_aged_config_and_invalidates_on_edit() {
+        let dir = TempDir::new().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+
+        let _clock = crate::engine::ref_cache::ManualClock::install();
+        let before = hash_len_parse_count();
+        assert_eq!(repo_hash_len(&git_dir), Some(20));
+        assert_eq!(repo_hash_len(&git_dir), Some(20));
+        assert_eq!(
+            hash_len_parse_count() - before,
+            1,
+            "aged unchanged config must be parsed only once"
+        );
+
+        fs::write(
+            git_dir.join("config"),
+            "[extensions]\n\tobjectformat = sha256\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_hash_len(&git_dir),
+            Some(32),
+            "edited config must immediately invalidate cached hash_len"
+        );
     }
 }

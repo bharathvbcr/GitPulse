@@ -248,8 +248,28 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
+
+    const withAcp = buildAgentModelOptions({
+      backends: [
+        {
+          backend: "acp",
+          id: "acp:opencode",
+          label: "OpenCode",
+          launcher_id: "opencode",
+          installed: true,
+          supports_ssh: true,
+          supports_resume: true,
+          supports_attachments: false,
+          supports_live_mode_switch: true,
+          local_modes: ["inspect", "ask", "edit"],
+          ssh_modes: ["inspect", "ask", "edit"],
+        },
+      ],
+    });
+    expect(withAcp.some((o) => o.agent === "acp:opencode" && o.label === "OpenCode" && o.isAgentDefault)).toBe(true);
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
     expect(claudeIds).toEqual(["fable", "opus", "sonnet", "haiku", "claude-sonnet-4-5"]);
@@ -258,6 +278,47 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const agyModels = options.filter((o) => o.agent === "agy" && !o.isAgentDefault);
     expect(agyModels.map((o) => o.model)).toEqual(["gemini-2.5-pro", "claude-sonnet-4-thinking"]);
     expect(agyModels[1]?.label).toBe("claude-sonnet-4-thinking");
+  });
+
+  it("includes Codex models and configured ACP launchers with launcherId", () => {
+    const options = buildAgentModelOptions({
+      codex: [{ id: "o4-mini", label: "o4-mini" }],
+      acpLaunchers: [
+        { id: "opencode", label: "OpenCode", binary: "opencode" },
+        { id: "opencode", label: "Duplicate", binary: "opencode" },
+        { id: "goose", label: "Goose" },
+      ],
+    });
+
+    const acp = options.filter((o) => o.agent.startsWith("acp:"));
+    expect(acp).toEqual([
+      {
+        id: "acp:opencode",
+        agent: "acp:opencode",
+        agentLabel: "OpenCode",
+        launcherId: "opencode",
+        model: null,
+        label: "OpenCode",
+        detail: "ACP · opencode",
+        isAgentDefault: true,
+      },
+      {
+        id: "acp:goose",
+        agent: "acp:goose",
+        agentLabel: "Goose",
+        launcherId: "goose",
+        model: null,
+        label: "Goose",
+        detail: "ACP launcher",
+        isAgentDefault: true,
+      },
+    ]);
+    expect(options.find((o) => o.id === "codex:o4-mini")).toMatchObject({
+      agent: "codex",
+      model: "o4-mini",
+      label: "o4-mini",
+    });
+    expect(filterAgentModels(options, "opencode").map((o) => o.id)).toEqual(["acp:opencode"]);
   });
 
   it("still provides Claude fallback aliases and Antigravity default when catalogs are empty", () => {

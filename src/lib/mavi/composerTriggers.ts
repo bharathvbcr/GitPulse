@@ -1,4 +1,6 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import type { MaviDefaultAgent } from "./prefs.svelte";
+import type { HarnessDescriptor, MaviBackendCapabilities } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
 
@@ -21,11 +23,21 @@ export interface SlashCommandItem {
   readonly requiresStartPage?: boolean;
 }
 
+/** Agent kinds the composer can hand off to; ACP launchers are `acp:<launcherId>`. */
+export type ComposerAgentKind = MaviDefaultAgent;
+
+export interface AcpLauncherOption {
+  readonly id: string;
+  readonly label: string;
+  readonly binary?: string;
+}
+
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: string;
   readonly agentLabel: string;
   readonly model: string | null;
+  readonly launcherId?: string | null;
   readonly label: string;
   readonly detail: string;
   readonly isAgentDefault?: boolean;
@@ -372,33 +384,89 @@ export function filterRepoFiles(
 }
 
 /**
- * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * Builds the combined harness and model list for `&` completion from the
+ * registered harnesses (Claude Code, Codex, Antigravity, and configured ACP
+ * backends and launchers) and their loaded model catalogs.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
+  acpLaunchers?: readonly AcpLauncherOption[];
   agy?: readonly { id: string; label: string | null }[];
+  backends?: readonly MaviBackendCapabilities[];
+  harnesses?: readonly HarnessDescriptor[];
 }): AgentModelOption[] {
-  const options: AgentModelOption[] = [
-    {
-      id: "claude",
-      agent: "claude",
-      agentLabel: "Claude Code",
+  const options: AgentModelOption[] = [];
+  const seenDefaults = new Set<string>();
+  const pushDefault = (opt: AgentModelOption) => {
+    if (seenDefaults.has(opt.id)) return;
+    seenDefaults.add(opt.id);
+    options.push(opt);
+  };
+
+  const harnessList =
+    catalogs.harnesses && catalogs.harnesses.length > 0
+      ? catalogs.harnesses
+      : [
+          { id: "claude", label: "Claude Code" },
+          { id: "codex", label: "Codex" },
+        ];
+  for (const harness of harnessList) {
+    pushDefault({
+      id: harness.id,
+      agent: harness.id,
+      agentLabel: harness.label,
       model: null,
-      label: "Claude Code",
-      detail: "Use Claude Code's default model",
+      label: harness.label,
+      detail: `Use ${harness.label}'s default model`,
       isAgentDefault: true,
-    },
-    {
-      id: "agy",
-      agent: "agy",
-      agentLabel: "Antigravity",
+    });
+  }
+
+  const seenAcp = new Set<string>();
+  for (const backend of catalogs.backends ?? []) {
+    if (backend.backend !== "acp" || !backend.launcher_id) continue;
+    seenAcp.add(backend.launcher_id);
+    const agent = `acp:${backend.launcher_id}`;
+    pushDefault({
+      id: agent,
+      agent,
+      agentLabel: backend.label,
       model: null,
-      label: "Antigravity",
-      detail: "Use Antigravity's default model",
+      label: backend.label,
+      detail: `Use ${backend.label} (ACP)`,
       isAgentDefault: true,
-    },
-  ];
+    });
+  }
+
+  for (const launcher of catalogs.acpLaunchers ?? []) {
+    const id = launcher.id.trim();
+    if (!id || seenAcp.has(id)) continue;
+    seenAcp.add(id);
+    const label = launcher.label.trim() || id;
+    const binary = launcher.binary?.trim();
+    const agent = `acp:${id}`;
+    pushDefault({
+      id: agent,
+      agent,
+      agentLabel: label,
+      launcherId: id,
+      model: null,
+      label,
+      detail: binary ? `ACP · ${binary}` : "ACP launcher",
+      isAgentDefault: true,
+    });
+  }
+
+  pushDefault({
+    id: "agy",
+    agent: "agy",
+    agentLabel: "Antigravity",
+    model: null,
+    label: "Antigravity",
+    detail: "Use Antigravity's default model",
+    isAgentDefault: true,
+  });
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -427,6 +495,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 

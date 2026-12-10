@@ -72,17 +72,17 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   }
 
   /**
-   * Registers every admitted watch again, so a changed watch scope applies now
-   * rather than at the next 60 s re-assert. Goes through `serialWatch` per id.
+   * Registers every admitted watch again, so a changed watch scope or
+   * visibility resume applies now. Goes through `serialWatch` per id.
    */
   async function reassertWatches(): Promise<void> {
     await Promise.all(
       watchPool.keys().map((id) =>
         serialWatch(id, async () => {
           if (!watchPool.has(id)) return;
-          const path = deps.sessionById(id)?.path;
-          if (!path) return;
-          const state = await watch(path);
+          const session = deps.sessionById(id);
+          if (!session || session.missing || session.trustRequired) return;
+          const state = await watch(session.path);
           if (watchPool.has(id)) setWatch(id, state);
         }),
       ),
@@ -139,9 +139,15 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     },
   });
 
-  const refreshForeground = createForegroundBinding(() =>
-    watcherRefreshPolicy.onVisibilityChange(),
-  );
+  let wasHidden = isHidden();
+  const refreshForeground = createForegroundBinding(() => {
+    watcherRefreshPolicy.onVisibilityChange();
+    const hiddenNow = isHidden();
+    if (wasHidden && !hiddenNow) {
+      void reassertWatches();
+    }
+    wasHidden = hiddenNow;
+  });
 
   async function parkWatch(id: string): Promise<void> {
     const path = deps.sessionById(id)?.path;
@@ -159,6 +165,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
       setWatch(id, WATCH_PARKED);
       return;
     }
+    refreshForeground.bind();
     const admission = serialWatch(id, async () => {
       if (!watchPool.has(id)) return;
       const state = await watch(path);
@@ -255,6 +262,27 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     });
   }
 
+  /**
+   * Handles a backend `watch-ended` event (unexpected event-stream close or
+   * watch-thread panic). Re-establishes the watch immediately when the window
+   * is visible; while hidden, defers repair to the visibility-resume
+   * `reassertWatches()` pass.
+   */
+  async function handleWatchEnded(endedPath: string): Promise<void> {
+    const session = deps.findSessionByPath(endedPath);
+    if (!session || session.missing || session.trustRequired) return;
+    if (!watchPool.has(session.id)) return;
+    refreshForeground.bind();
+    if (isHidden()) return;
+    await serialWatch(session.id, async () => {
+      if (!watchPool.has(session.id)) return;
+      const live = deps.sessionById(session.id);
+      if (!live || live.missing || live.trustRequired) return;
+      const state = await watch(live.path);
+      if (watchPool.has(session.id)) setWatch(session.id, state);
+    });
+  }
+
   return {
     watch,
     reassertWatches,
@@ -268,6 +296,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     refreshOwedFor,
     onActivated,
     handleRepoChanged,
+    handleWatchEnded,
     markRepoGone,
   };
 }

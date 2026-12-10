@@ -10,10 +10,17 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  mergeBranchesByIdentity,
+  parseBranchPage,
+  parseTagList,
+  REMOTE_BRANCH_PAGE_SIZE,
+  type BranchCounts,
   type BranchInfo,
+  type BranchPage,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
   type MergeTeardownResult,
+  type RemoteBranchPagination,
   type TagInfo,
   type WorktreeCreated,
   type WorktreeRemoval,
@@ -144,6 +151,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { COMPACT_BUDGETS } from "../resourceBudgets";
 
 export type {
   MutationOutcome,
@@ -160,7 +168,7 @@ export type {
   RepoState,
   RepoStoreDeps,
 };
-export type { BranchInfo, TagInfo, ViewTab };
+export type { BranchCounts, BranchInfo, BranchPage, RemoteBranchPagination, TagInfo, ViewTab };
 export type { OperationAction, OperationState, RepoOperation };
 export type { StashAction, StashEntry, RemoteChange, SubmoduleChange };
 export type { WatchState };
@@ -187,6 +195,8 @@ export {
 const MENU_RECENT_CAP = 12;
 /** Trailing debounce for localStorage writes and the native-menu rebuild. */
 const PERSIST_DEBOUNCE_MS = 300;
+/** Default page size for incremental `cmd_list_tags` pagination. */
+const TAG_PAGE_SIZE = 400;
 
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
@@ -212,6 +222,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     sessions: {},
     workspaceError: null,
   };
+  /** Insertion-ordered tab ids from least to most recently used. */
+  const sessionRecency = new Set<string>();
+  let sessionCacheLimit = Math.max(
+    1,
+    Math.floor(deps.sessionCacheLimit ?? COMPACT_BUDGETS.session_cache_repositories),
+  );
 
   const { subscribe, set: setPublished } = writable<RepoState>(emptyProjected());
   // The projection as the sessions say it, before features are subtracted:
@@ -379,6 +395,83 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   function putSession(session: RepoSession) {
     internal.sessions[session.id] = session;
+    if (!sessionRecency.has(session.id)) {
+      sessionRecency.add(session.id);
+    }
+  }
+
+  function hasSessionPayload(session: RepoSession): boolean {
+    return (
+      session.hasHydrated ||
+      session.selectedDiff !== null ||
+      session.statuses.length > 0 ||
+      session.branches.length > 0 ||
+      session.tags.length > 0 ||
+      session.stashEntries.length > 0
+    );
+  }
+
+  function clearSessionPayload(session: RepoSession): RepoSession {
+    return {
+      ...session,
+      selectedDiff: null,
+      selectedDiffTruncated: false,
+      selectedDiffTruncationReason: null,
+      selectedDiffPending: false,
+      selectedDiffError: null,
+      statuses: [],
+      branches: [],
+      tags: [],
+      stashEntries: [],
+      hasHydrated: false,
+      isLoading: false,
+      statsPending: false,
+      generation: session.generation + 1,
+    };
+  }
+
+  function touchSession(id: string): void {
+    if (!internal.sessions[id]) return;
+    sessionRecency.delete(id);
+    sessionRecency.add(id);
+  }
+
+  function trimSessions(publishIfChanged = false): number {
+    const activeId = internal.workspace.activeId;
+    const maxBackground = Math.max(0, sessionCacheLimit - (activeId !== null ? 1 : 0));
+    let retainedBackground = 0;
+    for (const [id, session] of Object.entries(internal.sessions)) {
+      if (id !== activeId && hasSessionPayload(session)) {
+        retainedBackground += 1;
+      }
+    }
+    if (retainedBackground <= maxBackground) return 0;
+
+    let trimmed = 0;
+    for (const id of sessionRecency) {
+      if (retainedBackground <= maxBackground) break;
+      if (id === activeId) continue;
+      const session = internal.sessions[id];
+      if (!session || !hasSessionPayload(session)) continue;
+      hydration.cancelStatus(id);
+      sessionBook.hydratedAt.delete(id);
+      sessionBook.statsDrained.delete(id);
+      internal.sessions[id] = clearSessionPayload(session);
+      retainedBackground -= 1;
+      trimmed += 1;
+    }
+    if (trimmed > 0 && publishIfChanged) {
+      publish();
+    }
+    return trimmed;
+  }
+
+  function retainedSessionCount(): number {
+    let count = 0;
+    for (const session of Object.values(internal.sessions)) {
+      if (hasSessionPayload(session)) count += 1;
+    }
+    return count;
   }
 
   function activeSession(): RepoSession | undefined {
@@ -433,7 +526,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     if (!session || session.generation !== generation) return false;
     const patch = typeof patchOrFn === "function" ? patchOrFn(session) : patchOrFn;
     if (patchIsNoop(session, patch)) return false;
-    putSession({ ...session, ...patch });
+    const nextSession = { ...session, ...patch };
+    putSession(nextSession);
+    if (hasSessionPayload(nextSession)) {
+      trimSessions();
+    }
     publish();
     return true;
   }
@@ -631,6 +728,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     setSessions: (sessions) => {
       internal = { ...internal, sessions };
+      for (const id of [...sessionRecency]) {
+        if (!sessions[id]) sessionRecency.delete(id);
+      }
+      for (const id of Object.keys(sessions)) {
+        if (!sessionRecency.has(id)) sessionRecency.add(id);
+      }
     },
     replaceWorkspace,
     putSession,
@@ -661,6 +764,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
     setError,
+    touchSession,
+    trimSessions: () => {
+      trimSessions();
+    },
+    reloadSelectedDiff: () => viewNav.reloadSelectedDiff(),
   });
 
   const viewNav = createViewNavigation({
@@ -682,7 +790,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     applyToSession,
     refresh,
     selectFileDiff: viewNav.selectFileDiff,
-    markEchoSuccess: watchCoordinator.markEchoSuccess,
+    markEchoSuccess: (path) => {
+      statusPoller.resetBackoff();
+      watchCoordinator.markEchoSuccess(path);
+    },
     replayDroppedEchoes: watchCoordinator.replayDroppedEchoes,
     requestTrust: (path) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
   });
@@ -798,6 +909,68 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     setError,
     trustRepo: (path: string) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
     retainedSessionRecords: (): number => sessionBook.size(),
+    /** How many repository sessions currently hold hydrated snapshots or diffs. */
+    retainedSessions: (): number => retainedSessionCount(),
+    /** How many repository sessions may keep their heavy payloads warm at once. */
+    sessionCacheLimit: (): number => sessionCacheLimit,
+    /**
+     * Changes how many repository sessions keep their heavy payloads warm
+     * (floored, at least one; non-finite values are ignored). Shrinking the
+     * limit trims the least recently used background sessions immediately,
+     * never touching the active tab.
+     */
+    setSessionCacheLimit: (next: number): void => {
+      if (!Number.isFinite(next)) return;
+      sessionCacheLimit = Math.max(1, Math.floor(next));
+      trimSessions(true);
+    },
+    /**
+     * Clears heavy payloads (`selectedDiff`, `statuses`, `branches`, `tags`,
+     * `stashEntries`) across every open session — including the active tab —
+     * during deep idle shedding while preserving lightweight UI and selection
+     * state so waking reloads cleanly.
+     */
+    shedAllPayloads: (): number => {
+      viewNav.supersedeDiffSelection();
+      let shed = 0;
+      for (const [id, session] of Object.entries(internal.sessions)) {
+        if (!hasSessionPayload(session)) continue;
+        hydration.cancelStatus(id);
+        sessionBook.hydratedAt.delete(id);
+        sessionBook.statsDrained.delete(id);
+        internal.sessions[id] = clearSessionPayload(session);
+        shed += 1;
+      }
+      if (shed > 0) {
+        publish();
+      }
+      return shed;
+    },
+    /**
+     * Rehydrates the active repository session after deep idle shedding and
+     * asynchronously reloads its selected diff when a target is preserved.
+     */
+    rehydrateActive: async (): Promise<void> => {
+      const session = activeSession();
+      if (!session || session.trustRequired || session.missing) return;
+      const generation = session.generation;
+      applyToSession(session.id, generation, {
+        isLoading: !session.hasHydrated,
+        error: null,
+      });
+      await hydration.hydrate(session.id, session.path, generation, "all");
+      const live = internal.sessions[session.id];
+      if (
+        live &&
+        internal.workspace.activeId === session.id &&
+        live.generation === generation &&
+        !live.error &&
+        !live.trustRequired &&
+        live.selectedDiff === null
+      ) {
+        await viewNav.reloadSelectedDiff();
+      }
+    },
     ...tabActions,
     refresh,
     hydrateFacet: async (repoPath?: string, facet: HydrationFacet = "all") =>
@@ -806,7 +979,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     loadBranchGraphFacet: hydration.loadBranchGraphFacet,
     loadMetadataFacet: hydration.loadMetadataFacet,
     onPolledChange: statusPoller.onPolledChange,
-    handleRepoChanged: watchCoordinator.handleRepoChanged,
+    handleRepoChanged: async (changedPath?: string | null, change?: RepoChange | null) => {
+      statusPoller.resetBackoff();
+      await watchCoordinator.handleRepoChanged(changedPath, change);
+    },
+    handleWatchEnded: watchCoordinator.handleWatchEnded,
     markRepoGone: watchCoordinator.markRepoGone,
     flushPersistedWorkspace: () => {
       flushPersist(true);
@@ -1007,32 +1184,62 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
         { target },
       ),
-    createFile: async (filePath: string, target?: MutationTarget | null) =>
+    createFile: async (
+      filePath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating(
         "create",
         filePath,
         (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }),
         {
-          target,
+          ...(repoPath ? { repoPath } : { target }),
           expected: (err) => {
             const refusal = readFileWriteError(err);
             return refusal?.code === "already_exists" && refusal.path === filePath;
           },
         },
       ),
-    movePath: async (from: string, to: string, target?: MutationTarget | null) =>
+    createDir: async (
+      dirPath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
+      runMutating(
+        "create-dir",
+        dirPath,
+        (path) => invokeFn("cmd_create_dir", { repoPath: path, dirPath }),
+        {
+          ...(repoPath ? { repoPath } : { target }),
+          expected: (err) => {
+            const refusal = readFileWriteError(err);
+            return refusal?.code === "already_exists" && refusal.path === dirPath;
+          },
+        },
+      ),
+    movePath: async (
+      from: string,
+      to: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating(
         "move",
         `${from} → ${to}`,
         (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
-        { target },
+        repoPath ? { repoPath } : { target },
       ),
-    deletePath: async (filePath: string, target?: MutationTarget | null) =>
+    deletePath: async (
+      filePath: string,
+      target?: MutationTarget | null,
+      repoPath?: string | null,
+    ) =>
       runMutating<DeleteOutcome>(
         "delete",
         filePath,
         (path) => invokeFn("cmd_delete_path", { repoPath: path, path: filePath }),
-        { target },
+        repoPath ? { repoPath } : { target },
       ),
     pruneWorktrees: async (target?: MutationTarget | null) =>
       runMutating(
@@ -1395,6 +1602,49 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(allowSecrets ? { allowSecrets } : {}),
         }),
       ),
+    /**
+     * Loads the next page (or all remaining pages when `all` is true) of tags
+     * for the active repository, deduplicating by tag name if refs shifted
+     * between fetches and discarding the result if the active session changed.
+     */
+    loadMoreTags: async (all: boolean = false): Promise<void> => {
+      const session = activeSession();
+      if (!session || session.tagsLoadingMore || !session.tagsTruncated) return;
+      const { id, path, generation } = session;
+      const offset = session.tags.length;
+      if (!applyToSession(id, generation, { tagsLoadingMore: true })) return;
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_tags", {
+          repoPath: path,
+          offset,
+          limit: all ? 0 : TAG_PAGE_SIZE,
+        });
+        const parsed = parseTagList(raw);
+        if (parsed.failed) {
+          applyToSession(id, generation, { tagsLoadingMore: false });
+          return;
+        }
+        applyToSession(id, generation, (current) => {
+          const seen = new Set(current.tags.map((tag) => tag.name));
+          const merged = [...current.tags];
+          for (const tag of parsed.tags) {
+            if (!seen.has(tag.name)) {
+              seen.add(tag.name);
+              merged.push(tag);
+            }
+          }
+          return {
+            tags: merged,
+            tagsTruncated: parsed.truncated,
+            tagsTotalCount: Math.max(parsed.total_count, merged.length),
+            tagsLoadingMore: false,
+            tagsFailed: false,
+          };
+        });
+      } catch {
+        applyToSession(id, generation, { tagsLoadingMore: false });
+      }
+    },
     stashSave: async (
       message?: string,
       stashOptions?: StashSaveOptions,
@@ -1441,6 +1691,197 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target: { tabId: session.id, path: session.path } },
       );
+    },
+    loadMoreRemoteBranches: async (
+      remote: string,
+      pageSize: number = REMOTE_BRANCH_PAGE_SIZE,
+    ): Promise<void> => {
+      const session = activeSession();
+      if (!session) return;
+      const entry = session.remoteBranchPagination[remote];
+      if (!entry || !entry.hasMore || entry.loadingMore) return;
+      const { id, path, generation } = session;
+      const offset = entry.nextOffset ?? entry.loadedCount;
+
+      applyToSession(id, generation, (current) => {
+        const prev = current.remoteBranchPagination[remote];
+        if (!prev) return {};
+        return {
+          remoteBranchPagination: {
+            ...current.remoteBranchPagination,
+            [remote]: { ...prev, loadingMore: true, error: null },
+          },
+        };
+      });
+
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_branches", {
+          repoPath: path,
+          scope: "remote",
+          remote,
+          offset,
+          limit: pageSize,
+        });
+        const page = parseBranchPage(raw);
+        applyToSession(id, generation, (current) => {
+          const mergedBranches = mergeBranchesByIdentity(current.branches, page.branches);
+          const loadedForRemote = mergedBranches.filter(
+            (b) => b.is_remote && (b.remote_name || "origin") === remote,
+          ).length;
+          const totalCount = Math.max(page.total, loadedForRemote);
+          const hasMore = page.has_more && loadedForRemote < totalCount;
+          const nextOffset = hasMore ? (page.next_offset ?? loadedForRemote) : null;
+          const nextPagination: Record<string, RemoteBranchPagination> = {
+            ...current.remoteBranchPagination,
+            [remote]: {
+              loadedCount: loadedForRemote,
+              totalCount,
+              hasMore,
+              nextOffset,
+              loadingMore: false,
+              error: null,
+            },
+          };
+          let nextCounts = current.branchCounts;
+          if (nextCounts && nextCounts.remote_totals_by_remote[remote] !== totalCount) {
+            const nextByRemote = {
+              ...nextCounts.remote_totals_by_remote,
+              [remote]: totalCount,
+            };
+            const remoteTotal = Object.values(nextByRemote).reduce((sum, n) => sum + n, 0);
+            nextCounts = {
+              ...nextCounts,
+              remote_total: remoteTotal,
+              remote_totals_by_remote: nextByRemote,
+              ref_generation: page.ref_generation ?? nextCounts.ref_generation,
+            };
+          }
+          return {
+            branches: mergedBranches,
+            branchCounts: nextCounts,
+            remoteBranchPagination: nextPagination,
+          };
+        });
+      } catch (err: unknown) {
+        const message = describeError(err, "repo");
+        applyToSession(id, generation, (current) => {
+          const prev = current.remoteBranchPagination[remote];
+          if (!prev) return {};
+          return {
+            remoteBranchPagination: {
+              ...current.remoteBranchPagination,
+              [remote]: { ...prev, loadingMore: false, error: message },
+            },
+          };
+        });
+      }
+    },
+    loadAllRemoteBranches: async (remote: string): Promise<void> => {
+      const session = activeSession();
+      if (!session) return;
+      const entry = session.remoteBranchPagination[remote];
+      if (!entry || !entry.hasMore || entry.loadingMore) return;
+      const { id, path, generation } = session;
+      const offset = entry.nextOffset ?? entry.loadedCount;
+
+      applyToSession(id, generation, (current) => {
+        const prev = current.remoteBranchPagination[remote];
+        if (!prev) return {};
+        return {
+          remoteBranchPagination: {
+            ...current.remoteBranchPagination,
+            [remote]: { ...prev, loadingMore: true, error: null },
+          },
+        };
+      });
+
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_branches", {
+          repoPath: path,
+          scope: "remote",
+          remote,
+          offset,
+        });
+        const page = parseBranchPage(raw);
+        applyToSession(id, generation, (current) => {
+          const mergedBranches = mergeBranchesByIdentity(current.branches, page.branches);
+          const loadedForRemote = mergedBranches.filter(
+            (b) => b.is_remote && (b.remote_name || "origin") === remote,
+          ).length;
+          const totalCount = Math.max(page.total, loadedForRemote);
+          const nextPagination: Record<string, RemoteBranchPagination> = {
+            ...current.remoteBranchPagination,
+            [remote]: {
+              loadedCount: loadedForRemote,
+              totalCount,
+              hasMore: false,
+              nextOffset: null,
+              loadingMore: false,
+              error: null,
+            },
+          };
+          let nextCounts = current.branchCounts;
+          if (nextCounts && nextCounts.remote_totals_by_remote[remote] !== totalCount) {
+            const nextByRemote = {
+              ...nextCounts.remote_totals_by_remote,
+              [remote]: totalCount,
+            };
+            const remoteTotal = Object.values(nextByRemote).reduce((sum, n) => sum + n, 0);
+            nextCounts = {
+              ...nextCounts,
+              remote_total: remoteTotal,
+              remote_totals_by_remote: nextByRemote,
+              ref_generation: page.ref_generation ?? nextCounts.ref_generation,
+            };
+          }
+          return {
+            branches: mergedBranches,
+            branchCounts: nextCounts,
+            remoteBranchPagination: nextPagination,
+          };
+        });
+      } catch (err: unknown) {
+        const message = describeError(err, "repo");
+        applyToSession(id, generation, (current) => {
+          const prev = current.remoteBranchPagination[remote];
+          if (!prev) return {};
+          return {
+            remoteBranchPagination: {
+              ...current.remoteBranchPagination,
+              [remote]: { ...prev, loadingMore: false, error: message },
+            },
+          };
+        });
+      }
+    },
+    searchBranches: async (
+      query: string,
+      opts?: {
+        repoPath?: string;
+        scope?: "all" | "local" | "remote";
+        remote?: string;
+        limit?: number;
+      },
+    ): Promise<BranchPage> => {
+      const path = opts?.repoPath ?? activeSession()?.path;
+      if (!path) {
+        return {
+          branches: [],
+          total: 0,
+          has_more: false,
+          next_offset: null,
+          ref_generation: null,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_list_branches", {
+        repoPath: path,
+        scope: opts?.scope ?? "all",
+        ...(opts?.remote ? { remote: opts.remote } : {}),
+        offset: 0,
+        ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        query,
+      });
+      return parseBranchPage(raw);
     },
   };
 

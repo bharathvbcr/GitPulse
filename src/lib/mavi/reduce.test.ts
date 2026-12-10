@@ -103,6 +103,70 @@ describe("replay without deltas", () => {
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "again", turn: 2 }), 4);
     expect(state.items).toHaveLength(1);
   });
+
+  it("voids open approval cards, clears streaming indicators, and renders notices on SSH reconnect", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "deploy", turn: 1 }), 1);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "message_start", message: { id: "m1" } },
+      }),
+      2,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      }),
+      3,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working..." } },
+      }),
+      4,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] },
+      }),
+      5,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r1",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "ls" } },
+      }),
+      6,
+    );
+    expect(openApprovals(state)).toHaveLength(1);
+    expect(state.items.some((i) => i.kind === "assistant" && i.streaming)).toBe(true);
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 3 }), 7);
+    expect(openApprovals(state)).toHaveLength(0);
+    const bash = tools(state).find((t) => t.id === "t1")!;
+    expect(bash.approval?.state).toBe("void");
+    expect(bash.status).toBe("interrupted");
+    expect(state.items.some((i) => i.kind === "assistant" && i.streaming)).toBe(false);
+    expect(state.activity).toBeNull();
+    expect(
+      state.items.some((i) => i.kind === "notice" && i.tone === "warn" && i.text.includes("reconnecting (attempt 1 of 3)")),
+    ).toBe(true);
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }), 8);
+    expect(
+      state.items.some((i) => i.kind === "notice" && i.tone === "info" && i.text.includes("SSH connection restored after 2 attempts")),
+    ).toBe(true);
+  });
 });
 
 describe("approvals and live changes", () => {
@@ -342,6 +406,45 @@ describe("ids and restarts", () => {
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "three", turn: 1 }), 1);
     expect(state.items.filter((i) => i.kind === "user").map((i) => i.turn)).toEqual([1, 2, 3]);
   });
+
+  it("accumulates cumulative spend across continueInNewSession restarts", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "one", turn: 1 }), 1);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.12 }), 2);
+    expect(state.costUsd).toBeCloseTo(0.12, 6);
+
+    continueInNewSession(state);
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "two", turn: 1 }), 1);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.05 }), 2);
+    expect(state.costUsd).toBeCloseTo(0.17, 6);
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends[1]?.kind === "turn_end" ? ends[1].costUsd : null).toBeCloseTo(0.05, 6);
+
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "three", turn: 2 }), 3);
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.2 }), 4);
+    expect(state.costUsd).toBeCloseTo(0.32, 6);
+    const endsAfter = state.items.filter((i) => i.kind === "turn_end");
+    expect(endsAfter[2]?.kind === "turn_end" ? endsAfter[2].costUsd : null).toBeCloseTo(0.15, 6);
+  });
+
+  it("restores cost from mavi_history_end and avoids double-counting cumulative CLI results", () => {
+    // Case 1: resumed CLI resets total_cost_usd per process
+    const resetCli = emptyThread();
+    applyLine(resetCli, JSON.stringify({ type: "mavi_history_end", turns: 2, cost_usd: 0.2 }), 1);
+    expect(resetCli.costUsd).toBeCloseTo(0.2, 6);
+    applyLine(resetCli, JSON.stringify({ type: "mavi_user", text: "next", turn: 3 }), 2);
+    applyLine(resetCli, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.05 }), 3);
+    expect(resetCli.costUsd).toBeCloseTo(0.25, 6);
+
+    // Case 2: resumed CLI already includes prior transcript cost in total_cost_usd
+    const cumulativeCli = emptyThread();
+    applyLine(cumulativeCli, JSON.stringify({ type: "mavi_history_end", turns: 2, cost_usd: 0.2 }), 1);
+    applyLine(cumulativeCli, JSON.stringify({ type: "mavi_user", text: "next", turn: 3 }), 2);
+    applyLine(cumulativeCli, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.25 }), 3);
+    expect(cumulativeCli.costUsd).toBeCloseTo(0.25, 6);
+    const end = cumulativeCli.items.find((i) => i.kind === "turn_end");
+    expect(end?.kind === "turn_end" ? end.costUsd : null).toBeCloseTo(0.05, 6);
+  });
 });
 
 describe("subagents and groups", () => {
@@ -461,5 +564,362 @@ describe("mavi_mode", () => {
     const countBefore = state.items.length;
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
+  });
+
+  it("updates active streaming blocks via the Scratch active-item cache without backward scans", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "msg1" } } }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking" } } }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "tu1", name: "Read" } },
+      }),
+    );
+
+    // Push a sentinel item after the active blocks; a backward scan would read its `kind`.
+    let sentinelKindReads = 0;
+    const sentinel = { kind: "notice" as const, id: "sentinel", turn: 1, tone: "info" as const, text: "marker" };
+    Object.defineProperty(sentinel, "kind", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        sentinelKindReads += 1;
+        return "notice";
+      },
+    });
+    state.items.push(sentinel);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "pondering" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "hello" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{"file_path":"a.ts"}' } },
+      }),
+    );
+
+    expect(sentinelKindReads).toBe(0);
+    expect(state.items.find((i) => i.id === "msg1:0")).toMatchObject({ kind: "thinking", text: "pondering" });
+    expect(state.items.find((i) => i.id === "msg1:1")).toMatchObject({ kind: "assistant", text: "hello" });
+    expect(state.items.find((i) => i.id === "tu1")).toMatchObject({ kind: "tool", partialInput: '{"file_path":"a.ts"}' });
+  });
+});
+
+describe("rate_limit_event and recovery lifecycle", () => {
+  it("populates structured rateLimit state and info notice, ignoring allowed status", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: 1_900_000_000 } }),
+      1,
+      1000,
+    );
+    expect(state.rateLimit).toBeNull();
+    expect(state.items).toHaveLength(0);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        backend: "codex",
+        rate_limit_info: { status: "rejected", resetsAt: 1_900_000_000, retry_after_seconds: 120, message: "Usage limit reached" },
+      }),
+      2,
+      2000,
+    );
+    expect(state.rateLimit).toEqual({
+      status: "rejected",
+      resetAtMs: 1_900_000_000_000,
+      retryAfterMs: 120_000,
+      message: "Usage limit reached",
+      backend: "codex",
+      observedAtMs: 2000,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Codex reached its usage limit. Auto-resume is scheduled.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limit_resumed", manual: false }), 3, 3000);
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Usage limit cleared. Auto-resuming session.",
+    });
+  });
+
+  it("clears rateLimit on cancel and emits error notice on exhaustion", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }), 1, 1000);
+    expect(state.rateLimit).not.toBeNull();
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limit_cancelled" }), 2, 2000);
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info" });
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }), 3, 3000);
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_rate_limit_exhausted", attempts: 3, max_attempts: 3, message: "Limit still active." }),
+      4,
+      4000,
+    );
+    expect(state.rateLimit).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "error",
+      text: "Auto-resume stopped after 3 of 3 automatic retries. Limit still active.",
+    });
+  });
+});
+
+describe("Codex and ACP bare streaming deltas", () => {
+  it("auto-opens implicit thinking and assistant blocks on bare deltas and finalizes them on result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "explain", turn: 1 }));
+    // Bare thinking_delta without message_start, content_block_start, or event.index
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 1. " } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 2." } },
+      }),
+    );
+    // Transition to bare text_delta at default index 0
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hello " } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "world!" } },
+      }),
+    );
+
+    const thinking = state.items.filter((i) => i.kind === "thinking");
+    const assistants = state.items.filter((i) => i.kind === "assistant");
+    expect(thinking).toHaveLength(1);
+    expect(thinking[0]).toMatchObject({ text: "Step 1. Step 2.", streaming: false, final: false });
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ text: "Hello world!", streaming: true, final: false });
+
+    // ACP ends turn with result (without a separate assistant message)
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+    expect(thinking[0]).toMatchObject({ text: "Step 1. Step 2.", streaming: false, final: true });
+    expect(assistants[0]).toMatchObject({ text: "Hello world!", streaming: false, final: true });
+
+    // Next turn bare deltas open a fresh assistant item instead of appending to turn 1
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "next", turn: 2 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Turn two." } },
+      }),
+    );
+    const allAssistants = state.items.filter((i) => i.kind === "assistant");
+    expect(allAssistants).toHaveLength(2);
+    expect(allAssistants[1]).toMatchObject({ turn: 2, text: "Turn two.", streaming: true, final: false });
+  });
+
+  it("finalizes an implicit streaming block in-place when Codex emits assistant without message.id", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hi there" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hi there!" }] },
+      }),
+    );
+    const assistants = state.items.filter((i) => i.kind === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ text: "Hi there!", streaming: false, final: true });
+  });
+});
+
+describe("mavi_codex_diff synthetic lines", () => {
+  it("parses unified diff hunks onto the matching Edit tool and marks it ok before result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "fix it", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "fc_1",
+              name: "Edit",
+              input: { file_path: "/repo/src/app.ts", files: ["/repo/src/app.ts"] },
+            },
+          ],
+        },
+      }),
+    );
+    const diff = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -10,2 +10,3 @@ export function run() {",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+const c = 4;",
+    ].join("\n");
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_codex_diff", files: ["/repo/src/app.ts"], diff }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+
+    const edit = tools(state).find((t) => t.id === "fc_1")!;
+    expect(edit.status).toBe("ok");
+    expect(edit.patch).toEqual([
+      {
+        oldStart: 10,
+        oldLines: 2,
+        newStart: 10,
+        newLines: 3,
+        lines: [" const a = 1;", "-const b = 2;", "+const b = 3;", "+const c = 4;"],
+      },
+    ]);
+
+    const changes = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      path: "src/app.ts",
+      attributed: true,
+      latestState: "applied",
+      added: 2,
+      removed: 1,
+    });
+    expect(changes[0]!.edits[0]!.fromInput).toBe(false);
+    expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+  });
+});
+
+describe("context telemetry and per-turn tokens", () => {
+  it("tracks autocompact_state, stream/assistant usage, result modelUsage + turn tokens, rate_limit_event, and codex usage", () => {
+    const state = emptyThread();
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "autocompact_state",
+        value: {
+          effective_window: 200_000,
+          threshold: 160_000,
+          enabled: true,
+        },
+      }),
+    );
+    expect(state.contextTelemetry).toEqual({
+      context_window: 200_000,
+      autocompact_threshold: 160_000,
+      autocompact_enabled: true,
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "message_start",
+          message: {
+            usage: { input_tokens: 50_000, cache_read_input_tokens: 5_000, output_tokens: 200 },
+          },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.used_tokens).toBe(55_000);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        duration_ms: 1200,
+        total_cost_usd: 0.15,
+        usage: { input_tokens: 55_000, output_tokens: 1_400 },
+        modelUsage: {
+          "claude-sonnet": { contextWindow: 200_000, inputTokens: 60_000, outputTokens: 1_400 },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.context_window).toBe(200_000);
+    expect(state.contextTelemetry?.used_tokens).toBe(55_000);
+    const turnEnd = state.items.find((item) => item.kind === "turn_end");
+    expect(turnEnd).toMatchObject({
+      kind: "turn_end",
+      inputTokens: 55_000,
+      outputTokens: 1_400,
+    });
+
+    // Rate limit warning adds one notice without duplicating on repeat.
+    const rateLimitLine = JSON.stringify({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "allowed_warning", resetsAt: 1_750_000_000 },
+    });
+    applyLine(state, rateLimitLine);
+    const noticesAfterFirst = state.items.filter((item) => item.kind === "notice").length;
+    applyLine(state, rateLimitLine);
+    expect(state.items.filter((item) => item.kind === "notice")).toHaveLength(noticesAfterFirst);
+    expect(state.contextTelemetry?.rate_limit_status).toBe("allowed_warning");
+    expect(state.contextTelemetry?.rate_limit_resets_at).toBe(1_750_000_000);
+
+    // Codex usage updates used_tokens and context_window.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_usage",
+        cost_usd: 0.42,
+        token_usage: {
+          modelContextWindow: 256_000,
+          last: { totalTokens: 136_000, inputTokens: 120_000, cachedInputTokens: 8_000, outputTokens: 8_000 },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.used_tokens).toBe(128_000);
+    expect(state.contextTelemetry?.context_window).toBe(256_000);
   });
 });

@@ -22,6 +22,8 @@ export interface ResourceBudgets {
   gpu_hide_grace_ms: number;
   /** Repositories whose commit-graph rows stay in memory. */
   graph_cache_repositories: number;
+  /** Repositories whose hydrated session payloads stay in memory. */
+  session_cache_repositories: number;
 }
 
 /**
@@ -39,6 +41,7 @@ export const COMPACT_BUDGETS: ResourceBudgets = {
   gpu_contexts: 2,
   gpu_hide_grace_ms: 15_000,
   graph_cache_repositories: 2,
+  session_cache_repositories: 4,
 };
 
 /**
@@ -75,6 +78,7 @@ export interface ResourceBudgetTargets {
   slots: { setCap(cap: number): void };
   policy: { hideGraceMs: number };
   graph: { setCacheLimit(limit: number): void };
+  sessions: { setSessionCacheLimit(limit: number): void };
 }
 
 /**
@@ -91,6 +95,9 @@ export function applyResourceBudgets(budgets: ResourceBudgets, targets: Resource
   }
   if (Number.isFinite(budgets.graph_cache_repositories)) {
     targets.graph.setCacheLimit(Math.max(1, Math.floor(budgets.graph_cache_repositories)));
+  }
+  if (Number.isFinite(budgets.session_cache_repositories)) {
+    targets.sessions.setSessionCacheLimit(Math.max(1, Math.floor(budgets.session_cache_repositories)));
   }
 }
 

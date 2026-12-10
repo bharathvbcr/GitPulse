@@ -11,13 +11,58 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** Host-reported capability flags for a Mavi harness (`HarnessCapabilities` in mavi/harnesses.rs). */
+export interface HarnessCapabilities {
+  readonly supportsSsh: boolean;
+  readonly supportsLiveModeSwitch: boolean;
+  readonly supportsResume: boolean;
+  readonly supportsTerminalHandoff: boolean;
+  readonly supportsModelCatalog: boolean;
+}
+
+/** Registry entry describing one harness available to Mavi (`HarnessDescriptor` in mavi/harnesses.rs). */
+export interface HarnessDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly backend: MaviBackend;
+  readonly launcherId: string | null;
+  readonly available: boolean;
+  readonly availabilityNote: string | null;
+  readonly terminalFallback?: boolean;
+  readonly capabilities: HarnessCapabilities;
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+
+/** Host-owned rate-limit cooldown metadata (`MaviRateLimit` in session.rs). */
+export interface MaviRateLimit {
+  readonly resume_at_ms: number | null;
+  readonly reset_at_ms: number | null;
+  readonly attempt: number;
+  readonly max_attempts: number;
+  readonly auto_resume: boolean;
+  readonly message: string | null;
+}
+
+/** Host-aggregated context saturation and rate-limit snapshot (`MaviContextTelemetry` in session.rs). */
+export interface MaviContextTelemetry {
+  readonly used_tokens?: number | null;
+  readonly context_window?: number | null;
+  readonly autocompact_threshold?: number | null;
+  readonly autocompact_enabled?: boolean | null;
+  readonly last_turn_input_tokens?: number | null;
+  readonly last_turn_output_tokens?: number | null;
+  readonly rate_limit_status?: string | null;
+  readonly rate_limit_utilization?: number | null;
+  readonly rate_limit_resets_at?: number | null;
+}
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly launcher_id?: string;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
@@ -33,8 +78,14 @@ export interface MaviSummary {
   readonly exit: string | null;
   /** Ended cleanly: exit code 0, or stopped on the person's request. */
   readonly exit_ok: boolean;
-  /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
+  /** How the last turn ended: "ok", "failed", "interrupted", or "rate_limited"; null before any. */
   readonly last_turn: string | null;
+  /** Active rate-limit cooldown metadata when `phase === "rate_limited"`. */
+  readonly rate_limit?: MaviRateLimit | null;
+  /** True while a transient SSH transport drop is actively reconnecting. */
+  readonly reconnecting: boolean;
+  /** Host-aggregated context saturation and rate-limit telemetry. */
+  readonly context_telemetry?: MaviContextTelemetry;
 }
 
 export interface MaviEntry {
@@ -51,10 +102,14 @@ export interface MaviReplay {
   readonly summary: MaviSummary;
 }
 
+/** Where a Mavi file diff came from (`MaviFileDiff::source` in mod.rs). */
+export type MaviFileDiffSource = "turn_tree" | "live_tree" | "head" | "remote_head";
+
 /** `MaviFileDiff` in mod.rs (`cmd_mavi_file_diff`). */
 export interface MaviFileDiff {
   readonly patch: string;
   readonly truncated: boolean;
+  readonly source?: MaviFileDiffSource;
 }
 
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */
@@ -76,6 +131,23 @@ export interface MaviProbe {
   readonly message: string;
   readonly root: string | null;
   readonly millis: number;
+}
+
+/** `MaviBackendCapabilities` in mod.rs (`cmd_mavi_backends`). */
+export interface MaviBackendCapabilities {
+  readonly backend: MaviBackend;
+  readonly id: string;
+  readonly label: string;
+  readonly launcher_id?: string | null;
+  readonly installed: boolean;
+  readonly binary: string;
+  readonly supports_local: boolean;
+  readonly supports_ssh: boolean;
+  readonly supports_resume: boolean;
+  readonly supports_live_mode_switch: boolean;
+  readonly supports_attachments: boolean;
+  readonly local_modes: readonly string[];
+  readonly ssh_modes: readonly string[];
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */
@@ -196,6 +268,12 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Optional policy rule identifier (e.g. `shell.rm_rf`). */
+    ruleId?: string | null;
+    /** Optional severity label (e.g. `low`, `medium`, `high`, `critical`). */
+    severity?: string | null;
+    /** When the approval was requested (Unix ms); omitted when unknown. */
+    requestedAtMs?: number | null;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -239,6 +317,10 @@ export interface TurnEndItem {
   readonly durationMs: number | null;
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
+  /** Total input/context tokens reported for this turn, when known. */
+  readonly inputTokens?: number | null;
+  /** Output tokens reported for this turn, when known. */
+  readonly outputTokens?: number | null;
   summary: TurnSummary | null;
   /** An earlier turn read from the transcript: no duration or cost is known. */
   readonly history: boolean;
@@ -259,6 +341,21 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** Structured rate-limit state observed in the timeline stream. */
+export interface ThreadRateLimit {
+  readonly status: string | null;
+  readonly resetAtMs: number | null;
+  readonly retryAfterMs: number | null;
+  readonly message: string | null;
+  readonly backend: string | null;
+  readonly observedAtMs: number | null;
+}
+
+export interface TurnCheckpointRefs {
+  startRef: string | null;
+  endRef: string | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -270,13 +367,19 @@ export interface ThreadState {
   agentVersion: string | null;
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** Structured rate-limit state from the stream; cleared on resume/cancel/exit. */
+  rateLimit: ThreadRateLimit | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
+  /** Context saturation and rate-limit telemetry mirrored from stream events. */
+  contextTelemetry?: MaviContextTelemetry | null;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  /** Local turn checkpoints recorded at turn_start / turn_end boundaries. */
+  turnCheckpoints?: Record<number, TurnCheckpointRefs>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

@@ -1,5 +1,10 @@
 import { type PolicyVerdict } from "../stores/harnessStore";
-import { type BranchInfo, type TagInfo } from "../branches/types";
+import {
+  type BranchCounts,
+  type BranchInfo,
+  type RemoteBranchPagination,
+  type TagInfo,
+} from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { type WorkspaceTabs } from "./tabModel";
@@ -206,6 +211,8 @@ export interface RepoSession {
   commonDir: string | null;
   pinned: boolean;
   branches: BranchInfo[];
+  branchCounts: BranchCounts | null;
+  remoteBranchPagination: Record<string, RemoteBranchPagination>;
   tags: TagInfo[];
   currentBranch: string | null;
   defaultBranch: string | null;
@@ -342,6 +349,10 @@ export interface RepoSession {
   stashTruncated: boolean;
   /** True when older tags exist beyond the listing cap. */
   tagsTruncated: boolean;
+  /** True total tag count in the repository before pagination/slicing. */
+  tagsTotalCount: number;
+  /** True while an incremental tag page fetch (`loadMoreTags`) is in flight. */
+  tagsLoadingMore: boolean;
   /** True when the tag list could not be read, so empty is not "no tags". */
   tagsFailed: boolean;
   /**
@@ -365,6 +376,8 @@ export interface RepoState {
   groupColors: GroupColor[];
   currentPath: string | null;
   branches: BranchInfo[];
+  branchCounts: BranchCounts | null;
+  remoteBranchPagination: Record<string, RemoteBranchPagination>;
   tags: TagInfo[];
   currentBranch: string | null;
   defaultBranch: string | null;
@@ -445,6 +458,10 @@ export interface RepoState {
   stashTruncated: boolean;
   /** True when older tags exist beyond the listing cap. */
   tagsTruncated: boolean;
+  /** True total tag count in the active repository before pagination/slicing. */
+  tagsTotalCount: number;
+  /** True while an incremental tag page fetch is in flight for the active session. */
+  tagsLoadingMore: boolean;
   /** True when the active session's tag list could not be read. */
   tagsFailed: boolean;
   /** Whether the active session is receiving live filesystem updates. */
@@ -463,6 +480,8 @@ export interface RepoStoreDeps {
   invoke?: InvokeFn;
   storage?: StorageLike | null;
   caseInsensitive?: boolean;
+  /** Maximum hydrated repository sessions kept warm at once; defaults to `COMPACT_BUDGETS.session_cache_repositories`. */
+  sessionCacheLimit?: number;
   graph?: {
     showRepo(path: string | null): void;
     loadGraph(

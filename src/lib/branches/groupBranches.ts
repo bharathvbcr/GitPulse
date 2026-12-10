@@ -174,7 +174,8 @@ function sortSection(section: BranchSection) {
 export function groupBranches(
   branches: BranchInfo[],
   tags: TagInfo[] = [],
-  pinnedBranchNames: Set<string> = new Set()
+  pinnedBranchNames: Set<string> = new Set(),
+  tagsTotalCount?: number,
 ): BranchSection[] {
   const local: BranchSection = {
     id: "local",
@@ -261,7 +262,7 @@ export function groupBranches(
       folders: [],
       branches: [],
       tags: sorted,
-      branchCount: sorted.length,
+      branchCount: Math.max(sorted.length, tagsTotalCount ?? sorted.length),
     });
   }
   return sections;
@@ -340,7 +341,7 @@ export function filterBranchSections(
           (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false)
         );
         if (tags.length === 0 && (q && !fuzzyMatch(q, section.label))) return null;
-        return { ...section, tags, branchCount: tags.length };
+        return { ...section, tags, branchCount: q ? tags.length : section.branchCount };
       }
 
       if (q && fuzzyMatch(q, section.label) && q.length === section.label.length) {

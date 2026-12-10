@@ -15,12 +15,14 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
+import { parsePatch } from "./changes";
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
+  MaviContextTelemetry,
   MaviHunk,
   ThinkingItem,
   ThreadState,
@@ -44,10 +46,13 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     activity: null,
+    rateLimit: null,
     costUsd: 0,
+    contextTelemetry: null,
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -79,8 +84,12 @@ interface Scratch {
   streams: Map<string, Stream>;
   /** A `post_turn_summary` waiting for its `result`. */
   summary: TurnSummary | null;
-  /** The cumulative cost at the end of the previous turn. */
+  /** The cumulative cost at the end of the previous turn within the current host session. */
   costBefore: number;
+  /** Cumulative cost carried from earlier host sessions or transcript history. */
+  costBase: number;
+  /** True while costBase came from transcript history and has not been checked against the first result. */
+  costBaseFromHistory: boolean;
   /** Next item id number: ids never repeat, even once old items are dropped. */
   nextId: number;
   /**
@@ -88,6 +97,11 @@ interface Scratch {
    * turns from 1 again; this keeps them after the ones already shown.
    */
   turnBase: number;
+  /**
+   * Active streaming blocks and in-flight tools keyed by `${kind}:${id}`, so
+   * `content_block_delta` and tool updates avoid O(N) backward scans.
+   */
+  activeItems: Map<string, TimelineItem>;
 }
 
 interface Stream {
@@ -112,7 +126,16 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      costBase: 0,
+      costBaseFromHistory: false,
+      nextId: state.items.length,
+      turnBase: 0,
+      activeItems: new Map(),
+    };
     scratch.set(state, s);
   }
   return s;
@@ -121,9 +144,19 @@ function scratchOf(state: ThreadState): Scratch {
 /** Items dropped at once past the cap, so a long thread does not reindex per line. */
 const TRIM_CHUNK = 200;
 
-function push(state: ThreadState, item: TimelineItem): void {
+function push<T extends TimelineItem>(state: ThreadState, item: T): T {
   state.items.push(item);
-  if (state.items.length > MAX_ITEMS) state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+  if (state.items.length > MAX_ITEMS) {
+    state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+    scratch.get(state)?.activeItems.clear();
+  }
+  // Read back from `state.items` so callers receive the reactive `$state` proxy
+  // when `state` is proxied, rather than the raw unproxied object literal.
+  return state.items[state.items.length - 1] as T;
+}
+
+function activeKey(kind: TimelineItem["kind"], id: string): string {
+  return `${kind}:${id}`;
 }
 
 /** A number for an item id that is unique within the thread. */
@@ -141,8 +174,11 @@ function uid(state: ThreadState): number {
 export function continueInNewSession(state: ThreadState): void {
   const s = scratchOf(state);
   s.turnBase = state.turn;
+  s.costBase = state.costUsd;
+  s.costBaseFromHistory = false;
   s.costBefore = 0;
   s.streams.clear();
+  s.activeItems.clear();
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
@@ -155,6 +191,10 @@ function find<T extends TimelineItem["kind"]>(
   kind: T,
   id: string,
 ): Extract<TimelineItem, { kind: T }> | undefined {
+  const cached = scratch.get(state)?.activeItems.get(activeKey(kind, id));
+  if (cached && cached.kind === kind && cached.id === id) {
+    return cached as Extract<TimelineItem, { kind: T }>;
+  }
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
     if (item.kind === kind && item.id === id) return item as Extract<TimelineItem, { kind: T }>;
@@ -167,7 +207,7 @@ function toolById(state: ThreadState, id: string): ToolItem | undefined {
 }
 
 function newTool(state: ThreadState, id: string, name: string, input: Json, parentId: string | null): ToolItem {
-  const tool: ToolItem = {
+  const tool = push<ToolItem>(state, {
     kind: "tool",
     id,
     turn: state.turn,
@@ -181,8 +221,8 @@ function newTool(state: ThreadState, id: string, name: string, input: Json, pare
     approval: null,
     background: false,
     startedAt: state.lineAt,
-  };
-  push(state, tool);
+  });
+  scratchOf(state).activeItems.set(activeKey("tool", id), tool);
   return tool;
 }
 
@@ -248,6 +288,22 @@ function unfinished<K extends "assistant" | "thinking">(
   return found;
 }
 
+function sumClaudeContextTokens(usage: Json | null): number | null {
+  if (!usage) return null;
+  const input = num(usage.input_tokens) ?? 0;
+  const cacheCreate = num(usage.cache_creation_input_tokens) ?? 0;
+  const cacheRead = num(usage.cache_read_input_tokens) ?? 0;
+  const total = input + cacheCreate + cacheRead;
+  return total > 0 ? total : null;
+}
+
+function mergeTelemetry(state: ThreadState, patch: Partial<MaviContextTelemetry>): void {
+  state.contextTelemetry = {
+    ...(state.contextTelemetry ?? {}),
+    ...patch,
+  };
+}
+
 function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const event = obj(line.event);
   if (!event) return;
@@ -257,6 +313,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
     case "message_start": {
       stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
       stream.blocks.clear();
+      const used = sumClaudeContextTokens(obj(obj(event.message)?.usage));
+      if (used !== null) mergeTelemetry(state, { used_tokens: used });
+      break;
+    }
+    case "message_delta": {
+      const used = sumClaudeContextTokens(obj(event.usage));
+      if (used !== null) mergeTelemetry(state, { used_tokens: used });
       break;
     }
     case "content_block_start": {
@@ -269,29 +332,58 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       // reports what it found; only its tool calls are tracked here.
       if (parent && block.type !== "tool_use") break;
       if (block.type === "text") {
-        push(state, { kind: "assistant", id, turn: state.turn, messageId, text: str(block.text) ?? "", streaming: true, final: false });
+        const pushed = push(state, { kind: "assistant", id, turn: state.turn, messageId, text: str(block.text) ?? "", streaming: true, final: false });
+        s.activeItems.set(activeKey("assistant", id), pushed);
         stream.blocks.set(index, id);
       } else if (block.type === "thinking") {
-        push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+        const pushed = push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+        s.activeItems.set(activeKey("thinking", id), pushed);
         stream.blocks.set(index, id);
       } else if (block.type === "tool_use") {
         const toolId = str(block.id) ?? id;
-        if (!toolById(state, toolId)) newTool(state, toolId, str(block.name) ?? "tool", {}, parent);
+        const tool = toolById(state, toolId) ?? newTool(state, toolId, str(block.name) ?? "tool", {}, parent);
+        s.activeItems.set(activeKey("tool", toolId), tool);
         stream.blocks.set(index, toolId);
       }
       break;
     }
     case "content_block_delta": {
-      const id = stream.blocks.get(num(event.index) ?? -1);
+      const index = num(event.index) ?? 0;
       const delta = obj(event.delta);
-      if (!id || !delta) break;
+      if (!delta) break;
+      const id = stream.blocks.get(index);
       if (delta.type === "text_delta") {
-        const item = find(state, "assistant", id);
-        if (item && !item.final) item.text += str(delta.text) ?? "";
+        if (parent) break;
+        let item = id ? find(state, "assistant", id) : undefined;
+        if (!item || item.final) {
+          if (id) {
+            const prevThinking = find(state, "thinking", id);
+            if (prevThinking) prevThinking.streaming = false;
+          }
+          const messageId = stream.messageId ?? (stream.messageId = `m${uid(state)}`);
+          const newId = `${messageId}:${index}:${uid(state)}`;
+          item = { kind: "assistant", id: newId, turn: state.turn, messageId, text: "", streaming: true, final: false };
+          push(state, item);
+          stream.blocks.set(index, newId);
+        }
+        item.text += str(delta.text) ?? "";
       } else if (delta.type === "thinking_delta") {
-        const item = find(state, "thinking", id);
-        if (item && !item.final) item.text += str(delta.thinking) ?? "";
+        if (parent) break;
+        let item = id ? find(state, "thinking", id) : undefined;
+        if (!item || item.final) {
+          if (id) {
+            const prevAssistant = find(state, "assistant", id);
+            if (prevAssistant) prevAssistant.streaming = false;
+          }
+          const messageId = stream.messageId ?? (stream.messageId = `m${uid(state)}`);
+          const newId = `${messageId}:${index}:${uid(state)}`;
+          item = { kind: "thinking", id: newId, turn: state.turn, messageId, text: "", streaming: true, final: false };
+          push(state, item);
+          stream.blocks.set(index, newId);
+        }
+        item.text += str(delta.thinking) ?? "";
       } else if (delta.type === "input_json_delta") {
+        if (!id) break;
         const tool = toolById(state, id);
         if (tool && Object.keys(tool.input).length === 0) tool.partialInput += str(delta.partial_json) ?? "";
       }
@@ -301,7 +393,10 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       const id = stream.blocks.get(num(event.index) ?? -1);
       if (!id) break;
       const item = find(state, "assistant", id) ?? find(state, "thinking", id);
-      if (item) item.streaming = false;
+      if (item) {
+        item.streaming = false;
+        s.activeItems.delete(activeKey(item.kind, id));
+      }
       break;
     }
     default:
@@ -309,11 +404,15 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   }
 }
 
-function onAssistant(state: ThreadState, line: Json): void {
+function onAssistant(state: ThreadState, line: Json, s: Scratch): void {
   const message = obj(line.message);
   if (!message) return;
-  const messageId = str(message.id) ?? `m${uid(state)}`;
+  const used = sumClaudeContextTokens(obj(message.usage));
+  if (used !== null) mergeTelemetry(state, { used_tokens: used });
   const parent = str(line.parent_tool_use_id);
+  const explicitId = str(message.id);
+  const stream = streamOf(s, parent);
+  const messageId = explicitId ?? stream.messageId ?? `m${uid(state)}`;
   for (const raw of arr(message.content)) {
     const block = obj(raw);
     if (!block) continue;
@@ -326,6 +425,7 @@ function onAssistant(state: ThreadState, line: Json): void {
         open.text = text;
         open.streaming = false;
         open.final = true;
+        scratch.get(state)?.activeItems.delete(activeKey("assistant", open.id));
       } else if (text.trim()) {
         push(state, { kind: "assistant", id: `${messageId}:t${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
       }
@@ -336,6 +436,7 @@ function onAssistant(state: ThreadState, line: Json): void {
         if (text) open.text = text;
         open.streaming = false;
         open.final = true;
+        scratch.get(state)?.activeItems.delete(activeKey("thinking", open.id));
       } else {
         push(state, { kind: "thinking", id: `${messageId}:h${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
       }
@@ -375,6 +476,7 @@ function onUser(state: ThreadState, line: Json): void {
         if (patch) tool.patch = patch;
         if (str(meta.backgroundTaskId)) tool.background = true;
       }
+      scratch.get(state)?.activeItems.delete(activeKey("tool", id));
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (/^\[Request interrupted/.test(text)) {
@@ -396,11 +498,17 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const ruleId = str(request.rule_id) ?? str(request.ruleId);
+  const severity = str(request.severity);
+  const requestedAtMs = num(request.requested_at_ms) ?? num(request.requestedAtMs) ?? state.lineAt;
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(ruleId ? { ruleId } : {}),
+    ...(severity ? { severity } : {}),
+    ...(requestedAtMs !== null ? { requestedAtMs } : {}),
   };
 }
 
@@ -419,10 +527,54 @@ function onControlCancel(state: ThreadState, line: Json): void {
 function onResult(state: ThreadState, line: Json, s: Scratch): void {
   const subtype = str(line.subtype) ?? "unknown";
   const total = num(line.total_cost_usd);
-  const cost = total === null ? null : Math.max(0, total - s.costBefore);
+  let cost: number | null = null;
   if (total !== null) {
-    state.costUsd = total;
+    if (s.costBaseFromHistory && s.costBase > 0 && total > 0) {
+      s.costBaseFromHistory = false;
+      // If a resumed CLI already includes prior transcript cost in
+      // total_cost_usd, reset costBase so we do not double-count.
+      if (total > s.costBase) {
+        cost = Math.max(0, total - s.costBase);
+        s.costBase = 0;
+      } else {
+        cost = Math.max(0, total - s.costBefore);
+      }
+    } else {
+      cost = Math.max(0, total - s.costBefore);
+    }
+    state.costUsd = s.costBase + total;
     s.costBefore = total;
+  }
+  const modelUsage = obj(line.modelUsage);
+  if (modelUsage) {
+    for (const entry of Object.values(modelUsage)) {
+      const cw = num(obj(entry)?.contextWindow);
+      if (cw !== null && cw > 0) {
+        if (!state.contextTelemetry?.context_window) {
+          mergeTelemetry(state, { context_window: cw });
+        }
+        break;
+      }
+    }
+  }
+  const usage = obj(line.usage);
+  let turnInputTokens: number | null = null;
+  let turnOutputTokens: number | null = null;
+  if (usage) {
+    const iterations = arr(usage.iterations);
+    const lastIter = iterations.length > 0 ? obj(iterations[iterations.length - 1]) : null;
+    const iterUsed = sumClaudeContextTokens(lastIter);
+    turnInputTokens = sumClaudeContextTokens(usage);
+    turnOutputTokens = num(usage.output_tokens);
+    const patch: Record<string, unknown> = {};
+    if (iterUsed !== null || turnInputTokens !== null) {
+      patch.used_tokens = iterUsed ?? turnInputTokens;
+    }
+    if (turnInputTokens !== null) patch.last_turn_input_tokens = turnInputTokens;
+    if (turnOutputTokens !== null) patch.last_turn_output_tokens = turnOutputTokens;
+    if (Object.keys(patch).length > 0) {
+      mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+    }
   }
   const interrupted = subtype === "error_during_execution";
   for (const item of state.items) {
@@ -432,8 +584,10 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
       if (item.approval?.state === "open") item.approval.state = "void";
     } else if (item.kind === "assistant" || item.kind === "thinking") {
       item.streaming = false;
+      item.final = true;
     }
   }
+  s.streams.clear();
   const end: TurnEndItem = {
     kind: "turn_end",
     id: `end:${state.turn}:${uid(state)}`,
@@ -443,11 +597,15 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     interrupted,
     durationMs: num(line.duration_ms),
     costUsd: cost,
+    ...(turnInputTokens !== null ? { inputTokens: turnInputTokens } : {}),
+    ...(turnOutputTokens !== null ? { outputTokens: turnOutputTokens } : {}),
     summary: s.summary,
     history: line.mavi_history === true,
   };
   s.summary = null;
+  s.activeItems.clear();
   state.activity = null;
+  if (end.ok) state.rateLimit = null;
   push(state, end);
 }
 
@@ -529,6 +687,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      state.rateLimit = null;
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
@@ -580,6 +739,34 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_codex_diff": {
+      const diff = str(line.diff) ?? "";
+      const files = arr(line.files).filter((f): f is string => typeof f === "string" && f.length > 0);
+      const parsed = diff ? parsePatch(diff) : { hunks: [], binary: false };
+      const matchEdit = (predicate: (tool: ToolItem) => boolean): ToolItem | undefined => {
+        for (let i = state.items.length - 1; i >= 0; i--) {
+          const item = state.items[i]!;
+          if (item.turn < state.turn) break;
+          if (item.kind === "tool" && item.name === "Edit" && predicate(item)) return item;
+        }
+        return undefined;
+      };
+      const fileSet = new Set(files);
+      const hasMatchingPath = (tool: ToolItem) => {
+        const fp = str(tool.input.file_path);
+        return !!fp && (fileSet.size === 0 || fileSet.has(fp));
+      };
+      const tool =
+        matchEdit((t) => t.status === "running" && hasMatchingPath(t)) ??
+        matchEdit((t) => !t.patch && hasMatchingPath(t)) ??
+        matchEdit((t) => t.status === "running");
+      if (tool) {
+        if (parsed.hunks.length > 0) tool.patch = parsed.hunks;
+        if (tool.status === "running") tool.status = "ok";
+        if (tool.approval?.state === "open") tool.approval.state = "void";
+      }
+      break;
+    }
     case "mavi_turn_files":
       state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
         available: line.available === true,
@@ -591,6 +778,20 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const refName = str(line.ref_name);
+      const event = str(line.event);
+      if (refName && (event === "turn_start" || event === "turn_end")) {
+        const turnKey = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+        state.turnCheckpoints ??= {};
+        const prev = state.turnCheckpoints[turnKey] ?? { startRef: null, endRef: null };
+        state.turnCheckpoints[turnKey] = {
+          startRef: event === "turn_start" ? refName : prev.startRef,
+          endRef: event === "turn_end" ? refName : prev.endRef,
+        };
+      }
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {
@@ -599,9 +800,42 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_reconnecting": {
+      state.activity = null;
+      scratchOf(state).streams.clear();
+      for (const item of state.items) {
+        if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
+        if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
+        if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
+      }
+      const attempt = num(line.attempt);
+      const max = num(line.max);
+      const suffix = attempt !== null && max !== null ? ` (attempt ${attempt} of ${max})` : "";
+      push(state, {
+        kind: "notice",
+        id: `reconnecting:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `SSH connection dropped; reconnecting${suffix}…`,
+      });
+      break;
+    }
+    case "mavi_reconnected": {
+      const attempt = num(line.attempt);
+      const suffix = attempt !== null && attempt > 1 ? ` after ${attempt} attempts` : "";
+      push(state, {
+        kind: "notice",
+        id: `reconnected:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: `SSH connection restored${suffix}.`,
+      });
+      break;
+    }
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.rateLimit = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -610,6 +844,7 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
         if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
       }
+      scratch.get(state)?.activeItems.clear();
       const clean = line.ok === true;
       const tail = arr(line.stderr).filter((l): l is string => typeof l === "string").join("\n");
       push(state, {
@@ -644,17 +879,102 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
-    case "mavi_history_end":
+    case "mavi_history_end": {
+      const historyCost = num(line.cost_usd);
+      if (historyCost !== null && historyCost > 0) {
+        const s = scratchOf(state);
+        s.costBase = historyCost;
+        s.costBaseFromHistory = true;
+        s.costBefore = 0;
+        state.costUsd = historyCost;
+      }
       if ((num(line.turns) ?? 0) > 0) {
         push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
       }
       break;
+    }
     case "mavi_truncated":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
       break;
+    case "mavi_codex_usage": {
+      const cost = num(line.cost_usd);
+      if (cost !== null) state.costUsd = cost;
+      const usage = obj(line.token_usage);
+      if (usage) {
+        const patch: Record<string, unknown> = {};
+        const cw =
+          num(usage.modelContextWindow) ??
+          num(usage.model_context_window) ??
+          num(usage.contextWindow) ??
+          num(usage.context_window);
+        if (cw !== null && cw > 0) patch.context_window = cw;
+        const bucket =
+          obj(usage.last) ??
+          obj(usage.last_token_usage) ??
+          obj(usage.lastTokenUsage) ??
+          obj(usage.total) ??
+          obj(usage.total_token_usage) ??
+          obj(usage.totalTokenUsage) ??
+          usage;
+        const input = num(bucket.inputTokens) ?? num(bucket.input_tokens) ?? 0;
+        const cached = num(bucket.cachedInputTokens) ?? num(bucket.cached_input_tokens) ?? 0;
+        const output = num(bucket.outputTokens) ?? num(bucket.output_tokens);
+        const totalTok =
+          num(bucket.totalTokens) ??
+          num(bucket.total_tokens) ??
+          num(bucket.usedTokens) ??
+          num(bucket.used_tokens);
+        const used = input > 0 || cached > 0 ? input + cached : totalTok;
+        if (used !== null && used > 0) {
+          patch.used_tokens = used;
+          patch.last_turn_input_tokens = used;
+        }
+        if (output !== null) patch.last_turn_output_tokens = output;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
+      }
+      break;
+    }
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit_resumed":
+      state.rateLimit = null;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: line.manual === true ? "Resuming now." : "Usage limit cleared. Auto-resuming session.",
+      });
+      break;
+    case "mavi_rate_limit_cancelled":
+      state.rateLimit = null;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "Auto-resume cancelled. Send a message when you are ready to continue.",
+      });
+      break;
+    case "mavi_rate_limit_exhausted": {
+      state.rateLimit = null;
+      const attempts = num(line.attempts);
+      const maxAttempts = num(line.max_attempts);
+      const detail = str(line.message);
+      const countText =
+        attempts !== null && maxAttempts !== null ? ` after ${attempts} of ${maxAttempts} automatic retries` : "";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "error",
+        text: `Auto-resume stopped${countText}.${detail ? ` ${detail}` : ""}`,
+      });
+      break;
+    }
     default:
       break;
   }
@@ -689,7 +1009,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "stream_event":
       return onStreamEvent(state, json, s);
     case "assistant":
-      return onAssistant(state, json);
+      return onAssistant(state, json, s);
     case "user":
       return onUser(state, json);
     case "control_request":
@@ -700,11 +1020,95 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       return onResult(state, json, s);
     case "system":
       return onSystem(state, json, s);
-    case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+    case "autocompact_state": {
+      const val = obj(json.value);
+      if (val) {
+        const patch: Record<string, unknown> = {};
+        const window = num(val.effective_window);
+        const threshold = num(val.threshold);
+        if (window !== null && window > 0) patch.context_window = window;
+        if (threshold !== null && threshold > 0) patch.autocompact_threshold = threshold;
+        if (typeof val.enabled === "boolean") patch.autocompact_enabled = val.enabled;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
       }
+      return;
+    }
+    case "rate_limit_event": {
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status) ?? str(json.status);
+      const prevStatus = state.contextTelemetry?.rate_limit_status ?? null;
+      if (info) {
+        const patch: Record<string, unknown> = {};
+        if (status) patch.rate_limit_status = status;
+        const util = num(info.utilization);
+        if (util !== null) patch.rate_limit_utilization = util;
+        const resets = num(info.resetsAt) ?? num(info.resets_at);
+        if (resets !== null) patch.rate_limit_resets_at = resets;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
+      }
+      if (status === "allowed_warning" && prevStatus !== "allowed_warning") {
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: "Approaching usage rate limit.",
+        });
+      }
+      if (status && (status === "allowed" || status === "allowed_warning")) {
+        return;
+      }
+      const parseReset = (v: unknown): number | null => {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          if (v >= 1_000_000_000_000) return Math.round(v);
+          if (v >= 1_000_000_000) return Math.round(v * 1000);
+          return null;
+        }
+        if (typeof v === "string" && v.trim()) {
+          const asNum = Number(v.trim());
+          if (Number.isFinite(asNum)) return parseReset(asNum);
+          const parsed = Date.parse(v.trim());
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return null;
+      };
+      const resetAtMs =
+        parseReset(info?.reset_at_ms) ??
+        parseReset(info?.resetsAt) ??
+        parseReset(info?.resets_at) ??
+        parseReset(info?.reset_at) ??
+        parseReset(info?.resetAt) ??
+        parseReset(json.reset_at_ms) ??
+        parseReset(json.resetsAt) ??
+        parseReset(json.resets_at);
+      const retryAfterMs =
+        num(info?.retry_after_ms) ??
+        num(info?.retryAfterMs) ??
+        (num(info?.retry_after_seconds) !== null ? num(info?.retry_after_seconds)! * 1000 : null) ??
+        (num(info?.retry_after) !== null ? num(info?.retry_after)! * 1000 : null) ??
+        num(json.retry_after_ms);
+      const message = str(info?.message) ?? str(json.message);
+      const backend = str(json.backend);
+      state.rateLimit = {
+        status,
+        resetAtMs,
+        retryAfterMs,
+        message,
+        backend,
+        observedAtMs: state.lineAt,
+      };
+      const providerLabel = backend === "codex" ? "Codex" : "Claude Code";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: `${providerLabel} reached its usage limit. Auto-resume is scheduled.`,
+      });
       return;
     }
     default:

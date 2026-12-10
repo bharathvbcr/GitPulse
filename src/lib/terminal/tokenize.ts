@@ -82,6 +82,13 @@ export function tokenizeCommand(line: string): TokenizeResult {
     }
 
     if (ch === "\\" && i + 1 < trimmed.length) {
+      // Preserve a Windows relative executable prefix (`.\gradlew`, `.\mvnw`)
+      // on the program token rather than stripping the backslash as a POSIX escape.
+      if (argv.length === 0 && current === "." && /[A-Za-z0-9._-]/.test(trimmed[i + 1])) {
+        current += ch;
+        hasToken = true;
+        continue;
+      }
       current += trimmed[i + 1];
       i++;
       hasToken = true;

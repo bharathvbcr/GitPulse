@@ -569,6 +569,11 @@ pub fn run() {
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
                 watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+                // Single shared low-frequency liveness sweeper (5-minute cadence
+                // while visible, blocked with no timer while hidden).
+                watcher::install_liveness_sweeper(
+                    app.state::<watcher::WatcherState>().inner().clone(),
+                );
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
@@ -686,20 +691,29 @@ pub fn run() {
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
+            mavi::cmd_mavi_harnesses,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
+            mavi::cmd_mavi_steer,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,
+            mavi::cmd_mavi_rate_limit_resume,
+            mavi::cmd_mavi_rate_limit_cancel,
+            mavi::cmd_mavi_rate_limit_set_auto_resume,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
             mavi::cmd_mavi_file_diff,
+            mavi::cmd_mavi_turn_file_content,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
+            mavi::cmd_mavi_backends,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_cached_events,
+            mavi::cmd_mavi_forget_cache,
             workbench::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,
@@ -718,6 +732,7 @@ pub fn run() {
             browser::commands::cmd_browser_inspect_point,
             browser::commands::cmd_browser_discover_local_servers,
             cmd_pick_folder,
+            cmd_count_branches,
             cmd_list_branches,
             cmd_branch_stats,
             cmd_get_status,
@@ -739,6 +754,7 @@ pub fn run() {
             cmd_get_file_blob,
             cmd_write_file_content,
             cmd_create_file,
+            cmd_create_dir,
             cmd_syntax_highlight,
             cmd_stage_file,
             cmd_change_index,
@@ -766,6 +782,14 @@ pub fn run() {
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
+            cmd_get_tree_window,
+            cmd_toggle_tree_dir,
+            cmd_query_workspace_files,
+            cmd_evict_workspace_tree,
+            cmd_open_document,
+            cmd_get_document_lines,
+            cmd_search_document,
+            cmd_close_document,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
@@ -1111,6 +1135,8 @@ pub fn run() {
             cmd_tracker_import_jira,
             cmd_runner_status,
             cmd_runner_list,
+            cmd_runner_discover_hosts,
+            cmd_runner_preflight_alias,
             cmd_runner_add,
             cmd_runner_probe,
             cmd_runner_remove,
@@ -1125,6 +1151,13 @@ pub fn run() {
             cmd_runner_sessions,
             cmd_runner_stop,
             cmd_runner_bring_back,
+            cmd_runner_sync_incremental,
+            cmd_runner_review_files_page,
+            cmd_runner_bootstrap_helper,
+            cmd_runner_quarantine_list,
+            cmd_runner_quarantine_review,
+            cmd_runner_quarantine_accept,
+            cmd_runner_quarantine_reject,
             cmd_runner_cleanup,
             cmd_provision_status,
             cmd_provision_budget_set,
@@ -1137,6 +1170,7 @@ pub fn run() {
             tool_config::cmd_custom_launchers_save,
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
+            engine::best_of_n::cmd_best_of_n_record_run,
             engine::best_of_n::cmd_best_of_n_promote,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,

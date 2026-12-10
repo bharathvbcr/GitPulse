@@ -9,6 +9,7 @@ pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
+pub mod document_buffer;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
@@ -27,6 +28,7 @@ pub mod portless;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
+pub mod regex_safety;
 pub mod remotes;
 pub mod repo_op;
 pub mod sqlite_wal;
@@ -40,6 +42,7 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod workspace_tree;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
@@ -64,10 +67,11 @@ pub use git_cli::{
     sandbox_write, validate_repo, validate_repo_git_safe, ResolvedRepo,
 };
 pub use git_reader::{
-    AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
-    CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
-    KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    AuthorOwnership, BlameLine, BranchCounts, BranchInfo, BranchListQuery, BranchListScope,
+    BranchPage, BranchStatsReport, BranchStatsUpdate, CodeAgeDistribution, CommitDetails,
+    CommitFileChange, DoraReport, FileStatus, GitReader, KnowledgeReport, OrphanedFile,
+    PulseCommitSummary, PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry,
+    RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,

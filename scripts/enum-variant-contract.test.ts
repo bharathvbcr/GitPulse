@@ -281,6 +281,22 @@ const NO_TS_MIRROR = new Map<string, string>([
     "runner transport setting applied in the backend (runner/transport/mod.rs); no command or event returns the variant",
   ],
   [
+    "BootstrapTool",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
+    "LinuxArch",
+    "remote bootstrap internals of runner/transport/remote_ops.rs (target architecture probe); no command or event returns the variant",
+  ],
+  [
+    "BootstrapTrigger",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
+    "BootstrapFallback",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
     "MachineConnectionState",
     "runner transport supervisor state (runner/transport/supervisor.rs) kept in the backend; no command or event returns the variant",
   ],

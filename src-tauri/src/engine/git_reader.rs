@@ -37,9 +37,10 @@ const MAX_CARRY_BASES: usize = 4;
 
 /// Sidebar tag ceiling: newest-first via `--sort=-creatordate`, then cut here
 /// so a 10k-tag monorepo cannot ship megabytes over IPC. The payload says
-/// when it was cut (`TagList.truncated`); omitting that flag is how "the
-/// newest 400" comes to look like the whole history.
-const TAG_LIST_CAP: usize = 400;
+/// when it was cut (`TagList.truncated`) and carries the true total
+/// (`TagList.total_count`); omitting either is how "the newest 400" comes to
+/// look like the whole history.
+pub(crate) const TAG_LIST_CAP: usize = 400;
 
 /// Commit graph ref decoration tag ceiling: newest-first, capped so massive tag histories do not bloat the graph payload.
 pub const REFS_TAG_CAP: usize = 200;
@@ -101,6 +102,59 @@ pub struct BranchInfo {
     pub deletions: usize,
     pub files_changed: usize,
     pub compared_to: Option<String>,
+    pub worktree_path: Option<String>,
+}
+
+/// Fast ref-only branch totals returned by [`GitReader::count_branches`].
+/// Computed from `git for-each-ref --format=%(refname)` without reading commit
+/// objects or ahead/behind counts, so repositories with hundreds of remote
+/// branches report exact totals immediately.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchCounts {
+    pub local_total: usize,
+    pub remote_total: usize,
+    pub remote_totals_by_remote: std::collections::BTreeMap<String, usize>,
+    pub ref_generation: Option<String>,
+}
+
+/// Scope filter for [`GitReader::list_branches_page`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BranchListScope {
+    #[default]
+    All,
+    Local,
+    Remote,
+}
+
+impl BranchListScope {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("local") => Self::Local,
+            Some("remote") => Self::Remote,
+            _ => Self::All,
+        }
+    }
+}
+
+/// Optional server-side filtering and pagination parameters for
+/// [`GitReader::list_branches_page`].
+#[derive(Debug, Clone, Default)]
+pub struct BranchListQuery {
+    pub scope: BranchListScope,
+    pub remote: Option<String>,
+    pub offset: usize,
+    pub limit: Option<usize>,
+    pub query: Option<String>,
+}
+
+/// Paginated response envelope returned by `cmd_list_branches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchPage {
+    pub branches: Vec<BranchInfo>,
+    pub total: usize,
+    pub has_more: bool,
+    pub next_offset: Option<usize>,
+    pub ref_generation: Option<String>,
 }
 
 /// Wire shape for one branch's churn numbers from [`GitReader::branch_stats`].
@@ -167,6 +221,8 @@ pub struct TagInfo {
 pub struct TagList {
     pub tags: Vec<TagInfo>,
     pub truncated: bool,
+    /// Total number of tags in the repository before offset/limit slicing.
+    pub total_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,6 +761,229 @@ impl GitReader {
     /// of lifting it, so no single request can ask git for an unbounded log.
     pub const MAX_HISTORY_COMMITS: usize = 100_000;
 
+    pub fn count_branches(repo_path: &str) -> Result<BranchCounts, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let remote_names = configured_remote_names(&repo);
+        let ref_generation = ref_cache::stamp(&repo, BRANCH_NAMESPACES)
+            .and_then(|s| s.settled_fingerprint())
+            .map(|fp| format!("{fp:016x}"));
+        let listing = list_against(&repo, &BRANCH_COUNT_QUERY, None, false)?;
+
+        let mut local_total = 0usize;
+        let mut remote_total = 0usize;
+        let mut remote_totals_by_remote: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+
+        for row in listing.rows()? {
+            let refname = row.fields[0];
+            if refname.is_empty() || is_remote_head(&remote_names, refname) {
+                continue;
+            }
+            let (short, is_remote) = short_branch_name(refname);
+            if is_remote {
+                remote_total += 1;
+                let owner = remotes::split_tracking_ref(&remote_names, short)
+                    .map(|(remote, _)| remote.to_string())
+                    .unwrap_or_else(|| "origin".to_string());
+                *remote_totals_by_remote.entry(owner).or_insert(0) += 1;
+            } else {
+                local_total += 1;
+            }
+        }
+
+        Ok(BranchCounts {
+            local_total,
+            remote_total,
+            remote_totals_by_remote,
+            ref_generation,
+        })
+    }
+
+    pub fn list_branches_page(
+        repo_path: &str,
+        opts: BranchListQuery,
+    ) -> Result<BranchPage, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let remote_names = configured_remote_names(&repo);
+        let ref_generation = ref_cache::stamp(&repo, BRANCH_NAMESPACES)
+            .and_then(|s| s.settled_fingerprint())
+            .map(|fp| format!("{fp:016x}"));
+
+        let remote_filter = opts
+            .remote
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let query_folded = opts
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        // Determine the lightweight ref-name scan patterns for the requested scope.
+        let remote_prefix;
+        let scan_patterns: Vec<&str> = match opts.scope {
+            BranchListScope::Local => vec!["refs/heads/"],
+            BranchListScope::Remote => {
+                if let Some(remote) = remote_filter {
+                    if !remote.contains(['*', '?', '[']) {
+                        remote_prefix = format!("refs/remotes/{remote}/");
+                        vec![remote_prefix.as_str()]
+                    } else {
+                        vec!["refs/remotes/"]
+                    }
+                } else {
+                    vec!["refs/remotes/"]
+                }
+            }
+            BranchListScope::All => vec!["refs/heads/", "refs/remotes/"],
+        };
+        let scan_namespaces: &[&str] = match opts.scope {
+            BranchListScope::Local => &["refs/heads"],
+            BranchListScope::Remote => &["refs/remotes"],
+            BranchListScope::All => BRANCH_NAMESPACES,
+        };
+        let count_query = RefQuery {
+            namespaces: scan_namespaces,
+            command: &["for-each-ref"],
+            patterns: &scan_patterns,
+            fields: "%(refname)",
+        };
+        let ref_listing = list_against(&repo, &count_query, None, false)?;
+
+        let mut all_local_names: Vec<String> = Vec::new();
+        let mut matching_refs: Vec<String> = Vec::new();
+        for row in ref_listing.rows()? {
+            let refname = row.fields[0];
+            if refname.is_empty() || is_remote_head(&remote_names, refname) {
+                continue;
+            }
+            let (short, is_remote) = short_branch_name(refname);
+            if !is_remote {
+                all_local_names.push(short.to_string());
+            }
+            if opts.scope == BranchListScope::Local && is_remote {
+                continue;
+            }
+            if opts.scope == BranchListScope::Remote && !is_remote {
+                continue;
+            }
+            if let Some(target_remote) = remote_filter {
+                if !is_remote {
+                    continue;
+                }
+                let owner = remotes::split_tracking_ref(&remote_names, short)
+                    .map(|(remote, _)| remote)
+                    .unwrap_or("origin");
+                if owner != target_remote {
+                    continue;
+                }
+            }
+            if let Some(ref q) = query_folded {
+                if !branch_name_matches_folded(q, &short.to_lowercase()) {
+                    continue;
+                }
+            }
+            matching_refs.push(refname.to_string());
+        }
+
+        let total = matching_refs.len();
+        let offset = opts.offset.min(total);
+        let end = match opts.limit {
+            Some(limit) => offset.saturating_add(limit).min(total),
+            None => total,
+        };
+        let has_more = end < total;
+        let next_offset = if has_more { Some(end) } else { None };
+        let page_refs = &matching_refs[offset..end];
+
+        if page_refs.is_empty() {
+            return Ok(BranchPage {
+                branches: Vec::new(),
+                total,
+                has_more,
+                next_offset,
+                ref_generation,
+            });
+        }
+
+        let DefaultBase {
+            remote,
+            remote_head: origin_head,
+            base: default_base,
+            ..
+        } = default_base(&repo).checked()?;
+
+        // When the requested slice is small and free of glob metacharacters,
+        // pass the exact refnames to `for-each-ref` so git only formats and
+        // computes ahead-behind for the page rather than the entire namespace.
+        const EXACT_REF_ARGV_LIMIT: usize = 200;
+        let use_exact_refs = page_refs.len() <= EXACT_REF_ARGV_LIMIT
+            && page_refs.iter().all(|r| !r.contains(['*', '?', '[']));
+
+        let exact_patterns: Vec<&str> = if use_exact_refs {
+            page_refs.iter().map(String::as_str).collect()
+        } else {
+            scan_patterns.clone()
+        };
+        let page_query = RefQuery {
+            namespaces: scan_namespaces,
+            command: &["for-each-ref"],
+            patterns: &exact_patterns,
+            fields: BRANCH_LIST_FORMAT,
+        };
+        let listing = list_against(
+            &repo,
+            &page_query,
+            default_base.as_ref().map(|(_, oid)| oid.as_str()),
+            true,
+        )?;
+        let default_short = default_base.map(|(name, _)| name);
+
+        let page_ref_set: Option<HashSet<&str>> = if use_exact_refs {
+            None
+        } else {
+            Some(page_refs.iter().map(String::as_str).collect())
+        };
+
+        let mut branches = Vec::with_capacity(page_refs.len());
+        for row in listing.rows()? {
+            let refname = row.fields[1];
+            if is_remote_head(&remote_names, refname) {
+                continue;
+            }
+            if let Some(ref allowed) = page_ref_set {
+                if !allowed.contains(refname) {
+                    continue;
+                }
+            }
+            branches.push(parse_branch_row(
+                &row,
+                &remote_names,
+                default_short.as_ref(),
+            ));
+        }
+
+        if opts.scope != BranchListScope::Remote && !all_local_names.is_empty() {
+            let default_branch =
+                pick_default_branch(&all_local_names, origin_head.as_deref(), &remote);
+            for branch in &mut branches {
+                if !branch.is_remote && branch.name == default_branch {
+                    branch.is_default = true;
+                }
+            }
+        }
+
+        Ok(BranchPage {
+            branches,
+            total,
+            has_more,
+            next_offset,
+            ref_generation,
+        })
+    }
+
     pub fn list_branches(repo_path: &str) -> Result<Vec<BranchInfo>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // The default branch follows the primary remote's HEAD, and the
@@ -736,65 +1015,15 @@ impl GitReader {
         // One line per ref; refnames and subjects cannot contain newlines or
         // NULs, so NUL-separated fields stay aligned.
         for row in listing.rows()? {
-            let parts = row.fields;
-            let is_current = parts[0].trim() == "*";
-            let refname = parts[1];
+            let refname = row.fields[1];
             if is_remote_head(&remote_names, refname) {
                 continue;
             }
-            let tip = parts[2].to_string();
-            let track = parts.get(3).copied().unwrap_or("");
-            let (ahead_count, behind_count) = git_cli::parse_ahead_behind(track);
-
-            let (short, is_remote) = short_branch_name(refname);
-            let (name, remote_name) = if is_remote {
-                let remote = remotes::split_tracking_ref(&remote_names, short)
-                    .map(|(owner, _)| owner.to_string());
-                (short.to_string(), remote)
-            } else {
-                (short.to_string(), None)
-            };
-
-            let upstream = parts
-                .get(4)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let last_commit_timestamp = parts
-                .get(5)
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0);
-            let last_author = parts.get(6).unwrap_or(&"").trim().to_string();
-            let last_summary = parts.get(7).unwrap_or(&"").trim().to_string();
-
-            // Decided per row, like the tag listing: a field git did not fill
-            // leaves this branch uncompared rather than zero-ahead. Unreachable
-            // for branch refs (see `branch_refs_always_yield_two_counts`), and
-            // that is exactly why it must not be the one case read as "merged".
-            let measured = row.counts;
-            let (commits_ahead_of_base, commits_behind_base) = measured.unwrap_or((0, 0));
-
-            branches.push(BranchInfo {
-                name,
-                is_current,
-                is_remote,
-                remote_name,
-                tip_commit_id: tip,
-                ahead_count,
-                behind_count,
-                upstream,
-                is_default: false,
-                is_gone: git_cli::upstream_is_gone(track),
-                last_commit_timestamp,
-                last_author,
-                last_summary,
-                commits_ahead_of_base,
-                commits_behind_base,
-                additions: 0,
-                deletions: 0,
-                files_changed: 0,
-                compared_to: measured.and(default_short.clone()),
-            });
+            branches.push(parse_branch_row(
+                &row,
+                &remote_names,
+                default_short.as_ref(),
+            ));
         }
 
         let local_names: Vec<String> = branches
@@ -1596,11 +1825,24 @@ impl GitReader {
                 "--exclude-standard",
             ],
         )?;
-        let files = parse_ls_files_entries(&stdout);
+        let mut files = parse_ls_files_entries(&stdout);
         if files.len() > MAX_REPO_FILES {
             return Err(format!(
                 "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
+            )
+            .into());
+        }
+        let empty_dirs = list_empty_non_ignored_dirs(&repo, &files)?;
+        if !empty_dirs.is_empty() {
+            files.extend(empty_dirs);
+            files.sort();
+            files.dedup();
+            if files.len() > MAX_REPO_FILES {
+                return Err(format!(
+                    "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
+                )
+                .into());
+            }
         }
         Ok(files)
     }
@@ -2134,6 +2376,18 @@ impl GitReader {
     }
 
     pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
+        Self::list_tags_page(repo_path, 0, Some(TAG_LIST_CAP))
+    }
+
+    /// Lists tags newest-first with offset/limit pagination while preserving
+    /// the true `total_count` before slicing. `limit: None` returns every
+    /// remaining tag from `offset` onward; an `offset` past `total_count`
+    /// clamps cleanly and returns an empty page.
+    pub fn list_tags_page(
+        repo_path: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<TagList, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
@@ -2180,9 +2434,40 @@ impl GitReader {
                 compared_to: measured.map(|(_, name)| name),
             });
         }
-        let truncated = tags.len() > TAG_LIST_CAP;
-        tags.truncate(TAG_LIST_CAP);
-        Ok(TagList { tags, truncated })
+        let total_count = tags.len();
+        let start = offset.min(total_count);
+        let end = match limit {
+            Some(n) => start.saturating_add(n).min(total_count),
+            None => total_count,
+        };
+        let truncated = end < total_count;
+        let page = tags.drain(start..end).collect();
+        Ok(TagList {
+            tags: page,
+            truncated,
+            total_count,
+        })
+    }
+
+    /// Lists every tag in the repository, newest first, with peeled commit IDs
+    /// and ahead/behind counts against the default branch. Unlike [`Self::list_tags`],
+    /// this does not cut at [`TAG_LIST_CAP`] so paginated callers can walk all tags
+    /// without silent truncation.
+    pub fn list_all_tags(repo_path: &str) -> Result<Vec<TagInfo>, CommandError> {
+        Self::list_tags_page(repo_path, 0, None).map(|list| list.tags)
+    }
+
+    /// Counts all tag refs under `refs/tags/` without applying [`TAG_LIST_CAP`]
+    /// or computing ahead/behind counts, so callers that only need an exact
+    /// `tag_count` avoid per-tag commit graph walks.
+    pub fn count_tags(repo_path: &str) -> Result<usize, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let text = ref_cache::git_text(
+            &repo,
+            &["refs/tags"],
+            &["for-each-ref", "--format=%(refname)", "refs/tags/"],
+        )?;
+        Ok(text.lines().filter(|line| !line.is_empty()).count())
     }
 
     pub fn get_reflog(
@@ -5046,7 +5331,7 @@ fn branch_of_head_target(target: &str) -> Result<String, CommandError> {
 /// What a branch listing over `refs/heads/` and `refs/remotes/` reads.
 const BRANCH_NAMESPACES: &[&str] = &["refs/heads", "refs/remotes"];
 
-const BRANCH_LIST_FORMAT: &str ="%(HEAD)%00%(refname)%00%(objectname)%00%(upstream:track)%00%(upstream:short)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)";
+const BRANCH_LIST_FORMAT: &str = "%(HEAD)%00%(refname)%00%(objectname)%00%(upstream:track)%00%(upstream:short)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)%00%(worktreepath)";
 
 /// A ref listing that may measure every row against a base commit with
 /// `%(ahead-behind:<base>)`: what to run, over which ref files it is a function
@@ -5077,6 +5362,103 @@ const TIP_QUERY: RefQuery<'static> = RefQuery {
     fields: "%(objectname)",
     ..BRANCH_QUERY
 };
+
+/// Lightweight ref-only scan for [`GitReader::count_branches`]: skips commit
+/// object reads, upstream tracking, author, subject, and ahead-behind atoms.
+const BRANCH_COUNT_QUERY: RefQuery<'static> = RefQuery {
+    fields: "%(refname)",
+    ..BRANCH_QUERY
+};
+
+/// Substring or ordered subsequence match against an already-lowercased query
+/// and branch name, mirroring the frontend's `matchFolded`.
+fn branch_name_matches_folded(q: &str, folded_name: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    if folded_name.contains(q) {
+        return true;
+    }
+    let mut q_chars = q.chars().peekable();
+    for ch in folded_name.chars() {
+        if q_chars.peek() == Some(&ch) {
+            q_chars.next();
+            if q_chars.peek().is_none() {
+                return true;
+            }
+        }
+    }
+    q_chars.peek().is_none()
+}
+
+fn parse_branch_row(
+    row: &ListedRow<'_>,
+    remote_names: &[String],
+    default_short: Option<&String>,
+) -> BranchInfo {
+    let parts = &row.fields;
+    let is_current = parts[0].trim() == "*";
+    let refname = parts[1];
+    let tip = parts[2].to_string();
+    let track = parts.get(3).copied().unwrap_or("");
+    let (ahead_count, behind_count) = git_cli::parse_ahead_behind(track);
+
+    let (short, is_remote) = short_branch_name(refname);
+    let (name, remote_name) = if is_remote {
+        let remote =
+            remotes::split_tracking_ref(remote_names, short).map(|(owner, _)| owner.to_string());
+        (short.to_string(), remote)
+    } else {
+        (short.to_string(), None)
+    };
+
+    let upstream = parts
+        .get(4)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let last_commit_timestamp = parts
+        .get(5)
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let last_author = parts.get(6).unwrap_or(&"").trim().to_string();
+    let last_summary = parts.get(7).unwrap_or(&"").trim().to_string();
+    let worktree_path = parts
+        .get(8)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    // Decided per row, like the tag listing: a field git did not fill
+    // leaves this branch uncompared rather than zero-ahead. Unreachable
+    // for branch refs (see `branch_refs_always_yield_two_counts`), and
+    // that is exactly why it must not be the one case read as "merged".
+    let measured = row.counts;
+    let (commits_ahead_of_base, commits_behind_base) = measured.unwrap_or((0, 0));
+
+    BranchInfo {
+        name,
+        is_current,
+        is_remote,
+        remote_name,
+        tip_commit_id: tip,
+        ahead_count,
+        behind_count,
+        upstream,
+        is_default: false,
+        is_gone: git_cli::upstream_is_gone(track),
+        last_commit_timestamp,
+        last_author,
+        last_summary,
+        commits_ahead_of_base,
+        commits_behind_base,
+        additions: 0,
+        deletions: 0,
+        files_changed: 0,
+        compared_to: measured.and_then(|_| default_short.cloned()),
+        worktree_path,
+    }
+}
 
 const TAG_QUERY: RefQuery<'static> = RefQuery {
     namespaces: &["refs/tags"],
@@ -6775,6 +7157,107 @@ pub(crate) fn sanitize_repo_file_entries<'a>(
 
 fn parse_ls_files_entries(raw: &str) -> Vec<String> {
     sanitize_repo_file_entries(raw.split('\0'))
+}
+
+/// Discovers empty non-ignored directories in `repo` as trailing-slash markers
+/// (e.g. `"src/empty/"`) so freshly created folders appear in the Explorer tree
+/// without needing a `.gitkeep` file.
+///
+/// Directories that already contain a listed file are tracked in `non_empty_dirs`
+/// and traversed directly; directories not in `non_empty_dirs` are checked in
+/// batches via `git check-ignore -z --stdin` before descending so ignored trees
+/// (`node_modules`, `target`, etc.) are pruned at the top level.
+fn list_empty_non_ignored_dirs(
+    repo: &Path,
+    listed_files: &[String],
+) -> Result<Vec<String>, CommandError> {
+    let mut non_empty_dirs: HashSet<String> = HashSet::new();
+    for file in listed_files {
+        let mut idx = 0;
+        while let Some(slash) = file[idx..].find('/') {
+            let end = idx + slash;
+            non_empty_dirs.insert(file[..end].to_string());
+            idx = end + 1;
+        }
+    }
+
+    let mut empty_dirs: Vec<String> = Vec::new();
+    let mut current_level: Vec<(PathBuf, String)> = vec![(repo.to_path_buf(), String::new())];
+    let mut visited_dirs: usize = 0;
+
+    while !current_level.is_empty() && visited_dirs < MAX_REPO_FILES {
+        let mut next_level: Vec<(PathBuf, String)> = Vec::new();
+        let mut unknown_candidates: Vec<(PathBuf, String, String)> = Vec::new();
+        let mut dirs_with_children: HashSet<String> = HashSet::new();
+        let mut candidate_parents: Vec<String> = Vec::new();
+
+        for (abs_dir, rel_dir) in current_level {
+            visited_dirs += 1;
+            if visited_dirs > MAX_REPO_FILES {
+                break;
+            }
+            if !rel_dir.is_empty() && !non_empty_dirs.contains(&rel_dir) {
+                candidate_parents.push(rel_dir.clone());
+            }
+            let Ok(entries) = std::fs::read_dir(&abs_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_dir() || file_type.is_symlink() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if name == ".git" || name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                if non_empty_dirs.contains(&child_rel) {
+                    if !rel_dir.is_empty() {
+                        dirs_with_children.insert(rel_dir.clone());
+                    }
+                    next_level.push((entry.path(), child_rel));
+                } else {
+                    unknown_candidates.push((entry.path(), child_rel, rel_dir.clone()));
+                }
+            }
+        }
+
+        if !unknown_candidates.is_empty() {
+            let probe_paths: Vec<String> = unknown_candidates
+                .iter()
+                .map(|(_, rel, _)| rel.clone())
+                .collect();
+            let ignored = super::git_cli::git_check_ignored(repo, &probe_paths)?;
+            for (abs_path, child_rel, parent_rel) in unknown_candidates {
+                if ignored.contains(&child_rel) {
+                    continue;
+                }
+                if !parent_rel.is_empty() {
+                    dirs_with_children.insert(parent_rel);
+                }
+                next_level.push((abs_path, child_rel));
+            }
+        }
+
+        for rel_dir in candidate_parents {
+            if !dirs_with_children.contains(&rel_dir) {
+                empty_dirs.push(format!("{rel_dir}/"));
+            }
+        }
+
+        current_level = next_level;
+    }
+
+    Ok(empty_dirs)
 }
 
 /// One `git status --porcelain=v1 -z` record decoded into typed fields.
@@ -10627,6 +11110,142 @@ mod tests {
         assert_eq!(resolve_default_remote(dir.path()), "origin");
     }
 
+    fn init_repo_with_533_remote_branches() -> tempfile::TempDir {
+        let dir = init_repo_with_remotes(&["origin"], "main");
+        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        let mut updates = String::new();
+        for i in 1..=533 {
+            updates.push_str(&format!(
+                "create refs/remotes/origin/branch-{i:03} {head}\n"
+            ));
+        }
+        let mut child = std::process::Command::new("git")
+            .args(["update-ref", "--stdin"])
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git update-ref --stdin");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(updates.as_bytes())
+                .expect("write updates");
+        }
+        let out = child.wait_with_output().expect("wait git update-ref");
+        assert!(
+            out.status.success(),
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Add a remote HEAD symref that must be excluded from counts and listings.
+        git_in(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/branch-001",
+            ],
+        );
+        dir
+    }
+
+    #[test]
+    fn count_branches_reports_all_533_remote_branches_and_skips_remote_head() {
+        let dir = init_repo_with_533_remote_branches();
+        let path = dir.path().to_str().unwrap();
+
+        let counts = GitReader::count_branches(path).expect("count_branches");
+        assert_eq!(counts.local_total, 1);
+        assert_eq!(counts.remote_total, 533);
+        assert_eq!(counts.remote_totals_by_remote.get("origin"), Some(&533));
+    }
+
+    #[test]
+    fn list_branches_page_paginates_533_remote_branches_without_duplicates() {
+        let dir = init_repo_with_533_remote_branches();
+        let path = dir.path().to_str().unwrap();
+
+        let first = GitReader::list_branches_page(
+            path,
+            BranchListQuery {
+                scope: BranchListScope::Remote,
+                remote: Some("origin".to_string()),
+                offset: 0,
+                limit: Some(50),
+                query: None,
+            },
+        )
+        .expect("first page");
+        assert_eq!(first.branches.len(), 50);
+        assert_eq!(first.total, 533);
+        assert!(first.has_more);
+        assert_eq!(first.next_offset, Some(50));
+
+        let mut seen: HashSet<String> = first.branches.into_iter().map(|b| b.name).collect();
+        let mut cursor = first.next_offset;
+        while let Some(offset) = cursor {
+            let page = GitReader::list_branches_page(
+                path,
+                BranchListQuery {
+                    scope: BranchListScope::Remote,
+                    remote: Some("origin".to_string()),
+                    offset,
+                    limit: Some(50),
+                    query: None,
+                },
+            )
+            .expect("subsequent page");
+            assert_eq!(page.total, 533);
+            for b in page.branches {
+                assert!(
+                    seen.insert(b.name.clone()),
+                    "duplicate branch across pages: {}",
+                    b.name
+                );
+            }
+            if page.has_more {
+                assert!(page.next_offset.is_some());
+            } else {
+                assert_eq!(page.next_offset, None);
+            }
+            cursor = page.next_offset;
+        }
+        assert_eq!(seen.len(), 533);
+        assert!(seen.contains("origin/branch-001"));
+        assert!(seen.contains("origin/branch-533"));
+    }
+
+    #[test]
+    fn list_branches_page_query_finds_unloaded_remote_branch_533() {
+        let dir = init_repo_with_533_remote_branches();
+        let path = dir.path().to_str().unwrap();
+
+        let result = GitReader::list_branches_page(
+            path,
+            BranchListQuery {
+                scope: BranchListScope::Remote,
+                remote: None,
+                offset: 0,
+                limit: Some(50),
+                query: Some("branch-533".to_string()),
+            },
+        )
+        .expect("query search");
+        assert_eq!(result.total, 1);
+        assert!(!result.has_more);
+        assert_eq!(result.next_offset, None);
+        assert_eq!(result.branches.len(), 1);
+        assert_eq!(result.branches[0].name, "origin/branch-533");
+        assert_eq!(result.branches[0].remote_name.as_deref(), Some("origin"));
+    }
+
     /// Wire format verified against real git: a `-z` numstat rename record is
     /// `add\tdel\t\0<old>\0<new>\0` — the empty path field announces that the
     /// pre-image and post-image follow as complete NUL fields.
@@ -10725,13 +11344,45 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(stdin_cmd.wait().unwrap().success());
         drop(stdin_cmd);
 
-        let listed = GitReader::list_tags(&dir.path().to_string_lossy()).expect("tags");
+        let repo_path = dir.path().to_string_lossy().to_string();
+        let listed = GitReader::list_tags(&repo_path).expect("tags");
         assert_eq!(listed.tags.len(), TAG_LIST_CAP, "payload must be capped");
+        assert_eq!(
+            listed.total_count,
+            TAG_LIST_CAP + 7,
+            "total_count must expose the true tag count before truncation"
+        );
         assert!(
             listed.truncated,
             "a cap that hid older tags must say so, not look like the whole history"
         );
         assert!(listed.tags.iter().all(|t| t.name.starts_with("bulk-")));
+
+        // Page 2 picks up the remaining 7 tags with no overlap and truncated=false.
+        let page2 = GitReader::list_tags_page(&repo_path, TAG_LIST_CAP, Some(TAG_LIST_CAP))
+            .expect("second page");
+        assert_eq!(page2.tags.len(), 7);
+        assert_eq!(page2.total_count, TAG_LIST_CAP + 7);
+        assert!(!page2.truncated);
+        let first_names: std::collections::HashSet<&str> =
+            listed.tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(page2
+            .tags
+            .iter()
+            .all(|t| !first_names.contains(t.name.as_str())));
+
+        // Unbounded limit (None) returns all tags from offset 0.
+        let all = GitReader::list_tags_page(&repo_path, 0, None).expect("all tags");
+        assert_eq!(all.tags.len(), TAG_LIST_CAP + 7);
+        assert_eq!(all.total_count, TAG_LIST_CAP + 7);
+        assert!(!all.truncated);
+
+        // Offset past total_count clamps cleanly to an empty page.
+        let past_end = GitReader::list_tags_page(&repo_path, TAG_LIST_CAP + 100, Some(50))
+            .expect("past end page");
+        assert!(past_end.tags.is_empty());
+        assert_eq!(past_end.total_count, TAG_LIST_CAP + 7);
+        assert!(!past_end.truncated);
     }
 
     #[test]
@@ -11107,6 +11758,75 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(GitReader::list_branches(path).unwrap().is_empty());
         let tags = GitReader::list_tags(path).unwrap();
         assert!(tags.tags.is_empty() && !tags.truncated);
+    }
+
+    #[test]
+    fn list_branches_populates_worktree_path_without_extra_subprocess() {
+        let dir = init_repo_with_remotes(&[], "main");
+        git_in(dir.path(), &["branch", "idle-branch"]);
+        let wt_parent = tempfile::TempDir::new().unwrap();
+        let wt_path = wt_parent.path().join("linked-wt");
+        git_in(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+        let repo_canon = dir.path().canonicalize().unwrap();
+        let wt_canon = wt_path.canonicalize().unwrap();
+
+        let before = process::spawn_log::spawns_in(&repo_canon)
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "worktree"))
+            .count();
+
+        let branches = GitReader::list_branches(dir.path().to_str().unwrap()).unwrap();
+
+        let after = process::spawn_log::spawns_in(&repo_canon)
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "worktree"))
+            .count();
+        assert_eq!(
+            after - before,
+            0,
+            "list_branches must not spawn git worktree"
+        );
+
+        let main = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "main")
+            .unwrap();
+        assert!(main.is_current);
+        assert_eq!(
+            main.worktree_path
+                .as_deref()
+                .map(|p| std::path::Path::new(p).canonicalize().unwrap()),
+            Some(repo_canon)
+        );
+
+        let linked = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "linked-branch")
+            .unwrap();
+        assert!(!linked.is_current);
+        assert_eq!(
+            linked
+                .worktree_path
+                .as_deref()
+                .map(|p| std::path::Path::new(p).canonicalize().unwrap()),
+            Some(wt_canon)
+        );
+
+        let idle = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "idle-branch")
+            .unwrap();
+        assert!(!idle.is_current);
+        assert!(idle.worktree_path.is_none());
     }
 
     #[test]

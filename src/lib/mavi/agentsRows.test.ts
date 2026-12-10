@@ -96,6 +96,22 @@ describe("maviAgentRows", () => {
     expect(matchesMaviFilter(doneRow!, "attention")).toBe(false);
     expect(matchesMaviFilter(doneRow!, "gaps")).toBe(false);
   });
+
+  it("populates costUsd from live summary or persisted record fallback", () => {
+    const rows = maviAgentRows(
+      [
+        record("live", { costUsd: 0.05 }),
+        record("stopped", { costUsd: 0.12 }),
+        record("free"),
+      ],
+      (r) => (r.key === "live" ? { phase: "working", touched: [], cost_usd: 0.18 } : null),
+      (r) => (r.key === "live" ? "working" : "not_running"),
+      { filter: "all", scope: null, sameRepo: same },
+    );
+    expect(rows.find((r) => r.key === "live")?.costUsd).toBeCloseTo(0.18, 6);
+    expect(rows.find((r) => r.key === "stopped")?.costUsd).toBeCloseTo(0.12, 6);
+    expect(rows.find((r) => r.key === "free")?.costUsd).toBeNull();
+  });
 });
 
 describe("maviHeadline", () => {

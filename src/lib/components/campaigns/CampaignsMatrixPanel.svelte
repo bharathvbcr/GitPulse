@@ -20,6 +20,7 @@
     type ReplayBundleExport,
   } from "../../campaigns/client";
   import { currentRepoPath } from "../../stores/repoStore";
+  import { formatUsd } from "../../insights/spendHud";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
 
@@ -439,7 +440,9 @@
                         {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
-                      <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro" data-testid="best-of-n-candidate-spend">
+                        {c.status === "provisioned" ? "—" : formatUsd(c.cost_usd)}
+                      </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{c.score.toFixed(2)}</td>
                       <td class="py-1.5 text-right">
                         {#if race.winner_id === c.id}

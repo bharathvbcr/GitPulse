@@ -71,6 +71,7 @@ function makeMavi(over: Partial<MaviAgentRow> = {}): MaviAgentRow {
     attention: "",
     needsAction: false,
     edited: 2,
+    costUsd: null,
     lastActivityAt: 100,
     ...over,
   };

@@ -233,4 +233,23 @@ describe("groupBranches at scale", () => {
     expect(activeTab.some((s) => s.branchCount > 0)).toBe(true);
     expect(staleTab.some((s) => s.folders.some((f) => f.branches.some((b) => b.name === "legacy/old")))).toBe(true);
   });
+
+  it("uses tagsTotalCount on the unfiltered Tags header and matching count when searching", () => {
+    const tags = [
+      { name: "v2.0.0", commit_id: "bbb", commits_ahead_of_base: 0, commits_behind_base: 0 },
+      { name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 },
+    ];
+    const sections = groupBranches([branch({ name: "main" })], tags, new Set(), 512);
+    const tagsSection = sections.find((s) => s.kind === "tags");
+    expect(tagsSection?.branchCount).toBe(512);
+
+    // Unfiltered tags tab keeps the true total.
+    const tagsTab = filterBranchSections(sections, "", "tags");
+    expect(tagsTab[0].branchCount).toBe(512);
+
+    // Filtered search reports only the matching tags count.
+    const searched = filterBranchSections(sections, "v2", "tags");
+    expect(searched[0].branchCount).toBe(1);
+    expect(searched[0].tags.map((t) => t.name)).toEqual(["v2.0.0"]);
+  });
 });

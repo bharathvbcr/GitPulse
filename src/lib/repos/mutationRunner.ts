@@ -190,44 +190,53 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       facet?: HydrationFacet;
       session?: RepoSession;
       target?: MutationTarget | null;
+      repoPath?: string | null;
       trackActivity?: boolean;
       expected?: (err: unknown) => boolean;
     } = {},
   ): Promise<MutationOutcome<T>> {
+    const explicitRepoPath =
+      typeof opts.repoPath === "string" && opts.repoPath.trim().length > 0
+        ? opts.repoPath
+        : null;
     let session: RepoSession | undefined;
-    if (opts.target !== undefined) {
-      session = (opts.target && deps.resolveTarget(opts.target)) || undefined;
-      if (!session) {
-        return {
-          ok: false,
-          error: REPOSITORY_CHANGED,
-          refused: true,
-          surfaced: false,
-        };
+    if (!explicitRepoPath) {
+      if (opts.target !== undefined) {
+        session = (opts.target && deps.resolveTarget(opts.target)) || undefined;
+        if (!session) {
+          return {
+            ok: false,
+            error: REPOSITORY_CHANGED,
+            refused: true,
+            surfaced: false,
+          };
+        }
+      } else {
+        session = opts.session ?? deps.activeSession();
+        if (!session) return { ok: false, error: "No repository is open." };
       }
-    } else {
-      session = opts.session ?? deps.activeSession();
-      if (!session) return { ok: false, error: "No repository is open." };
     }
-    const path = session.path;
-    const generation = session.generation;
+    const path = explicitRepoPath ?? session!.path;
+    const generation = session?.generation ?? 0;
     const finishActivity =
       opts.trackActivity === false ? () => {} : beginMutation(path, kind);
     const release = await enterPathQueue(path);
     let succeeded = false;
     let refreshed = false;
     try {
-      const stillNamed =
-        opts.target !== undefined
-          ? opts.target !== null && deps.resolveTarget(opts.target) !== null
-          : deps.sessionById(session.id) !== undefined;
-      if (!stillNamed) {
-        return {
-          ok: false,
-          error: REPOSITORY_CHANGED,
-          refused: true,
-          surfaced: false,
-        };
+      if (!explicitRepoPath && session) {
+        const stillNamed =
+          opts.target !== undefined
+            ? opts.target !== null && deps.resolveTarget(opts.target) !== null
+            : deps.sessionById(session.id) !== undefined;
+        if (!stillNamed) {
+          return {
+            ok: false,
+            error: REPOSITORY_CHANGED,
+            refused: true,
+            surfaced: false,
+          };
+        }
       }
       const result = await runWithTrust(path, action);
       succeeded = true;
@@ -239,7 +248,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         ok: true,
         verdict: policy ?? null,
       });
-      const still = deps.sessionById(session.id);
+      const still = session ? deps.sessionById(session.id) : undefined;
       if (still && still.generation === generation && !opts.skipRefresh) {
         const operationLive =
           still.operation.operation !== null || still.operation.probeFailed;
@@ -248,7 +257,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         await deps.refresh(path, refreshFacet);
         refreshed = true;
         if (
-          deps.activeId() === session.id &&
+          deps.activeId() === session!.id &&
           REFETCH_SELECTION_KINDS.has(kind) &&
           still.selectionKind === "file" &&
           still.selectedFilePath &&
@@ -268,14 +277,18 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       if (opts.expected?.(err)) {
         return { ok: false, error, cause: err, surfaced: false };
       }
-      deps.applyToSession(session.id, generation, { error });
+      if (session) {
+        deps.applyToSession(session.id, generation, { error });
+      }
       return {
         ok: false,
         error,
         cause: err,
-        surfaced:
-          deps.activeId() === session.id &&
-          deps.sessionById(session.id)?.error === error,
+        surfaced: Boolean(
+          session &&
+            deps.activeId() === session.id &&
+            deps.sessionById(session.id)?.error === error,
+        ),
       };
     } finally {
       release();

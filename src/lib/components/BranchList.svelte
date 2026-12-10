@@ -29,9 +29,15 @@
     folderToggleAction,
     type FolderHeaderRow,
     type SectionHeaderRow,
+    type SectionPagerRow,
     type TagRow,
   } from "../branches/flattenRows";
-  import type { BranchFilterTab, BranchSection } from "../branches/types";
+  import {
+    mergeBranchesByIdentity,
+    REMOTE_BRANCH_PAGE_SIZE,
+    type BranchFilterTab,
+    type BranchSection,
+  } from "../branches/types";
   import { escalateDeleteDecision } from "../branches/deleteEscalation";
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -110,6 +116,8 @@
   let HEADER_HEIGHT = $derived(branchRowHeight($densityStore));
   /** Branch rows: three lines unless the reader asked for a denser list. */
   let BRANCH_HEIGHT = $derived(sidebarRowHeight("branch", $densityStore, rowLayout));
+  /** Paginated remote section footer (`Showing X of Y` + load actions). */
+  let PAGER_HEIGHT = $derived(sidebarRowHeight("section-pager", $densityStore, rowLayout));
   /** The same answer `sidebarRowHeight` reads, so markup and height agree. */
   let rowLines = $derived(branchRowLines(rowLayout));
   let multiLine = $derived(rowLines > 1);
@@ -188,6 +196,7 @@
   let menuIndex = $state(-1);
   let mergeRequest = $state<MergeRequest | null>(null);
 
+  let treeEl: HTMLDivElement | undefined = $state();
   let containerEl: HTMLDivElement | undefined = $state();
   let chipScroller: HTMLDivElement | undefined = $state();
   let scrollTop = $state(0);
@@ -204,10 +213,59 @@
   let statsPending = $derived($repoStore.statsPending ?? false);
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
+  let branchCounts = $derived($repoStore.branchCounts);
+  let remotePagination = $derived($repoStore.remoteBranchPagination ?? {});
+  let hasUnloadedRemotes = $derived(
+    Object.values(remotePagination).some((p) => p.hasMore)
+  );
+  let remoteSearchBranches = $state<BranchInfo[] | null>(null);
+  let remoteSearching = $state(false);
+  let remoteSearchSeq = 0;
+
+  $effect(() => {
+    const q = debouncedQuery.trim();
+    const path = $repoStore.currentPath;
+    const unloaded = hasUnloadedRemotes;
+    const tab = activeTab;
+    if (!q || !path || !unloaded || tab === "tags" || tab === "pinned") {
+      remoteSearchSeq += 1;
+      remoteSearchBranches = null;
+      remoteSearching = false;
+      return;
+    }
+    const seq = ++remoteSearchSeq;
+    remoteSearching = true;
+    const scope = tab === "local" ? "local" : tab === "remote" ? "remote" : "all";
+    void repoStore
+      .searchBranches(q, { repoPath: path, scope, limit: 200 })
+      .then((page) => {
+        if (seq !== remoteSearchSeq) return;
+        remoteSearchBranches = page.branches;
+        remoteSearching = false;
+      })
+      .catch(() => {
+        if (seq !== remoteSearchSeq) return;
+        remoteSearchBranches = null;
+        remoteSearching = false;
+      });
+  });
+
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($branchesStore, $tagsStore, pinnedNames));
+  let effectiveBranches = $derived(
+    remoteSearchBranches
+      ? mergeBranchesByIdentity($branchesStore, remoteSearchBranches)
+      : $branchesStore
+  );
+  let groupedSections = $derived(
+    groupBranches(effectiveBranches, $tagsStore, pinnedNames, $repoStore.tagsTotalCount)
+  );
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
-  let allRows = $derived(flattenRows(filteredSections, isCollapsed));
+  let hidePagers = $derived(
+    !!debouncedQuery.trim() || activeTab === "active" || activeTab === "stale"
+  );
+  let allRows = $derived(
+    flattenRows(filteredSections, isCollapsed, remotePagination, hidePagers)
+  );
 
   // Virtual windowing over rows of DIFFERENT heights: a multi-line branch row
   // is taller than the headers around it, so `index * one height` is no
@@ -241,11 +299,23 @@
   let totalHeight = $derived(totalRowHeight(rowOffsets));
   let offsetY = $derived(rowTop(rowOffsets, win.start));
 
-  // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
-  // which only lists names that still resolve to live branches — counting the
-  // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($branchesStore.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($branchesStore.filter((b) => b.is_remote).length);
+  // Counts for quick filter tabs. Local, Remote, and overall totals come from
+  // `branchCounts` (fast ref-only count) so repos with hundreds of remote refs
+  // report exact counts before remote pages expand. The pinned chip mirrors
+  // the Pinned SECTION, which only lists names that still resolve to live
+  // branches — counting the stored set would advertise pins whose branches
+  // were deleted elsewhere.
+  let localCount = $derived(
+    branchCounts?.local_total ?? $branchesStore.filter((b) => !b.is_remote).length
+  );
+  let remoteCount = $derived(
+    branchCounts?.remote_total ?? $branchesStore.filter((b) => b.is_remote).length
+  );
+  let totalBranchCount = $derived(
+    branchCounts
+      ? branchCounts.local_total + branchCounts.remote_total
+      : $branchesStore.length
+  );
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
@@ -253,6 +323,50 @@
     $branchesStore.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
   let activeCount = $derived($branchesStore.length - staleCount);
+
+  function sectionDisplayCount(section: BranchSection): number {
+    if (
+      section.kind === "remote" &&
+      section.remoteName &&
+      !debouncedQuery.trim() &&
+      (activeTab === "all" || activeTab === "remote")
+    ) {
+      return (
+        branchCounts?.remote_totals_by_remote[section.remoteName] ??
+        remotePagination[section.remoteName]?.totalCount ??
+        section.branchCount
+      );
+    }
+    return section.branchCount;
+  }
+
+  async function handleLoadMore(remote: string) {
+    const prevScrollTop = containerEl?.scrollTop ?? 0;
+    const hadFocus = !!treeEl && treeEl.contains(document.activeElement);
+    await repoStore.loadMoreRemoteBranches(remote, REMOTE_BRANCH_PAGE_SIZE);
+    await tick();
+    if (containerEl) {
+      containerEl.scrollTop = prevScrollTop;
+      scrollTop = prevScrollTop;
+    }
+    if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+      treeEl?.focus({ preventScroll: true });
+    }
+  }
+
+  async function handleLoadAll(remote: string) {
+    const prevScrollTop = containerEl?.scrollTop ?? 0;
+    const hadFocus = !!treeEl && treeEl.contains(document.activeElement);
+    await repoStore.loadAllRemoteBranches(remote);
+    await tick();
+    if (containerEl) {
+      containerEl.scrollTop = prevScrollTop;
+      scrollTop = prevScrollTop;
+    }
+    if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+      treeEl?.focus({ preventScroll: true });
+    }
+  }
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -479,6 +593,8 @@
           }
         } else if (row.kind === "tag") {
           selectRef(row.tag.name);
+        } else if (row.kind === "section-pager" && !row.loadingMore) {
+          void handleLoadMore(row.remoteName);
         }
       }
     } else if (e.key === "ArrowRight") {
@@ -921,6 +1037,15 @@
   {#if branch.is_gone}
     <span class="gp-chip font-mono shrink-0" data-size="inline" data-tone="danger">gone</span>
   {/if}
+  {#if !branch.is_remote && branch.worktree_path && !branch.is_current}
+    <span
+      class="gp-chip font-mono shrink-0"
+      data-size="inline"
+      data-tone="accent"
+      data-testid="branch-worktree-chip"
+      title="Checked out in worktree: {branch.worktree_path}"
+    >wt</span>
+  {/if}
   <!-- The multi-line rows print the actual commit age and tint it when
        stale, so a separate "stale" chip would say the same thing twice and
        less precisely — and it would say it in the one place that costs the
@@ -1255,8 +1380,43 @@
       <GitBranch size={11} class="shrink-0" />
     {/if}
     <span class="truncate">{row.section.label}</span>
-    <span class="font-normal text-faint">({row.section.branchCount})</span>
+    <span class="font-normal text-faint">({sectionDisplayCount(row.section)})</span>
   </button>
+{/snippet}
+
+{#snippet sectionPager(row: SectionPagerRow, isRowSelected: boolean)}
+  {@const nextBatch = Math.min(REMOTE_BRANCH_PAGE_SIZE, row.remainingCount)}
+  <div
+    data-section-pager={row.remoteName}
+    class="px-2 py-1 flex flex-col justify-center gap-1 text-meta text-textMuted {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
+    style="height: {PAGER_HEIGHT}px; contain-intrinsic-size: auto {PAGER_HEIGHT}px;"
+  >
+    <div class="flex items-center justify-between gap-1 min-w-0">
+      {#if row.error}
+        <span class="truncate text-danger" title={row.error}>{row.error}</span>
+      {:else}
+        <span class="truncate text-faint">Showing {row.loadedCount} of {row.totalCount}</span>
+      {/if}
+    </div>
+    <div class="flex items-center gap-1 min-w-0">
+      <button
+        type="button"
+        disabled={row.loadingMore}
+        onclick={() => void handleLoadMore(row.remoteName)}
+        class="gp-chip flex-1 justify-center cursor-pointer hover:text-textPrimary disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {row.loadingMore ? "Loading…" : `Load next ${nextBatch}`}
+      </button>
+      <button
+        type="button"
+        disabled={row.loadingMore}
+        onclick={() => void handleLoadAll(row.remoteName)}
+        class="gp-chip flex-1 justify-center cursor-pointer hover:text-textPrimary disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Load all {row.totalCount}
+      </button>
+    </div>
+  </div>
 {/snippet}
 
 <!-- Container with full keyboard navigation support -->
@@ -1271,6 +1431,7 @@
      View). The rule models `tree` as non-interactive, which is wrong here;
      removing the tabindex would make the branch list keyboard-unreachable. -->
 <div
+  bind:this={treeEl}
   class="flex flex-col h-full focus:outline-hidden"
   role="tree"
   aria-label="Branches"
@@ -1280,7 +1441,7 @@
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
     <div class="gp-label">
-      Branches ({$branchesStore.length})
+      Branches ({totalBranchCount})
     </div>
     <div class="flex flex-nowrap gap-1 min-w-0">
       <button
@@ -1346,10 +1507,35 @@
       <span>The tag list couldn't be read, so this may not be complete.</span>
     </p>
   {:else if $repoStore.tagsTruncated}
-    <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$tagsStore.length} tags. Older tags exist and are not listed.</span>
-    </p>
+    <div class="px-2 {gapBand} flex flex-col gap-1 text-meta text-warn" role="status">
+      <p class="flex items-start gap-1.5">
+        <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+        <span>
+          Showing {$tagsStore.length} of {Math.max($repoStore.tagsTotalCount, $tagsStore.length)} tags.
+        </span>
+      </p>
+      <div class="flex items-center gap-1.5 pl-4">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={$repoStore.tagsLoadingMore}
+          onclick={() => void repoStore.loadMoreTags(false)}
+        >
+          {$repoStore.tagsLoadingMore ? "Loading…" : "Show more"}
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="ghost"
+          disabled={$repoStore.tagsLoadingMore}
+          onclick={() => void repoStore.loadMoreTags(true)}
+        >
+          Show all
+        </button>
+      </div>
+    </div>
   {/if}
 
   <!-- Search Box -->
@@ -1424,18 +1610,20 @@
       onclick={() => (activeTab = "active")}
       aria-pressed={activeTab === "active"}
       data-tone={activeTab === "active" ? "accent" : "neutral"}
+      title={hasUnloadedRemotes ? "Counts loaded branches; load remaining remote branches for exact total" : undefined}
       class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'active' ? 'font-semibold' : ''}"
     >
-      Active ({activeCount})
+      Active ({activeCount}{hasUnloadedRemotes ? "+" : ""})
     </button>
     <button
       type="button"
       onclick={() => (activeTab = "stale")}
       aria-pressed={activeTab === "stale"}
       data-tone={activeTab === "stale" ? "accent" : "neutral"}
+      title={hasUnloadedRemotes ? "Counts loaded branches; load remaining remote branches for exact total" : undefined}
       class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'stale' ? 'font-semibold' : ''}"
     >
-      Stale ({staleCount})
+      Stale ({staleCount}{hasUnloadedRemotes ? "+" : ""})
     </button>
   </div>
   <ScrollCue target={chipScroller} axis="x" />
@@ -1479,7 +1667,7 @@
     class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
   >
     {#if allRows.length === 0}
-      <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      <EmptyState compact icon={GitBranch} title={remoteSearching ? "Searching branches…" : query ? `No branches match "${query}"` : "No branches found"} />
     {:else}
       <!-- Total Virtual Spacer -->
       <div style="height: {totalHeight}px; position: relative; width: 100%;">
@@ -1496,6 +1684,8 @@
               {@render folderHeader(row, isRowSelected)}
             {:else if row.kind === "branch"}
               {@render branchRow(row.branch, row.depth, isRowSelected)}
+            {:else if row.kind === "section-pager"}
+              {@render sectionPager(row, isRowSelected)}
             {:else}
               {@render tagRow(row, isRowSelected)}
             {/if}

@@ -24,15 +24,19 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
+  import VirtualList from "../VirtualList.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
-  import { toRows } from "../../mavi/rows";
+  import { openApprovals } from "../../mavi/reduce";
+  import { formatCompactTokens } from "../../mavi/telemetry";
+  import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
+  import { formatUsd } from "../../insights/spendHud";
   import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
@@ -56,6 +60,7 @@
     thread,
     root,
     working,
+    paneFocused = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -75,6 +80,7 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    paneFocused?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -93,11 +99,17 @@
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
-  let lane: HTMLDivElement | undefined = $state();
+  let listRef: VirtualList<Row> | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let expandedToolGroups = $state<Record<string, boolean>>({});
+  let openToolCalls = $state<Record<string, string | null>>({});
 
   let rows = $derived(toRows(thread.items, root));
+  let openRequests = $derived(openApprovals(thread));
+  let visibleRows = $derived(
+    showThinking ? rows : rows.filter((r) => !(r.kind === "item" && r.item.kind === "thinking"))
+  );
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -115,12 +127,46 @@
   let initialSettlingUntil = untrack(() => autoScroll) ? performance.now() + 1200 : 0;
   let prevAutoScroll = untrack(() => autoScroll);
   let jumpTimer: ReturnType<typeof setTimeout> | undefined;
+  let metricsFrame: number | null = null;
+  let pendingScrollToBottom = false;
+  let jumpResnapped = false;
+
+  function estimateRowHeight(row: Row | undefined): number {
+    if (!row) return 48;
+    if (row.kind === "tools") {
+      const expanded = expandedToolGroups[row.key] ?? expandTools;
+      if (expanded) return 44 + Math.min(480, row.tools.length * 28);
+      return 36 + (row.editedFiles.length > 0 ? 28 : 0);
+    }
+    if (row.kind === "approval") return 160;
+    if (row.kind === "question") return 140;
+    switch (row.item.kind) {
+      case "user":
+        return 64 + Math.min(240, Math.ceil(row.item.text.length / 80) * 20);
+      case "assistant":
+        return 44 + Math.min(480, Math.ceil(row.item.text.length / 90) * 20);
+      case "thinking":
+        return openThinking[row.item.id] ? 160 : 32;
+      case "notice":
+        return 48;
+      case "turn_end":
+        return 40 + (row.item.summary?.needsAction ? 40 : 0);
+    }
+  }
 
   function clearJumpTimer() {
     if (jumpTimer !== undefined) {
       clearTimeout(jumpTimer);
       jumpTimer = undefined;
     }
+  }
+
+  function cancelMetricsFrame() {
+    if (metricsFrame !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(metricsFrame);
+      metricsFrame = null;
+    }
+    pendingScrollToBottom = false;
   }
 
   function scheduleJumpTimer(delayMs: number) {
@@ -131,7 +177,10 @@
     }, Math.max(16, delayMs));
   }
 
-  onDestroy(clearJumpTimer);
+  onDestroy(() => {
+    clearJumpTimer();
+    cancelMetricsFrame();
+  });
 
   function readMetrics(el: HTMLElement): ScrollMetrics {
     return {
@@ -155,9 +204,29 @@
 
   function onScrollEnd() {
     if (!scroller) return;
-    pin = reduceScrollEnd(pin, readMetrics(scroller), autoScroll);
-    if (!pin.pinned) initialSettlingUntil = 0;
+    const wasJumping = pin.jumping;
+    const metrics = readMetrics(scroller);
+    pin = reduceScrollEnd(pin, metrics, autoScroll);
     clearJumpTimer();
+    // During a smooth jump to the bottom of a long virtualized timeline, newly
+    // mounted tail rows may measure taller than estimated; re-snap once so the
+    // viewport lands at the true tail without unpinning.
+    if (wasJumping && !jumpResnapped) {
+      const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (targetTop - scroller.scrollTop > 1) {
+        jumpResnapped = true;
+        const now = performance.now();
+        const snappedMetrics: ScrollMetrics = {
+          scrollTop: targetTop,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+        };
+        pin = reduceScrollEnd(startJump(pin, now), snappedMetrics, autoScroll);
+        pin = markProgrammaticScroll(pin, targetTop, now, snappedMetrics);
+        scroller.scrollTop = targetTop;
+      }
+    }
+    if (!pin.pinned) initialSettlingUntil = 0;
   }
 
   function onUserIntent(event: WheelEvent | KeyboardEvent | PointerEvent | TouchEvent) {
@@ -180,22 +249,42 @@
     pin = reducePointerEnd(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
   }
 
-  async function toBottom() {
-    await tick();
+  function flushMetricsFrame() {
+    metricsFrame = null;
+    const wantBottom = pendingScrollToBottom;
+    pendingScrollToBottom = false;
     if (!scroller) return;
-    // Re-check after tick: user may have scrolled up, grabbed the scrollbar, or disabled autoScroll.
-    if (!pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
+    const metrics = readMetrics(scroller);
+    // Re-check inside the frame: user may have scrolled up, grabbed the scrollbar, or disabled autoScroll.
+    if (!wantBottom || !pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
+      pin = syncMetrics(pin, metrics, autoScroll);
       return;
     }
-    const metrics = readMetrics(scroller);
     const targetTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
-    if (Math.abs(scroller.scrollTop - targetTop) <= 1) {
+    if (Math.abs(metrics.scrollTop - targetTop) <= 1) {
       pin = syncMetrics(pin, metrics, autoScroll);
       return;
     }
     pin = markProgrammaticScroll(pin, targetTop, performance.now(), metrics);
     scroller.scrollTop = targetTop;
+  }
+
+  /**
+   * Coalesces `toBottom`, `tailKey`, and `handleLaneResize` metric reads into
+   * at most one layout read (`readMetrics`) per animation frame.
+   */
+  function scheduleMetrics(scrollToBottom: boolean) {
+    if (scrollToBottom) pendingScrollToBottom = true;
+    if (metricsFrame !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      metricsFrame = requestAnimationFrame(flushMetricsFrame);
+    } else {
+      void tick().then(flushMetricsFrame);
+    }
+  }
+
+  function toBottom() {
+    scheduleMetrics(true);
   }
 
   $effect(() => {
@@ -204,7 +293,7 @@
     prevAutoScroll = nextAutoScroll;
     untrack(() => {
       pin = setAutoScroll(pin, nextAutoScroll, scroller ? readMetrics(scroller) : undefined);
-      if (nextAutoScroll && pin.pinned && !pin.pointerActive) void toBottom();
+      if (nextAutoScroll && pin.pinned && !pin.pointerActive) toBottom();
     });
   });
 
@@ -215,37 +304,44 @@
     prevTailKey = nextKey;
     lastTailGrowthAt = performance.now();
     untrack(() => {
-      if (shouldFollow && pin.pinned && !pin.pointerActive && !pin.jumping) {
-        void toBottom();
-      } else {
-        void tick().then(() => {
-          if (scroller) pin = syncMetrics(pin, readMetrics(scroller), shouldFollow);
-        });
-      }
+      scheduleMetrics(shouldFollow && pin.pinned && !pin.pointerActive && !pin.jumping);
     });
   });
 
-  // Content also grows after it is added (Markdown renders asynchronously):
-  // follow only while pinned, not dragging, autoScroll is enabled, and the
-  // agent is working or the tail just grew (never when expanding an old block).
+  // Content also grows after it is added (Markdown renders asynchronously, or
+  // virtualized rows measure taller than estimated): follow only while pinned,
+  // not dragging, autoScroll is enabled, and the agent is working or the tail
+  // just grew (never when expanding an old block).
   function handleLaneResize() {
     if (!scroller) return;
     const now = performance.now();
     if (!pin.pinned) initialSettlingUntil = 0;
     const tailRecentlyGrew = now - lastTailGrowthAt < 300 || now < initialSettlingUntil;
-    if (shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew)) {
-      void toBottom();
-    } else {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
-    }
+    scheduleMetrics(shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew));
   }
 
-  $effect(() => {
-    if (!lane || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(handleLaneResize);
-    observer.observe(lane);
-    return () => observer.disconnect();
-  });
+  /**
+   * Scrolls the virtualized timeline to an open approval/question request (even
+   * if currently unmounted), waits for Svelte to mount it, and focuses the card.
+   */
+  export async function scrollToApproval(requestId: string): Promise<boolean> {
+    const index = visibleRows.findIndex(
+      (r) => (r.kind === "approval" || r.kind === "question") && r.tool.approval?.requestId === requestId
+    );
+    if (index < 0 || !listRef) return false;
+    listRef.scrollToIndex(index, { align: "center", behavior: "auto" });
+    await tick();
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(requestId)
+      : requestId.replace(/["\\]/g, "\\$&");
+    const target =
+      scroller?.querySelector<HTMLElement>(`.mavi-approval[data-request="${escaped}"]`) ??
+      scroller?.querySelector<HTMLElement>(`[data-request="${escaped}"]`);
+    if (!target) return false;
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.focus({ preventScroll: true });
+    return true;
+  }
 
   /**
    * The one thing a screen reader hears unprompted: the thread's state when it
@@ -262,6 +358,7 @@
   function jump() {
     if (!scroller) return;
     const now = performance.now();
+    jumpResnapped = false;
     pin = startJump(pin, now);
     scheduleJumpTimer(JUMP_TIMEOUT_MS);
     const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -291,28 +388,30 @@
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
 
 <div class="mavi-timeline-wrap relative flex-1 min-h-0">
-  <!-- Justified: the wheel, touch, pointer and key listeners only observe the
-       reader's intent to scroll up or cancel an active jump; they handle nothing themselves. -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <div
-    bind:this={scroller}
-    class="mavi-timeline h-full overflow-y-auto"
-    style:overflow-anchor={pin.pinned ? "none" : "auto"}
+  <VirtualList
+    bind:this={listRef}
+    bind:scroller
+    items={visibleRows}
+    key={(r) => r.key}
+    {estimateRowHeight}
+    overscan={8}
+    anchorScroll={!pin.pinned}
+    onContentResize={handleLaneResize}
+    class="mavi-timeline h-full"
+    contentClass="mavi-lane"
+    scrollerStyle="overflow-anchor: {pin.pinned ? 'none' : 'auto'};"
+    role="log"
+    ariaLive="off"
+    ariaLabel="Conversation"
     onscroll={onScroll}
     onscrollend={onScrollEnd}
     onwheel={onUserIntent}
     onkeydown={onUserIntent}
     onpointerdown={onUserIntent}
     ontouchstart={onUserIntent}
-    role="log"
-    aria-live="off"
-    aria-label="Conversation"
   >
-    <div class="mavi-lane" bind:this={lane}>
-      {#if rows.length === 0}
-        <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
-      {/if}
-      {#each rows as row (row.key)}
+    {#snippet row(row)}
+      {#if row}
         {#if row.kind === "tools"}
           <div class="mavi-row">
             <MaviToolGroup
@@ -324,14 +423,24 @@
               {root}
               activity={row.running ? thread.activity : null}
               defaultExpanded={expandTools}
+              expanded={expandedToolGroups[row.key] ?? expandTools}
+              onToggleExpanded={(next) => (expandedToolGroups[row.key] = next)}
+              openCall={openToolCalls[row.key] ?? null}
+              onToggleCall={(callId) => (openToolCalls[row.key] = callId)}
               {onOpenFile}
             />
           </div>
         {:else if row.kind === "approval"}
+          {@const queueIndex = openRequests.findIndex((item) => item.approval?.requestId === row.tool.approval?.requestId)}
+          {@const queuePosition = queueIndex >= 0 ? queueIndex + 1 : 1}
+          {@const queueTotal = Math.max(openRequests.length, 1)}
           <div class="mavi-row">
             {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
               <MaviQuestion
                 tool={row.tool}
+                {paneFocused}
+                {queuePosition}
+                {queueTotal}
                 onSubmit={(answers) => onAnswer(row.tool.approval!.requestId, "allow", encodeAnswers(answers))}
                 onDecline={() => onAnswer(row.tool.approval!.requestId, "deny")}
               />
@@ -339,8 +448,12 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                {paneFocused}
+                {queuePosition}
+                {queueTotal}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                {onOpenFile}
               />
             {/if}
           </div>
@@ -438,7 +551,12 @@
             {/if}
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
-            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
+            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· {formatUsd(end.costUsd)}</span>{/if}
+            {#if showTurnMeta && (end.inputTokens || end.outputTokens)}
+              <span data-testid="mavi-turn-tokens">
+                · {end.inputTokens ? `${formatCompactTokens(end.inputTokens)} in` : ""}{end.inputTokens && end.outputTokens ? " / " : ""}{end.outputTokens ? `${formatCompactTokens(end.outputTokens)} out` : ""}
+              </span>
+            {/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">
                 {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}
@@ -456,7 +574,13 @@
             {/if}
           </div>
         {/if}
-      {/each}
+      {/if}
+    {/snippet}
+
+    {#snippet footer()}
+      {#if visibleRows.length === 0}
+        <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
+      {/if}
       {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
         <div class="mavi-row">
           <span class="gp-chip" data-tone="accent" role="status">
@@ -476,8 +600,8 @@
           />
         </div>
       {/if}
-    </div>
-  </div>
+    {/snippet}
+  </VirtualList>
   <div class="sr-only" aria-live="polite">{announcement}</div>
   {#if showLatestPill}
     <button
@@ -492,11 +616,11 @@
 </div>
 
 <style>
-  .mavi-timeline {
+  .mavi-timeline-wrap :global(.mavi-timeline) {
     overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
   }
-  .mavi-lane {
+  .mavi-timeline-wrap :global(.mavi-lane) {
     max-width: var(--mavi-lane-max, 52rem);
     margin: 0 auto;
     padding: 16px 20px 40px;

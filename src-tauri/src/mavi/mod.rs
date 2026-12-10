@@ -26,7 +26,9 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+pub(crate) mod cache;
 pub mod codex;
+pub mod harnesses;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -34,6 +36,7 @@ pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
+pub use harnesses::{HarnessCapabilities, HarnessDescriptor};
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
@@ -41,7 +44,7 @@ use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,11 +127,14 @@ impl MaviState {
 /// the grace period is waited here (a detached thread would not outlive the
 /// app), then whatever is left is killed.
 pub fn stop_all(state: &MaviState) {
-    let live: Vec<Arc<Session>> = state
-        .all()
-        .into_iter()
-        .filter(|s| !s.has_exited())
-        .collect();
+    let all = state.all();
+    // Flush every thread's redacted replay snapshot before stopping/killing
+    // agents so timelines and `mavi_turn_files` survive app exit even if a
+    // process requires a forced kill.
+    for session in &all {
+        session.persist_cache();
+    }
+    let live: Vec<Arc<Session>> = all.into_iter().filter(|s| !s.has_exited()).collect();
     for session in &live {
         session.stop();
     }
@@ -138,6 +144,7 @@ pub fn stop_all(state: &MaviState) {
     }
     for session in &live {
         session.kill_now();
+        session.persist_cache();
     }
 }
 
@@ -164,6 +171,9 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
+    /// Registry harness identifier (`claude`, `codex`, `agy`, or `acp:<id>`).
+    #[serde(default)]
+    harness_id: Option<String>,
     /// Backend runtime (`claude` default, `codex`, or `acp`).
     #[serde(default)]
     backend: MaviBackend,
@@ -345,6 +355,72 @@ fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// Injects the minted Mavi session identity and build-lease wrapper overrides
+/// onto a local `Command` after [`command_for`] has stripped inherited session
+/// credentials.
+fn apply_local_command_env(
+    command: &mut Command,
+    session_id: &str,
+    config_dir: Option<&Path>,
+    lease_enabled: bool,
+) {
+    command.env(crate::alerts::bridge::SESSION_ENV, session_id);
+    command.env(crate::alerts::bridge::LEGACY_SESSION_ENV, session_id);
+    let existing_path = command
+        .get_envs()
+        .find(|(name, _)| *name == "PATH")
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"));
+    for (name, value) in
+        crate::sysload::lease::launch_env(config_dir, existing_path.as_deref(), lease_enabled)
+    {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+}
+
+/// Injects the minted Mavi session identity and build-lease wrapper overrides
+/// into a local backend environment map (Codex or ACP).
+fn apply_local_map_env(
+    env: &mut BTreeMap<String, String>,
+    session_id: &str,
+    fallback_path: Option<&std::ffi::OsStr>,
+    config_dir: Option<&Path>,
+    lease_enabled: bool,
+) {
+    env.insert(
+        crate::alerts::bridge::SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    env.insert(
+        crate::alerts::bridge::LEGACY_SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    let existing_path = env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| fallback_path.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"));
+    for (name, value) in
+        crate::sysload::lease::launch_env(config_dir, existing_path.as_deref(), lease_enabled)
+    {
+        match value {
+            Some(value) => {
+                env.insert(name.to_owned(), value.to_string_lossy().into_owned());
+            }
+            None => {
+                env.remove(name);
+            }
+        }
+    }
+}
+
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     let dir =
         std::fs::canonicalize(repo_path).map_err(|_| "That folder does not exist.".to_string())?;
@@ -359,16 +435,26 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
+/// Validates a permission mode for an ACP backend session.
+fn validate_acp_mode(mode: &str, acknowledged: bool) -> Result<(), String> {
+    let trimmed = mode.trim();
+    if trimmed == "bypass" && !acknowledged {
+        return Err("Bypass mode requires explicit acknowledgement.".into());
+    }
+    if trimmed != "bypass" && acknowledged {
+        return Err("Only bypass mode takes an acknowledgement.".into());
+    }
+    if crate::workbench::terminal_command::PERMISSION_MODES.contains(&trimmed) {
+        return Ok(());
+    }
+    Err(format!("Unsupported permission mode for ACP: {trimmed}"))
+}
+
 fn start(
     state: &MaviState,
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
-    if request.backend != MaviBackend::Claude && request.host.is_some() {
-        return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
-        ));
-    }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
@@ -385,6 +471,8 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            crate::sysload::admit(crate::sysload::Site::MaviStart, &root_text)
+                .map_err(|refused| CommandError::plain(refused.message()))?;
             let cmd = if let Some(args) = &claude_command_args {
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
@@ -399,9 +487,6 @@ fn start(
             (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -413,19 +498,24 @@ fn start(
                     "Give the remote directory as an absolute or ~/ path.",
                 ));
             }
-            let (program, path) = resolve("ssh")?;
-            let mut command = ssh_command(&program, path);
-            command.args(ssh::ssh_args(
-                host,
-                &ssh::remote_command(&dir, "claude", args),
-                false,
-            ));
+            let cmd = if let Some(args) = &claude_command_args {
+                let (program, path) = resolve("ssh")?;
+                let mut command = ssh_command(&program, path);
+                command.args(ssh::ssh_args(
+                    host,
+                    &ssh::remote_command(&dir, "claude", args),
+                    false,
+                ));
+                Some(command)
+            } else {
+                None
+            };
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
-                Some(command),
+                cmd,
             )
         }
         _ => {
@@ -511,10 +601,16 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let lease_config = crate::tool_config::default_config_dir();
+    let lease_enabled = crate::sysload::lease::should_inject_for_launch();
+
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
+            let mut command = claude_command.expect("claude command built");
+            if matches!(target, MaviTarget::Local { .. }) {
+                apply_local_command_env(&mut command, &id, lease_config.as_deref(), lease_enabled);
+            }
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
@@ -539,6 +635,7 @@ fn start(
                         });
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        stable_after: ssh::SSH_RECONNECT_STABLE_AFTER,
                         factory,
                     })
                 }
@@ -557,44 +654,173 @@ fn start(
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
+            let mut history = earlier_turns(&request, &target)?;
+            history.resumed = resume_id.clone();
+            let archive_key = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| resume_id.clone());
+            let (cfg, transport) = match &target {
+                MaviTarget::Local { root } => {
+                    let (program, path) = resolve("codex")?;
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                    cfg.program = PathBuf::from(program);
+                    cfg.approval_policy = approval_policy;
+                    cfg.sandbox_mode = sandbox_mode;
+                    apply_local_map_env(
+                        &mut cfg.env,
+                        &id,
+                        path.as_deref(),
+                        lease_config.as_deref(),
+                        lease_enabled,
+                    );
+                    (cfg, codex::CodexTransport::Local)
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(dir);
+                    cfg.approval_policy = approval_policy;
+                    cfg.sandbox_mode = sandbox_mode;
+                    (
+                        cfg,
+                        codex::CodexTransport::Ssh {
+                            host: host.clone(),
+                            dir: dir.clone(),
+                            binary: "codex".to_owned(),
+                        },
+                    )
+                }
             };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                transport,
+                emit,
+                history,
+                archive_key,
+            )?
         }
         MaviBackend::Acp => {
+            // Bypass acknowledgement and the mode itself are validated on the
+            // Rust host for every backend.
+            validate_acp_mode(&mode, request.acknowledged)?;
             let launcher_id = request
                 .launcher_id
                 .as_deref()
                 .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let harness_id = request
+                .harness_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut history = earlier_turns(&request, &target)?;
+            history.resumed = resume_id.clone();
+            let archive_key = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CommandError::plain("Select an ACP custom launcher profile first.")
+                .map(str::to_owned)
+                .or_else(|| resume_id.clone());
+            let (mut cfg, transport, cwd) = if let Some(launcher_id) = launcher_id {
+                let profile =
+                    crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
+                        CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
+                    })?;
+                if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
+                    )));
+                }
+                match &target {
+                    MaviTarget::Local { root } => {
+                        let cwd = root.clone();
+                        let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                        cfg.args = profile.args;
+                        cfg.env = profile.env;
+                        (cfg, codex::AcpTransport::Local, cwd)
+                    }
+                    MaviTarget::Ssh { host, dir } => {
+                        let cwd = dir.clone();
+                        let mut cfg =
+                            crate::acp::AcpLaunchConfig::new(profile.binary.clone(), &cwd);
+                        cfg.args = profile.args.clone();
+                        cfg.env = profile.env;
+                        (
+                            cfg,
+                            codex::AcpTransport::Ssh {
+                                host: host.clone(),
+                                dir: dir.clone(),
+                                binary: profile.binary,
+                                args: profile.args,
+                            },
+                            cwd,
+                        )
+                    }
+                }
+            } else if harness_id == Some(harnesses::HARNESS_ANTIGRAVITY) {
+                // Built-in Antigravity ACP runs on this computer only.
+                let MaviTarget::Local { root } = &target else {
+                    return Err(CommandError::plain(
+                        "Antigravity ACP requires a local worktree.",
+                    ));
+                };
+                let cwd = root.clone();
+                let program = harnesses::resolve_antigravity_acp().ok_or_else(|| {
+                    CommandError::plain(
+                        "Antigravity ACP binary (agy-acp) is not installed on PATH.",
+                    )
                 })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
-            }
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
+                (
+                    crate::acp::AcpLaunchConfig::new(program, &cwd),
+                    codex::AcpTransport::Local,
+                    cwd,
+                )
+            } else {
+                return Err(CommandError::plain(
+                    "Select an ACP harness or custom launcher profile first.",
+                ));
             };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            // Local ACP agents carry the session id and build-lease env; SSH
+            // ones run on the remote host and are not gated here.
+            if matches!(target, MaviTarget::Local { .. }) {
+                let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+                let fallback_path = crate::engine::process::extended_child_path(
+                    std::env::var_os("PATH").as_deref(),
+                    home.as_deref(),
+                );
+                apply_local_map_env(
+                    &mut cfg.env,
+                    &id,
+                    fallback_path.as_deref(),
+                    lease_config.as_deref(),
+                    lease_enabled,
+                );
+            }
+            Session::spawn_acp(
+                id.clone(),
+                launcher_id.map(str::to_owned),
+                target,
+                mode,
+                model,
+                cfg,
+                transport,
+                cwd,
+                emit,
+                history,
+                archive_key,
+            )?
         }
     };
+    session.set_thread_key(request.thread_key.clone());
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -613,11 +839,11 @@ fn start(
     Ok(summary)
 }
 
-/// A resumed conversation's earlier turns, from Claude Code's transcript.
+/// A resumed conversation's earlier turns.
 ///
-/// Refuses a local resume whose transcript was saved for another directory:
-/// Claude Code resumes a conversation only from where it was saved, so the
-/// agent would start without it and the thread would quietly be a new one.
+/// For Claude Code, reads Claude's native JSONL transcript (and refuses a local
+/// resume whose transcript belongs to another directory). For Codex and ACP,
+/// loads Waylode's backend-neutral local Mavi transcript archive when present.
 fn earlier_turns(
     request: &StartRequest,
     target: &MaviTarget,
@@ -630,29 +856,68 @@ fn earlier_turns(
     else {
         return Ok(history::History::default());
     };
+    if request.backend != MaviBackend::Claude {
+        let mut keys = Vec::new();
+        if let Some(tk) = request
+            .thread_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            keys.push(tk);
+        }
+        keys.push(id);
+        return Ok(history::load_archive_any(&keys).unwrap_or_default());
+    }
     let id = id.to_ascii_lowercase();
+    let cached_history = request
+        .thread_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| cache::valid_thread_key(k))
+        .and_then(|key| cache::load_history(key, Some(&id)));
     match target {
         MaviTarget::Local { root } => {
             let root = Path::new(root);
             let found = history::check(root, &id);
             match found.state {
-                history::MaviTranscriptState::Found => Ok(history::load(root, &id)
-                    .unwrap_or_else(|reason| history::unavailable(&reason))),
-                history::MaviTranscriptState::Elsewhere => Err(CommandError::plain(
-                    found.reason.unwrap_or_else(|| "This conversation belongs to another directory.".into()),
-                )),
-                _ => Ok(history::unavailable(
-                    found.reason.as_deref().unwrap_or("The transcript could not be found."),
-                )),
+                history::MaviTranscriptState::Elsewhere => {
+                    Err(CommandError::plain(found.reason.unwrap_or_else(|| {
+                        "This conversation belongs to another directory.".into()
+                    })))
+                }
+                history::MaviTranscriptState::Found => {
+                    if let Some(cached) = cached_history {
+                        return Ok(cached);
+                    }
+                    Ok(history::load(root, &id)
+                        .unwrap_or_else(|reason| history::unavailable(&reason)))
+                }
+                _ => {
+                    if let Some(cached) = cached_history {
+                        return Ok(cached);
+                    }
+                    Ok(history::unavailable(
+                        found
+                            .reason
+                            .as_deref()
+                            .unwrap_or("The transcript could not be found."),
+                    ))
+                }
             }
         }
-        MaviTarget::Ssh { host, dir } => match history::load_remote(host, dir, &id) {
-            Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
-            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
-                "Claude Code saved this conversation for another directory on the host; it can only continue there.",
-            )),
-            Err(reason) => Ok(history::unavailable(&reason)),
-        },
+        MaviTarget::Ssh { host, dir } => {
+            if let Some(cached) = cached_history {
+                return Ok(cached);
+            }
+            match history::load_remote(host, dir, &id) {
+                Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
+                Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
+                    "Claude Code saved this conversation for another directory on the host; it can only continue there.",
+                )),
+                Err(reason) => Ok(history::unavailable(&reason)),
+            }
+        }
     }
 }
 
@@ -673,6 +938,12 @@ pub async fn cmd_mavi_start(
     let state = state.inner().clone();
     let emit = tauri_emit(app);
     off_thread(move || start(&state, request, emit)).await
+}
+
+/// Lists built-in and configured ACP harnesses with availability and capabilities.
+#[tauri::command(async)]
+pub async fn cmd_mavi_harnesses() -> Result<Vec<HarnessDescriptor>, IpcError> {
+    off_thread(move || Ok(harnesses::list_harnesses())).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -761,7 +1032,28 @@ pub async fn cmd_mavi_interrupt(
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
 }
 
-/// Changes a running thread's permission mode live over the control stream.
+/// Atomically interrupts an active turn (if one is running), waits for the
+/// session to transition out of `working`/`approval` within a bounded timeout,
+/// and dispatches a priority prompt with optional attachments.
+#[tauri::command(async)]
+pub async fn cmd_mavi_steer(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<u64, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || {
+        Ok(state
+            .get(&id)?
+            .steer_with_attachments(&text, &attachments)?)
+    })
+    .await
+}
+
+/// Changes a running thread's permission mode live (over the control stream
+/// for Claude, or via controlled restart-and-resume for Codex and ACP).
 #[tauri::command(async)]
 pub async fn cmd_mavi_set_mode(
     state: tauri::State<'_, MaviState>,
@@ -772,13 +1064,25 @@ pub async fn cmd_mavi_set_mode(
     let state = state.inner().clone();
     off_thread(move || {
         let trimmed = mode.trim().to_owned();
+        let ack = acknowledged.unwrap_or(false);
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        match session.backend {
+            MaviBackend::Claude => {
+                let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+                    &trimmed, ack,
+                )?;
+                Ok(session.set_mode(trimmed, wire_mode)?)
+            }
+            MaviBackend::Codex => {
+                codex::codex_policy_for_mode(&trimmed, ack)?;
+                Ok(session.set_backend_mode(trimmed, ack)?)
+            }
+            MaviBackend::Acp => {
+                validate_acp_mode(&trimmed, ack)?;
+                Ok(session.set_backend_mode(trimmed, ack)?)
+            }
+        }
     })
     .await
 }
@@ -792,6 +1096,37 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
         Ok(())
     })
     .await
+}
+
+/// Resumes a rate-limited Mavi thread immediately and clears its cooldown timer.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.resume_rate_limit()?)).await
+}
+
+/// Cancels a pending auto-resume timer and leaves the thread idle.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_cancel(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_rate_limit()?)).await
+}
+
+/// Enables or disables automatic resumption on usage limits for a Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_set_auto_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    enabled: bool,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.set_auto_resume(enabled)?)).await
 }
 
 /// Every thread this window's host knows, live or ended.
@@ -836,18 +1171,29 @@ pub async fn cmd_mavi_events(
     .await
 }
 
+/// Maximum file size read for turn-scoped context expansion (2 MiB).
+const MAX_TURN_FILE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Serialize)]
 pub struct MaviFileDiff {
     patch: String,
     truncated: bool,
+    /// `"turn_tree"`, `"live_tree"`, `"head"`, or `"remote_head"`.
+    source: &'static str,
 }
 
-/// One file's patch against `HEAD` in a thread's worktree, local or remote.
+/// One file's patch in a thread's worktree, local or remote.
+///
+/// For local sessions with recorded Git ODB turn trees, completed turns diff
+/// `<start_tree_oid>..<end_tree_oid>` and live turns diff `<start_tree_oid>`
+/// against the worktree. Falls back to `HEAD` when no turn tree is recorded,
+/// and keeps SSH remote threads on the read-only `HEAD` diff fallback.
 #[tauri::command(async)]
 pub async fn cmd_mavi_file_diff(
     state: tauri::State<'_, MaviState>,
     id: String,
     path: String,
+    turn: Option<u32>,
 ) -> Result<MaviFileDiff, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
@@ -856,8 +1202,39 @@ pub async fn cmd_mavi_file_diff(
             MaviTarget::Local { root } => {
                 let root = PathBuf::from(root);
                 let path = relative_to(&root, &path);
+                if let Some(trees) = turn.and_then(|t| session.turn_trees(t)) {
+                    if let Some(end_oid) = trees.end_tree_oid.as_deref() {
+                        let (patch, truncated) = crate::engine::turn_checkpoint::diff_tree_to_tree(
+                            &root,
+                            &trees.start_tree_oid,
+                            end_oid,
+                            &path,
+                            worktree::MAX_DIFF_BYTES,
+                        )?;
+                        return Ok(MaviFileDiff {
+                            patch,
+                            truncated,
+                            source: "turn_tree",
+                        });
+                    }
+                    let (patch, truncated) = crate::engine::turn_checkpoint::diff_tree_to_worktree(
+                        &root,
+                        &trees.start_tree_oid,
+                        &path,
+                        worktree::MAX_DIFF_BYTES,
+                    )?;
+                    return Ok(MaviFileDiff {
+                        patch,
+                        truncated,
+                        source: "live_tree",
+                    });
+                }
                 let (patch, truncated) = worktree::file_diff(&root, &path)?;
-                Ok(MaviFileDiff { patch, truncated })
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    source: "head",
+                })
             }
             MaviTarget::Ssh { host, dir } => {
                 // Inside the thread's repository only: relative to its top
@@ -880,8 +1257,55 @@ pub async fn cmd_mavi_file_diff(
                     ));
                 }
                 let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
-                Ok(MaviFileDiff { patch, truncated })
+                Ok(MaviFileDiff {
+                    patch,
+                    truncated,
+                    source: "remote_head",
+                })
             }
+        }
+    })
+    .await
+}
+
+/// Reads a file's text content as it stood at the end of `turn` (`<end_tree_oid>:<path>`
+/// from the local Git ODB) for exact historical context expansion in MaviChanges.
+/// Falls back to reading the current worktree file for live turns or turns without
+/// an end tree; returns `None` for SSH remote sessions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_turn_file_content(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    path: String,
+    turn: Option<u32>,
+) -> Result<Option<String>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        match &session.target {
+            MaviTarget::Local { root } => {
+                let root = PathBuf::from(root);
+                let path = relative_to(&root, &path);
+                if let Some(end_oid) = turn
+                    .and_then(|t| session.turn_trees(t))
+                    .and_then(|trees| trees.end_tree_oid)
+                {
+                    let content = crate::engine::turn_checkpoint::read_tree_file(
+                        &root,
+                        &end_oid,
+                        &path,
+                        MAX_TURN_FILE_CONTENT_BYTES,
+                    )?;
+                    return Ok(content);
+                }
+                let content = crate::engine::turn_checkpoint::read_worktree_file(
+                    &root,
+                    &path,
+                    MAX_TURN_FILE_CONTENT_BYTES,
+                )?;
+                Ok(content)
+            }
+            MaviTarget::Ssh { .. } => Ok(None),
         }
     })
     .await
@@ -914,16 +1338,142 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
-/// The concrete hosts in `~/.ssh/config`.
+/// The concrete hosts in `~/.ssh/config` (following OpenSSH `Include` directives).
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
-    off_thread(move || Ok(ssh::list_hosts())).await
+    off_thread(move || {
+        Ok(crate::runner::transport::config_parse::list_user_ssh_hosts(
+            None,
+        ))
+    })
+    .await
 }
 
-/// Whether Mavi can run in `dir` on `host`, as a typed answer.
+/// Host-owned capability summary for a structured Mavi backend.
+#[derive(Debug, Clone, Serialize)]
+pub struct MaviBackendCapabilities {
+    pub backend: MaviBackend,
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
+    pub installed: bool,
+    pub binary: String,
+    pub supports_local: bool,
+    pub supports_ssh: bool,
+    pub supports_resume: bool,
+    pub supports_live_mode_switch: bool,
+    pub supports_attachments: bool,
+    pub local_modes: Vec<String>,
+    pub ssh_modes: Vec<String>,
+}
+
+/// Discovers structured Mavi backends (Claude Code, Codex, and configured ACP
+/// custom launchers) along with their local availability and supported features.
+pub fn list_backends() -> Vec<MaviBackendCapabilities> {
+    let local_modes: Vec<String> = crate::workbench::terminal_command::PERMISSION_MODES
+        .iter()
+        .map(|m| (*m).to_owned())
+        .collect();
+    let ssh_modes: Vec<String> = SSH_MODES.iter().map(|m| (*m).to_owned()).collect();
+
+    let mut out = vec![
+        MaviBackendCapabilities {
+            backend: MaviBackend::Claude,
+            id: "claude".to_owned(),
+            label: "Claude Code".to_owned(),
+            launcher_id: None,
+            installed: resolve("claude").is_ok(),
+            binary: "claude".to_owned(),
+            supports_local: true,
+            supports_ssh: true,
+            supports_resume: true,
+            supports_live_mode_switch: true,
+            supports_attachments: true,
+            local_modes: local_modes.clone(),
+            ssh_modes: ssh_modes.clone(),
+        },
+        MaviBackendCapabilities {
+            backend: MaviBackend::Codex,
+            id: "codex".to_owned(),
+            label: "Codex".to_owned(),
+            launcher_id: None,
+            installed: resolve("codex").is_ok(),
+            binary: "codex".to_owned(),
+            supports_local: true,
+            supports_ssh: true,
+            supports_resume: true,
+            supports_live_mode_switch: true,
+            supports_attachments: false,
+            local_modes: local_modes.clone(),
+            ssh_modes: ssh_modes.clone(),
+        },
+    ];
+
+    for profile in crate::tool_config::custom_launchers() {
+        if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+            continue;
+        }
+        out.push(MaviBackendCapabilities {
+            backend: MaviBackend::Acp,
+            id: format!("acp:{}", profile.id),
+            label: profile.label,
+            launcher_id: Some(profile.id),
+            installed: resolve(&profile.binary).is_ok(),
+            binary: profile.binary,
+            supports_local: true,
+            supports_ssh: true,
+            supports_resume: true,
+            supports_live_mode_switch: true,
+            supports_attachments: false,
+            local_modes: local_modes.clone(),
+            ssh_modes: ssh_modes.clone(),
+        });
+    }
+
+    out
+}
+
+/// Lists all structured Mavi backends and their host-owned capabilities.
 #[tauri::command(async)]
-pub async fn cmd_mavi_ssh_probe(host: String, dir: String) -> Result<ssh::MaviProbe, IpcError> {
-    off_thread(move || Ok(ssh::probe(&host, &dir))).await
+pub async fn cmd_mavi_backends() -> Result<Vec<MaviBackendCapabilities>, IpcError> {
+    off_thread(move || Ok(list_backends())).await
+}
+
+/// Whether Mavi can run in `dir` on `host` for the selected backend, as a typed answer.
+#[tauri::command(async)]
+pub async fn cmd_mavi_ssh_probe(
+    host: String,
+    dir: String,
+    backend: Option<MaviBackend>,
+    launcher_id: Option<String>,
+) -> Result<ssh::MaviProbe, IpcError> {
+    off_thread(move || {
+        let (binary, label) = match backend.unwrap_or(MaviBackend::Claude) {
+            MaviBackend::Claude => ("claude".to_owned(), "Claude Code".to_owned()),
+            MaviBackend::Codex => ("codex".to_owned(), "Codex".to_owned()),
+            MaviBackend::Acp => {
+                let lid = launcher_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::plain("Select an ACP custom launcher profile first.")
+                    })?;
+                let profile = crate::tool_config::custom_launcher(lid).ok_or_else(|| {
+                    CommandError::plain(format!("Unknown custom launcher '{lid}'."))
+                })?;
+                if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{lid}' is configured for Terminal mode, not ACP."
+                    )));
+                }
+                (profile.binary, profile.label)
+            }
+        };
+        Ok(ssh::probe_for(&host, &dir, &binary, &label))
+    })
+    .await
 }
 
 /// Summarizes a Mavi thread's session work with a small model.
@@ -936,6 +1486,37 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// Returns cached redacted timeline entries persisted for `thread_key`, so a
+/// reopened thread renders its timeline and `mavi_turn_files` diffs immediately
+/// on relaunch before an agent is resumed.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cached_events(
+    thread_key: String,
+) -> Result<Vec<session::MaviEntry>, IpcError> {
+    off_thread(move || {
+        let key = thread_key.trim();
+        if !cache::valid_thread_key(key) {
+            return Ok(Vec::new());
+        }
+        Ok(cache::load_entries(key)?)
+    })
+    .await
+}
+
+/// Deletes the persisted disk replay cache file for `thread_key` when a user
+/// forgets a thread or moves it to a terminal tab.
+#[tauri::command(async)]
+pub async fn cmd_mavi_forget_cache(thread_key: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        let key = thread_key.trim();
+        if !cache::valid_thread_key(key) {
+            return Ok(());
+        }
+        Ok(cache::delete(key)?)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -952,9 +1533,34 @@ mod tests {
             model: None,
             resume: None,
             thread_key: None,
+            harness_id: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
         }
+    }
+
+    #[test]
+    fn start_request_accepts_harness_id_backend_and_launcher_id() {
+        let parsed: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask",
+            "harnessId": "acp:cursor",
+            "backend": "acp",
+            "launcherId": "cursor"
+        }))
+        .expect("harness fields parse");
+        assert_eq!(parsed.harness_id.as_deref(), Some("acp:cursor"));
+        assert_eq!(parsed.backend, MaviBackend::Acp);
+        assert_eq!(parsed.launcher_id.as_deref(), Some("cursor"));
+
+        let legacy: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask"
+        }))
+        .expect("legacy StartRequest defaults to claude");
+        assert_eq!(legacy.harness_id, None);
+        assert_eq!(legacy.backend, MaviBackend::Claude);
+        assert_eq!(legacy.launcher_id, None);
     }
 
     #[test]
@@ -1235,5 +1841,205 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn list_backends_exposes_claude_and_codex_capabilities() {
+        let backends = list_backends();
+        let claude = backends
+            .iter()
+            .find(|b| b.backend == MaviBackend::Claude)
+            .expect("claude backend present");
+        assert!(claude.supports_ssh);
+        assert!(claude.supports_resume);
+        assert!(claude.supports_attachments);
+        assert!(claude.supports_live_mode_switch);
+        assert_eq!(
+            claude.ssh_modes,
+            SSH_MODES
+                .iter()
+                .map(|m| (*m).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        let codex = backends
+            .iter()
+            .find(|b| b.backend == MaviBackend::Codex)
+            .expect("codex backend present");
+        assert!(codex.supports_ssh);
+        assert!(codex.supports_resume);
+        assert!(!codex.supports_attachments);
+        assert!(codex.supports_live_mode_switch);
+        assert_eq!(
+            codex.ssh_modes,
+            SSH_MODES
+                .iter()
+                .map(|m| (*m).to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ssh_refuses_unattended_modes_consistently() {
+        for mode in ["inspect", "ask", "edit"] {
+            assert!(
+                refuse_unattended_remote(mode).is_ok(),
+                "{mode} should be allowed on SSH"
+            );
+        }
+        for mode in ["auto_review", "preapproved", "bypass"] {
+            assert!(
+                refuse_unattended_remote(mode).is_err(),
+                "{mode} must be refused on SSH"
+            );
+        }
+    }
+
+    #[test]
+    fn local_mavi_start_is_refused_under_critical_host_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init"]);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&repo_str).unwrap();
+        crate::repository_trust::grant(&repo_str, &preview.identity, false).unwrap();
+
+        let _pressed = crate::sysload::inject_governor(
+            crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Critical),
+        );
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+
+        for backend in [MaviBackend::Claude, MaviBackend::Codex, MaviBackend::Acp] {
+            let mut req = request("ask", false);
+            req.repo_path = Some(repo_str.clone());
+            req.backend = backend;
+            let err = start(&state, req, emit.clone()).expect_err("must refuse under pressure");
+            assert!(
+                err.message().contains("mavi_start"),
+                "refusal should name Site::MaviStart for {backend:?}: {}",
+                err.message()
+            );
+            assert!(
+                err.message().contains("Agent launch refused"),
+                "refusal should reuse governor message for {backend:?}: {}",
+                err.message()
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_launch_env_injects_session_ids_that_procscan_attributes() {
+        let session_id = "mavi-1700000000000-7";
+
+        // Local Claude Command after command_for strips inherited session vars.
+        let mut cmd = command_for("claude", Some("/usr/bin:/bin".into()));
+        apply_local_command_env(&mut cmd, session_id, None, false);
+        let env_pairs: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|val| format!("{}={}", k.to_string_lossy(), val.to_string_lossy()))
+            })
+            .collect();
+        assert!(env_pairs
+            .iter()
+            .any(|e| e == &format!("{}={session_id}", crate::alerts::bridge::SESSION_ENV)));
+        assert!(env_pairs
+            .iter()
+            .any(|e| e == &format!("{}={session_id}", crate::alerts::bridge::LEGACY_SESSION_ENV)));
+        let key =
+            crate::sysload::procscan::LaunchKey::from_env(env_pairs.iter().map(String::as_str))
+                .expect("procscan must attribute local Claude Mavi launch");
+        assert_eq!(key.session_id.as_deref(), Some(session_id));
+
+        // Local Codex / ACP map env.
+        let mut map = BTreeMap::new();
+        map.insert(
+            crate::alerts::bridge::SESSION_ENV.to_owned(),
+            "stale-id".to_owned(),
+        );
+        apply_local_map_env(
+            &mut map,
+            session_id,
+            Some(std::ffi::OsStr::new("/usr/bin")),
+            None,
+            false,
+        );
+        assert_eq!(
+            map.get(crate::alerts::bridge::SESSION_ENV)
+                .map(String::as_str),
+            Some(session_id)
+        );
+        assert_eq!(
+            map.get(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .map(String::as_str),
+            Some(session_id)
+        );
+        let map_pairs: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let map_key =
+            crate::sysload::procscan::LaunchKey::from_env(map_pairs.iter().map(String::as_str))
+                .expect("procscan must attribute local Codex/ACP Mavi launch");
+        assert_eq!(map_key.session_id.as_deref(), Some(session_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_launch_env_prepends_lease_bin_on_unix_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let hook = dir.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config);
+
+        // Local Claude Command.
+        let mut cmd = command_for("claude", Some("/usr/bin:/bin".into()));
+        apply_local_command_env(&mut cmd, "mavi-1-0", Some(&config), true);
+        let cmd_path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .expect("PATH set");
+        let first = std::env::split_paths(&cmd_path).next().unwrap();
+        assert_eq!(first, expected_bin);
+        let lease_bin = cmd
+            .get_envs()
+            .find(|(k, _)| *k == crate::hooks::lease_env::BIN_ENV)
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .expect("WAYLODE_LEASE_BIN set");
+        assert_eq!(PathBuf::from(lease_bin), expected_bin);
+
+        // Local Codex / ACP map env.
+        let mut map = BTreeMap::new();
+        apply_local_map_env(
+            &mut map,
+            "mavi-1-1",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&config),
+            true,
+        );
+        let map_path = std::ffi::OsString::from(map.get("PATH").expect("PATH set"));
+        assert_eq!(
+            std::env::split_paths(&map_path).next().unwrap(),
+            expected_bin
+        );
+        assert_eq!(
+            map.get(crate::hooks::lease_env::BIN_ENV).map(PathBuf::from),
+            Some(expected_bin.clone())
+        );
+
+        // When disabled, stale lease bin entries are stripped.
+        apply_local_map_env(
+            &mut map,
+            "mavi-1-2",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&config),
+            false,
+        );
+        assert!(!map.contains_key(crate::hooks::lease_env::BIN_ENV));
+        assert!(!map.contains_key(crate::hooks::lease_env::LEGACY_BIN_ENV));
     }
 }

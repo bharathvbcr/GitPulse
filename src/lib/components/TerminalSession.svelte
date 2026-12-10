@@ -310,7 +310,6 @@
 <script lang="ts">
   import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
-  import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
@@ -374,12 +373,13 @@
   import {
     fetchPeerInboxPending,
     newestWakeFor,
-    parsePeerWake,
     peerWakeMatchesTab,
     peerWakeSender,
     persistPeerAutoWake,
+    subscribePeerInbox,
     type PeerWake,
   } from "../terminal/peerInbox";
+  import { subscribeRootThemeMutation } from "../terminal/rootThemeObserver";
   import { bindTerminalRunThread } from "../workbench/client";
   import { attachWebglAddon, createGpuRenderer, type GpuRenderer, type GpuState } from "../terminal/gpuRenderer";
   import { xtermLogger } from "../terminal/xtermLogger";
@@ -844,7 +844,7 @@
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
-  let themeObserver: MutationObserver | null = null;
+  let stopThemeObserver: (() => void) | null = null;
   let lifecycle: ReturnType<typeof createSessionLifecycle> | null = null;
   /**
    * Set once the component is gone. A spawn IPC in flight at that moment still
@@ -3316,15 +3316,12 @@
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
-    themeObserver = new MutationObserver(applyTheme);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
+    stopThemeObserver = subscribeRootThemeMutation(applyTheme);
     lifecycle = createLifecycle();
     let unlistenPeerInbox: (() => void) | null = null;
-    if (isTauri()) {
-      void listen("gitpulse-peer-inbox", (event) => {
+    if (launcher) {
+      unlistenPeerInbox = subscribePeerInbox((wake) => {
         if (disposed || !launcher) return;
-        const wake = parsePeerWake(event.payload);
-        if (!wake) return;
         const currentProvider =
           (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
           hostedId;
@@ -3337,12 +3334,7 @@
           return;
         }
         showPeerWake(wake);
-      })
-        .then((stop) => {
-          if (disposed) stop();
-          else unlistenPeerInbox = stop;
-        })
-        .catch(() => {});
+      });
     }
     // Awaited before the spawn so the launch reflects the saved default mode
     // rather than the one the store starts at.
@@ -3413,8 +3405,8 @@
       linkProvider = null;
       stopResize?.();
       stopResize = null;
-      themeObserver?.disconnect();
-      themeObserver = null;
+      stopThemeObserver?.();
+      stopThemeObserver = null;
       scrollFeel?.detach();
       scrollFeel = null;
       // Before the terminal: the addon gives its slot back to the shared pool.

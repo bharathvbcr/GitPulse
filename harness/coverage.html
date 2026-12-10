@@ -18,7 +18,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const totals = { lines_found: 10, lines_hit: 7, percentage: 70 };
       const overall = { lines_found: 16, lines_hit: 10, percentage: 62.5 };
       const report = (measured) => ({
-        families: [{ family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info", "coverage/coverage-final.json"], found: measured, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" }],
+        families: [{ family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info", "coverage/coverage-final.json"], found: measured, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", command_mode: "first_success" }],
         files: measured ? [
           { path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", ...totals },
           { path: "lib/rust.rs", language: "Rust", color_hex: "#d76", lines_found: 4, lines_hit: 1, percentage: 25 },
@@ -32,8 +32,53 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           { language: "TypeScript", color_hex: "#3178c6", files: 1024, lines_found: 12, lines_hit: 9, percentage: 75 },
           { language: "Go", color_hex: "#00ADD8", files: 3, lines_found: 4, lines_hit: 1, percentage: 25 },
         ] : [],
-        artifacts: measured ? [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals }] : [],
+        artifacts: measured ? [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals, modified_at_ms: Date.now() - 5 * 60_000 }] : [],
         overall: measured ? overall : { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false,
+      });
+      const policyReport = () => ({
+        families: [
+          { family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov"], expected_paths: ["coverage/lcov.info"], found: true, suggested_commands: ["bun run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+          { family: "rust", languages: ["Rust"], color_hex: "#dea584", expected_formats: ["lcov"], expected_paths: ["lcov.info"], found: true, suggested_commands: ["cargo llvm-cov --lcov --output-path lcov.info"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+        ],
+        files: [
+          { path: "src/lib/coverage/report.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 500, lines_hit: 432, percentage: 86.4 },
+          { path: "src/lib/coverage/format.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 500, lines_hit: 450, percentage: 90.0 },
+          { path: "src-tauri/src/analyzer/coverage.rs", language: "Rust", color_hex: "#dea584", lines_found: 1000, lines_hit: 813, percentage: 81.3 },
+        ],
+        languages: [
+          { language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 1000, lines_hit: 882, percentage: 88.2 },
+          { language: "Rust", color_hex: "#dea584", files: 1, lines_found: 1000, lines_hit: 813, percentage: 81.3 },
+        ],
+        artifacts: [
+          { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 1000, lines_hit: 882, percentage: 88.2 } },
+          { path: "lcov.info", format: "lcov", family: "rust", skipped: false, totals: { lines_found: 1000, lines_hit: 813, percentage: 81.3 } },
+        ],
+        overall: { lines_found: 2000, lines_hit: 1695, percentage: 84.8 },
+        truncated: false,
+        gate_evaluation: {
+          source_kind: "policy",
+          sources: [".waylode/coverage-policy.json"],
+          notice: null,
+          overall_required: null,
+          overall_delta: null,
+          overall_passed: null,
+          passed: false,
+          failing_family_count: 1,
+          failing_file_count: 1,
+          rules: [
+            { scope: "family", target: "javascript", min_lines: 90, source: ".waylode/coverage-policy.json" },
+            { scope: "family", target: "rust", min_lines: 80, source: ".waylode/coverage-policy.json" },
+          ],
+          families: [
+            { family: "javascript", label: "TypeScript", actual: 88.2, required: 90, delta: -1.8, passed: false, measured: true, lines_found: 1000, lines_hit: 882, failing_files: 1, source: ".waylode/coverage-policy.json" },
+            { family: "rust", label: "Rust", actual: 81.3, required: 80, delta: 1.3, passed: true, measured: true, lines_found: 1000, lines_hit: 813, failing_files: 0, source: ".waylode/coverage-policy.json" },
+          ],
+          files: [
+            { path: "src/lib/coverage/report.ts", family: "javascript", actual: 86.4, required: 90, delta: -3.6, passed: false, rule_scope: "family", rule_target: "javascript" },
+            { path: "src/lib/coverage/format.ts", family: "javascript", actual: 90.0, required: 90, delta: 0.0, passed: true, rule_scope: "family", rule_target: "javascript" },
+            { path: "src-tauri/src/analyzer/coverage.rs", family: "rust", actual: 81.3, required: 80, delta: 1.3, passed: true, rule_scope: "family", rule_target: "rust" },
+          ],
+        },
       });
       // A real repository's shape (ojas, 2026-10-01): three families with no
       // report, one reason long enough to crowd a row, and the empty
@@ -82,18 +127,120 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             }
             if (knobs.scanDelay) return new Promise(resolve => setTimeout(() => resolve(report(mode === "measured")), knobs.scanDelay));
             if (mode === "ojas") return ojasReport();
+            if (mode === "policy") return policyReport();
             // Measured files beside families that still owe a report: the
             // state in which the strip, not the wide pane, carries them.
             const measured = report(true);
-            if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families] };
+            if (mode === "diff") {
+              const isBranch = Boolean(args.diffBase);
+              return {
+                ...measured,
+                diff_coverage: {
+                  mode: isBranch ? "branch" : "working_tree",
+                  base_ref: isBranch ? args.diffBase : null,
+                  base_oid: isBranch ? "abc1234" : null,
+                  totals: isBranch ? { lines_found: 8, lines_hit: 5, percentage: 62.5 } : { lines_found: 6, lines_hit: 4, percentage: 66.7 },
+                  total_changed_lines: isBranch ? 22 : 16,
+                  files: [
+                    {
+                      path: "src/example.ts",
+                      status: "M",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: true,
+                      changed_lines_total: 6,
+                      changed_lines_found: 4,
+                      changed_lines_hit: 2,
+                      percentage: 50,
+                      changed_ranges: [{ start: 1, end: 4 }],
+                      changed_lines: [
+                        { line_no: 1, hits: 1 },
+                        { line_no: 2, hits: 0 },
+                        { line_no: 3, hits: 0 },
+                        { line_no: 4, hits: 1 },
+                      ],
+                      uncovered_blocks: [{ start: 2, end: 3 }],
+                    },
+                    {
+                      path: "src/full.ts",
+                      status: "M",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: true,
+                      changed_lines_total: 2,
+                      changed_lines_found: 2,
+                      changed_lines_hit: 2,
+                      percentage: 100,
+                      changed_ranges: [{ start: 1, end: 2 }],
+                      changed_lines: [
+                        { line_no: 1, hits: 3 },
+                        { line_no: 2, hits: 3 },
+                      ],
+                      uncovered_blocks: [],
+                    },
+                    {
+                      path: "src/new_feature.ts",
+                      status: "A",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: false,
+                      changed_lines_total: 8,
+                      changed_lines_found: 0,
+                      changed_lines_hit: 0,
+                      percentage: 0,
+                      changed_ranges: [{ start: 1, end: 8 }],
+                      changed_lines: [],
+                      uncovered_blocks: [],
+                    },
+                  ],
+                  uninstrumented_files: ["src/new_feature.ts"],
+                  truncated: false,
+                },
+              };
+            }
+            if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families], artifacts: [...measured.artifacts, ...ojasReport().artifacts] };
             if (mode === "mixed") return { ...measured, families: [...measured.families, ojasReport().families[0]] };
+            if (mode === "stale") {
+              return {
+                ...measured,
+                files: measured.files.filter((f) => f.path !== "src/example.ts"),
+                stale_files: [{ path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", ...totals }],
+                artifacts: [
+                  { ...measured.artifacts[0], stale_files: 1, lines_past_eof: 2, unresolved_files: 1 },
+                  { path: "go/coverage.out", format: "go_cover", family: "go", skipped: true, skip_reason: "no line records", totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, modified_at_ms: Date.now() - 12 * 60_000 },
+                ],
+                families: [...measured.families, ojasReport().families[0]],
+              };
+            }
+            if (mode === "branch-tree") return {
+              families: [
+                { family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info"], found: true, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+                { family: "go", languages: ["Go"], color_hex: "#00ADD8", expected_formats: ["go_cover"], expected_paths: ["coverage.out"], found: true, suggested_commands: ["go test ./... -coverprofile=coverage.out"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+              ],
+              files: [
+                { path: "src/api/auth.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 12, percentage: 30, branches_found: 12, branches_hit: 3, branch_percentage: 25, functions_found: 6, functions_hit: 2, function_percentage: 33.3 },
+                { path: "src/api/users.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 48, percentage: 80, branches_found: 16, branches_hit: 12, branch_percentage: 75, functions_found: 8, functions_hit: 7, function_percentage: 87.5 },
+                { path: "src/ui/CoverageViewer.svelte", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 92, percentage: 92, branches_found: 20, branches_hit: 16, branch_percentage: 80, functions_found: 10, functions_hit: 9, function_percentage: 90 },
+                { path: "pkg/server/main.go", language: "Go", color_hex: "#00ADD8", lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null },
+              ],
+              languages: [
+                { language: "TypeScript", color_hex: "#3178c6", files: 3, lines_found: 200, lines_hit: 152, percentage: 76, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 },
+                { language: "Go", color_hex: "#00ADD8", files: 1, lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null },
+              ],
+              artifacts: [
+                { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 200, lines_hit: 152, percentage: 76, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 } },
+                { path: "coverage.out", format: "go_cover", family: "go", skipped: false, totals: { lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null } },
+              ],
+              overall: { lines_found: 250, lines_hit: 192, percentage: 76.8, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 },
+              truncated: false,
+            };
             return report(mode === "measured" || mode === "redistributed");
           }
           case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
-          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false, stale: mode === "stale" && args.filePath === "src/example.ts" };
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
@@ -190,7 +337,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("store updates do not cancel a pending file load", !button("Next missed block").disabled);
           repoStore.setError(null); mode = "measured";
           button("src/example.ts, 70.0%, 3 missed lines").click(); await until(() => !button("Next missed block").disabled);
-          check("scan status distinguishes artifact age", document.body.textContent.includes("Last scanned:") && document.body.textContent.includes("Artifact age unknown"));
+          check("scan status distinguishes relative report age", document.body.textContent.includes("Last scanned:") && document.querySelector("[data-coverage-report-age]")?.textContent.includes("Report 5m ago"));
           check("four scanned files are counted", document.body.textContent.includes("Showing 4 of 4 scanned files"));
           const search = document.querySelector('input[aria-label="Search coverage files"]');
           search.value = "SRC/"; search.dispatchEvent(new Event("input", { bubbles: true })); await tick();
@@ -331,7 +478,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("a report found but skipped is named with its reason",
             card("go").textContent.includes("go/coverage.out") && card("go").textContent.includes("no line records"));
           check("an artifact age caveat needs an artifact that was read",
-            !document.querySelector("[data-coverage-header]").textContent.includes("Artifact age unknown"));
+            !document.querySelector("[data-coverage-report-age]"));
           // Every family that owes a report stays on screen, however long a
           // neighbour's reason is: the strip scrolled sideways and hid Rust.
           mode = "ojas-mixed"; button("Rescan coverage artifacts").click();
@@ -378,6 +525,35 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           button("Manvi: analyze coverage with the selected model").click(); await tick();
           mode = "measured"; button("Measured coverage").click(); button("Rescan coverage artifacts").click();
           await until(() => !document.querySelector("[data-coverage-family-strip]") || !document.querySelector("[data-coverage-family]"));
+
+          // ---- Diagnostics drawer & stale gutter overlay ----
+          await until(() => !!button("src/example.ts, 70.0%, 3 missed lines"));
+          button("src/example.ts, 70.0%, 3 missed lines").click(); await tick();
+          mode = "stale"; button("Rescan coverage artifacts").click();
+          await until(() => !!document.querySelector("[data-coverage-stale-banner]"));
+          check("rescan preserves selectedPath when the edited file becomes stale",
+            document.querySelector('[aria-current="true"]')?.getAttribute("aria-label")?.startsWith("src/example.ts, stale"));
+          check("stripFamilies surfaces skipped artifact reason and View diagnostics link",
+            (document.querySelector('[data-coverage-family="go"]')?.textContent ?? "").includes("no line records")
+            && (document.querySelector('[data-coverage-family="go"]')?.textContent ?? "").includes("View diagnostics"));
+          check("stale gutter is opt-in and hidden by default",
+            !document.querySelector('[data-coverage-stale-gutter="true"]'));
+          document.querySelector('[data-coverage-stale-banner] input[type="checkbox"]').click(); await tick();
+          check("toggling Show prior hits (stale) renders muted stale gutter",
+            !!document.querySelector('[data-coverage-stale-gutter="true"]'));
+          document.querySelector("[data-coverage-status-chip]").click(); await tick();
+          const drawer = document.querySelector("[data-coverage-diagnostics-drawer]");
+          check("clicking status chip opens Scan Diagnostics drawer with drops, skip reasons, and stale links",
+            !!drawer
+            && drawer.textContent.includes("1 stale file")
+            && drawer.textContent.includes("2 lines past EOF")
+            && drawer.textContent.includes("Skip reason: no line records")
+            && !!drawer.querySelector('[data-diagnostics-stale-file="src/example.ts"]'));
+          document.querySelector("[data-coverage-status-chip]").click(); await tick();
+          check("clicking status chip again closes Scan Diagnostics drawer",
+            !document.querySelector("[data-coverage-diagnostics-drawer]"));
+          mode = "measured"; button("Measured coverage").click(); button("Rescan coverage artifacts").click();
+          await until(() => !document.querySelector("[data-coverage-stale-banner]"));
 
           // Run, copy, selection and honesty behaviour (coverageChecks.js).
           const { runCoverageChecks } = await import("./coverageChecks.js");

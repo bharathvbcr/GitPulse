@@ -70,11 +70,13 @@
     documentIn,
     documentKey,
     editDocument,
+    evictDocuments,
     hasDraft,
     holdDocument,
     isHeldElsewhere,
     loadDocument,
     openDocuments,
+    remapDocuments,
     saveDocument,
   } from "../files/openDocuments";
   import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
@@ -93,6 +95,7 @@
   import { dockExplorerRepos, sidebarExplorerDocked } from "../sidebar/layoutStore";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import MediaViewer from "./files/MediaViewer.svelte";
+  import FileDiffDrawer from "./files/FileDiffDrawer.svelte";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import LivePulseDashboard from "./files/LivePulseDashboard.svelte";
   import FileHistoryMenu from "./files/FileHistoryMenu.svelte";
@@ -114,11 +117,13 @@
   import {
     activateEditorTab,
     closeEditorTabs,
+    closeEditorTabsUnder,
     dirtyEditorTabPaths,
     emptyEditorTabs,
     openPinned,
     openPreview,
     pinEditorTab,
+    remapEditorTabs,
     type EditorTabState as Tabs,
   } from "../files/editorTabs";
 
@@ -138,6 +143,7 @@
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
   let compactPane = $state<FileSidePane | null>(null);
+  let diffDrawerOpen = $state(false);
 
   /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
   const HOLDER = "code-page";
@@ -212,6 +218,24 @@
   let explorerReserve = $derived(
     FILE_EDITOR_MIN_WIDTH + FILE_SIDE_CARD_GUTTERS + (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
   );
+  type DockedSplitMode = "diff" | "blame" | null;
+  const dockedSplitMode = $derived<DockedSplitMode>(
+    !activeTabPath || isBrowseFolder
+      ? null
+      : $explorerLens.lens === "blame"
+        ? "blame"
+        : diffDrawerOpen
+          ? "diff"
+          : null,
+  );
+  const estimatedEditorWidth = $derived(
+    fileViewWidth > 0
+      ? fileViewWidth
+          - (paneLayout.explorerVisible ? 288 + FILE_SIDE_CARD_GUTTERS : 0)
+          - (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0)
+      : 0,
+  );
+  const narrowEditorSplit = $derived(estimatedEditorWidth > 0 && estimatedEditorWidth < 720);
 
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
 
@@ -320,6 +344,25 @@
   function syncSelectedFilePath() {
     lastAppliedStoreFile = tabState.active ?? "";
     repoStore.selectFilePath(tabState.active);
+  }
+
+  function handlePathMoved(from: string, to: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    remapDocuments(repo, from, to);
+    tabState = remapEditorTabs(tabState, from, to);
+    syncSelectedFilePath();
+    persistTabs(repo, true);
+  }
+
+  function handlePathDeleted(path: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    evictDocuments(repo, path);
+    tabState = closeEditorTabsUnder(tabState, path);
+    syncSelectedFilePath();
+    persistTabs(repo, true);
+    if (!tabState.active) prevLoadKey = "";
   }
 
   async function closeTab(path: string, event?: MouseEvent) {
@@ -483,18 +526,39 @@
   }
 
   /**
-   * Open the current file under another lens.
-   *
-   * Both are sections now, so neither button leaves the subject behind:
-   * Blame is a lens on this same file inside Code, and Diff is a lens on the
-   * repository's history. Selecting the path first is what makes the switch
-   * land on the file the user is looking at rather than the last one.
+   * Open the current file in the full History → Diff view (secondary link
+   * inside the docked Changes drawer).
    */
   function inspectInDiff() {
     if (!activeTabPath) return;
     repoStore.selectFilePath(activeTabPath);
     repoStore.setActiveTab("history", "diff");
   }
+
+  /** Toggle the docked in-place Changes drawer beside the mounted editor. */
+  function toggleDiffDrawer() {
+    if (isBrowseFolder || !activeTabPath) return;
+    if (diffDrawerOpen) {
+      diffDrawerOpen = false;
+    } else {
+      if ($explorerLens.lens === "blame") setEditorLens("edit");
+      diffDrawerOpen = true;
+    }
+  }
+
+  /** Close whichever docked inspector (Diff or Blame) is currently open. */
+  function closeDockedSplit() {
+    diffDrawerOpen = false;
+    if ($explorerLens.lens === "blame") setEditorLens("edit");
+  }
+
+  $effect(() => {
+    if ($explorerLens.lens === "blame" && diffDrawerOpen) {
+      untrack(() => {
+        diffDrawerOpen = false;
+      });
+    }
+  });
 
   // A request to search made from elsewhere (the command palette) must be
   // able to see its own result: bring the column up for it. Visibility is
@@ -650,8 +714,11 @@
       return;
     }
     const browsingNow = isExplorerBrowseFolder(repo);
-    if (browsingNow && untrack(() => $explorerLens.lens === "blame")) {
-      setEditorLens("edit");
+    if (browsingNow) {
+      diffDrawerOpen = false;
+      if (untrack(() => $explorerLens.lens === "blame")) {
+        setEditorLens("edit");
+      }
     }
     // When switching directly from a repository into browse mode while this
     // viewer is already mounted, keep the stale repo selection from being
@@ -1060,7 +1127,13 @@
           {/if}
         {/each}
 
-        {#if activeKind !== "clean"}
+        {#if activeKind === "partial"}
+          <span
+            class="ml-1.5 shrink-0 inline-flex items-center text-micro font-semibold rounded overflow-hidden"
+            title="Staged and modified (partially staged)"
+            data-status-badge="partial"
+          ><span class="px-1 py-0.2 bg-ok/15 text-ok">S</span><span class="px-0.5 py-0.2 bg-surface text-textMuted">·</span><span class="px-1 py-0.2 bg-warn/15 text-warn">M</span></span>
+        {:else if activeKind !== "clean"}
           <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
             {statusBadgeLabel(activeKind, true)}
           </span>
@@ -1112,9 +1185,11 @@
 
         <button
           type="button"
-          onclick={inspectInDiff}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info" data-size="sm"
-          title="View in Diff Tab"
+          onclick={toggleDiffDrawer}
+          aria-pressed={dockedSplitMode === "diff"}
+          data-diff-drawer-toggle
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 {dockedSplitMode === 'diff' ? 'text-info bg-info/15 border-info!' : 'text-info'}" data-size="sm"
+          title={dockedSplitMode === "diff" ? "Hide Changes drawer" : "Show uncommitted changes beside the file"}
         >
           <Layers size={11} />
           <span>Diff</span>
@@ -1124,15 +1199,15 @@
              through the commits before it, each opening on the Diff page. -->
         <FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />
 
-        <!-- A toggle, not a destination: the open file reads as its blame
-             in place, and the tabs, tree and selection stay where they are. -->
+        <!-- A toggle, not a destination: the open file stays mounted while
+             blame opens in the docked split pane beside it. -->
         <button
           type="button"
           onclick={toggleBlameLens}
           aria-pressed={$explorerLens.lens === "blame"}
           data-blame-lens
           class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame' ? 'text-accent bg-accent/15 border-accent!' : 'text-accent'}" data-size="sm"
-          title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
+          title={$explorerLens.lens === "blame" ? "Hide Git blame split" : "Show Git blame beside the file"}
         >
           <GitCommit size={11} />
           <span>Blame</span>
@@ -1152,6 +1227,8 @@
       revealRequest={$treeRevealRequest}
       onSelectFile={(path) => previewFile(path)}
       onPinFile={(path) => pinFile(path)}
+      onPathMoved={(from, to) => handlePathMoved(from, to)}
+      onPathDeleted={(path) => handlePathDeleted(path)}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}
     />
@@ -1176,55 +1253,95 @@
       <div
         id={EDITOR_PANE_ID}
         role="tabpanel"
-        class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
+        class="flex-1 flex min-w-0 h-full bg-background overflow-hidden relative {narrowEditorSplit ? 'flex-col' : 'flex-row'}"
       >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
-          <!-- Blame reads the same selection the tabs drive, so it follows
-               the active tab. It does not wait for the editor's read. -->
-          <LazyView load={loadBlame} name="Blame" />
-        {:else if isLoadingFile && !activeBlob}
-          <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
-            <span>Loading file contents…</span>
-          </div>
-        {:else if fileError}
-          <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
-            <ShieldAlert size={28} class="mb-2 text-danger" />
-            <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
-            <span class="max-w-md font-mono text-meta">{fileError}</span>
-          </div>
-        {:else if activeBlob && activeTabPath}
-          {#if activeConflict && activeDraft}
-            <EditorConflictBanner
-              path={activeTabPath}
-              unbased={activeConflict.actual === null}
-              overwriteNote={overwriteNote(activeBlob)}
-              disk={activeBlob.text ?? ""}
-              draft={activeDraft.content}
-              onReload={() => void reloadFromDisk()}
-              onOverwrite={() => void overwriteDraft()}
+        <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative">
+          {#if isLoadingFile && !activeBlob}
+            <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
+              <span>Loading file contents…</span>
+            </div>
+          {:else if fileError}
+            <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
+              <ShieldAlert size={28} class="mb-2 text-danger" />
+              <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
+              <span class="max-w-md font-mono text-meta">{fileError}</span>
+            </div>
+          {:else if activeBlob && activeTabPath}
+            {#if activeConflict && activeDraft}
+              <EditorConflictBanner
+                path={activeTabPath}
+                unbased={activeConflict.actual === null}
+                overwriteNote={overwriteNote(activeBlob)}
+                disk={activeBlob.text ?? ""}
+                draft={activeDraft.content}
+                onReload={() => void reloadFromDisk()}
+                onOverwrite={() => void overwriteDraft()}
+              />
+            {/if}
+            <MediaViewer
+              filePath={activeTabPath}
+              blob={activeBlob}
+              repoPath={activeRoot}
+              readOnly={isBrowseFolder}
+              draftContent={activeDraft?.content ?? null}
+              dirty={activeTabDirty}
+              onSave={(newContent) => saveDraft(activeTabPath, newContent)}
+              onDraftChange={(newContent, sourceContent) =>
+                handleDraftChange(activeTabPath, newContent, sourceContent)}
+              onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
+              onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
+            />
+          {:else}
+            <EmptyState
+              icon={FileText}
+              title="No file opened"
+              hint={$explorerLens.lens === "blame"
+                ? "Blame is on: the file you open shows its line authorship and code age."
+                : "Single-click previews a file; double-click pins it. Filter the tree with globs, /regex/, or ~fuzzy."}
             />
           {/if}
-          <MediaViewer
-            filePath={activeTabPath}
-            blob={activeBlob}
-            repoPath={activeRoot}
-            readOnly={isBrowseFolder}
-            draftContent={activeDraft?.content ?? null}
-            dirty={activeTabDirty}
-            onSave={(newContent) => saveDraft(activeTabPath, newContent)}
-            onDraftChange={(newContent, sourceContent) =>
-              handleDraftChange(activeTabPath, newContent, sourceContent)}
-            onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
-            onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
-          />
-        {:else}
-          <EmptyState
-            icon={FileText}
-            title="No file opened"
-            hint={$explorerLens.lens === "blame"
-              ? "Blame is on: the file you open shows its line authorship and code age."
-              : "Single-click previews a file; double-click pins it. Filter the tree with globs, /regex/, or ~fuzzy."}
-          />
+        </div>
+
+        {#if dockedSplitMode && activeTabPath}
+          <aside
+            class="gp-float-card flex flex-col min-w-0 min-h-0 bg-background overflow-hidden shrink-0 {narrowEditorSplit
+              ? 'h-[45%]'
+              : 'w-[42%] max-w-[520px] min-w-[280px]'}"
+            data-docked-inspector={dockedSplitMode}
+            aria-label={dockedSplitMode === "diff" ? "File changes drawer" : "Git blame split"}
+          >
+            {#if dockedSplitMode === "diff"}
+              <FileDiffDrawer
+                repoPath={$currentRepoPath}
+                filePath={activeTabPath}
+                status={activeStatus}
+                onOpenHistoryDiff={inspectInDiff}
+                onClose={closeDockedSplit}
+              />
+            {:else}
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 gp-section-edge shrink-0 text-xs">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <GitCommit size={12} class="text-accent shrink-0" />
+                  <span class="font-semibold text-textPrimary truncate">Blame</span>
+                </div>
+                <button
+                  type="button"
+                  onclick={closeDockedSplit}
+                  class="gp-icon-btn text-textMuted hover:text-textPrimary"
+                  data-size="sm"
+                  aria-label="Close Blame split"
+                  title="Close Blame split"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+              <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+                <!-- Blame reads the same selection the tabs drive, so it follows
+                     the active tab without unmounting the editor beside it. -->
+                <LazyView load={loadBlame} name="Blame" />
+              </div>
+            {/if}
+          </aside>
         {/if}
       </div>
     {/if}

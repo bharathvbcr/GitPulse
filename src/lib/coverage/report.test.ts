@@ -248,6 +248,52 @@ describe("formatCoverageReport", () => {
     expect(text).toContain("`npm run coverage` or `npx --no-install vitest run --coverage`");
   });
 
+  it("joins sequential native, swift, and dart pipelines with 'then' via command_mode", () => {
+    const report = representativeReport();
+    report.families = [
+      family({
+        family: "native",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug",
+          "cmake --build build-cov",
+          "ctest --test-dir build-cov --output-on-failure",
+          "gcovr --root . --xml build-cov/cobertura.xml",
+        ],
+      }),
+      family({
+        family: "swift",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "swift test --enable-code-coverage",
+          "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest",
+        ],
+      }),
+      family({
+        family: "dart",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "dart test --coverage=coverage",
+          "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib",
+        ],
+      }),
+    ];
+
+    const text = formatCoverageReport(report, "/repo");
+    expect(text).toContain(
+      "`cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug` then `cmake --build build-cov` then `ctest --test-dir build-cov --output-on-failure` then `gcovr --root . --xml build-cov/cobertura.xml`",
+    );
+    expect(text).toContain(
+      "`swift test --enable-code-coverage` then `llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest`",
+    );
+    expect(text).toContain(
+      "`dart test --coverage=coverage` then `dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib`",
+    );
+  });
+
   it("renders hostile percentages as 0.0%", () => {
     for (const bad of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
       const report = representativeReport();
@@ -715,6 +761,105 @@ describe("formatFailedCoverageDiagnostics", () => {
         "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
       ),
     ).toContain("@vitest/coverage-v8");
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-istanbul'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+    // Bare MISSING DEPENDENCY for an unrelated package must not be misclassified
+    // as a missing Vitest coverage provider.
+    expect(
+      classifyCoverageFailure(
+        "pytest --cov",
+        "MISSING DEPENDENCY: cannot import requests",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency 'jsdom'",
+      ),
+    ).toBeNull();
+  });
+
+  it("classifies missing pytest-cov plugin when pytest rejects --cov", () => {
+    const detail = "pytest: error: unrecognized arguments: --cov --cov-report=xml";
+    expect(classifyCoverageFailure(".venv/bin/python -m pytest --cov --cov-report=xml", detail)).toEqual({
+      kind: "pytest_cov_missing",
+    });
+    expect(coverageFailureHint("pytest --cov", detail)).toContain("pytest-cov");
+  });
+
+  it("does not misclassify standalone React warnings as test suite failures", () => {
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: An update to App inside a test was not wrapped in act(...)",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: React does not recognize the `featureKey` prop on a DOM element.",
+      ),
+    ).toBeNull();
+  });
+
+  it("recognizes test suite failure markers across Rust, PHPUnit, RSpec, .NET, Swift, and Dart", () => {
+    const cases: [string, string, boolean][] = [
+      [
+        "cargo llvm-cov --workspace --lcov --output-path lcov.info",
+        "test result: FAILED. 12 passed; 1 failed; 0 ignored",
+        true,
+      ],
+      [
+        "cargo nextest run",
+        "        FAIL [   0.042s] crate::tests::broken_case",
+        false,
+      ],
+      [
+        "vendor/bin/phpunit --coverage-clover clover.xml",
+        "FAILURES!\nTests: 10, Assertions: 12, Failures: 1.",
+        false,
+      ],
+      [
+        "bundle exec rspec",
+        "14 examples, 2 failures",
+        false,
+      ],
+      [
+        'dotnet test --collect:"XPlat Code Coverage"',
+        "Failed!  - Failed:     1, Passed:     8, Skipped:     0, Total:     9",
+        true,
+      ],
+      [
+        "swift test --enable-code-coverage",
+        "Test Case 'MyTests.testBroken' failed (0.012 seconds).",
+        true,
+      ],
+      [
+        "dart test --coverage=coverage",
+        "00:02 +4 -1: test/app_test.dart: breaks [E]\nSome tests failed.",
+        true,
+      ],
+    ];
+    for (const [command, detail, generatorRan] of cases) {
+      expect(classifyCoverageFailure(command, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan,
+      });
+    }
+  });
+
+  it("marks generatorRan true for pnpm, yarn, and bun run scripts", () => {
+    const detail = "Test Files  1 failed | 4 passed (5)";
+    for (const cmd of ["pnpm run coverage", "yarn run test:coverage", "bun run coverage"]) {
+      expect(classifyCoverageFailure(cmd, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan: true,
+      });
+    }
   });
 
   // Both captured on 2026-10-01 from one repository whose Coverage page showed
@@ -1101,3 +1246,322 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("coverage gate summaries in reports, agent prompts, and issue drafts", () => {
+  const reportWithGates: CoverageReport = {
+    families: [],
+    languages: [
+      language({ language: "TypeScript", files: 1, lines_found: 1000, lines_hit: 882, percentage: 88.2 }),
+      language({ language: "Rust", files: 1, lines_found: 1000, lines_hit: 813, percentage: 81.3 }),
+    ],
+    artifacts: [],
+    files: [
+      file({ path: "src/app.ts", language: "TypeScript", lines_found: 1000, lines_hit: 882, percentage: 88.2 }),
+      file({ path: "src-tauri/src/lib.rs", language: "Rust", lines_found: 1000, lines_hit: 813, percentage: 81.3 }),
+    ],
+    overall: totals(1695, 2000, 84.8),
+    truncated: false,
+    gate_evaluation: {
+      source_kind: "policy",
+      sources: [".waylode/coverage-policy.json"],
+      notice: null,
+      overall_required: null,
+      overall_delta: null,
+      overall_passed: null,
+      passed: false,
+      failing_family_count: 1,
+      failing_file_count: 1,
+      rules: [
+        { scope: "family", target: "javascript", min_lines: 90, source: ".waylode/coverage-policy.json" },
+        { scope: "family", target: "rust", min_lines: 80, source: ".waylode/coverage-policy.json" },
+      ],
+      families: [
+        {
+          family: "javascript",
+          label: "TypeScript",
+          actual: 88.2,
+          required: 90,
+          delta: -1.8,
+          passed: false,
+          measured: true,
+          lines_found: 1000,
+          lines_hit: 882,
+          failing_files: 1,
+          source: ".waylode/coverage-policy.json",
+        },
+        {
+          family: "rust",
+          label: "Rust",
+          actual: 81.3,
+          required: 80,
+          delta: 1.3,
+          passed: true,
+          measured: true,
+          lines_found: 1000,
+          lines_hit: 813,
+          failing_files: 0,
+          source: ".waylode/coverage-policy.json",
+        },
+      ],
+      files: [
+        {
+          path: "src/app.ts",
+          family: "javascript",
+          actual: 88.2,
+          required: 90,
+          delta: -1.8,
+          passed: false,
+          rule_scope: "family",
+          rule_target: "javascript",
+        },
+      ],
+    },
+  };
+
+  it("renders per-family gate pass/fail summaries and failing files in formatCoverageReport", () => {
+    const text = formatCoverageReport(reportWithGates, "/Users/dev/secret-repo");
+    expect(text).toContain("COVERAGE GATES (FAIL · source: .waylode/coverage-policy.json)");
+    expect(text).toContain("- TypeScript: 88.2% / 90% (-1.8%) — FAIL (1 failing file)");
+    expect(text).toContain("- Rust: 81.3% / 80% (+1.3%) — PASS");
+    expect(text).toContain("FAILING GATE FILES (showing 1 of 1)");
+    expect(text).toContain("- src/app.ts: 88.2% / 90% (-1.8%, rule: family javascript)");
+  });
+
+  it("includes failing family gates and failing files in formatCoverageAgentPrompt", () => {
+    const prompt = formatCoverageAgentPrompt(reportWithGates, "/Users/dev/secret-repo");
+    expect(prompt).toContain("FAILING COVERAGE GATES TO CLOSE");
+    expect(prompt).toContain("- TypeScript: 88.2% / 90% required (-1.8%)");
+    expect(prompt).toContain("* src/app.ts: 88.2% / 90% (-1.8%)");
+  });
+
+  it("includes gate evaluations in buildCoverageIssueDraft without leaking local absolute paths", () => {
+    const withAbsSource: CoverageReport = {
+      ...reportWithGates,
+      gate_evaluation: {
+        ...reportWithGates.gate_evaluation!,
+        sources: ["/Users/dev/secret-repo/.waylode/coverage-policy.json"],
+        notice: "Check /Users/dev/secret-repo/.waylode/coverage-policy.json",
+      },
+    };
+    const draft = buildCoverageIssueDraft(withAbsSource, "/Users/dev/secret-repo");
+    expect(draft.body).toContain("COVERAGE GATES (FAIL");
+    expect(draft.body).toContain("TypeScript: 88.2% / 90% (-1.8%) — FAIL");
+    expect(draft.body).toContain("Rust: 81.3% / 80% (+1.3%) — PASS");
+    expect(draft.body).not.toContain("/Users/dev/secret-repo");
+  });
+});
+
+describe("formatCoverageAgentPrompt failure handoff", () => {
+  it("includes failed and no_data scripts with coverageFailureHint and scanError", () => {
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], true, undefined, {
+      scanError: "permission denied reading lcov.info",
+      unsuccessfulScripts: [
+        {
+          label: "npx --no-install vitest run --coverage",
+          status: "failed",
+          detail: "MISSING DEPENDENCY Cannot find dependency '@vitest/coverage-v8'",
+        },
+        {
+          label: "go test ./... -coverprofile=coverage.out",
+          status: "no_data",
+          detail: "?   \tgithub.com/org/pkg\t[no test files]",
+        },
+      ],
+    });
+    expect(prompt).toContain("Scan error: permission denied reading lcov.info");
+    expect(prompt).toContain("UNSUCCESSFUL COVERAGE COMMANDS");
+    expect(prompt).toContain("Command: npx --no-install vitest run --coverage");
+    expect(prompt).toContain("Status: failed");
+    expect(prompt).toContain("Add @vitest/coverage-v8");
+    expect(prompt).toContain("Command: go test ./... -coverprofile=coverage.out");
+    expect(prompt).toContain("Status: exited 0 but produced no coverage data");
+    expect(prompt).toContain("[no test files]");
+  });
+
+  it("bounds large runner outputs so the full prompt stays within AGENT_PROMPT_MAX_BYTES", () => {
+    const hugeDetail = "FAIL src/app.test.ts\n" + "x".repeat(40_000);
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], false, undefined, {
+      unsuccessfulScripts: [
+        { label: "npm run test:coverage", status: "failed", detail: hugeDetail },
+        { label: "pytest --cov", status: "no_data", detail: "y".repeat(40_000) },
+      ],
+    });
+    expect(new TextEncoder().encode(prompt).byteLength).toBeLessThanOrEqual(16_000);
+    expect(prompt).toContain("Command: npm run test:coverage");
+    expect(prompt).toContain("Command: pytest --cov");
+    expect(prompt).toContain("…[output truncated]");
+  });
+});
+
+describe("formatCoverageReport branch, function, and directory summaries", () => {
+  it("includes overall and per-language branch/function totals only when measured, plus lowest-covered directories", () => {
+    const report = representativeReport();
+    report.overall = {
+      lines_found: 500,
+      lines_hit: 410,
+      percentage: 82,
+      branches_found: 40,
+      branches_hit: 30,
+      branch_percentage: 75,
+      functions_found: 20,
+      functions_hit: 18,
+      function_percentage: 90,
+    };
+    report.languages = [
+      {
+        language: "TypeScript",
+        files: 2,
+        lines_found: 200,
+        lines_hit: 160,
+        percentage: 80,
+        color_hex: "#3178c6",
+        branches_found: 40,
+        branches_hit: 30,
+        branch_percentage: 75,
+        functions_found: 20,
+        functions_hit: 18,
+        function_percentage: 90,
+      },
+      {
+        language: "Go",
+        files: 1,
+        lines_found: 300,
+        lines_hit: 250,
+        percentage: 83.3,
+        color_hex: "#00add8",
+        branches_found: 0,
+        branches_hit: 0,
+        branch_percentage: null,
+        functions_found: 0,
+        functions_hit: 0,
+        function_percentage: null,
+      },
+    ];
+    report.files = [
+      file({
+        path: "src/api/auth.ts",
+        language: "TypeScript",
+        lines_hit: 10,
+        lines_found: 100,
+        percentage: 10,
+        branches_hit: 1,
+        branches_found: 10,
+        branch_percentage: 10,
+        functions_hit: 1,
+        functions_found: 5,
+        function_percentage: 20,
+      }),
+      file({
+        path: "src/ui/app.ts",
+        language: "TypeScript",
+        lines_hit: 90,
+        lines_found: 100,
+        percentage: 90,
+        branches_hit: 9,
+        branches_found: 10,
+        branch_percentage: 90,
+        functions_hit: 4,
+        functions_found: 5,
+        function_percentage: 80,
+      }),
+    ];
+
+    const text = formatCoverageReport(report, "/repos/acme");
+    expect(text).toContain(
+      "82.0% (410/500 lines) · 75.0% (30/40 branches) · 90.0% (18/20 functions)",
+    );
+    expect(text).toContain(
+      "TypeScript: 80.0% (160/200 lines, 2 files) · 75.0% (30/40 branches) · 90.0% (18/20 functions)",
+    );
+    // Line-only language omits branch/function suffixes.
+    expect(text).toContain("Go: 83.3% (250/300 lines, 1 files)");
+    expect(text).not.toContain("Go: 83.3% (250/300 lines, 1 files) ·");
+    // Lowest-covered directories appear worst-first with rolled-up branch/function metrics.
+    expect(text).toContain("LOWEST-COVERED DIRECTORIES (worst first, showing 3 of 3)");
+    expect(text).toContain(
+      "src/api/ (1 file): 10.0% (10/100 lines) · 10.0% (1/10 branches) · 20.0% (1/5 functions)",
+    );
+    expect(text.indexOf("src/api/")).toBeLessThan(text.indexOf("src/ (2 files)"));
+    expect(text.indexOf("src/ (2 files)")).toBeLessThan(text.indexOf("src/ui/"));
+  });
+});
+describe("formatCoverageAgentPrompt — diff-coverage focus", () => {
+  it("lists exact uncovered changed-line blocks and uninstrumented files for working tree and base-branch diffs", () => {
+    const report = representativeReport();
+    const diffFocus = {
+      mode: "branch",
+      base_ref: "main",
+      base_oid: "abc1234",
+      totals: totals(3, 5, 60.0),
+      total_changed_lines: 37,
+      uninstrumented_files: ["src/new_feature.rs"],
+      truncated: false,
+      files: [
+        {
+          path: "src/worst.rs",
+          status: "M",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: true,
+          changed_lines_total: 5,
+          changed_lines_found: 3,
+          changed_lines_hit: 1,
+          percentage: 33.3,
+          changed_ranges: [{ start: 10, end: 14 }],
+          changed_lines: [
+            { line_no: 10, hits: 2 },
+            { line_no: 11, hits: 0 },
+            { line_no: 12, hits: 0 },
+          ],
+          uncovered_blocks: [{ start: 11, end: 12 }],
+        },
+        {
+          path: "src/best.rs",
+          status: "M",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: true,
+          changed_lines_total: 2,
+          changed_lines_found: 2,
+          changed_lines_hit: 2,
+          percentage: 100.0,
+          changed_ranges: [{ start: 20, end: 21 }],
+          changed_lines: [
+            { line_no: 20, hits: 4 },
+            { line_no: 21, hits: 4 },
+          ],
+          uncovered_blocks: [],
+        },
+        {
+          path: "src/new_feature.rs",
+          status: "A",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: false,
+          changed_lines_total: 30,
+          changed_lines_found: 0,
+          changed_lines_hit: 0,
+          percentage: 0,
+          changed_ranges: [{ start: 1, end: 30 }],
+          changed_lines: [],
+          uncovered_blocks: [],
+        },
+      ],
+    };
+
+    const prompt = formatCoverageAgentPrompt(report, "/repos/acme", [], false, null, undefined, diffFocus);
+    expect(prompt).toContain("Improve test coverage for the uncovered changed lines in this Git diff");
+    expect(prompt).toContain("Diff scope: Branch diff vs main. Diff coverage: 60.0% (3/5 executable changed lines covered).");
+    expect(prompt).toContain("- src/worst.rs [M]: 33.3% (1/3 changed lines); uncovered changed blocks: 11–12");
+    expect(prompt).not.toContain("- src/best.rs [M]");
+    expect(prompt).toContain("- src/new_feature.rs [A] (Rust): uninstrumented (30 changed lines)");
+    expect(prompt).toContain("Uninstrumented changed source files (1): src/new_feature.rs");
+
+    // Existing buildCoverageIssueDraft remains anchored to report.overall.
+    const reportWithDiff: CoverageReport = { ...report, diff_coverage: diffFocus };
+    const draft = buildCoverageIssueDraft(reportWithDiff, "/repos/acme");
+    expect(draft.body).toContain("82.0%");
+    expect(draft.body).not.toContain("60.0%");
+  });
+});
+

@@ -53,12 +53,17 @@ describe("sanitizeHandoff", () => {
       .toEqual({ provider: "claude", kind: "external_terminal", permission: "edit" });
     expect(sanitizeHandoff({ provider: "codex", kind: "managed", permission: "inspect" }))
       .toEqual({ provider: "codex", kind: "managed", permission: "inspect" });
+    expect(sanitizeHandoff({ provider: "claude", kind: "mavi", permission: "edit", keepWarm: true }))
+      .toEqual({ provider: "claude", kind: "mavi", permission: "edit" });
+    expect(describeHandoff({ provider: "claude", kind: "mavi", permission: "ask" }))
+      .toBe("Claude Code · Mavi");
   });
 
   it("never restores bypass, whatever was stored", () => {
     // Bypass turns off the agent's permission checks and its sandbox. A
     // preference must not be able to widen access on the next launch.
     expect(sanitizeHandoff({ provider: "codex", kind: "managed", permission: "bypass" }).permission).toBe("ask");
+    expect(sanitizeHandoff({ provider: "claude", kind: "mavi", permission: "bypass" }).permission).toBe("ask");
     expect(sanitizeHandoff({ permission: "bypass" }).permission).toBe("ask");
   });
 

@@ -13,6 +13,17 @@ import type { RepoChange } from "./events";
 
 export const STATUS_POLL_INTERVAL_MS = 6_000;
 /**
+ * Maximum idle backoff rest on platforms whose worktree watch is non-recursive
+ * (Linux, Windows), so sustained inactivity polls at most once every 30 s while
+ * still detecting nested unstaged edits.
+ */
+export const STATUS_POLL_IDLE_CAP_MS = 30_000;
+/**
+ * Maximum idle backoff rest on macOS, where recursive FSEvents notifies the UI
+ * immediately on edits and the status poll only backstops silent drops.
+ */
+export const STATUS_POLL_IDLE_CAP_MACOS_MS = 60_000;
+/**
  * How many times its own cost a poll waits before the next one. `git status`
  * on a large work tree took 4 s on average (9.4 s at worst), and a fixed 6 s
  * rest after it kept git running about 40% of the time on the one repository
@@ -26,28 +37,38 @@ export const STATUS_POLL_MAX_INTERVAL_MS = CADENCE_CEILING_MS;
 export interface PollRestInput {
   /** How long the last poll's `git status` took; null before the first. */
   lastDurationMs: number | null;
+  /**
+   * Consecutive unchanged polls (`statusesEqual`). Steps the base rest from
+   * {@link STATUS_POLL_INTERVAL_MS} up to {@link STATUS_POLL_IDLE_CAP_MS}
+   * (Linux/Windows) or {@link STATUS_POLL_IDLE_CAP_MACOS_MS} (macOS).
+   * Defaults to 0.
+   */
+  unchangedPolls?: number;
+  /**
+   * Whether the host runs macOS (recursive FSEvents worktree watch), allowing
+   * a 60 s idle backoff cap instead of 30 s. Defaults to false.
+   */
+  isMacOS?: boolean;
 }
 
 /**
  * The rest between one poll finishing and the next starting, before the
- * event-loop stretch `decideCadence` adds on top: never shorter than
- * {@link STATUS_POLL_INTERVAL_MS}, and never shorter than
- * {@link STATUS_POLL_COST_FACTOR} times what the last poll cost.
- *
- * There is deliberately NO longer rest for a repository that looks quiet. On
- * Linux and Windows the worktree watch is non-recursive
- * (`watcher/debouncer.rs`), so an unstaged edit to a nested file writes
- * nothing under `.git` and raises no event: this poll is the primary detector
- * of ordinary edits there. On macOS the watch is recursive but its event
- * filter may be wrong about delivery (`watcher/filter.rs`), and a wrongly
- * dropped event is covered by this poll; the backend answers a poll from the
- * read it kept when the stream delivered no event at all since
- * ({@link statusPollRequest}), so the cadence stays and the git process goes.
- * Either way a quiet minute must not make the first edit after it up to a
- * minute late.
+ * event-loop stretch `decideCadence` adds on top: starts at
+ * {@link STATUS_POLL_INTERVAL_MS} (6 s), steps up exponentially across
+ * consecutive unchanged polls to {@link STATUS_POLL_IDLE_CAP_MS} (30 s on
+ * Linux/Windows) or {@link STATUS_POLL_IDLE_CAP_MACOS_MS} (60 s on macOS), and
+ * is never shorter than {@link STATUS_POLL_COST_FACTOR} times what the last
+ * poll cost (bounded by {@link STATUS_POLL_MAX_INTERVAL_MS}).
  */
 export function statusPollRestMs(input: PollRestInput): number {
-  const base = STATUS_POLL_INTERVAL_MS;
+  const idleCap = input.isMacOS ? STATUS_POLL_IDLE_CAP_MACOS_MS : STATUS_POLL_IDLE_CAP_MS;
+  const unchanged =
+    typeof input.unchangedPolls === "number" &&
+    Number.isFinite(input.unchangedPolls) &&
+    input.unchangedPolls > 0
+      ? Math.floor(input.unchangedPolls)
+      : 0;
+  const base = Math.min(idleCap, STATUS_POLL_INTERVAL_MS * 2 ** Math.min(unchanged, 4));
   const cost =
     input.lastDurationMs !== null && Number.isFinite(input.lastDurationMs) && input.lastDurationMs > 0
       ? input.lastDurationMs * STATUS_POLL_COST_FACTOR

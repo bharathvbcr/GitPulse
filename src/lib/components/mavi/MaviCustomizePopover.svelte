@@ -4,41 +4,24 @@
    * Mounts in the header on both the start page and active threads.
    */
   import { RotateCcw, SlidersHorizontal } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import {
     maviPrefs,
     type MaviChatWidth,
-    type MaviDefaultAgent,
     type MaviDensity,
     type MaviMessageStyle,
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import Toggle from "../Toggle.svelte";
+  import MaviPopoverDialog from "./MaviPopoverDialog.svelte";
 
   const uid = $props.id();
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
   let triggerEl: HTMLButtonElement | undefined = $state();
-
-  const dismissal: PopoverOptions = $derived({
-    anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
-    inset: 8,
-    dismiss: {
-      inside: `[data-mavi-customize="${uid}"]`,
-      escape: "capture",
-      resize: true,
-    },
-    onDismiss: (reason) => {
-      open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
-    },
-  });
 
   const WIDTH_OPTIONS: readonly { value: MaviChatWidth; label: string }[] = [
     { value: "compact", label: "Compact" },
@@ -64,10 +47,27 @@
     { value: "editorial", label: "Editorial" },
   ];
 
-  const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
-    { value: "claude", label: "Claude Code" },
-    { value: "agy", label: "Antigravity" },
-  ];
+  let defaultHarnessOptions = $derived.by(() => {
+    const out: { value: string; label: string }[] = maviStore.harnesses.map((h) => ({
+      value: h.id,
+      label: h.available ? h.label : `${h.label} (Unavailable)`,
+    }));
+    // Structured backends the host reports that the harness registry has not
+    // listed yet (for example a newly configured ACP launcher) stay selectable.
+    for (const b of maviStore.backends) {
+      const value =
+        b.backend === "acp" ? (b.launcher_id ? `acp:${b.launcher_id}` : null) : b.backend;
+      if (value && !out.some((o) => o.value === value)) out.push({ value, label: b.label });
+    }
+    return out;
+  });
+
+  $effect(() => {
+    if (open) {
+      void maviStore.refreshHarnesses();
+      void maviStore.refreshBackends();
+    }
+  });
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
     { value: "enter", label: "Enter" },
@@ -92,20 +92,17 @@
     <SlidersHorizontal size={14} aria-hidden="true" />
   </button>
 
-  {#if open}
-    <div
-      use:portal={"body"}
-      use:popover={dismissal}
-      in:popupEnter
-      out:popoverExit
-      data-mavi-customize={uid}
-      data-testid="mavi-customize-popover"
-      class="mavi-customize-panel fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
-      role="dialog"
-      aria-label="Customize Mavi"
-    >
-      <div class="p-2.5 flex flex-col gap-3">
+  <MaviPopoverDialog
+    bind:open
+    anchor={triggerEl}
+    align="end"
+    inside={`[data-mavi-customize="${uid}"]`}
+    label="Customize Mavi"
+    testId="mavi-customize-popover"
+    widthClass="w-80"
+    maxHeight="min(82vh, 42rem)"
+  >
+    <div class="p-2.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold text-textPrimary">Customize</span>
           <button
@@ -199,20 +196,21 @@
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-3">
-              <span class="gp-label">Default agent</span>
-              <div class="gp-segmented" data-size="sm" role="group" aria-label="Default agent">
-                {#each DEFAULT_AGENT_OPTIONS as opt (opt.value)}
-                  <button
-                    type="button"
-                    class="gp-seg-btn justify-center"
-                    data-active={maviPrefs.defaultAgent === opt.value}
-                    aria-pressed={maviPrefs.defaultAgent === opt.value}
-                    onclick={() => (maviPrefs.defaultAgent = opt.value)}
-                  >
-                    {opt.label}
-                  </button>
+              <label class="gp-label" for={`mavi-default-agent-${uid}`}>Default agent</label>
+              <select
+                id={`mavi-default-agent-${uid}`}
+                class="gp-select text-xs max-w-44"
+                data-size="sm"
+                aria-label="Default agent"
+                value={maviPrefs.defaultAgent}
+                onchange={(e) => {
+                  maviPrefs.defaultAgent = e.currentTarget.value;
+                }}
+              >
+                {#each defaultHarnessOptions as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
                 {/each}
-              </div>
+              </select>
             </div>
 
             <div class="flex items-center justify-between gap-3">
@@ -264,16 +262,13 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Auto-resume threads on launch"
+              checked={maviPrefs.autoResumeOnStartup}
+              onchange={(next) => (maviPrefs.autoResumeOnStartup = next)}
+            />
           </div>
         </div>
-      </div>
     </div>
-  {/if}
+  </MaviPopoverDialog>
 </div>
-
-<style>
-  .mavi-customize-panel {
-    max-height: min(82vh, 42rem);
-    overflow-y: auto;
-  }
-</style>

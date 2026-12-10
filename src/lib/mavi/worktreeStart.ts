@@ -28,9 +28,27 @@ export function slugFromMessage(opening: string, now: number = Date.now()): stri
   return sanitizeWorktreeSlug(words ? `${words}-${stamp}` : `thread-${stamp}`) ?? `thread-${stamp}`;
 }
 
-/** The sibling worktree path and branch for `repo`, or null when it has no parent directory. */
-export function planWorktree(repo: string, slug: string): WorktreePlan | null {
-  const clean = sanitizeWorktreeSlug(slug);
+/** Sanitize a user-provided branch name while preserving slash hierarchy (e.g. `feat/fix-login`). */
+export function sanitizeBranchName(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return null;
+  const parts = trimmed
+    .split("/")
+    .map((part) => sanitizeWorktreeSlug(part))
+    .filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join("/") : null;
+}
+
+/**
+ * The sibling worktree path and branch for `repo`, or null when it has no parent directory.
+ * When `customBranch` is provided and valid, it overrides the default `mavi/<slug>` branch
+ * name and derives the worktree directory slug from its leaf segment.
+ */
+export function planWorktree(repo: string, slug: string, customBranch?: string | null): WorktreePlan | null {
+  const override = customBranch ? sanitizeBranchName(customBranch) : null;
+  const clean = override
+    ? sanitizeWorktreeSlug(override.split("/").pop() ?? override) ?? sanitizeWorktreeSlug(slug)
+    : sanitizeWorktreeSlug(slug);
   if (!clean) return null;
   const trimmed = repo.replace(/[\\/]+$/, "");
   const sep = trimmed.includes("\\") ? "\\" : "/";
@@ -38,7 +56,7 @@ export function planWorktree(repo: string, slug: string): WorktreePlan | null {
   if (at <= 0) return null;
   return {
     path: `${trimmed.slice(0, at)}${sep}${trimmed.slice(at + 1)}.wt-${clean}`,
-    branch: `mavi/${clean}`,
+    branch: override ?? `mavi/${clean}`,
     slug: clean,
   };
 }

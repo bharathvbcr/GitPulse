@@ -21,6 +21,10 @@
     drawerTestId?: string;
     sendTestId?: string;
     maviTestId?: string;
+    /** Mavi button text, e.g. "Send to active thread" when a thread is targeted. */
+    maviLabel?: string;
+    /** Mavi button tooltip naming the thread the comments go to. */
+    maviTitle?: string;
   }
 
   let {
@@ -38,6 +42,8 @@
     drawerTestId = "diff-review-comments-drawer",
     sendTestId = "review-drawer-send-agent",
     maviTestId = "review-drawer-send-mavi",
+    maviLabel = "Send to Mavi",
+    maviTitle,
   }: Props = $props();
 
   const batches = $derived(partitionReviewCommentsForAgent(comments, { label, prNumber }));
@@ -174,9 +180,10 @@
           data-size="sm"
           disabled={sending}
           data-testid={maviTestId}
+          title={maviTitle}
           onclick={() => onSend("mavi", safeBatchIndex)}
         >
-          Send to Mavi
+          {maviLabel}
         </button>
         <button
           type="button"

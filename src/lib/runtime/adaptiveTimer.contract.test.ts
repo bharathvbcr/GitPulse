@@ -12,6 +12,7 @@ const CONVERTED = [
   "desktop/StatusPopover.svelte",
   "components/TaskBoard.svelte",
   "components/TaskArchive.svelte",
+  "components/TaskAgentPanel.svelte",
   "components/TaskManviAssist.svelte",
   "components/files/LivePulseDashboard.svelte",
   // Grants refresh on a single visibility-aware timer per active repository.

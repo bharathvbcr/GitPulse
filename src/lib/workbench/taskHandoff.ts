@@ -76,7 +76,7 @@ export function isAgentProvider(value: unknown): value is AgentProvider {
 }
 
 export function isRunKind(value: unknown): value is RunKind {
-  return value === "external_terminal" || value === "managed";
+  return value === "external_terminal" || value === "managed" || value === "mavi";
 }
 
 /**
@@ -93,7 +93,12 @@ export function sanitizeHandoff(value: unknown): HandoffSettings {
   if (!value || typeof value !== "object") return base;
   const raw = value as Partial<HandoffSettings>;
   const provider = isAgentProvider(raw.provider) ? raw.provider : base.provider;
-  const kind = isRunKind(raw.kind) && supportsManaged(provider) ? raw.kind : "external_terminal";
+  const kind: RunKind =
+    raw.kind === "mavi"
+      ? "mavi"
+      : raw.kind === "managed" && supportsManaged(provider)
+        ? "managed"
+        : "external_terminal";
   const permission = PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
     ? (raw.permission as PermissionMode)
     : base.permission;
@@ -136,7 +141,12 @@ export function handoffFromTarget(
 
 /** Keeps a settings object coherent after one field changes. */
 export function reconcileHandoff(settings: HandoffSettings): HandoffSettings {
-  const kind = supportsManaged(settings.provider) ? settings.kind : "external_terminal";
+  const kind: RunKind =
+    settings.kind === "mavi"
+      ? "mavi"
+      : settings.kind === "managed" && supportsManaged(settings.provider)
+        ? "managed"
+        : "external_terminal";
   const { keepWarm, ...rest } = settings;
   return {
     ...rest,
@@ -151,6 +161,7 @@ export { PROVIDER_LABELS };
 export const PROVIDER_CHOICES: readonly AgentProvider[] = ["claude", "codex", "grok", "agy"];
 
 export function describeHandoff(settings: HandoffSettings): string {
+  if (settings.kind === "mavi") return `${PROVIDER_LABELS[settings.provider]} · Mavi`;
   const connection = settings.kind === "managed" ? "managed" : "terminal";
   return `${PROVIDER_LABELS[settings.provider]} · ${connection}`;
 }

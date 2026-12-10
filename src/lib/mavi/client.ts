@@ -5,8 +5,11 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  HarnessDescriptor,
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
+  MaviBackendCapabilities,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -59,12 +62,19 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
+  /** Backend runtime (`claude` default, `codex`, or `acp`). */
+  backend?: MaviBackend;
+  /** Custom BYO ACP launcher profile id in `tools.json` when `backend === "acp"`. */
+  launcherId?: string | null;
 }
 
 export type Probe = MaviProbe;
 
 export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
+  harnesses: () => invoke<HarnessDescriptor[]>("cmd_mavi_harnesses"),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>
@@ -76,15 +86,33 @@ export const maviClient = {
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
+  steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_steer", attachments?.length ? { id, text, attachments } : { id, text }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
+  resumeRateLimit: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_resume", { id }),
+  cancelRateLimit: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_cancel", { id }),
+  setAutoResume: (id: string, enabled: boolean) =>
+    invoke<MaviSummary>("cmd_mavi_rate_limit_set_auto_resume", { id, enabled }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
-  fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
+  fileDiff: (id: string, path: string, turn?: number | null) =>
+    invoke<MaviFileDiff>("cmd_mavi_file_diff", turn !== undefined && turn !== null ? { id, path, turn } : { id, path }),
+  turnFileContent: (id: string, path: string, turn?: number | null) =>
+    invoke<string | null>("cmd_mavi_turn_file_content", { id, path, turn: turn ?? null }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+  sshProbe: (host: string, dir: string, backend?: MaviBackend, launcherId?: string | null) =>
+    invoke<MaviProbe>(
+      "cmd_mavi_ssh_probe",
+      backend !== undefined || launcherId !== undefined
+        ? { host, dir, backend: backend ?? null, launcherId: launcherId ?? null }
+        : { host, dir },
+    ),
+  backends: () => invoke<MaviBackendCapabilities[]>("cmd_mavi_backends"),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  cachedEvents: (threadKey: string) => invoke<MaviEntry[]>("cmd_mavi_cached_events", { threadKey }),
+  forgetCache: (threadKey: string) => invoke<void>("cmd_mavi_forget_cache", { threadKey }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

@@ -1,10 +1,17 @@
 # Mavi: agent conversations
 
 Mavi is Waylode's chat-first surface for coding agents. Every other agent
-Waylode hosts is a terminal; Mavi runs Claude Code in its structured mode and
-renders what the agent does as a timeline, with permission requests answered in
-place and a live view of what each turn changed. It runs on this computer or on
-another machine over SSH.
+Waylode hosts is a terminal; Mavi runs Claude Code, Codex (`codex app-server`),
+built-in Antigravity ACP (falling back to the terminal dock when ACP mode is
+unavailable), and custom BYO ACP profiles from Settings → Tools in their
+structured modes. A unified harness registry (`cmd_mavi_harnesses`) exposes
+them with host-negotiated capabilities driving SSH availability, live
+permission mode switching, model catalogs, and terminal handoff. Mavi renders
+what each agent does as a live timeline, with permission requests answered in
+place and a live view of what each turn changed. Claude Code, Codex, and custom
+ACP threads run on this computer or on another machine over SSH (built-in
+Antigravity ACP runs locally), persist a redacted local transcript archive for
+resuming prior turns, and support live mode switching.
 
 Mavi is not Manvi. Manvi is the policy tool; Mavi is a view.
 
@@ -288,8 +295,10 @@ CI runs no sshd.
 
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
-and a remote daemon that keeps the agent alive across disconnects.
+File/image attachments for Codex and ACP backends, remote SSH execution for
+built-in Antigravity ACP, remote SSH turn checkpoints, and a remote daemon that
+keeps the agent alive across disconnects (SSH sessions currently perform bounded
+auto-reconnect and resume on transient drops).
 
 ## Design sources
 

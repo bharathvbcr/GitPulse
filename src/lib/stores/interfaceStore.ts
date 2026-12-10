@@ -450,6 +450,18 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoRunCoverage: boolean;
   /**
+   * Workspace fallback coverage pass/gate threshold (0–100%). Used only when a
+   * repository defines no `.waylode/coverage-policy.json` and no statically
+   * discovered test config (`vitest.config.*`, `jest.config.*`, `pyproject.toml`,
+   * `scripts/check-coverage-floor.mjs`).
+   */
+  coveragePassThreshold: number;
+  /**
+   * Workspace fallback coverage warning cutoff (0–100%, clamped <= pass
+   * threshold). Used only when no repository policy or config exists.
+   */
+  coverageWarnThreshold: number;
+  /**
    * Automatic GitHub Dependabot and code scanning fetch when a repository
    * opens. On by default: the same `gh` CLI path the Health panel already
    * uses. Critical and high findings toast; a check that did not run does
@@ -738,6 +750,8 @@ const DEFAULTS: InterfacePrefs = {
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
+  coveragePassThreshold: 80,
+  coverageWarnThreshold: 50,
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
@@ -755,6 +769,11 @@ const DEFAULTS: InterfacePrefs = {
   activeProfileId: null,
   savedProfiles: [],
 };
+
+function clampCoverageThreshold(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(100, Math.max(0, Math.round(value * 10) / 10));
+}
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
@@ -1022,6 +1041,20 @@ function readPrefs(): InterfacePrefs {
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
+      coveragePassThreshold: clampCoverageThreshold(
+        parsed.coveragePassThreshold,
+        DEFAULTS.coveragePassThreshold,
+      ),
+      coverageWarnThreshold: Math.min(
+        clampCoverageThreshold(
+          parsed.coveragePassThreshold,
+          DEFAULTS.coveragePassThreshold,
+        ),
+        clampCoverageThreshold(
+          parsed.coverageWarnThreshold,
+          DEFAULTS.coverageWarnThreshold,
+        ),
+      ),
       // Missing key follows the default (on). Only an explicit false
       // disables launch scans; a corrupt value does not quietly opt out
       // of a check the Health panel still offers by hand.
@@ -1269,6 +1302,21 @@ function createInterfaceStore() {
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
+    setCoveragePassThreshold: (threshold: number) =>
+      patch((prefs) => {
+        const nextPass = clampCoverageThreshold(threshold, DEFAULTS.coveragePassThreshold);
+        return {
+          coveragePassThreshold: nextPass,
+          coverageWarnThreshold: Math.min(prefs.coverageWarnThreshold, nextPass),
+        };
+      }),
+    setCoverageWarnThreshold: (threshold: number) =>
+      patch((prefs) => {
+        const nextWarn = clampCoverageThreshold(threshold, DEFAULTS.coverageWarnThreshold);
+        return {
+          coverageWarnThreshold: Math.min(nextWarn, prefs.coveragePassThreshold),
+        };
+      }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),

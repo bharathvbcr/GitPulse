@@ -434,7 +434,7 @@ export function formatReviewCommentsForAgent(
 
 export interface ReviewCommentDispatchDeps {
   sendToTerminal: (text: string, checkout?: string) => Promise<boolean>;
-  sendToMavi: (text: string) => void;
+  sendToMavi: (text: string) => void | boolean | Promise<boolean | void>;
 }
 
 export async function dispatchReviewCommentsToAgent(
@@ -467,9 +467,9 @@ export async function dispatchReviewCommentsToAgent(
   const idx = Math.min(Math.max(0, Math.floor(options.batchIndex ?? 0)), batches.length - 1);
   const batch = batches[idx];
   if (options.target === "mavi") {
-    deps.sendToMavi(batch.text);
+    const result = await deps.sendToMavi(batch.text);
     return {
-      sent: true,
+      sent: result !== false,
       text: batch.text,
       includedCount: batch.includedCount,
       omittedCount: batch.omittedCount,

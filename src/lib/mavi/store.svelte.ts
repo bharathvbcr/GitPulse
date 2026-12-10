@@ -21,7 +21,10 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviClient, MAVI_MODES, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { FALLBACK_HARNESSES, harnessForRecord, resolveThreadHarnessMeta } from "./harnesses";
+import { maviPrefs } from "./prefs.svelte";
+import { terminalHolding } from "./terminalGuard";
 import {
   readThreadRecords,
   threadStatus,
@@ -31,7 +34,10 @@ import {
   type ThreadStatus,
 } from "./threads";
 import type {
+  HarnessDescriptor,
   MaviAttachmentDraft,
+  MaviBackend,
+  MaviBackendCapabilities,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -41,6 +47,42 @@ import type {
   ThreadWorkSummary,
   ToolItem,
 } from "./types";
+
+const DEFAULT_LOCAL_MODES: readonly string[] = ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"];
+const DEFAULT_SSH_MODES: readonly string[] = ["inspect", "ask", "edit"];
+
+const FALLBACK_BACKENDS: readonly MaviBackendCapabilities[] = [
+  {
+    backend: "claude",
+    id: "claude",
+    label: "Claude Code",
+    launcher_id: null,
+    installed: true,
+    binary: "claude",
+    supports_local: true,
+    supports_ssh: true,
+    supports_resume: true,
+    supports_live_mode_switch: true,
+    supports_attachments: true,
+    local_modes: DEFAULT_LOCAL_MODES,
+    ssh_modes: DEFAULT_SSH_MODES,
+  },
+  {
+    backend: "codex",
+    id: "codex",
+    label: "Codex",
+    launcher_id: null,
+    installed: true,
+    binary: "codex",
+    supports_local: true,
+    supports_ssh: true,
+    supports_resume: true,
+    supports_live_mode_switch: true,
+    supports_attachments: false,
+    local_modes: DEFAULT_LOCAL_MODES,
+    ssh_modes: DEFAULT_SSH_MODES,
+  },
+];
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
 
@@ -139,6 +181,12 @@ const PANES_KEY = "gitpulse.mavi.panes";
 /** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
 export const MAX_MAVI_PANES = 4;
 
+/** Maximum number of off-pane timelines kept in memory; older ones evict and replay on reopen. */
+export const MAX_OFF_PANE_TIMELINES = 4;
+
+/** Fallback flush interval (ms) when `document.hidden` pauses `requestAnimationFrame`. */
+const HIDDEN_FLUSH_MS = 16;
+
 /** One conversation column: a thread, or the new-thread form when `key` is null. */
 export interface MaviPane {
   readonly id: string;
@@ -187,19 +235,41 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string | null;
+  launcherLabel?: string | null;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
 }
 
+export interface DiffMaviOrigin {
+  readonly threadKey: string;
+  readonly repoPath: string;
+}
+
+export type SendToMaviThreadResult =
+  | { readonly ok: true; readonly mode: "sent"; readonly queued: boolean }
+  | { readonly ok: true; readonly mode: "draft" }
+  | { readonly ok: false; readonly mode: "missing" };
+
+function normalizeRepoPath(path: string): string {
+  return path.replace(/[\\/]+$/, "");
+}
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
+  harnesses = $state<HarnessDescriptor[]>([...FALLBACK_HARNESSES]);
+  harnessesLoaded = $state(false);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
+  backends = $state<MaviBackendCapabilities[]>([...FALLBACK_BACKENDS]);
   /** Messages written while a turn runs, sent in order when it ends. */
   queues = $state<Record<string, string[]>>({});
   /** Attachments queued in strict index lockstep with `queues`. */
@@ -222,14 +292,22 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
+  /** The Mavi thread that handed off to the Diff tab, for one-click return & comment delivery. */
+  diffOrigin = $state<DiffMaviOrigin | null>(null);
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
+  #pendingEntries = new Map<string, MaviEntry[]>();
+  #flushFrame: number | null = null;
+  #flushTimer: ReturnType<typeof setTimeout> | null = null;
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  #suppressFlushOnce = new Set<string>();
+  #steering = new Set<string>();
   #loads = new Map<string, Promise<void>>();
+  #timelineOrder = new Set<string>();
   #init: Promise<void> | null = null;
 
   /**
@@ -262,10 +340,19 @@ class MaviStore {
     }
     // When the host cannot be asked, sessions are left as they were: calling
     // them "not running" would invite a second agent on a live conversation.
+    void this.refreshHarnesses();
     const live = await maviClient.list();
+    void this.refreshBackends();
     const known = new Set(live.map((s) => s.id));
     for (const record of this.records) {
-      if (record.sessionId && !known.has(record.sessionId)) record.sessionId = null;
+      if (record.sessionId && !known.has(record.sessionId)) {
+        delete this.summaries[record.sessionId];
+        this.#pendingEntries.delete(record.sessionId);
+        record.sessionId = null;
+      }
+    }
+    for (const id of Object.keys(this.summaries)) {
+      if (!known.has(id)) delete this.summaries[id];
     }
     for (const summary of live) this.#onSummary(summary);
     this.#persist();
@@ -274,6 +361,89 @@ class MaviStore {
       const record = pane.key ? this.record(pane.key) : undefined;
       if (record) void this.#ensureLoaded(record);
     }
+    if (maviPrefs.autoResumeOnStartup) {
+      void this.#autoResumeSaved();
+    }
+  }
+
+  /**
+   * Opt-in startup auto-resume for idle local and SSH threads with saved
+   * conversation IDs. Enforces one-process-per-conversation (skips threads
+   * moved to or active in a terminal tab), one live local thread per worktree,
+   * the `MAX_LIVE` cap, and `MAVI_SSH_MODES` (while letting the Rust host
+   * enforce `repository_trust` and `bypass` acknowledgement).
+   */
+  async #autoResumeSaved(): Promise<void> {
+    const MAX_LIVE = 12;
+    const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+    const liveLocalRoots = new Set<string>();
+    let liveCount = 0;
+    for (const record of this.records) {
+      const summary = this.summaryOf(record);
+      if (summary && summary.phase !== "ended") {
+        liveCount += 1;
+        if (record.target.kind === "local") liveLocalRoots.add(norm(record.target.root));
+      }
+    }
+    const candidates = [...this.records].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    for (const record of candidates) {
+      if (liveCount >= MAX_LIVE) break;
+      if (record.sessionId || !record.conversationId || record.movedToTerminalAt) continue;
+      if (terminalHolding(record.conversationId)) continue;
+      if (record.target.kind === "ssh" && !MAVI_SSH_MODES.includes(record.mode as MaviModeId)) continue;
+      if (record.target.kind === "local") {
+        const rootKey = norm(record.target.root);
+        if (liveLocalRoots.has(rootKey)) continue;
+      }
+      try {
+        await this.resume(record.key, false);
+        liveCount += 1;
+        if (record.target.kind === "local") liveLocalRoots.add(norm(record.target.root));
+      } catch {
+        // Untrusted repository, unacknowledged bypass, unreachable SSH host, or
+        // missing transcript: leave the thread idle with its cached timeline.
+      }
+    }
+  }
+
+  async refreshBackends(): Promise<MaviBackendCapabilities[]> {
+    try {
+      const list = await maviClient.backends();
+      if (Array.isArray(list) && list.length > 0) {
+        this.backends = list;
+      }
+    } catch {
+      /* keep fallback or last known backend list when host is unavailable */
+    }
+    return this.backends;
+  }
+
+  capabilitiesFor(backend: MaviBackend = "claude", launcherId?: string | null): MaviBackendCapabilities | null {
+    if (backend === "acp") {
+      return (
+        this.backends.find((b) => b.backend === "acp" && b.launcher_id === launcherId) ??
+        this.backends.find((b) => b.backend === "acp") ??
+        null
+      );
+    }
+    return this.backends.find((b) => b.backend === backend) ?? null;
+  }
+
+  async refreshHarnesses(): Promise<HarnessDescriptor[]> {
+    try {
+      const list = await maviClient.harnesses();
+      if (Array.isArray(list) && list.length > 0) {
+        this.harnesses = list;
+        this.harnessesLoaded = true;
+      }
+    } catch {
+      /* keep existing/fallback harnesses when host query is unavailable */
+    }
+    return this.harnesses;
+  }
+
+  harnessOf(record: Pick<ThreadRecord, "harnessId" | "backend" | "launcherId">): HarnessDescriptor {
+    return harnessForRecord(record, this.harnesses);
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -289,7 +459,13 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    return threadStatus(
+      record,
+      this.summaryOf(record),
+      this.timelines[record.key] ?? null,
+      this.isShown(record.key),
+      childTabs.waiting(record.key),
+    );
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -324,6 +500,50 @@ class MaviStore {
     }
   }
 
+  /** Marks `key` as the most recently used timeline in the off-pane LRU cache. */
+  #touchTimeline(key: string): void {
+    this.#timelineOrder.delete(key);
+    this.#timelineOrder.add(key);
+  }
+
+  /**
+   * Evicts the least-recently-used off-pane timelines past `MAX_OFF_PANE_TIMELINES`.
+   * Threads shown in any pane or currently replaying in `#loading` / `#loads` are
+   * never evicted; evicted timelines replay transparently from `maviClient.events`
+   * on reopen, so their frame-batched `#pendingEntries` are dropped with them.
+   */
+  #evictTimelines(): void {
+    const shown = new Set<string>();
+    for (const pane of this.panes) {
+      if (pane.key) shown.add(pane.key);
+    }
+    for (const key of this.#loads.keys()) shown.add(key);
+    const candidates: string[] = [];
+    for (const key of this.#timelineOrder) {
+      if (!(key in this.timelines)) {
+        this.#timelineOrder.delete(key);
+        continue;
+      }
+      if (shown.has(key) || this.#loading.has(key)) continue;
+      candidates.push(key);
+    }
+    for (const key of Object.keys(this.timelines)) {
+      if (!this.#timelineOrder.has(key) && !shown.has(key) && !this.#loading.has(key)) {
+        candidates.unshift(key);
+      }
+    }
+    let excess = candidates.length - MAX_OFF_PANE_TIMELINES;
+    for (const key of candidates) {
+      if (excess <= 0) break;
+      delete this.timelines[key];
+      this.#buffer.delete(key);
+      const record = this.record(key);
+      if (record?.sessionId) this.#pendingEntries.delete(record.sessionId);
+      this.#timelineOrder.delete(key);
+      excess -= 1;
+    }
+  }
+
   /**
    * Shows `key` in a pane and focuses it. A thread already on screen keeps
    * its pane (two composers on one conversation would race each other); else
@@ -334,7 +554,9 @@ class MaviStore {
     const pane = shown ?? (paneId ? this.panes.find((p) => p.id === paneId) : undefined) ?? this.focusedPane;
     pane.key = key;
     this.focusedPaneId = pane.id;
+    this.#touchTimeline(key);
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   focusPane(paneId: string): void {
@@ -368,23 +590,30 @@ class MaviStore {
   closePane(paneId: string): void {
     const index = this.panes.findIndex((p) => p.id === paneId);
     if (index < 0) return;
+    const closedKey = this.panes[index]!.key;
+    if (closedKey) this.#touchTimeline(closedKey);
     if (this.panes.length === 1) {
       this.panes[0]!.key = null;
       this.#persistPanes();
+      this.#evictTimelines();
       return;
     }
     const remaining = this.panes.filter((p) => p.id !== paneId);
     this.panes = remaining;
     if (this.focusedPaneId === paneId) this.focusedPaneId = remaining[Math.min(index, remaining.length - 1)]!.id;
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   /** Points a pane at the new-thread form, leaving the thread it showed running. */
   clearPane(paneId: string): void {
     const pane = this.panes.find((p) => p.id === paneId);
     if (!pane || pane.key === null) return;
+    const prevKey = pane.key;
     pane.key = null;
+    this.#touchTimeline(prevKey);
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   #persist(): void {
@@ -432,6 +661,10 @@ class MaviStore {
         record.lastActivityAt = summary.last_activity_ms;
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (summary.conversation_id && record.conversationId !== summary.conversation_id) {
         record.conversationId = summary.conversation_id;
         changed = true;
@@ -440,14 +673,25 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (Number.isFinite(summary.cost_usd) && summary.cost_usd > (record.costUsd ?? 0)) {
+        record.costUsd = summary.cost_usd;
+        changed = true;
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
-      if (summary.phase === "ended") this.#returnQueue(record.key);
+      if ((summary.phase === "idle" || summary.phase === "ready") && !summary.reconnecting) {
+        if (!this.#suppressFlushOnce.delete(record.key)) {
+          void this.#flushQueue(record.key);
+        }
+      }
+      if (summary.phase === "ended") {
+        this.#suppressFlushOnce.delete(record.key);
+        this.#returnQueue(record.key);
+      }
     }
   }
 
@@ -497,6 +741,64 @@ class MaviStore {
     }
   }
 
+  #applyBufferedEntries(sessionId: string, entries: MaviEntry[]): void {
+    const record = this.recordFor(sessionId);
+    if (!record) return;
+    if (this.#loading.has(record.key)) {
+      const pending = this.#buffer.get(record.key) ?? [];
+      pending.push(...entries);
+      this.#buffer.set(record.key, pending);
+      return;
+    }
+    const timeline = this.timelines[record.key];
+    if (!timeline) return;
+    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+  }
+
+  #flushPendingEntries(): void {
+    if (this.#flushFrame !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.#flushFrame);
+      this.#flushFrame = null;
+    }
+    if (this.#flushTimer !== null) {
+      clearTimeout(this.#flushTimer);
+      this.#flushTimer = null;
+    }
+    if (this.#pendingEntries.size === 0) return;
+    const batch = this.#pendingEntries;
+    this.#pendingEntries = new Map();
+    for (const [sessionId, entries] of batch) {
+      this.#applyBufferedEntries(sessionId, entries);
+    }
+  }
+
+  #flushPendingForSession(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    const entries = this.#pendingEntries.get(sessionId);
+    if (!entries) return;
+    this.#pendingEntries.delete(sessionId);
+    this.#applyBufferedEntries(sessionId, entries);
+  }
+
+  #scheduleEntryFlush(): void {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    if (hidden) {
+      if (this.#flushTimer === null) {
+        this.#flushTimer = setTimeout(() => {
+          this.#flushTimer = null;
+          this.#flushPendingEntries();
+        }, HIDDEN_FLUSH_MS);
+      }
+      return;
+    }
+    if (this.#flushFrame === null) {
+      this.#flushFrame = requestAnimationFrame(() => {
+        this.#flushFrame = null;
+        this.#flushPendingEntries();
+      });
+    }
+  }
+
   #onEntries(sessionId: string, entries: MaviEntry[]): void {
     const record = this.recordFor(sessionId);
     if (!record) return;
@@ -509,6 +811,13 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
+    if (typeof requestAnimationFrame === "function") {
+      const queued = this.#pendingEntries.get(sessionId);
+      if (queued) queued.push(...entries);
+      else this.#pendingEntries.set(sessionId, [...entries]);
+      this.#scheduleEntryFlush();
+      return;
+    }
     for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
   }
 
@@ -518,6 +827,7 @@ class MaviStore {
    */
   async open(key: string, paneId?: string): Promise<void> {
     this.#place(key, paneId);
+    this.#evictTimelines();
     const record = this.record(key);
     if (!record) return;
     if (this.viewing) {
@@ -530,11 +840,28 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    this.#touchTimeline(key);
+    if (this.timelines[key]) {
+      this.#evictTimelines();
+      return;
+    }
+    if (!record.sessionId) {
+      this.timelines[key] = emptyThread();
+      this.#evictTimelines();
+      const live = this.timelines[key]!;
+      try {
+        const cached = await maviClient.cachedEvents(key);
+        const current = this.record(key);
+        // Ignore stale cache hydration if the thread was forgotten or resumed while loading.
+        if (!current || current.sessionId || this.timelines[key] !== live) return;
+        for (const entry of cached) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      } catch {
+        /* cache missing or unreadable: keep empty timeline */
+      }
       return;
     }
     await this.#load(record);
+    this.#evictTimelines();
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -568,31 +895,56 @@ class MaviStore {
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
       if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      if (!this.paneShowing(record.key)) this.#evictTimelines();
     }
   }
 
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
+    const harnessMeta = resolveThreadHarnessMeta({
+      harnessId: options.harnessId,
+      backend: options.backend,
+      launcherId: options.launcherId,
+    });
+    const backend: MaviBackend = harnessMeta.backend;
+    const launcherId = backend === "acp" ? (harnessMeta.launcherId ?? undefined) : undefined;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+    if (backend !== "claude") request.backend = backend;
+    if (launcherId) request.launcherId = launcherId;
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.harnessId || harnessMeta.backend !== "claude") {
+      request.harnessId = harnessMeta.harnessId;
+      request.backend = harnessMeta.backend;
+      if (harnessMeta.launcherId) request.launcherId = harnessMeta.launcherId;
+    }
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const resolvedBackend: MaviBackend = summary.backend ?? backend;
+    const resolvedLauncherId = summary.launcher_id ?? launcherId ?? null;
+    const resolvedLauncherLabel =
+      resolvedBackend === "acp"
+        ? (options.launcherLabel ?? this.capabilitiesFor("acp", resolvedLauncherId)?.label ?? resolvedLauncherId)
+        : null;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend: resolvedBackend,
+      ...(resolvedLauncherId ? { launcherId: resolvedLauncherId } : {}),
+      ...(resolvedLauncherLabel ? { launcherLabel: resolvedLauncherLabel } : {}),
       mode: options.mode,
       model: options.model ?? null,
+      harnessId: harnessMeta.harnessId,
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -602,8 +954,10 @@ class MaviStore {
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
+    this.#touchTimeline(record.key);
     this.#persist();
     this.#place(record.key, paneId);
+    this.#evictTimelines();
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
     try {
@@ -624,26 +978,44 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
+    const harnessMeta = resolveThreadHarnessMeta(record);
+    const backend: MaviBackend = harnessMeta.backend;
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+    if (backend !== "claude") base.backend = backend;
+    if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
+    if (harnessMeta.backend !== "claude" || record.harnessId) {
+      base.harnessId = harnessMeta.harnessId;
+      base.backend = harnessMeta.backend;
+      if (harnessMeta.launcherId) base.launcherId = harnessMeta.launcherId;
+    }
     base.threadKey = key;
     delete this.errors[key];
+    const previousSessionId = record.sessionId;
     const summary = await maviClient.start(base);
+    if (previousSessionId && previousSessionId !== summary.id) {
+      if (!record.conversationId) this.#flushPendingForSession(previousSessionId);
+      else this.#pendingEntries.delete(previousSessionId);
+      delete this.summaries[previousSessionId];
+    }
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
+    this.#touchTimeline(key);
     if (record.conversationId) {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.
       this.timelines[key] = emptyThread();
+      this.#touchTimeline(key);
       await this.#load(record);
     } else {
       if (!this.timelines[key]) this.timelines[key] = emptyThread();
+      this.#touchTimeline(key);
       const timeline = this.timelines[key]!;
       // Sequence numbers, turns and cost restart with the new host session;
       // this run's turns stay above it.
@@ -700,6 +1072,11 @@ class MaviStore {
     if (existing) {
       // The conversation was a Mavi thread before it moved to the terminal.
       record = existing;
+      const previousSessionId = record.sessionId;
+      if (previousSessionId && previousSessionId !== summary.id) {
+        delete this.summaries[previousSessionId];
+        this.#pendingEntries.delete(previousSessionId);
+      }
       record.sessionId = summary.id;
       record.mode = options.mode;
       record.movedToTerminalAt = null;
@@ -712,8 +1089,10 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: "claude",
         mode: options.mode,
         model: null,
+        harnessId: "claude",
         conversationId: options.conversationId.toLowerCase(),
         createdAt: now,
         lastActivityAt: now,
@@ -724,7 +1103,9 @@ class MaviStore {
     }
     this.summaries[summary.id] = summary;
     this.timelines[key] = emptyThread();
+    this.#touchTimeline(key);
     this.#place(key, paneId);
+    this.#evictTimelines();
     await this.#load(this.record(key) ?? record);
     // A thread adopted under a placeholder title takes its first prompt's.
     // Written through the store's own copy: a write to the object passed in
@@ -744,7 +1125,10 @@ class MaviStore {
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
     const summary = this.summaries[record.sessionId];
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+    if (
+      summary &&
+      (summary.phase === "working" || summary.phase === "approval" || summary.phase === "rate_limited" || summary.reconnecting)
+    ) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
@@ -794,7 +1178,9 @@ class MaviStore {
     } else {
       // A thread never opened this run has no timeline: replay it first.
       await this.#ensureLoaded(from);
+      this.#flushPendingForSession(from.sessionId);
       text = buildClientTranscript(this.timelines[fromKey]);
+      this.#evictTimelines();
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
@@ -834,11 +1220,98 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** Edits a queued prompt in place without disturbing its attachments or order. */
+  updateQueued(key: string, index: number, text: string): void {
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const trimmed = text.trim();
+    const atts = this.queuedAttachments[key]?.[index] ?? [];
+    if (!trimmed && atts.length === 0) {
+      this.unqueue(key, index);
+      return;
+    }
+    this.queues[key] = queue.map((item, i) => (i === index ? text : item));
+    this.#saveUnsent();
+  }
+
+  /** Reorders a queued prompt and its lockstep attachments from `fromIndex` to `toIndex`. */
+  moveQueued(key: string, fromIndex: number, toIndex: number): void {
+    const queue = this.queues[key];
+    if (!queue || fromIndex === toIndex) return;
+    if (fromIndex < 0 || fromIndex >= queue.length || toIndex < 0 || toIndex >= queue.length) return;
+    const nextQueue = [...queue];
+    const [movedText] = nextQueue.splice(fromIndex, 1);
+    nextQueue.splice(toIndex, 0, movedText!);
+    this.queues[key] = nextQueue;
+
+    const queuedAtts = this.queuedAttachments[key];
+    if (queuedAtts && queuedAtts.length > 0) {
+      const normalized = queue.map((_, i) => queuedAtts[i] ?? []);
+      const [movedAtts] = normalized.splice(fromIndex, 1);
+      normalized.splice(toIndex, 0, movedAtts!);
+      this.queuedAttachments[key] = normalized;
+    }
+    this.#saveUnsent();
+  }
+
+  /**
+   * Atomically interrupts the running turn via `cmd_mavi_steer` and dispatches
+   * the selected queued item immediately once the host transitions out of
+   * `working`/`approval`. Restores the item to the queue on failure.
+   */
+  async steerQueued(key: string, index: number): Promise<void> {
+    if (this.#steering.has(key)) {
+      throw new Error("A priority steer is already in progress on this thread.");
+    }
+    const record = this.record(key);
+    if (!record?.sessionId) throw new Error("Resume this thread before steering.");
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const text = queue[index]!;
+    const atts = this.queuedAttachments[key]?.[index] ?? [];
+    this.queues[key] = queue.filter((_, i) => i !== index);
+    if (this.queuedAttachments[key]) {
+      this.queuedAttachments[key] = this.queuedAttachments[key]!.filter((_, i) => i !== index);
+    }
+    this.#saveUnsent();
+    this.#steering.add(key);
+    try {
+      const shared = this.sharedContext[key] ?? [];
+      const outgoing = composeWithSharedContext(text, shared);
+      const inputs = toAttachmentInputs(atts);
+      if (inputs.length > 0) await maviClient.steer(record.sessionId, outgoing, inputs);
+      else await maviClient.steer(record.sessionId, outgoing);
+      this.#dropDelivered(key, shared);
+      delete this.errors[key];
+      this.#saveUnsent();
+    } catch (error) {
+      const currentQueue = [...(this.queues[key] ?? [])];
+      const restoreAt = Math.min(index, currentQueue.length);
+      currentQueue.splice(restoreAt, 0, text);
+      this.queues[key] = currentQueue;
+
+      const currentAtts = (this.queuedAttachments[key] ?? []).slice();
+      while (currentAtts.length < currentQueue.length - 1) currentAtts.push([]);
+      currentAtts.splice(restoreAt, 0, atts);
+      this.queuedAttachments[key] = currentAtts;
+
+      this.#saveUnsent();
+      const message = error instanceof Error ? error.message : String(error);
+      this.errors[key] = message;
+      throw error;
+    } finally {
+      this.#steering.delete(key);
+    }
+  }
+
   async #flushQueue(key: string): Promise<void> {
-    if (this.#flushing.has(key)) return;
+    if (this.#flushing.has(key) || this.#steering.has(key)) return;
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;
+    const summary = this.summaryOf(record);
+    if (summary?.phase === "rate_limited") return;
+    if (summary?.reconnecting) return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
@@ -882,14 +1355,16 @@ class MaviStore {
     if (record.mode === mode && (!live || summary?.mode === mode)) return;
     if (live && record.sessionId) {
       const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
-      const existing = this.summaries[updated.id];
-      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
-        this.summaries[updated.id] = updated;
-      }
       const current = this.record(key);
-      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
-        current.mode = updated.mode;
-        this.#persist();
+      if (current && current.sessionId === updated.id) {
+        const existing = this.summaries[updated.id];
+        if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+          this.summaries[updated.id] = updated;
+        }
+        if (this.summaries[updated.id]?.phase !== "ended") {
+          current.mode = updated.mode;
+          this.#persist();
+        }
       }
       return;
     }
@@ -900,6 +1375,36 @@ class MaviStore {
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
+  }
+
+  async resumeRateLimit(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    this.#suppressFlushOnce.delete(key);
+    const updated = await maviClient.resumeRateLimit(record.sessionId);
+    this.#onSummary(updated);
+  }
+
+  async cancelRateLimit(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    // Cancelling auto-resume transitions the session to idle; do not auto-flush
+    // messages that were queued while paused.
+    this.#suppressFlushOnce.add(key);
+    try {
+      const updated = await maviClient.cancelRateLimit(record.sessionId);
+      this.#onSummary(updated);
+    } catch (error) {
+      this.#suppressFlushOnce.delete(key);
+      throw error;
+    }
+  }
+
+  async setAutoResume(key: string, enabled: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.setAutoResume(record.sessionId, enabled);
+    this.#onSummary(updated);
   }
 
   async stop(key: string): Promise<void> {
@@ -916,6 +1421,7 @@ class MaviStore {
     this.summarizing[key] = true;
     delete this.summaryErrors[key];
     try {
+      this.#flushPendingForSession(record.sessionId);
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
       const touched = new Set<string>(summary?.touched ?? []);
@@ -977,6 +1483,7 @@ class MaviStore {
     if (record) {
       childTabs.forget(key);
       void closeThreadChildren(key).catch(() => {});
+      void maviClient.forgetCache(key).catch(() => {});
     }
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
@@ -990,7 +1497,13 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
-    if (record?.sessionId) delete this.summaries[record.sessionId];
+    this.#timelineOrder.delete(key);
+    this.#suppressFlushOnce.delete(key);
+    if (this.diffOrigin?.threadKey === key) this.diffOrigin = null;
+    if (record?.sessionId) {
+      this.#pendingEntries.delete(record.sessionId);
+      delete this.summaries[record.sessionId];
+    }
     let emptied = false;
     for (const pane of this.panes) {
       if (pane.key === key) {
@@ -1008,6 +1521,7 @@ class MaviStore {
     if (!record) return;
     if (!!record.movedToTerminalAt === moved) return;
     record.movedToTerminalAt = moved ? Date.now() : null;
+    if (moved) void maviClient.forgetCache(key).catch(() => {});
     this.#persist();
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
@@ -1060,6 +1574,66 @@ class MaviStore {
       message,
       newWorktree: options.newWorktree === true,
     };
+  }
+
+  /** Records the originating Mavi thread when opening a file in the Diff tab. */
+  setDiffOrigin(threadKey: string, repoPath: string): void {
+    const trimmedKey = threadKey.trim();
+    const trimmedRepo = repoPath.trim();
+    if (!trimmedKey || !trimmedRepo) return;
+    this.diffOrigin = { threadKey: trimmedKey, repoPath: trimmedRepo };
+  }
+
+  clearDiffOrigin(): void {
+    this.diffOrigin = null;
+  }
+
+  /**
+   * Returns an active (non-ended) local Mavi thread matching `repoPath`,
+   * preferring the focused pane's thread and otherwise the most recently active one.
+   */
+  findActiveThreadForRepo(repoPath: string): ThreadRecord | null {
+    const target = normalizeRepoPath(repoPath);
+    if (!target) return null;
+    const isActiveMatch = (record: ThreadRecord): boolean => {
+      if (record.target.kind !== "local") return false;
+      if (normalizeRepoPath(record.target.root) !== target) return false;
+      const summary = this.summaryOf(record);
+      return Boolean(record.sessionId && summary && summary.phase !== "ended");
+    };
+    const open = this.openKey ? this.record(this.openKey) : undefined;
+    if (open && isActiveMatch(open)) return open;
+    let best: ThreadRecord | null = null;
+    for (const record of this.records) {
+      if (!isActiveMatch(record)) continue;
+      if (!best || record.lastActivityAt > best.lastActivityAt) best = record;
+    }
+    return best;
+  }
+
+  /**
+   * Delivers `text` to an existing Mavi thread via `send` when its session is live,
+   * or prefills its composer draft when the thread is ended or delivery fails.
+   */
+  async sendToMaviThread(threadKey: string, text: string): Promise<SendToMaviThreadResult> {
+    const record = this.record(threadKey);
+    if (!record) return { ok: false, mode: "missing" };
+    const trimmed = text.trim();
+    if (!trimmed) return { ok: true, mode: "draft" };
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if (live && summary) {
+      const queued = summary.phase === "working" || summary.phase === "approval";
+      try {
+        await this.send(threadKey, trimmed);
+        return { ok: true, mode: "sent", queued };
+      } catch {
+        // Fall through to prefilling the thread's composer so review feedback is never lost.
+      }
+    }
+    const existing = this.drafts[threadKey]?.trim();
+    this.setDraft(threadKey, existing ? `${existing}\n\n${trimmed}` : trimmed);
+    return { ok: true, mode: "draft" };
   }
 
   /** How many threads need the reader, for the header badge and the dock pill. */

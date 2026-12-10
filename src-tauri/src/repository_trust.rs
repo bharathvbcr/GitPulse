@@ -58,8 +58,9 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
 
 // Record filenames use this so a Rust release that changes
 // `std::collections::hash_map::DefaultHasher` cannot orphan approvals.
@@ -98,11 +99,13 @@ pub const SHARED_DIRECTORY: &str = "REPOSITORY_DIRECTORY_IS_SHARED";
 const MAX_METADATA: u64 = 16 * 1024;
 const MAX_RECORD: u64 = 128 * 1024;
 const MAX_SESSION_GRANTS: usize = 4096;
+/// Upper bound on watcher-vouched trust admission entries cached in memory.
+const MAX_ADMISSION_CACHE_ENTRIES: usize = 256;
 /// How many directory entries one migration pass examines. The rest are left
 /// in place and logged; dual-read still finds them.
 const MAX_MIGRATION_ENTRIES: usize = 4096;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct DirectoryIdentity {
     path: PathBuf,
     created_ns: u128,
@@ -689,6 +692,357 @@ pub(crate) fn persistent_root_for_test() -> PathBuf {
     persistent_root().expect("the hermetic store")
 }
 
+const STORE_RECORD_CACHE_CAPACITY: usize = 256;
+const STORE_ABSENCE_CACHE_CAPACITY: usize = 256;
+const YOUNG_FILE_WINDOW_NS: u128 = 3_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreFileStamp {
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+    inode: u64,
+    len: u64,
+    mtime_ns: u128,
+    ctime_ns: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreDirStamp {
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+    inode: u64,
+    mtime_ns: u128,
+    ctime_ns: u128,
+}
+
+#[derive(Clone)]
+enum CachedStoreRecord {
+    Grant(Grant),
+    LegacyIdentity(Identity),
+    AlwaysAsk(always_ask::Record),
+    Folder(folder::Record),
+}
+
+#[derive(Default)]
+struct StoreCache {
+    records: HashMap<PathBuf, (StoreFileStamp, CachedStoreRecord)>,
+    absent: HashMap<PathBuf, StoreDirStamp>,
+}
+
+fn store_cache() -> &'static Mutex<StoreCache> {
+    static CACHE: OnceLock<Mutex<StoreCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn invalidate_store_cache() {
+    let mut guard = store_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.records.clear();
+    guard.absent.clear();
+}
+
+#[cfg(test)]
+static STORE_JSON_READ_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn store_json_read_count() -> usize {
+    STORE_JSON_READ_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn inert_assess_count() -> usize {
+    inert::assess_count()
+}
+
+#[cfg(unix)]
+fn store_inode_of(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(meta)
+}
+
+#[cfg(windows)]
+fn store_inode_of(meta: &fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    meta.creation_time()
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn store_inode_of(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+fn store_mtime_ns_of(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(unix)]
+fn store_ctime_ns_of(meta: &fs::Metadata) -> u128 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(secs) = u128::try_from(meta.ctime()) else {
+        return 0;
+    };
+    let Ok(nanos) = u128::try_from(meta.ctime_nsec()) else {
+        return 0;
+    };
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+#[cfg(not(unix))]
+fn store_ctime_ns_of(_meta: &fs::Metadata) -> u128 {
+    0
+}
+
+fn store_file_stamp_of(meta: &fs::Metadata) -> StoreFileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    StoreFileStamp {
+        #[cfg(unix)]
+        uid: meta.uid(),
+        #[cfg(unix)]
+        mode: meta.mode(),
+        inode: store_inode_of(meta),
+        len: meta.len(),
+        mtime_ns: store_mtime_ns_of(meta),
+        ctime_ns: store_ctime_ns_of(meta),
+    }
+}
+
+fn store_dir_stamp_of(meta: &fs::Metadata) -> StoreDirStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    StoreDirStamp {
+        #[cfg(unix)]
+        uid: meta.uid(),
+        #[cfg(unix)]
+        mode: meta.mode(),
+        inode: store_inode_of(meta),
+        mtime_ns: store_mtime_ns_of(meta),
+        ctime_ns: store_ctime_ns_of(meta),
+    }
+}
+
+fn store_stamp_is_young(mtime_ns: u128, ctime_ns: u128) -> bool {
+    if mtime_ns == 0 {
+        return true;
+    }
+    #[cfg(unix)]
+    if ctime_ns == 0 {
+        return true;
+    }
+    let newest = mtime_ns.max(ctime_ns);
+    crate::engine::ref_cache::wall_now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(true, |now| {
+            let now_ns = now.as_nanos();
+            newest > now_ns || now_ns.saturating_sub(newest) < YOUNG_FILE_WINDOW_NS
+        })
+}
+
+fn dir_stamp_if_aged(root: &Path) -> Option<StoreDirStamp> {
+    let meta = fs::symlink_metadata(root).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let stamp = store_dir_stamp_of(&meta);
+    (!store_stamp_is_young(stamp.mtime_ns, stamp.ctime_ns)).then_some(stamp)
+}
+
+fn read_record_text_with_meta(path: &Path) -> Result<(String, fs::Metadata), CommandError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Repository trust record is not a regular file".into());
+    }
+    let mut text = String::new();
+    file.take(MAX_RECORD + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_RECORD {
+        return Err(format!("File exceeds {MAX_RECORD} bytes: {}", path.display()).into());
+    }
+    Ok((text, meta))
+}
+
+fn stored_cached<T: serde::de::DeserializeOwned + Clone>(
+    root_stamp: Option<StoreDirStamp>,
+    path: &Path,
+    extract: impl Fn(&CachedStoreRecord) -> Option<T>,
+    wrap: impl FnOnce(T) -> CachedStoreRecord,
+) -> Result<Option<T>, CommandError> {
+    if let Some(dir_stamp) = root_stamp {
+        let guard = store_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.absent.get(path) == Some(&dir_stamp) {
+            return Ok(None);
+        }
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir_stamp) = root_stamp {
+                let mut guard = store_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.records.remove(path);
+                if guard.absent.len() >= STORE_ABSENCE_CACHE_CAPACITY {
+                    guard.absent.clear();
+                }
+                guard.absent.insert(path.to_path_buf(), dir_stamp);
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("Cannot read repository trust: {error}").into()),
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            return Err("Repository trust record is not a regular file".into());
+        }
+        Ok(metadata) => metadata,
+    };
+    let stamp = store_file_stamp_of(&meta);
+    if !store_stamp_is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        let guard = store_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((seen, record)) = guard.records.get(path) {
+            if *seen == stamp {
+                if let Some(value) = extract(record) {
+                    return Ok(Some(value));
+                }
+            }
+        }
+    }
+    let (text, opened_meta) = read_record_text_with_meta(path)?;
+    #[cfg(test)]
+    STORE_JSON_READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let value: T =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid repository trust record: {e}"))?;
+    let opened_stamp = store_file_stamp_of(&opened_meta);
+    if !store_stamp_is_young(opened_stamp.mtime_ns, opened_stamp.ctime_ns) {
+        let mut guard = store_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.absent.remove(path);
+        if guard.records.len() >= STORE_RECORD_CACHE_CAPACITY {
+            guard.records.clear();
+        }
+        guard
+            .records
+            .insert(path.to_path_buf(), (opened_stamp, wrap(value.clone())));
+    }
+    Ok(Some(value))
+}
+
+fn stored_grant_cached(
+    root_stamp: Option<StoreDirStamp>,
+    path: &Path,
+) -> Result<Option<Grant>, CommandError> {
+    stored_cached(
+        root_stamp,
+        path,
+        |rec| match rec {
+            CachedStoreRecord::Grant(grant) => Some(grant.clone()),
+            _ => None,
+        },
+        CachedStoreRecord::Grant,
+    )
+}
+
+fn stored_legacy_cached(
+    root_stamp: Option<StoreDirStamp>,
+    path: &Path,
+) -> Result<Option<Identity>, CommandError> {
+    stored_cached(
+        root_stamp,
+        path,
+        |rec| match rec {
+            CachedStoreRecord::LegacyIdentity(id) => Some(id.clone()),
+            _ => None,
+        },
+        CachedStoreRecord::LegacyIdentity,
+    )
+}
+
+fn stored_always_ask_cached(
+    root_stamp: Option<StoreDirStamp>,
+    path: &Path,
+) -> Result<Option<always_ask::Record>, CommandError> {
+    stored_cached(
+        root_stamp,
+        path,
+        |rec| match rec {
+            CachedStoreRecord::AlwaysAsk(record) => Some(record.clone()),
+            _ => None,
+        },
+        CachedStoreRecord::AlwaysAsk,
+    )
+}
+
+fn stored_folder_cached(
+    root_stamp: Option<StoreDirStamp>,
+    path: &Path,
+) -> Result<Option<folder::Record>, CommandError> {
+    stored_cached(
+        root_stamp,
+        path,
+        |rec| match rec {
+            CachedStoreRecord::Folder(record) => Some(record.clone()),
+            _ => None,
+        },
+        CachedStoreRecord::Folder,
+    )
+}
+
+/// Scan-scoped deduplication for [`inert::assess`] across linked worktrees
+/// sharing a common Git directory during one worktree scan pass.
+///
+/// Never shared across separate calls or scans: each `list_worktrees_scanned`
+/// pass creates a fresh instance and drops it when the pass ends. Per-worktree
+/// checks (`inert::embedded`, `.gitmodules`, stamped `index_shape_supported`,
+/// and post-inert checkout membership) still run for every worktree.
+type InertAssessmentCell = Arc<OnceLock<Result<(), inert::NotInert>>>;
+
+#[derive(Default)]
+pub(crate) struct InertPassCache {
+    entries: Mutex<HashMap<PathBuf, InertAssessmentCell>>,
+}
+
+impl InertPassCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn assess_common(&self, common: &Path) -> Result<(), inert::NotInert> {
+        let cell = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                guard
+                    .entry(common.to_path_buf())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        cell.get_or_init(|| inert::assess(common)).clone()
+    }
+}
+
 /// Reads a stored record, refusing anything that is not a plain regular file.
 fn stored<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, CommandError> {
     match fs::symlink_metadata(path) {
@@ -755,16 +1109,27 @@ fn legacy_persistent_root() -> Option<PathBuf> {
 /// Once `primary` (`Waylode/repository-trust-v1`) exists — via migration or a
 /// Waylode grant/revoke — it is strictly authoritative so revoking a repository
 /// in Waylode can never be bypassed by a stale record in `GitPulse/`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_grant_with_fallback(
     primary: &Path,
     legacy: Option<&Path>,
     current: &Identity,
 ) -> Result<TrustScope, CommandError> {
+    read_grant_with_fallback_cached(primary, dir_stamp_if_aged(primary), legacy, current)
+}
+
+fn read_grant_with_fallback_cached(
+    primary: &Path,
+    primary_stamp: Option<StoreDirStamp>,
+    legacy: Option<&Path>,
+    current: &Identity,
+) -> Result<TrustScope, CommandError> {
     if primary.exists() {
-        return read_grant(primary, current);
+        return read_grant_cached(primary, primary_stamp, current);
     }
     if let Some(legacy_root) = legacy.filter(|p| *p != primary && p.is_dir()) {
-        return read_grant(legacy_root, current);
+        let legacy_stamp = dir_stamp_if_aged(legacy_root);
+        return read_grant_cached(legacy_root, legacy_stamp, current);
     }
     Ok(TrustScope::None)
 }
@@ -806,20 +1171,6 @@ fn legacy_records(root: &Path, checkout: &Path) -> Vec<PathBuf> {
         legacy_record(root, checkout),
         root.join(format!("{:016x}.json", default_hasher_digest(checkout))),
     )
-}
-
-/// Reads the stable filename first. A damaged stable record fails closed;
-/// the previous `DefaultHasher` name is only used when the stable one is absent.
-fn stored_first<T: serde::de::DeserializeOwned>(
-    paths: &[PathBuf],
-) -> Result<Option<T>, CommandError> {
-    for path in paths {
-        match stored::<T>(path)? {
-            Some(value) => return Ok(Some(value)),
-            None => continue,
-        }
-    }
-    Ok(None)
 }
 
 fn persisted_difference(saved: &DirectoryIdentity, live: &DirectoryIdentity) -> Option<String> {
@@ -894,15 +1245,31 @@ fn warn_legacy_mismatch(saved: &Identity, current: &Identity) {
 }
 
 fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandError> {
-    if let Some(grant) = stored_first::<Grant>(&repository_records(root, &current.common_dir.path))?
-    {
-        if covers(&grant, current) {
-            return Ok(TrustScope::Repository);
+    read_grant_cached(root, dir_stamp_if_aged(root), current)
+}
+
+fn read_grant_cached(
+    root: &Path,
+    root_stamp: Option<StoreDirStamp>,
+    current: &Identity,
+) -> Result<TrustScope, CommandError> {
+    for path in repository_records(root, &current.common_dir.path) {
+        if let Some(grant) = stored_grant_cached(root_stamp, &path)? {
+            if covers(&grant, current) {
+                return Ok(TrustScope::Repository);
+            }
+            warn_grant_mismatch(&grant, current);
+            break;
         }
-        warn_grant_mismatch(&grant, current);
     }
-    let Some(saved) = stored_first::<Identity>(&legacy_records(root, &current.checkout.path))?
-    else {
+    let mut saved = None;
+    for path in legacy_records(root, &current.checkout.path) {
+        if let Some(identity) = stored_legacy_cached(root_stamp, &path)? {
+            saved = Some(identity);
+            break;
+        }
+    }
+    let Some(saved) = saved else {
         return Ok(TrustScope::None);
     };
     // Exactly the checkout this record named. Reporting it as `Checkout`
@@ -918,10 +1285,143 @@ fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandErro
 }
 
 /// What reaches a checkout, and what the answer was built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Resolution {
     scope: TrustScope,
     always_ask: bool,
     not_inert: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AdmissionKey {
+    store_root: PathBuf,
+    common_dir: DirectoryIdentity,
+    git_dir: DirectoryIdentity,
+    checkout: DirectoryIdentity,
+}
+
+struct AdmissionVouchers {
+    store: (crate::watcher::vouch::Voucher, u64),
+    common_dir: (crate::watcher::vouch::Voucher, u64),
+    git_dir: (crate::watcher::vouch::Voucher, u64),
+    checkout: (crate::watcher::vouch::Voucher, u64),
+}
+
+impl AdmissionVouchers {
+    fn pairs(&self) -> [&(crate::watcher::vouch::Voucher, u64); 4] {
+        [&self.store, &self.common_dir, &self.git_dir, &self.checkout]
+    }
+
+    fn matches_and_vouches(&self, live: &Self, now: Instant) -> bool {
+        self.pairs().into_iter().zip(live.pairs()).all(
+            |((cached_v, cached_e), (live_v, live_e))| {
+                cached_v.same_watch(live_v)
+                    && *cached_e == *live_e
+                    && cached_v.vouches_trust(*cached_e, now)
+            },
+        )
+    }
+
+    fn still_vouches(&self, now: Instant) -> bool {
+        self.pairs()
+            .into_iter()
+            .all(|(voucher, epoch)| voucher.vouches_trust(*epoch, now))
+    }
+}
+
+struct CachedAdmission {
+    resolution: Resolution,
+    vouchers: AdmissionVouchers,
+    cached_at: Instant,
+}
+
+static ADMISSION_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static ADMISSION_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static ADMISSION_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn admission_cache_stats_for_test() -> (u64, u64) {
+    (
+        ADMISSION_CACHE_HITS.load(Ordering::Relaxed),
+        ADMISSION_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+fn admission_cache() -> &'static Mutex<HashMap<AdmissionKey, CachedAdmission>> {
+    static CACHE: OnceLock<Mutex<HashMap<AdmissionKey, CachedAdmission>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Immediately invalidates all cached trust admissions for the repository
+/// identified by `common_dir` (and bumps the generation so any in-flight
+/// resolution cannot populate a stale entry).
+pub(super) fn invalidate_admission_cache_for_repo(common_dir: &Path) {
+    ADMISSION_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let mut cache = admission_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|key, _| key.common_dir.path != common_dir);
+}
+
+/// Immediately invalidates every cached trust admission (used on folder-trust
+/// updates or revocations whose repository identity could not be resolved).
+pub(super) fn invalidate_all_admission_cache() {
+    ADMISSION_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let mut cache = admission_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clear();
+}
+
+/// Captures live recursive watch vouchers and exact epochs covering the
+/// persistent trust store, `<common>`, `<git_dir>`, and `<checkout>`.
+/// Returns `None` if the trust store does not exist yet or any of the four
+/// paths lacks a live, non-overflowed recursive voucher.
+fn capture_admission_vouchers(
+    store_root: &Path,
+    current: &Identity,
+    now: Instant,
+) -> Option<(PathBuf, AdmissionVouchers)> {
+    let canonical_store = store_root.canonicalize().ok()?;
+    let store_v = crate::watcher::vouch::voucher_covering(&canonical_store)?;
+    let store_e = store_v.trust_epoch(now)?;
+    let common_v = crate::watcher::vouch::voucher_covering(&current.common_dir.path)?;
+    let common_e = common_v.trust_epoch(now)?;
+    let git_v = crate::watcher::vouch::voucher_covering(&current.git_dir.path)?;
+    let git_e = git_v.trust_epoch(now)?;
+    let checkout_v = crate::watcher::vouch::voucher_covering(&current.checkout.path)?;
+    let checkout_e = checkout_v.trust_epoch(now)?;
+    Some((
+        canonical_store,
+        AdmissionVouchers {
+            store: (store_v, store_e),
+            common_dir: (common_v, common_e),
+            git_dir: (git_v, git_e),
+            checkout: (checkout_v, checkout_e),
+        },
+    ))
+}
+
+fn insert_cached_admission(key: AdmissionKey, entry: CachedAdmission, now: Instant) {
+    let mut cache = admission_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_ADMISSION_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, existing| existing.vouchers.still_vouches(now));
+        if cache.len() >= MAX_ADMISSION_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, existing)| existing.cached_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+    }
+    cache.insert(key, entry);
 }
 
 /// The order is the policy. A person's explicit approval, in this process or
@@ -938,6 +1438,13 @@ struct Resolution {
 /// `config.worktree` lives outside anything examined here. Membership is read
 /// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
+    resolve_with_inert_memo(current, None)
+}
+
+fn resolve_with_inert_memo(
+    current: &Identity,
+    inert_memo: Option<&InertPassCache>,
+) -> Result<Resolution, CommandError> {
     let session = sessions()
         .lock()
         .map_err(|_| "Repository trust state is unavailable")?
@@ -951,16 +1458,79 @@ fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     if session.is_some_and(|grant| covers(&grant, current)) {
         return Ok(done(TrustScope::Repository));
     }
-    resolve_in(
-        &persistent_root()?,
-        legacy_persistent_root().as_deref(),
+    let primary = persistent_root()?;
+    let legacy = legacy_persistent_root();
+    let now = Instant::now();
+    let gen_before = ADMISSION_CACHE_GENERATION.load(Ordering::Acquire);
+    let live = capture_admission_vouchers(&primary, current, now);
+    if let Some((canonical_store, live_vouchers)) = &live {
+        let key = AdmissionKey {
+            store_root: canonical_store.clone(),
+            common_dir: current.common_dir.clone(),
+            git_dir: current.git_dir.clone(),
+            checkout: current.checkout.clone(),
+        };
+        let mut cache = admission_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&key) {
+            if entry.vouchers.matches_and_vouches(live_vouchers, now) {
+                #[cfg(test)]
+                ADMISSION_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry.resolution.clone());
+            }
+            cache.remove(&key);
+        }
+    }
+    #[cfg(test)]
+    ADMISSION_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    if primary.is_dir() {
+        crate::watcher::scan_watch::want_trust_dir(&primary);
+    }
+    crate::watcher::scan_watch::want_trust_dir(&current.common_dir.path);
+    if !current.git_dir.path.starts_with(&current.common_dir.path) {
+        crate::watcher::scan_watch::want_trust_dir(&current.git_dir.path);
+    }
+    let resolution = resolve_in_with_memo(
+        &primary,
+        legacy.as_deref(),
         current,
-    )
+        &member_of_repository,
+        inert_memo,
+    )?;
+    // A scan pass's inert memo may hold verdicts read before these vouchers
+    // were captured, so only a memo-free resolution feeds the process-wide
+    // admission cache.
+    let live = if inert_memo.is_none() { live } else { None };
+    if let Some((canonical_store, live_vouchers)) = live {
+        let after = Instant::now();
+        if ADMISSION_CACHE_GENERATION.load(Ordering::Acquire) == gen_before
+            && live_vouchers.still_vouches(after)
+        {
+            let key = AdmissionKey {
+                store_root: canonical_store,
+                common_dir: current.common_dir.clone(),
+                git_dir: current.git_dir.clone(),
+                checkout: current.checkout.clone(),
+            };
+            insert_cached_admission(
+                key,
+                CachedAdmission {
+                    resolution: resolution.clone(),
+                    vouchers: live_vouchers,
+                    cached_at: after,
+                },
+                after,
+            );
+        }
+    }
+    Ok(resolution)
 }
 
 /// [`resolve`] after the session table: the store under `root`, with the
 /// pre-rename `legacy` store read exactly as [`read_grant_with_fallback`] reads
 /// it. The folder and always-ask records only ever existed under `root`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_in(
     root: &Path,
     legacy: Option<&Path>,
@@ -972,7 +1542,7 @@ fn resolve_in(
 /// [`resolve_in`] with the membership read passed in, so a test can move the
 /// filesystem between two of its reads.
 ///
-/// Membership is read at each rung that admits on it: by [`folder::covering`]
+/// Membership is read at each rung that admits on it: by [`folder::covering_cached`]
 /// (on entry, and again when a folder admits) and once more after the inert
 /// test, whose own reads take time a rename can use. The last read is the
 /// answer. A checkout that stops being a member after that last read is outside
@@ -986,12 +1556,23 @@ fn resolve_in_with(
     current: &Identity,
     member: &dyn Fn(&Identity) -> bool,
 ) -> Result<Resolution, CommandError> {
+    resolve_in_with_memo(root, legacy, current, member, None)
+}
+
+fn resolve_in_with_memo(
+    root: &Path,
+    legacy: Option<&Path>,
+    current: &Identity,
+    member: &dyn Fn(&Identity) -> bool,
+    inert_memo: Option<&InertPassCache>,
+) -> Result<Resolution, CommandError> {
     let done = |scope| Resolution {
         scope,
         always_ask: false,
         not_inert: None,
     };
-    let granted = match read_grant_with_fallback(root, legacy, current) {
+    let root_stamp = dir_stamp_if_aged(root);
+    let granted = match read_grant_with_fallback_cached(root, root_stamp, legacy, current) {
         Ok(granted) => granted,
         // A record that is there and cannot be read is not "no record": reading
         // it again fails the same way, so propagating the error would leave the
@@ -1016,23 +1597,32 @@ fn resolve_in_with(
     if granted.runs_code() {
         return Ok(done(granted));
     }
-    if always_ask::recorded(root, current)? {
+    if always_ask::recorded_cached(root, root_stamp, current)? {
         return Ok(Resolution {
             scope: TrustScope::None,
             always_ask: true,
             not_inert: None,
         });
     }
-    match folder::covering(root, current, member)? {
+    match folder::covering_cached(root, root_stamp, current, member)? {
         folder::Cover::Folder => return Ok(done(TrustScope::Folder)),
         folder::Cover::NotMember => return Ok(done(TrustScope::None)),
         folder::Cover::Uncovered => {}
     }
-    let inert = inert::assess_repository(
-        &current.common_dir.path,
-        &current.git_dir.path,
-        &current.checkout.path,
-    );
+    let inert = match inert_memo {
+        Some(memo) => memo.assess_common(&current.common_dir.path).and_then(|()| {
+            inert::embedded(
+                &current.common_dir.path,
+                &current.git_dir.path,
+                &current.checkout.path,
+            )
+        }),
+        None => inert::assess_repository(
+            &current.common_dir.path,
+            &current.git_dir.path,
+            &current.checkout.path,
+        ),
+    };
     // Read again once the inert test's reads are done, whatever it found. A
     // checkout that is no longer a member is refused as a non-member is before
     // the reads: inert or not, it is not admitted, and a failing inert test on
@@ -1409,6 +1999,15 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
 }
 
+/// [`require_git_safe`] with scan-scoped deduplication of `inert::assess`
+/// across linked worktrees sharing a common Git directory during one pass.
+pub(crate) fn require_git_safe_in_pass(
+    repo: &Path,
+    pass: &InertPassCache,
+) -> Result<(), CommandError> {
+    require_identified_with_memo(repo, &|_| true, Some(pass)).map(|_| ())
+}
+
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {
@@ -1664,8 +2263,16 @@ fn require_identified_with(
     repo: &Path,
     inert_enough: &dyn Fn(&Identity) -> bool,
 ) -> Result<Identity, CommandError> {
+    require_identified_with_memo(repo, inert_enough, None)
+}
+
+fn require_identified_with_memo(
+    repo: &Path,
+    inert_enough: &dyn Fn(&Identity) -> bool,
+    inert_memo: Option<&InertPassCache>,
+) -> Result<Identity, CommandError> {
     let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
-    let resolution = resolve(&current)?;
+    let resolution = resolve_with_inert_memo(&current, inert_memo)?;
     if resolution.scope.runs_code()
         || (resolution.scope == TrustScope::Inert && inert_enough(&current))
     {
@@ -1976,6 +2583,8 @@ fn publish_locked<T: Serialize>(root: &Path, path: &Path, current: &T) -> Result
                 log::warn!("Cannot remove incomplete trust record: {error}");
             }
         }
+    } else {
+        invalidate_store_cache();
     }
     result
 }
@@ -2026,6 +2635,8 @@ fn grant_as(
         admit_session_grant(&mut grants, granted)
     };
     if result.is_ok() {
+        invalidate_store_cache();
+        invalidate_admission_cache_for_repo(&repository_path);
         // After the write, so a grant that did not land is not logged as one.
         log::info!(
             target: "trust",
@@ -2573,6 +3184,9 @@ fn materialize_from_legacy_if_needed(
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(&staging);
+        } else {
+            invalidate_store_cache();
+            invalidate_all_admission_cache();
         }
         result
     })
@@ -2611,10 +3225,21 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         .retain(|key, grant| {
             Some(key.as_path()) != repository.as_deref() && grant.approved.path != repo
         });
+    if let Some(repo_common) = repository.as_deref() {
+        invalidate_admission_cache_for_repo(repo_common);
+    } else {
+        invalidate_all_admission_cache();
+    }
     with_store_lock(root, || {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)
     })?;
+    invalidate_store_cache();
+    if let Some(repo_common) = repository.as_deref() {
+        invalidate_admission_cache_for_repo(repo_common);
+    } else {
+        invalidate_all_admission_cache();
+    }
     log::info!(
         target: "trust",
         "repository trust revoked (now always asks): repository={}",

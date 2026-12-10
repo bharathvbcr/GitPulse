@@ -6,7 +6,7 @@ use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -28,12 +28,39 @@ pub struct RepoFileWatcher {
     overflow: Arc<AtomicBool>,
     /// A second sender on `receiver`, kept so that something other than the
     /// native callback can wake whoever is blocked on it (see
-    /// [`Self::waker`]). It also means the receiver no longer disconnects when
-    /// the backend dies; [`Self::backend_alive`] is how that is noticed.
+    /// [`Self::waker`]). When the last native callback drops its
+    /// [`CallbackLifeGuard`], the drop guard wakes this channel immediately so
+    /// the blocked loop exits with `WatchLoopExit::EventStreamClosed`.
     wake: SyncSender<Result<Event, notify::Error>>,
+    /// Number of live native callbacks currently attached to this watcher.
+    /// Reaches zero when the native backend drops its callback (unexpectedly
+    /// or via shutdown), triggering an immediate wake on `wake`.
+    active_callbacks: Arc<AtomicUsize>,
     /// Shared with the native callback, which filters with it; the debounce
     /// loop publishes the ignore rules it classifies with (see [`super::filter`]).
     filter: Arc<EventFilter>,
+}
+
+/// Drop guard owned by each native callback closure.
+///
+/// Holds a clone of the `lifetime` sender (whose final disconnect is the
+/// shutdown receipt) and decrements `active_callbacks` on drop. When the last
+/// active callback drops (`1 -> 0`), it wakes the blocked watch loop through
+/// `wake` so the loop exits immediately instead of waiting for a periodic
+/// heartbeat timer. Overlapping re-registrations bump `active_callbacks` from
+/// `1 -> 2 -> 1`, so swapping streams never triggers a spurious wake.
+struct CallbackLifeGuard {
+    _life: Sender<()>,
+    active_callbacks: Arc<AtomicUsize>,
+    wake: SyncSender<Result<Event, notify::Error>>,
+}
+
+impl Drop for CallbackLifeGuard {
+    fn drop(&mut self) {
+        if self.active_callbacks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.wake.try_send(Ok(Event::new(EventKind::Other)));
+        }
+    }
 }
 
 /// What the native callback does with an event, and what a re-registration
@@ -158,6 +185,12 @@ pub(crate) struct Registration {
     /// before the watcher is dropped, or the disconnect that says the backend
     /// has released its callbacks never arrives.
     lifetime: Mutex<Option<Sender<()>>>,
+    /// Shared count of live native callbacks; decremented by
+    /// [`CallbackLifeGuard::drop`].
+    active_callbacks: Arc<AtomicUsize>,
+    /// Channel waker handed to each [`CallbackLifeGuard`] so callback teardown
+    /// immediately wakes the blocked watch loop.
+    wake: SyncSender<Result<Event, notify::Error>>,
     /// Serialises plan-then-install, so two threads do not plan against each
     /// other's stale view. Never taken by [`Self::widen_for_evidence`].
     refresh_lock: Mutex<()>,
@@ -172,6 +205,10 @@ struct BuiltWatcher {
 }
 
 impl Registration {
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.target.git_dir
+    }
+
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
         let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
@@ -251,12 +288,19 @@ impl Registration {
             let msg = "the watch has been shut down".to_string();
             (notify::Error::generic(&msg), msg)
         })?;
+        self.active_callbacks.fetch_add(1, Ordering::AcqRel);
+        let life_guard = CallbackLifeGuard {
+            _life: life,
+            active_callbacks: Arc::clone(&self.active_callbacks),
+            wake: self.wake.clone(),
+        };
         let forwarder = Arc::clone(&self.forwarder);
         let mut watcher = RecommendedWatcher::new(
             move |res| {
-                // The sender's lifetime follows every native callback owner.
-                // It is never sent to: disconnect is the shutdown receipt.
-                std::hint::black_box(&life);
+                // The guard's lifetime follows every native callback owner:
+                // dropping it signals immediate wake when the last callback
+                // exits and disconnects the shutdown receipt channel.
+                std::hint::black_box(&life_guard);
                 #[cfg(all(test, target_os = "macos"))]
                 forwarder.filter.count_callback();
                 forwarder.deliver(res);
@@ -298,6 +342,8 @@ impl Registration {
         target: Target,
         forwarder: Arc<Forwarder>,
         lifetime: Sender<()>,
+        active_callbacks: Arc<AtomicUsize>,
+        wake: SyncSender<Result<Event, notify::Error>>,
         scope: WatchScope,
     ) -> Result<Arc<Self>, String> {
         let filter = Arc::clone(&forwarder.filter);
@@ -322,6 +368,8 @@ impl Registration {
             target,
             forwarder,
             lifetime: Mutex::new(Some(lifetime)),
+            active_callbacks,
+            wake,
             refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 watcher: None,
@@ -817,19 +865,21 @@ impl RepoFileWatcher {
         self.wake.clone()
     }
 
-    /// False once the native backend has released its callback, which is what
-    /// the channel's disconnecting used to say before it had a second sender.
-    /// A watcher whose backend was shut down on purpose is not alive either.
+    /// False once the native backend has released its callback (either
+    /// unexpectedly or via shutdown). When the last callback drops,
+    /// [`CallbackLifeGuard`] immediately wakes the event channel so the loop
+    /// observes this without polling on a heartbeat timer.
     pub(crate) fn backend_alive(&self) -> bool {
-        !matches!(
-            self.retired.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        )
+        self.active_callbacks.load(Ordering::Acquire) > 0
+            && !matches!(
+                self.retired.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            )
     }
 
     #[cfg(test)]
     pub(crate) fn simulate_overflow(&self) {
-        self.overflow.store(true, Ordering::Release);
+        self.filter.skip().note_overflow();
     }
 
     /// True once if events were dropped because the queue was full since the
@@ -982,8 +1032,8 @@ impl RepoFileWatcher {
 
         let (tx, rx) = sync_channel(EVENT_QUEUE_CAPACITY);
         let wake = tx.clone();
-        let overflow = Arc::new(AtomicBool::new(false));
         let (lifetime, retired) = channel::<()>();
+        let active_callbacks = Arc::new(AtomicUsize::new(0));
 
         let mut internal_roots = vec![git_dir.to_path_buf()];
         if let Some(common) = common_dir {
@@ -993,6 +1043,7 @@ impl RepoFileWatcher {
         }
         let root = worktree_root.filter(|root| *root != git_dir);
         let filter = EventFilter::new(root, internal_roots, root_mode);
+        let overflow = filter.skip().overflow_flag();
         let forwarder = Arc::new(Forwarder {
             tx,
             overflow: Arc::clone(&overflow),
@@ -1007,7 +1058,14 @@ impl RepoFileWatcher {
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(
+            target,
+            forwarder,
+            lifetime,
+            Arc::clone(&active_callbacks),
+            wake.clone(),
+            scope,
+        )?;
 
         Ok(Self {
             registration,
@@ -1015,6 +1073,7 @@ impl RepoFileWatcher {
             receiver: rx,
             overflow,
             wake,
+            active_callbacks,
             filter,
         })
     }

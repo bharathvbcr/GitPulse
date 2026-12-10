@@ -1,8 +1,18 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
-  import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
-  import type { CoverageReport } from "../coverage/types";
+  import {
+    formatCoverageAgentPrompt,
+    type CoverageExclusionNotice,
+    type CoverageAgentFocus,
+    type FailedCoverageScript,
+  } from "../coverage/report";
+  import {
+    coverageSessionVerification,
+    describeAgentVerification,
+  } from "../coverage/agentVerification";
+  import type { CoverageDeltaSummary } from "../coverage/delta";
+  import type { CoverageReport, DiffCoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
@@ -11,18 +21,51 @@
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let {
+    repoPath,
+    report,
+    exclusions = [],
+    scanFailed = false,
+    scanError = null,
+    unsuccessfulScripts = [],
+    delta = null,
+    focus,
+    selectedScope = $bindable(false),
+    diffCoverage = null,
+    diffScope = $bindable(false),
+    onRescan,
+    onAgentLaunch,
+    scanning = false,
+  }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
     scanFailed?: boolean;
+    scanError?: string | null;
+    unsuccessfulScripts?: readonly FailedCoverageScript[];
+    delta?: CoverageDeltaSummary | null;
     focus?: CoverageAgentFocus;
     selectedScope?: boolean;
+    diffCoverage?: DiffCoverageReport | null;
+    diffScope?: boolean;
     onRescan: () => void;
+    onAgentLaunch?: () => void;
     scanning?: boolean;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const hasDiffChanges = $derived(Boolean(diffCoverage && (diffCoverage.files.length > 0 || diffCoverage.uninstrumented_files.length > 0)));
+  const activeDiffFocus = $derived(diffScope && hasDiffChanges ? diffCoverage : null);
+  const prompt = $derived(
+    formatCoverageAgentPrompt(
+      report,
+      repoPath ?? "Open a repository first",
+      exclusions,
+      scanFailed,
+      selectedScope ? focus : undefined,
+      { unsuccessfulScripts, scanError },
+      activeDiffFocus,
+    ),
+  );
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
@@ -30,8 +73,19 @@
   const recentSession = $derived(repoPath
     ? $agentSessions.filter(session => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
     : undefined);
+  const verification = $derived(
+    recentSession ? describeAgentVerification(recentSession.status, scanning, delta) : null,
+  );
   let launcher = $state<PromptLauncher>("claude");
-  const actionLabel = $derived(selectedScope && focus ? "Improve this file" : report && report.overall.lines_found > 0 ? "Improve coverage" : "Generate coverage");
+  const actionLabel = $derived(
+    selectedScope && focus
+      ? "Improve this file"
+      : activeDiffFocus
+        ? "Cover diff changes"
+        : report && report.overall.lines_found > 0
+          ? "Improve coverage"
+          : "Generate coverage",
+  );
   let copied = $state(false);
   let copying = $state(false);
   let launching = $state(false);
@@ -39,6 +93,7 @@
   let failure = $state<FailureCopy | null>(null);
   const uid = $props.id();
   const focusId = `coverage-focus-${uid}`;
+  const diffFocusId = `coverage-diff-focus-${uid}`;
   let notice = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let launchController: AbortController | undefined;
@@ -50,6 +105,17 @@
     copied = false;
     failure = null;
     clearTimeout(copyTimer);
+  });
+
+  $effect(() => {
+    // Automatically rescan once when the current repository's latest agent
+    // session enters "exited". Handled session IDs are tracked at module scope
+    // so tab switches and remounts do not trigger duplicate rescans.
+    const session = recentSession;
+    if (!repoPath || !session || session.status !== "exited") return;
+    if (coverageSessionVerification.markHandled(session.id)) {
+      untrack(() => onRescan());
+    }
   });
 
   onDestroy(() => {
@@ -88,7 +154,10 @@
       const opened = terminalLaunchRequests.request(repoPath, launcher, prompt, launchController.signal);
       repoStore.setTerminalOpen(true);
       await opened;
-      if (!destroyed) notice = "Agent session opened in the terminal. Follow progress below, then Rescan coverage.";
+      if (!destroyed) {
+        onAgentLaunch?.();
+        notice = "Agent session opened in the terminal. Coverage will rescan automatically when it exits.";
+      }
     } catch (err: unknown) {
       if (!destroyed) failure = describeFailure({ verb: "run", object: "the agent" }, err);
     } finally {
@@ -141,24 +210,31 @@
     </button>
     {#if focus}
       <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
-        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />
+        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; if (next) diffScope = false; }} />
         <label for={focusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {focus.file.path}</label>
+      </span>
+    {/if}
+    {#if hasDiffChanges && diffCoverage}
+      {@const diffLabel = diffCoverage.mode === "branch" && diffCoverage.base_ref ? `diff vs ${diffCoverage.base_ref}` : "working-tree diff"}
+      <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to uncovered changed lines in {diffLabel}" data-testid="coverage-agent-diff-scope">
+        <Checkbox id={diffFocusId} ariaLabel="Focus on {diffLabel} changes" checked={diffScope} onchange={(next) => { diffScope = next; if (next) selectedScope = false; }} />
+        <label for={diffFocusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {diffLabel}</label>
       </span>
     {/if}
     <!-- Full width only while open, so the closed disclosure costs this row's
          tail rather than a row of its own. -->
     <details class="text-meta {previewOpen ? 'w-full' : 'ml-auto shrink-0'}" bind:open={previewOpen}>
       <summary class="gp-chip w-fit cursor-pointer hover:text-textPrimary" data-tone="neutral" data-kind="label">Preview prompt</summary>
-      <p class="my-2 text-textMuted">Includes this checkout’s path, accepted report locations and coverage snapshot. The agent runs tests using its configured permissions; artifacts appear after Rescan.</p>
+      <p class="my-2 text-textMuted">Includes this checkout’s path, accepted report locations, recent failure diagnostics and coverage snapshot. The agent runs tests using its configured permissions; coverage rescans automatically when the session exits.</p>
       <textarea aria-label="Coverage agent prompt" readonly value={prompt} spellcheck={false} class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"></textarea>
     </details>
   </div>
-  {#if recentSession}
-    <div class="mt-1.5 flex flex-wrap items-center gap-2 text-meta">
+  {#if recentSession && verification}
+    <div class="mt-1.5 flex flex-wrap items-center gap-2 text-meta" data-agent-verification={verification.outcome}>
       <span class="text-textMuted">{PROVIDER_LABELS[recentSession.launcher]} session: {recentSession.status}</span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => { repoStore.setTerminalOpen(true); recentSession?.reveal(); }}>View agent session</button>
-      <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}><RefreshCw size={11} /> Rescan results</button>
-      <span class="text-textMuted">Session status does not verify coverage. Rescan after the report is written.</span>
+      <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}><RefreshCw size={11} class={scanning ? "animate-spin" : ""} /> Rescan results</button>
+      <span role="status" class={verification.outcome === "verified" ? "text-ok" : "text-textMuted"}>{verification.message}</span>
     </div>
   {/if}
   {#if !repoPath}<p class="mt-1.5 text-meta text-textMuted">Open a repository to generate its coverage prompt.</p>{/if}

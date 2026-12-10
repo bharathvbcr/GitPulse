@@ -294,11 +294,28 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
         "thread/tokenUsage/updated" => {
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            let mut token_usage = params
+                .get("tokenUsage")
+                .or_else(|| params.get("usage"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(window) = params
+                .get("modelContextWindow")
+                .or_else(|| params.get("model_context_window"))
+                .or_else(|| params.get("contextWindow"))
+                .or_else(|| params.get("context_window"))
+                .and_then(Value::as_u64)
+            {
+                if let Some(obj) = token_usage.as_object_mut() {
+                    obj.entry("modelContextWindow".to_owned())
+                        .or_insert_with(|| json!(window));
+                }
+            }
             out.lines.push(super::wire::synthetic(
                 "mavi_codex_usage",
                 json!({
                     "cost_usd": cost,
-                    "token_usage": params.get("tokenUsage").or_else(|| params.get("usage")).cloned().unwrap_or(Value::Null)
+                    "token_usage": token_usage
                 }),
             ));
         }
@@ -312,6 +329,11 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if status == "failed" {
+                if let Some(rl_line) = codex_rate_limit_line(params) {
+                    out.lines.push(rl_line);
+                }
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -323,10 +345,171 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             }
             out.lines.push(result_obj.to_string());
         }
+        "error"
+        | "turn/error"
+        | "codex/event/error"
+        | "codex/event/rate_limit"
+        | "rate_limit"
+        | "account/rateLimits/updated" => {
+            if let Some(rl_line) = codex_rate_limit_line(params) {
+                out.lines.push(rl_line);
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+/// Returns a normalized `rate_limit_event` JSON line when a Codex notification
+/// or error payload indicates a usage-limit, rate-limit, or quota-exceeded block.
+pub(crate) fn codex_rate_limit_line(params: &Value) -> Option<String> {
+    let err_obj = params
+        .get("error")
+        .or_else(|| params.pointer("/turn/error"))
+        .or_else(|| params.get("rateLimits"))
+        .or_else(|| params.get("rate_limits"))
+        .unwrap_or(params);
+
+    let code = err_obj
+        .get("codexErrorInfo")
+        .or_else(|| err_obj.get("codex_error_info"))
+        .or_else(|| err_obj.get("code"))
+        .or_else(|| err_obj.get("type"))
+        .or_else(|| params.get("code"))
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("type").and_then(Value::as_str))
+                .or_else(|| v.get("code").and_then(Value::as_str))
+        })
+        .unwrap_or_default();
+
+    let message = err_obj
+        .get("message")
+        .or_else(|| params.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| err_obj.as_str())
+        .unwrap_or_default();
+
+    let http_status = err_obj
+        .get("httpStatusCode")
+        .or_else(|| err_obj.get("status"))
+        .or_else(|| params.get("httpStatusCode"))
+        .and_then(Value::as_u64);
+
+    let lower_code = code.to_ascii_lowercase();
+    let lower_msg = message.to_ascii_lowercase();
+
+    let is_rate_limit = http_status == Some(429)
+        || matches!(
+            lower_code.as_str(),
+            "usagelimitexceeded"
+                | "usage_limit_exceeded"
+                | "ratelimitexceeded"
+                | "rate_limit_exceeded"
+                | "toomanyrequests"
+                | "too_many_requests"
+                | "quotaexceeded"
+                | "quota_exceeded"
+                | "rejected"
+        )
+        || lower_code.contains("rate_limit")
+        || lower_code.contains("ratelimit")
+        || lower_code.contains("usage_limit")
+        || lower_code.contains("usagelimit")
+        || lower_msg.contains("rate limit")
+        || lower_msg.contains("rate-limit")
+        || lower_msg.contains("usage limit")
+        || lower_msg.contains("quota exceeded")
+        || lower_msg.contains("too many requests")
+        || lower_msg.contains("429");
+
+    if !is_rate_limit {
+        return None;
+    }
+
+    let mut info = serde_json::Map::new();
+    info.insert("status".into(), Value::String("rejected".into()));
+    for key in [
+        "resetsAt",
+        "resets_at",
+        "reset_at",
+        "resetAt",
+        "reset_at_ms",
+        "resetAtMs",
+    ] {
+        if let Some(v) = err_obj.get(key).or_else(|| params.get(key)) {
+            if let Some(ms) = super::wire::parse_timestamp_ms(v) {
+                info.insert("reset_at_ms".into(), json!(ms));
+                break;
+            }
+        }
+    }
+    for key in [
+        "retry_after_ms",
+        "retryAfterMs",
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+        "retryAfter",
+    ] {
+        if let Some(v) = err_obj.get(key).or_else(|| params.get(key)) {
+            info.insert(key.into(), v.clone());
+            break;
+        }
+    }
+    if !info.contains_key("retry_after_ms")
+        && !info.contains_key("retryAfterMs")
+        && !info.contains_key("retry_after")
+        && !info.contains_key("retryAfter")
+        && !info.contains_key("retry_after_seconds")
+        && !info.contains_key("retryAfterSeconds")
+    {
+        if let Some(ms) = extract_retry_after_from_text(message) {
+            info.insert("retry_after_ms".into(), json!(ms));
+        }
+    }
+    if !message.trim().is_empty() {
+        info.insert("message".into(), Value::String(message.trim().to_owned()));
+    }
+
+    Some(
+        json!({
+            "type": "rate_limit_event",
+            "backend": "codex",
+            "rate_limit_info": Value::Object(info),
+        })
+        .to_string(),
+    )
+}
+
+/// Extracts a retry-after duration from human-readable rate-limit text like
+/// `"Please try again in 45s"` or `"try again in 2 minutes"`.
+fn extract_retry_after_from_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["try again in ", "retry in ", "retry after ", "wait "] {
+        if let Some(idx) = lower.find(needle) {
+            let tail = &lower[idx + needle.len()..];
+            let token: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == ' ')
+                .collect();
+            let candidate = token
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("");
+            if let Some(ms) = super::wire::parse_duration_str_ms(&candidate) {
+                return Some(ms);
+            }
+            if let Some(first) = token.split_whitespace().next() {
+                if let Some(ms) = super::wire::parse_duration_str_ms(first) {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -523,7 +706,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 }
 
 /// Control messages sent from synchronous `Session` methods (`send`, `answer`,
-/// `interrupt`, `stop`) to a Codex or ACP async driver task.
+/// `interrupt`, `set_mode`, `stop`) to a Codex or ACP async driver task.
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
@@ -532,14 +715,142 @@ pub(crate) enum BackendControl {
         request_id: String,
         decision: super::wire::Decision,
     },
+    SetMode {
+        mode: String,
+        acknowledged: bool,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
     Interrupt,
     Stop,
 }
 
+/// Transport for spawning a `codex app-server` backend.
+#[derive(Debug, Clone)]
+pub(crate) enum CodexTransport {
+    Local,
+    Ssh {
+        host: String,
+        dir: String,
+        binary: String,
+    },
+}
+
+/// Transport for spawning an ACP backend.
+#[derive(Debug, Clone)]
+pub(crate) enum AcpTransport {
+    Local,
+    Ssh {
+        host: String,
+        dir: String,
+        binary: String,
+        args: Vec<String>,
+    },
+}
+
+pub(crate) fn build_ssh_backend_command(
+    host: &str,
+    dir: &str,
+    binary: &str,
+    args: &[String],
+) -> Result<std::process::Command, String> {
+    let (program, path) = super::resolve("ssh")?;
+    let mut cmd = super::ssh_command(&program, path);
+    cmd.args(super::ssh::ssh_args(
+        host,
+        &super::ssh::remote_command(dir, binary, args),
+        false,
+    ));
+    Ok(cmd)
+}
+
+fn spawn_codex_client(
+    config: &CodexLaunchConfig,
+    transport: &CodexTransport,
+) -> Result<Arc<CodexAppServerClient>, String> {
+    let client = match transport {
+        CodexTransport::Local => CodexAppServerClient::spawn(config.clone())
+            .map_err(|err| format!("Could not start Codex app-server: {err}"))?,
+        CodexTransport::Ssh { host, dir, binary } => {
+            let cmd = build_ssh_backend_command(host, dir, binary, &config.args)?;
+            CodexAppServerClient::spawn_command(config.clone(), cmd)
+                .map_err(|err| format!("Could not start remote Codex app-server: {err}"))?
+        }
+    };
+    Ok(Arc::new(client))
+}
+
+fn spawn_acp_client(
+    config: &AcpLaunchConfig,
+    transport: &AcpTransport,
+) -> Result<Arc<AcpClient>, String> {
+    let client = match transport {
+        AcpTransport::Local => {
+            AcpClient::spawn(config.clone(), None).map_err(|err| err.to_string())?
+        }
+        AcpTransport::Ssh {
+            host,
+            dir,
+            binary,
+            args,
+        } => {
+            let cmd = build_ssh_backend_command(host, dir, binary, args)?;
+            AcpClient::spawn_command(config.clone(), cmd, None)
+                .map_err(|err| format!("Could not start remote ACP agent: {err}"))?
+        }
+    };
+    Ok(Arc::new(client))
+}
+
+fn attach_codex_tasks(
+    client: &Arc<CodexAppServerClient>,
+    msg_tx: &std::sync::mpsc::Sender<super::session::Msg>,
+    active_turn_id: &Arc<Mutex<Option<String>>>,
+    eof_tx: &tokio::sync::mpsc::UnboundedSender<u64>,
+    gen: u64,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let notif_client = Arc::clone(client);
+    let notif_tx = msg_tx.clone();
+    let notif_turn = Arc::clone(active_turn_id);
+    let notif_eof = eof_tx.clone();
+    let notif_task = tokio::spawn(async move {
+        while let Some(notif) = notif_client.next_notification().await {
+            let translated = translate_codex_notification(&notif);
+            if let Some(tid) = translated.started_turn_id {
+                *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
+            }
+            if notif.method == "turn/completed" {
+                *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            for line in translated.lines {
+                if notif_tx.send(super::session::Msg::Line(line)).is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = notif_eof.send(gen);
+    });
+
+    let appr_client = Arc::clone(client);
+    let appr_tx = msg_tx.clone();
+    let appr_task = tokio::spawn(async move {
+        while let Some(req) = appr_client.next_approval_request().await {
+            let line = translate_codex_approval(&req);
+            if appr_tx.send(super::session::Msg::Line(line)).is_err() {
+                return;
+            }
+        }
+    });
+
+    (notif_task, appr_task)
+}
+
 /// Spawns a background driver thread running a `CodexAppServerClient` session
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_codex_driver(
-    config: CodexLaunchConfig,
+    mut config: CodexLaunchConfig,
+    transport: CodexTransport,
+    initial_mode: String,
     model: Option<String>,
     resume_thread_id: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
@@ -559,13 +870,12 @@ pub(crate) fn spawn_codex_driver(
             return;
         };
         rt.block_on(async move {
-            let client = match CodexAppServerClient::spawn(config) {
+            let mut client = match spawn_codex_client(&config, &transport) {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
-                    Arc::new(c)
+                    c
                 }
-                Err(err) => {
-                    let msg = format!("Could not start Codex app-server: {err}");
+                Err(msg) => {
                     let _ = ready_tx.send(Err(msg.clone()));
                     let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
                     return;
@@ -581,7 +891,7 @@ pub(crate) fn spawn_codex_driver(
                 Some(id) => client.thread_resume(id).await,
                 None => client.thread_start_with_options(model.as_deref()).await,
             };
-            let thread_id = match thread_res {
+            let mut thread_id = match thread_res {
                 Ok(id) => id,
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -601,87 +911,225 @@ pub(crate) fn spawn_codex_driver(
                 .to_string(),
             ));
 
+            let mut current_mode = initial_mode;
             let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let notif_client = Arc::clone(&client);
-            let notif_tx = msg_tx.clone();
-            let notif_turn = Arc::clone(&active_turn_id);
-            let notif_task = tokio::spawn(async move {
-                while let Some(notif) = notif_client.next_notification().await {
-                    let translated = translate_codex_notification(&notif);
-                    if let Some(tid) = translated.started_turn_id {
-                        *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
-                    }
-                    if notif.method == "turn/completed" {
-                        *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    }
-                    for line in translated.lines {
-                        if notif_tx.send(super::session::Msg::Line(line)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-
-            let appr_client = Arc::clone(&client);
-            let appr_tx = msg_tx.clone();
-            let appr_task = tokio::spawn(async move {
-                while let Some(req) = appr_client.next_approval_request().await {
-                    let line = translate_codex_approval(&req);
-                    if appr_tx.send(super::session::Msg::Line(line)).is_err() {
-                        return;
-                    }
-                }
-            });
+            let (eof_tx, mut eof_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+            let mut gen = 1u64;
+            let (mut notif_task, mut appr_task) =
+                attach_codex_tasks(&client, &msg_tx, &active_turn_id, &eof_tx, gen);
 
             let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
-                match cmd {
-                    BackendControl::SendTurn { text } => {
-                        match client.turn_start(&thread_id, &text, None).await {
-                            Ok(tid) => {
-                                *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(tid);
+            let mut exit_reason: Option<String> = None;
+            loop {
+                tokio::select! {
+                    cmd = ctrl_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        match cmd {
+                            BackendControl::SendTurn { text } => {
+                                match client.turn_start(&thread_id, &text, None).await {
+                                    Ok(tid) => {
+                                        *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(tid);
+                                    }
+                                    Err(err) => {
+                                        let err_text = err.to_string();
+                                        let _ = msg_tx.send(super::session::Msg::Stderr(err_text.clone()));
+                                        if let Some(rl_line) =
+                                            codex_rate_limit_line(&json!({ "message": err_text }))
+                                        {
+                                            let _ = msg_tx.send(super::session::Msg::Line(rl_line));
+                                        }
+                                        let _ = msg_tx.send(super::session::Msg::Line(
+                                            json!({
+                                                "type": "result",
+                                                "subtype": "failed",
+                                                "is_error": true,
+                                                "backend": "codex"
+                                            })
+                                            .to_string(),
+                                        ));
+                                    }
+                                }
                             }
-                            Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                                let _ = msg_tx.send(super::session::Msg::Line(
-                                    json!({
-                                        "type": "result",
-                                        "subtype": "failed",
-                                        "is_error": true,
-                                        "backend": "codex"
-                                    })
-                                    .to_string(),
-                                ));
+                            BackendControl::Answer {
+                                request_id,
+                                decision,
+                            } => {
+                                if let Err(err) = client
+                                    .resolve_approval(&request_id, codex_decision_from_mavi(decision))
+                                    .await
+                                {
+                                    let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                }
+                            }
+                            BackendControl::SetMode {
+                                mode,
+                                acknowledged,
+                                reply,
+                            } => {
+                                if matches!(transport, CodexTransport::Ssh { .. }) {
+                                    if let Err(err) = super::refuse_unattended_remote(&mode) {
+                                        let _ = reply.send(Err(err));
+                                        continue;
+                                    }
+                                }
+                                let (approval_policy, sandbox_mode) =
+                                    match codex_policy_for_mode(&mode, acknowledged) {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            let _ = reply.send(Err(err));
+                                            continue;
+                                        }
+                                    };
+                                let mut next_config = config.clone();
+                                next_config.approval_policy = approval_policy;
+                                next_config.sandbox_mode = sandbox_mode;
+
+                                // Controlled restart-and-resume with the new host-owned policy.
+                                notif_task.abort();
+                                appr_task.abort();
+                                client.shutdown().await;
+                                gen += 1;
+
+                                let restarted = match spawn_codex_client(&next_config, &transport) {
+                                    Ok(new_client) => {
+                                        let init_res = new_client.initialize().await;
+                                        match init_res {
+                                            Ok(_) => match new_client.thread_resume(&thread_id).await {
+                                                Ok(resumed_id) => Ok((new_client, resumed_id)),
+                                                Err(err) => {
+                                                    new_client.shutdown().await;
+                                                    Err(format!(
+                                                        "Could not resume Codex thread after mode switch: {err}"
+                                                    ))
+                                                }
+                                            },
+                                            Err(err) => {
+                                                new_client.shutdown().await;
+                                                Err(format!(
+                                                    "Could not initialize Codex after mode switch: {err}"
+                                                ))
+                                            }
+                                        }
+                                    }
+                                    Err(err) => Err(err),
+                                };
+
+                                match restarted {
+                                    Ok((new_client, resumed_id)) => {
+                                        config = next_config;
+                                        current_mode = mode;
+                                        thread_id = resumed_id;
+                                        client = new_client;
+                                        let tasks = attach_codex_tasks(
+                                            &client,
+                                            &msg_tx,
+                                            &active_turn_id,
+                                            &eof_tx,
+                                            gen,
+                                        );
+                                        notif_task = tasks.0;
+                                        appr_task = tasks.1;
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.clone()));
+                                        exit_reason = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            BackendControl::Interrupt => {
+                                let turn_id = active_turn_id
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone()
+                                    .unwrap_or_default();
+                                if !turn_id.is_empty() {
+                                    if let Err(err) = client.turn_interrupt(&thread_id, &turn_id).await {
+                                        let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                    }
+                                }
+                            }
+                            BackendControl::Stop => {
+                                stopped = true;
+                                break;
                             }
                         }
                     }
-                    BackendControl::Answer {
-                        request_id,
-                        decision,
-                    } => {
-                        if let Err(err) = client
-                            .resolve_approval(&request_id, codex_decision_from_mavi(decision))
-                            .await
-                        {
-                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                    eof_gen = eof_rx.recv() => {
+                        let Some(eof_gen) = eof_gen else {
+                            break;
+                        };
+                        if eof_gen != gen {
+                            continue;
                         }
-                    }
-                    BackendControl::Interrupt => {
-                        let turn_id = active_turn_id
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                            .unwrap_or_default();
-                        if !turn_id.is_empty() {
-                            if let Err(err) = client.turn_interrupt(&thread_id, &turn_id).await {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                        if !matches!(transport, CodexTransport::Ssh { .. }) {
+                            break;
+                        }
+                        let exit_code = client.try_exit_code();
+                        let tail = client.stderr_tail();
+                        if !super::ssh::is_transient_ssh_disconnect(exit_code, &tail) {
+                            break;
+                        }
+                        notif_task.abort();
+                        appr_task.abort();
+                        client.shutdown().await;
+
+                        let mut reconnected = false;
+                        let max = super::ssh::SSH_RECONNECT_DELAYS.len();
+                        for (idx, delay) in super::ssh::SSH_RECONNECT_DELAYS.iter().enumerate() {
+                            let attempt = idx + 1;
+                            let _ = msg_tx.send(super::session::Msg::Reconnecting { attempt, max });
+                            tokio::select! {
+                                _ = tokio::time::sleep(*delay) => {}
+                                cmd = ctrl_rx.recv() => {
+                                    if matches!(cmd, None | Some(BackendControl::Stop)) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if stopped {
+                                break;
+                            }
+                            if let Err(err) = super::refuse_unattended_remote(&current_mode) {
+                                exit_reason = Some(err);
+                                break;
+                            }
+                            gen += 1;
+                            match spawn_codex_client(&config, &transport) {
+                                Ok(new_client) => {
+                                    if new_client.initialize().await.is_ok() {
+                                        if let Ok(resumed_id) = new_client.thread_resume(&thread_id).await {
+                                            thread_id = resumed_id;
+                                            client = new_client;
+                                            let tasks = attach_codex_tasks(
+                                                &client,
+                                                &msg_tx,
+                                                &active_turn_id,
+                                                &eof_tx,
+                                                gen,
+                                            );
+                                            notif_task = tasks.0;
+                                            appr_task = tasks.1;
+                                            let _ = msg_tx.send(super::session::Msg::Reconnected { attempt });
+                                            reconnected = true;
+                                            break;
+                                        }
+                                    }
+                                    new_client.shutdown().await;
+                                }
+                                Err(err) => {
+                                    log::warn!(target: "mavi", "Codex SSH reconnect attempt {attempt} failed: {err}");
+                                }
                             }
                         }
-                    }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
+                        if !reconnected {
+                            break;
+                        }
                     }
                 }
             }
@@ -690,7 +1138,7 @@ pub(crate) fn spawn_codex_driver(
             appr_task.abort();
             client.shutdown().await;
             let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
+                exit_reason.unwrap_or_else(|| if stopped { "stopped" } else { "ended" }.to_string()),
                 stopped,
             )));
         });
@@ -701,10 +1149,39 @@ pub(crate) fn spawn_codex_driver(
         .map_err(|_| "Codex driver exited before reporting startup status.".to_string())?
 }
 
+fn attach_acp_event_task(
+    client: &Arc<AcpClient>,
+    msg_tx: &std::sync::mpsc::Sender<super::session::Msg>,
+    eof_tx: &tokio::sync::mpsc::UnboundedSender<u64>,
+    gen: u64,
+) -> tokio::task::JoinHandle<()> {
+    let ev_client = Arc::clone(client);
+    let ev_tx = msg_tx.clone();
+    let ev_eof = eof_tx.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = ev_client.next_event().await {
+            let is_closed = matches!(ev, AcpEvent::Closed);
+            let translated = translate_acp_event(&ev);
+            for line in translated.lines {
+                if ev_tx.send(super::session::Msg::Line(line)).is_err() {
+                    return;
+                }
+            }
+            if is_closed {
+                break;
+            }
+        }
+        let _ = ev_eof.send(gen);
+    })
+}
+
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
+    transport: AcpTransport,
+    initial_mode: String,
     cwd: String,
     model: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
@@ -724,13 +1201,12 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
-            let client = match AcpClient::spawn(config, None) {
+            let mut client = match spawn_acp_client(&config, &transport) {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
-                    Arc::new(c)
+                    c
                 }
-                Err(err) => {
-                    let msg = err.to_string();
+                Err(msg) => {
                     let _ = ready_tx.send(Err(msg.clone()));
                     let _ = msg_tx.send(super::session::Msg::Stderr(msg.clone()));
                     let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
@@ -743,7 +1219,7 @@ pub(crate) fn spawn_acp_driver(
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
-            let sess = match client.new_session(cwd, Vec::new()).await {
+            let sess = match client.new_session(cwd.clone(), Vec::new()).await {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -752,7 +1228,7 @@ pub(crate) fn spawn_acp_driver(
                     return;
                 }
             };
-            let session_id = sess.session_id;
+            let mut session_id = sess.session_id;
             let _ = msg_tx.send(super::session::Msg::Line(
                 json!({
                     "type": "system",
@@ -764,103 +1240,213 @@ pub(crate) fn spawn_acp_driver(
                 .to_string(),
             ));
 
-            let ev_client = Arc::clone(&client);
-            let ev_tx = msg_tx.clone();
-            let ev_task = tokio::spawn(async move {
-                while let Some(ev) = ev_client.next_event().await {
-                    let is_closed = matches!(ev, AcpEvent::Closed);
-                    let translated = translate_acp_event(&ev);
-                    for line in translated.lines {
-                        if ev_tx.send(super::session::Msg::Line(line)).is_err() {
-                            return;
-                        }
-                    }
-                    if is_closed {
-                        break;
-                    }
-                }
-            });
+            let mut current_mode = initial_mode;
+            let (eof_tx, mut eof_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+            let mut gen = 1u64;
+            let mut ev_task = attach_acp_event_task(&client, &msg_tx, &eof_tx, gen);
 
             let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
-                match cmd {
-                    BackendControl::SendTurn { text } => {
-                        let c = Arc::clone(&client);
-                        let sid = session_id.clone();
-                        let tx = msg_tx.clone();
-                        tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
-                                Ok(res) => {
-                                    let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
-                                    let subtype = match res.stop_reason {
-                                        StopReason::EndTurn => "success",
-                                        StopReason::Cancelled => "interrupted",
-                                        _ => "failed",
-                                    };
-                                    let mut obj = json!({
-                                        "type": "result",
-                                        "subtype": subtype,
-                                        "is_error": is_error,
-                                        "backend": "acp",
-                                    });
-                                    if let Some(cost) = res.total_cost_usd {
-                                        obj["total_cost_usd"] = json!(cost);
-                                    }
-                                    obj.to_string()
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(super::session::Msg::Stderr(err.to_string()));
-                                    json!({
-                                        "type": "result",
-                                        "subtype": "failed",
-                                        "is_error": true,
-                                        "backend": "acp",
-                                    })
-                                    .to_string()
-                                }
-                            };
-                            let _ = tx.send(super::session::Msg::Line(line));
-                        });
-                    }
-                    BackendControl::Answer {
-                        request_id,
-                        decision,
-                    } => {
-                        let acp_dec = match decision {
-                            super::wire::Decision::Allow => {
-                                let allow_opt = client
-                                    .open_permissions()
-                                    .into_iter()
-                                    .find(|p| p.request_id == request_id)
-                                    .and_then(|p| {
-                                        p.params
-                                            .options
-                                            .into_iter()
-                                            .find(|o| {
-                                                matches!(
-                                                    o.kind,
-                                                    crate::acp::protocol::PermissionOptionKind::AllowOnce
-                                                )
+            let mut exit_reason: Option<String> = None;
+            loop {
+                tokio::select! {
+                    cmd = ctrl_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        match cmd {
+                            BackendControl::SendTurn { text } => {
+                                let c = Arc::clone(&client);
+                                let sid = session_id.clone();
+                                let tx = msg_tx.clone();
+                                tokio::spawn(async move {
+                                    let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
+                                        Ok(res) => {
+                                            let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
+                                            let subtype = match res.stop_reason {
+                                                StopReason::EndTurn => "success",
+                                                StopReason::Cancelled => "interrupted",
+                                                _ => "failed",
+                                            };
+                                            let mut obj = json!({
+                                                "type": "result",
+                                                "subtype": subtype,
+                                                "is_error": is_error,
+                                                "backend": "acp",
+                                            });
+                                            if let Some(cost) = res.total_cost_usd {
+                                                obj["total_cost_usd"] = json!(cost);
+                                            }
+                                            obj.to_string()
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(super::session::Msg::Stderr(err.to_string()));
+                                            json!({
+                                                "type": "result",
+                                                "subtype": "failed",
+                                                "is_error": true,
+                                                "backend": "acp",
                                             })
-                                            .map(|o| o.option_id)
-                                    });
-                                match allow_opt {
-                                    Some(option_id) => AcpPermissionDecision::SelectOption { option_id },
-                                    None => AcpPermissionDecision::Cancel,
+                                            .to_string()
+                                        }
+                                    };
+                                    let _ = tx.send(super::session::Msg::Line(line));
+                                });
+                            }
+                            BackendControl::Answer {
+                                request_id,
+                                decision,
+                            } => {
+                                let acp_dec = match decision {
+                                    super::wire::Decision::Allow => {
+                                        let allow_opt = client
+                                            .open_permissions()
+                                            .into_iter()
+                                            .find(|p| p.request_id == request_id)
+                                            .and_then(|p| {
+                                                p.params
+                                                    .options
+                                                    .into_iter()
+                                                    .find(|o| {
+                                                        matches!(
+                                                            o.kind,
+                                                            crate::acp::protocol::PermissionOptionKind::AllowOnce
+                                                        )
+                                                    })
+                                                    .map(|o| o.option_id)
+                                            });
+                                        match allow_opt {
+                                            Some(option_id) => AcpPermissionDecision::SelectOption { option_id },
+                                            None => AcpPermissionDecision::Cancel,
+                                        }
+                                    }
+                                    super::wire::Decision::Deny => AcpPermissionDecision::Deny,
+                                };
+                                if let Err(err) = client.resolve_permission(&request_id, acp_dec).await {
+                                    let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                                 }
                             }
-                            super::wire::Decision::Deny => AcpPermissionDecision::Deny,
-                        };
-                        if let Err(err) = client.resolve_permission(&request_id, acp_dec).await {
-                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                            BackendControl::SetMode {
+                                mode,
+                                acknowledged: _,
+                                reply,
+                            } => {
+                                if matches!(transport, AcpTransport::Ssh { .. }) {
+                                    if let Err(err) = super::refuse_unattended_remote(&mode) {
+                                        let _ = reply.send(Err(err));
+                                        continue;
+                                    }
+                                }
+                                ev_task.abort();
+                                client.shutdown().await;
+                                gen += 1;
+
+                                let restarted = match spawn_acp_client(&config, &transport) {
+                                    Ok(new_client) => match new_client.initialize().await {
+                                        Ok(_) => match new_client.new_session(cwd.clone(), Vec::new()).await {
+                                            Ok(new_sess) => Ok((new_client, new_sess.session_id)),
+                                            Err(err) => {
+                                                new_client.shutdown().await;
+                                                Err(format!(
+                                                    "Could not start ACP session after mode switch: {err}"
+                                                ))
+                                            }
+                                        },
+                                        Err(err) => {
+                                            new_client.shutdown().await;
+                                            Err(format!(
+                                                "Could not initialize ACP agent after mode switch: {err}"
+                                            ))
+                                        }
+                                    },
+                                    Err(err) => Err(err),
+                                };
+
+                                match restarted {
+                                    Ok((new_client, new_sid)) => {
+                                        current_mode = mode;
+                                        session_id = new_sid;
+                                        client = new_client;
+                                        ev_task = attach_acp_event_task(&client, &msg_tx, &eof_tx, gen);
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.clone()));
+                                        exit_reason = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            BackendControl::Interrupt => {
+                                let _ = client.cancel(&session_id).await;
+                            }
+                            BackendControl::Stop => {
+                                stopped = true;
+                                break;
+                            }
                         }
                     }
-                    BackendControl::Interrupt => {
-                        let _ = client.cancel(&session_id).await;
-                    }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
+                    eof_gen = eof_rx.recv() => {
+                        let Some(eof_gen) = eof_gen else {
+                            break;
+                        };
+                        if eof_gen != gen {
+                            continue;
+                        }
+                        if !matches!(transport, AcpTransport::Ssh { .. }) {
+                            break;
+                        }
+                        let exit_code = client.try_exit_code();
+                        let tail = client.stderr_tail();
+                        if !super::ssh::is_transient_ssh_disconnect(exit_code, &tail) {
+                            break;
+                        }
+                        ev_task.abort();
+                        client.shutdown().await;
+
+                        let mut reconnected = false;
+                        let max = super::ssh::SSH_RECONNECT_DELAYS.len();
+                        for (idx, delay) in super::ssh::SSH_RECONNECT_DELAYS.iter().enumerate() {
+                            let attempt = idx + 1;
+                            let _ = msg_tx.send(super::session::Msg::Reconnecting { attempt, max });
+                            tokio::select! {
+                                _ = tokio::time::sleep(*delay) => {}
+                                cmd = ctrl_rx.recv() => {
+                                    if matches!(cmd, None | Some(BackendControl::Stop)) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if stopped {
+                                break;
+                            }
+                            if let Err(err) = super::refuse_unattended_remote(&current_mode) {
+                                exit_reason = Some(err);
+                                break;
+                            }
+                            gen += 1;
+                            match spawn_acp_client(&config, &transport) {
+                                Ok(new_client) => {
+                                    if new_client.initialize().await.is_ok() {
+                                        if let Ok(new_sess) = new_client.new_session(cwd.clone(), Vec::new()).await {
+                                            session_id = new_sess.session_id;
+                                            client = new_client;
+                                            ev_task = attach_acp_event_task(&client, &msg_tx, &eof_tx, gen);
+                                            let _ = msg_tx.send(super::session::Msg::Reconnected { attempt });
+                                            reconnected = true;
+                                            break;
+                                        }
+                                    }
+                                    new_client.shutdown().await;
+                                }
+                                Err(err) => {
+                                    log::warn!(target: "mavi", "ACP SSH reconnect attempt {attempt} failed: {err}");
+                                }
+                            }
+                        }
+                        if !reconnected {
+                            break;
+                        }
                     }
                 }
             }
@@ -868,7 +1454,7 @@ pub(crate) fn spawn_acp_driver(
             ev_task.abort();
             client.shutdown().await;
             let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
+                exit_reason.unwrap_or_else(|| if stopped { "stopped" } else { "ended" }.to_string()),
                 stopped,
             )));
         });
@@ -1100,5 +1686,104 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_usage_limit_failures_into_rate_limit_event() {
+        let notif = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "status": "failed",
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "message": "Usage limit exceeded. Please try again in 2m.",
+                    "resetsAt": 1795890600
+                }
+            }),
+        };
+        let out = translate_codex_notification(&notif);
+        assert_eq!(out.lines.len(), 2);
+        let prep = wire::prepare(out.lines[0].clone());
+        match prep.signal {
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+                status,
+                message,
+            } => {
+                assert_eq!(reset_at_ms, Some(1_795_890_600_000));
+                assert_eq!(retry_after_ms, Some(120_000));
+                assert_eq!(status.as_deref(), Some("rejected"));
+                assert!(message.unwrap().contains("Usage limit exceeded"));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        let result_val: Value = serde_json::from_str(&out.lines[1]).unwrap();
+        assert_eq!(result_val["type"], "result");
+        assert_eq!(result_val["is_error"], true);
+
+        // Non-rate-limit errors must not emit rate_limit_event.
+        let normal_err = CodexNotification {
+            method: "error".into(),
+            params: json!({ "message": "Syntax error in prompt" }),
+        };
+        assert!(translate_codex_notification(&normal_err).lines.is_empty());
+    }
+
+    #[test]
+    fn ssh_backend_command_confines_environment_and_quotes_remote_script() {
+        let std_cmd =
+            build_ssh_backend_command("devbox", "~/code/app", "codex", &["app-server".into()])
+                .unwrap();
+        assert!(
+            std_cmd.get_program().to_string_lossy().ends_with("ssh"),
+            "expected ssh binary, got {:?}",
+            std_cmd.get_program()
+        );
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("must pass -- before host");
+        assert_eq!(args.get(sep + 1).map(String::as_str), Some("devbox"));
+        let remote_script = args.get(sep + 2).expect("must pass remote script");
+        assert!(remote_script.contains("codex"));
+        assert!(remote_script.contains("app-server"));
+        for (key, _) in std_cmd.get_envs() {
+            let k = key.to_string_lossy();
+            assert!(
+                crate::mavi::ssh::kept_env_names().any(|name| name == k.as_ref()),
+                "unexpected env var leaked to ssh backend spawn: {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn translates_codex_token_usage_preserving_tokens_and_context_window() {
+        let usage = translate_codex_notification(&CodexNotification {
+            method: "thread/tokenUsage/updated".into(),
+            params: json!({
+                "totalCostUsd": 0.42,
+                "modelContextWindow": 200_000,
+                "tokenUsage": {
+                    "last": {
+                        "inputTokens": 48_000,
+                        "cachedInputTokens": 12_000,
+                        "outputTokens": 650,
+                        "totalTokens": 60_650
+                    }
+                }
+            }),
+        });
+        assert_eq!(usage.cost_usd, Some(0.42));
+        assert_eq!(usage.lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&usage.lines[0]).unwrap();
+        assert_eq!(parsed["type"], "mavi_codex_usage");
+        assert_eq!(parsed["cost_usd"], 0.42);
+        assert_eq!(parsed["token_usage"]["modelContextWindow"], 200_000);
+        assert_eq!(parsed["token_usage"]["last"]["totalTokens"], 60_650);
     }
 }

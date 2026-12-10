@@ -35,6 +35,8 @@ export interface MaviAgentRow {
   readonly needsAction: boolean;
   /** Files the agent edited with its own tools; null when no host session is known. */
   readonly edited: number | null;
+  /** Cumulative USD spend from the live summary or persisted thread record; null when unknown/zero. */
+  readonly costUsd: number | null;
   readonly lastActivityAt: number;
 }
 
@@ -70,6 +72,8 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
       return "Working";
     case "approval":
       return "Waiting for you";
+    case "rate_limited":
+      return "Rate limited";
     case "idle":
     case "ready":
       return "Running, idle";
@@ -80,7 +84,7 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
 
 export function maviAgentRows(
   records: readonly ThreadRecord[],
-  summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase" | "touched"> | null,
+  summaryOf: (record: ThreadRecord) => (Pick<MaviSummary, "phase" | "touched"> & { cost_usd?: number }) | null,
   statusOf: (record: ThreadRecord) => ThreadStatus,
   options: { filter: AgentFilter; scope: string | null; sameRepo: (a: string, b: string) => boolean },
 ): MaviAgentRow[] {
@@ -93,6 +97,15 @@ export function maviAgentRows(
     const live = !!summary && summary.phase !== "ended";
     const needsAction = ACTION.has(status);
     if (!matchesMaviFilter({ live, needsAction, status }, options.filter)) continue;
+    const summaryCost =
+      summary && typeof summary.cost_usd === "number" && Number.isFinite(summary.cost_usd) && summary.cost_usd > 0
+        ? summary.cost_usd
+        : null;
+    const recordCost =
+      typeof record.costUsd === "number" && Number.isFinite(record.costUsd) && record.costUsd > 0
+        ? record.costUsd
+        : null;
+    const costUsd = summaryCost !== null && recordCost !== null ? Math.max(summaryCost, recordCost) : (summaryCost ?? recordCost);
     rows.push({
       key: record.key,
       title: record.title,
@@ -105,6 +118,7 @@ export function maviAgentRows(
       attention: needsAction || status === "done" ? STATUS_LABEL[status] : "",
       needsAction,
       edited: summary ? summary.touched.length : null,
+      costUsd,
       lastActivityAt: record.lastActivityAt,
     });
   }

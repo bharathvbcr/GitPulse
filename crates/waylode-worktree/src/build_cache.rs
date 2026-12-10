@@ -36,6 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_lib::engine::cow_clone::reflink_copy_file;
 use waylode_lib::engine::process::capture_command;
+pub use waylode_lib::storage::build_cache::{
+    acquire_shared_lock, inspect_or_prune_cache, inspect_or_prune_cache_with_options,
+    try_acquire_exclusive_lock, BuildCacheCounters, BuildCacheLockGuard, BuildCacheReport,
+    PruneOptions, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MODIFICATION_GRACE,
+};
 
 /// Environment variable overriding `<git-common-dir>/gitpulse/build-cache`.
 pub const ENV_BUILD_CACHE_DIR: &str = "WAYLODE_BUILD_CACHE_DIR";
@@ -47,11 +52,8 @@ pub const ENV_WORKTREE_ROOT: &str = "WAYLODE_WORKTREE_ROOT";
 /// Legacy environment variable for [`ENV_WORKTREE_ROOT`].
 pub const LEGACY_ENV_WORKTREE_ROOT: &str = "GITPULSE_WORKTREE_ROOT";
 
-/// Default maximum cache size used by `cache-stats --prune` when `--max-bytes` is omitted (4 GiB).
-pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
 /// Maximum size of a single JSON manifest or state file read from the cache (4 MiB).
-const MAX_JSON_STATE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_JSON_STATE_BYTES: u64 = waylode_lib::storage::build_cache::MAX_JSON_STATE_BYTES;
 
 /// Largest stderr kept in a manifest. Stderr is stored as a JSON integer array (up to
 /// four bytes per byte), so this keeps a manifest comfortably under the read cap.
@@ -119,49 +121,10 @@ const IMPURE_MACRO_FACADE_DENYLIST: &[&str] = &[
     "dotenvy_macro",
 ];
 
-const BUILD_CACHE_SUBDIR: &str = "gitpulse/build-cache";
-const STATS_FILE: &str = "stats.json";
-const STATS_LOCK_FILE: &str = ".stats.lock";
+const BUILD_CACHE_SUBDIR: &str = waylode_lib::storage::build_cache::BUILD_CACHE_SUBDIR;
+const STATS_FILE: &str = waylode_lib::storage::build_cache::STATS_FILE;
+const STATS_LOCK_FILE: &str = waylode_lib::storage::build_cache::STATS_LOCK_FILE;
 const COMPILERS_FILE: &str = "compilers.json";
-
-/// Persistent hit/miss/reflink counters stored in `<cache_dir>/stats.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BuildCacheCounters {
-    pub hits: u64,
-    pub zero_copy_hits: u64,
-    pub misses: u64,
-    pub passthroughs: u64,
-    pub probes: u64,
-    pub stage2_invalidations: u64,
-    pub bytes_saved: u64,
-    pub bytes_stored: u64,
-    /// Successful compiles whose outputs were NOT cached (a dependency changed while
-    /// rustc ran, a file could not be hashed, the manifest would exceed the read cap,
-    /// ...). Counted so a refused store never reads like a normal miss.
-    #[serde(default)]
-    pub store_failures: u64,
-    /// Cache entries that were found but could not be used: unreadable or corrupt
-    /// manifest, a name or digest that is not a plain value, a missing blob, a blob
-    /// whose content does not match its digest.
-    #[serde(default)]
-    pub restore_failures: u64,
-    /// Times an unreadable `stats.json` was moved aside and the counters restarted.
-    #[serde(default)]
-    pub stats_resets: u64,
-}
-
-/// Full build-cache inspection and optional pruning report.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BuildCacheReport {
-    pub cache_dir: String,
-    pub counters: BuildCacheCounters,
-    pub blob_count: usize,
-    pub manifest_count: usize,
-    pub total_blob_bytes: u64,
-    pub pruned_blobs: usize,
-    pub pruned_manifests: usize,
-    pub pruned_bytes: u64,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CompilerIdCache {
@@ -382,125 +345,6 @@ fn update_counters(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounters)) {
     if let Ok(bytes) = serde_json::to_vec_pretty(&counters) {
         let _ = write_atomic(&stats_path, &bytes);
     }
-}
-
-/// Reads current build-cache statistics (and optionally prunes blobs exceeding `max_bytes`).
-pub fn inspect_or_prune_cache(
-    cache_dir: &Path,
-    prune: bool,
-    max_bytes: Option<u64>,
-) -> Result<BuildCacheReport, String> {
-    let _guard = acquire_stats_lock(cache_dir);
-    // A corrupt or oversize stats file is an error, never an all-zero report: zero
-    // counters would read as "an empty cache that never hit".
-    let counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
-
-    let mut blobs: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
-    let blobs_root = cache_dir.join("blobs");
-    if blobs_root.is_dir() {
-        for shard in fs::read_dir(&blobs_root).map_err(|e| e.to_string())? {
-            let shard = shard.map_err(|e| e.to_string())?;
-            if !shard.path().is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(shard.path()).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if name.starts_with('.') {
-                    continue;
-                }
-                let meta = entry
-                    .metadata()
-                    .map_err(|e| format!("cannot stat blob {}: {e}", path.display()))?;
-                if meta.is_file() {
-                    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                    let name_owned = name.to_string();
-                    blobs.push((path, name_owned, meta.len(), mtime));
-                }
-            }
-        }
-    }
-
-    let mut manifests: Vec<PathBuf> = Vec::new();
-    let direct_root = cache_dir.join("direct");
-    if direct_root.is_dir() {
-        for shard in fs::read_dir(&direct_root).map_err(|e| e.to_string())? {
-            let shard = shard.map_err(|e| e.to_string())?;
-            if !shard.path().is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(shard.path()).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    manifests.push(path);
-                }
-            }
-        }
-    }
-
-    let mut total_blob_bytes: u64 = blobs.iter().map(|(_, _, sz, _)| *sz).sum();
-    let mut pruned_blobs = 0usize;
-    let mut pruned_manifests = 0usize;
-    let mut pruned_bytes = 0u64;
-
-    if prune {
-        let limit = max_bytes.unwrap_or(DEFAULT_MAX_CACHE_BYTES);
-        if total_blob_bytes > limit {
-            blobs.sort_by_key(|(_, _, _, mtime)| *mtime);
-            let mut evicted_hashes = BTreeSet::new();
-            let mut kept = Vec::with_capacity(blobs.len());
-            for (path, digest, sz, mtime) in blobs {
-                if total_blob_bytes > limit {
-                    if fs::remove_file(&path).is_ok() {
-                        total_blob_bytes = total_blob_bytes.saturating_sub(sz);
-                        pruned_blobs += 1;
-                        pruned_bytes += sz;
-                        evicted_hashes.insert(digest);
-                    } else {
-                        kept.push((path, digest, sz, mtime));
-                    }
-                } else {
-                    kept.push((path, digest, sz, mtime));
-                }
-            }
-            blobs = kept;
-
-            if !evicted_hashes.is_empty() {
-                let mut kept_manifests = Vec::with_capacity(manifests.len());
-                for mpath in manifests {
-                    let remove_manifest = match read_direct_manifest(&mpath) {
-                        Ok(Some(m)) => m
-                            .artifacts
-                            .iter()
-                            .any(|a| evicted_hashes.contains(&a.blob_blake3)),
-                        Ok(None) => false,
-                        Err(_) => true,
-                    };
-                    if remove_manifest && fs::remove_file(&mpath).is_ok() {
-                        pruned_manifests += 1;
-                    } else {
-                        kept_manifests.push(mpath);
-                    }
-                }
-                manifests = kept_manifests;
-            }
-        }
-    }
-
-    Ok(BuildCacheReport {
-        cache_dir: cache_dir.to_string_lossy().into_owned(),
-        counters,
-        blob_count: blobs.len(),
-        manifest_count: manifests.len(),
-        total_blob_bytes,
-        pruned_blobs,
-        pruned_manifests,
-        pruned_bytes,
-    })
 }
 
 fn read_direct_manifest(path: &Path) -> Result<Option<DirectManifest>, String> {
@@ -2569,6 +2413,7 @@ fn stage_verified_blob(
 }
 
 fn store_blob_from(src_path: &Path, cache_dir: &Path) -> Result<(String, u64, bool), String> {
+    let _shared_lock = acquire_shared_lock(cache_dir)?;
     let (digest, size) = hash_file_blake3(src_path)?;
     let blob_path = blob_path_for(cache_dir, &digest)?;
     if blob_path.is_file() {
@@ -2793,36 +2638,42 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
     // An entry that exists but cannot be used is a counted failure, not a plain miss.
     let mut restore_failure: Option<String> = None;
 
-    match read_direct_manifest(&manifest_path) {
-        Ok(Some(manifest)) => {
-            if verify_stage2_manifest(
-                &manifest,
-                cargo_out_dir.as_deref(),
-                worktree_root_canon.as_deref(),
-                worktree_root_raw.as_deref(),
-                cargo_manifest_dir.as_deref(),
-            ) {
-                match try_restore_cached_outputs(
-                    &cache_dir,
+    {
+        // Hold LOCK_SH across manifest read, Stage 2 verification, and blob
+        // materialization so a concurrent pruner cannot evict blobs between
+        // reading the manifest and copying them out.
+        let _shared_lock = acquire_shared_lock(&cache_dir).ok();
+        match read_direct_manifest(&manifest_path) {
+            Ok(Some(manifest)) => {
+                if verify_stage2_manifest(
                     &manifest,
-                    &inv.out_dir,
                     cargo_out_dir.as_deref(),
                     worktree_root_canon.as_deref(),
                     worktree_root_raw.as_deref(),
+                    cargo_manifest_dir.as_deref(),
                 ) {
-                    Ok(()) => return 0,
-                    Err(e) => restore_failure = Some(e),
+                    match try_restore_cached_outputs(
+                        &cache_dir,
+                        &manifest,
+                        &inv.out_dir,
+                        cargo_out_dir.as_deref(),
+                        worktree_root_canon.as_deref(),
+                        worktree_root_raw.as_deref(),
+                    ) {
+                        Ok(()) => return 0,
+                        Err(e) => restore_failure = Some(e),
+                    }
+                } else {
+                    stage2_invalidated = true;
                 }
-            } else {
-                stage2_invalidated = true;
             }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            restore_failure = Some(format!(
-                "unreadable manifest {}: {e}",
-                manifest_path.display()
-            ));
+            Ok(None) => {}
+            Err(e) => {
+                restore_failure = Some(format!(
+                    "unreadable manifest {}: {e}",
+                    manifest_path.display()
+                ));
+            }
         }
     }
     if let Some(e) = &restore_failure {
@@ -2862,28 +2713,32 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
     }
 
     // A compile that succeeded is never failed because the cache could not keep it;
-    // the failure is counted and named instead.
-    let stored = match recheck_key_unchanged(
-        &compiler_vv,
-        &inv,
-        worktree_root_canon.as_deref(),
-        worktree_root_raw.as_deref(),
-        cargo_manifest_dir.as_deref(),
-        &direct_key,
-    ) {
-        Ok(()) => store_successful_compile(
-            &cache_dir,
-            &manifest_path,
+    // the failure is counted and named instead. Hold LOCK_SH while storing blobs
+    // and publishing the manifest so a concurrent pruner skips this cache.
+    let stored = {
+        let _shared_lock = acquire_shared_lock(&cache_dir).ok();
+        match recheck_key_unchanged(
+            &compiler_vv,
             &inv,
-            &cwd,
-            cargo_out_dir.as_deref(),
             worktree_root_canon.as_deref(),
             worktree_root_raw.as_deref(),
             cargo_manifest_dir.as_deref(),
-            &output.stderr,
-            compile_started,
-        ),
-        Err(e) => Err(e),
+            &direct_key,
+        ) {
+            Ok(()) => store_successful_compile(
+                &cache_dir,
+                &manifest_path,
+                &inv,
+                &cwd,
+                cargo_out_dir.as_deref(),
+                worktree_root_canon.as_deref(),
+                worktree_root_raw.as_deref(),
+                cargo_manifest_dir.as_deref(),
+                &output.stderr,
+                compile_started,
+            ),
+            Err(e) => Err(e),
+        }
     };
     let store_failed = stored.is_err();
     let new_blob_bytes = match stored {
@@ -2951,6 +2806,7 @@ fn try_restore_cached_outputs(
     current_worktree_root_canon: Option<&Path>,
     current_worktree_root_raw: Option<&Path>,
 ) -> Result<(), String> {
+    let _shared_lock = acquire_shared_lock(cache_dir)?;
     validate_manifest_names(manifest)?;
     if manifest.artifacts.is_empty() {
         return Err("empty artifact list".to_string());

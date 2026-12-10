@@ -40,8 +40,29 @@ main() {
 
   if [ "$tip" != "-" ]; then
     cd "$wt"
-    "$git" read-tree -m -u "$head" "$tip"
-    "$git" reset -q
+    "$git" -c core.hooksPath=/dev/null read-tree -m -u "$head" "$tip"
+    "$git" -c core.hooksPath=/dev/null reset -q
+    # Restore submodule gitlink (160000) entries from $tip declared in .gitmodules
+    # without running hooks, since `git reset -q` resets the index back to $head.
+    if [ -f .gitmodules ] && [ ! -L .gitmodules ]; then
+      "$git" -c core.hooksPath=/dev/null config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+        | while IFS= read -r line; do
+            subpath=${line#* }
+            case "$subpath" in
+              ''|/*|..|../*|*/..|*/../*) continue ;;
+            esac
+            entry=$("$git" -c core.hooksPath=/dev/null ls-tree -r "$tip" -- "$subpath" 2>/dev/null || true)
+            case "$entry" in
+              "160000 commit "*)
+                rest=${entry#160000 commit }
+                oid=$(printf '%s' "$rest" | awk '{ print $1 }')
+                if [ -n "$oid" ]; then
+                  "$git" -c core.hooksPath=/dev/null update-index --add --cacheinfo "160000,$oid,$subpath"
+                fi
+                ;;
+            esac
+          done
+    fi
   fi
   printf 'prepared=ok\n'
 }

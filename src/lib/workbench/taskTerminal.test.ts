@@ -34,7 +34,7 @@ vi.mock("../ipc/invoke", async (importOriginal) => ({ ...(await importOriginal<t
 const focusTerminalSession = vi.fn();
 vi.mock("../terminal/sessionFocus", () => ({ focusTerminalSession: (...args: unknown[]) => focusTerminalSession(...args) }));
 
-const { ATTEMPT_HOST_STEP_MS, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, showTaskTerminal, startTaskTerminal, trustAttemptCheckout } = await import("./taskTerminal");
+const { ATTEMPT_HOST_STEP_MS, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, showTaskTerminal, startPreparedAttempt, startTaskTerminal, trustAttemptCheckout } = await import("./taskTerminal");
 const { consumeTaskTerminalRequest, taskTerminalRequests } = await import("../terminal/taskLaunches");
 const { terminalSessions } = await import("../terminal/sessionRegistry");
 
@@ -678,5 +678,64 @@ describe("an agent in a worktree of a repository that is already open", () => {
     openRepo.mockResolvedValue(true);
     await startTaskTerminal(run("a", wt("w")));
     expect(familyOf).not.toHaveBeenCalled();
+  });
+});
+
+describe("startPreparedAttempt for mavi runs", () => {
+  it("starts a local Mavi thread, persists mavi_thread_key, and toasts with Open in Mavi", async () => {
+    const createMaviThread = vi.fn().mockResolvedValue("local:mavi-thread-42");
+    const maviRun = {
+      ...run("run-mavi", "/work/a.wt-fix"),
+      task_id: "task-1",
+      kind: "mavi" as const,
+      source_revision: 3,
+      worktree_path: "/work/a.wt-fix",
+      branch_name: "feat/fix",
+      start_point: "release/2.4",
+    };
+    const boundRun = { ...maviRun, state: "running" as const, mavi_thread_key: "local:mavi-thread-42" };
+    const bindMaviThread = vi.fn().mockResolvedValue(boundRun);
+    const getTaskBriefMarkdown = vi.fn().mockResolvedValue("# Task brief\nFix auth");
+    const showMavi = vi.fn().mockResolvedValue(undefined);
+    const toastSuccess = vi.fn().mockReturnValue("t-1");
+    const remember = vi.fn();
+
+    const result = await startPreparedAttempt(
+      maviRun,
+      { remember: { provider: "claude", kind: "mavi", permission: "bypass" } },
+      {
+        startTerminal: vi.fn(),
+        launchManaged: vi.fn(),
+        createMaviThread,
+        bindMaviThread,
+        getTaskBriefMarkdown,
+        showMavi,
+        remember,
+        show: vi.fn(),
+        toast: { info: vi.fn(), success: toastSuccess, error: vi.fn(), dismiss: vi.fn() },
+        now: () => 1234,
+        setTimer: vi.fn() as never,
+        clearTimer: vi.fn(),
+      },
+    );
+
+    expect(result).toEqual({ ok: true, run: boundRun });
+    // Bypass is never remembered
+    expect(remember).toHaveBeenCalledWith({ provider: "claude", kind: "mavi", permission: "ask" });
+    expect(getTaskBriefMarkdown).toHaveBeenCalledWith(maviRun.task_id, 3);
+    expect(createMaviThread).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repoPath: "/work/a.wt-fix",
+        firstMessage: "# Task brief\nFix auth",
+      }),
+    );
+    expect(bindMaviThread).toHaveBeenCalledWith("run-mavi", "local:mavi-thread-42");
+    expect(toastSuccess).toHaveBeenCalledWith(
+      "Mavi thread started.",
+      expect.objectContaining({ label: "Open in Mavi" }),
+    );
+    const openAction = toastSuccess.mock.calls[0][1];
+    openAction.onClick();
+    expect(showMavi).toHaveBeenCalledWith("local:mavi-thread-42");
   });
 });

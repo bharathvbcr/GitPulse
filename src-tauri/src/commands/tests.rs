@@ -2124,3 +2124,47 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
 }
+
+#[test]
+fn cmd_create_dir_creates_real_directory_without_gitkeep_and_refuses_existing_entries() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+
+    // Creates a nested directory with no .gitkeep file inside.
+    tauri::async_runtime::block_on(cmd_create_dir(root.clone(), "docs/assets/icons".into()))
+        .expect("create nested dir");
+    let created = dir.path().join("docs/assets/icons");
+    assert!(created.is_dir());
+    assert!(!created.join(".gitkeep").exists());
+
+    // Refuses creating over an existing directory.
+    let dup_dir =
+        tauri::async_runtime::block_on(cmd_create_dir(root.clone(), "docs/assets/icons".into()))
+            .expect_err("existing dir must be refused");
+    assert!(
+        matches!(dup_dir, FileWriteError::AlreadyExists { ref path, .. } if path == "docs/assets/icons"),
+        "expected AlreadyExists for existing dir, got {dup_dir:?}"
+    );
+
+    // Refuses creating over an existing file.
+    let dup_file = tauri::async_runtime::block_on(cmd_create_dir(root.clone(), "README.md".into()))
+        .expect_err("existing file must be refused");
+    assert!(
+        matches!(dup_file, FileWriteError::AlreadyExists { ref path, .. } if path == "README.md"),
+        "expected AlreadyExists for existing file, got {dup_file:?}"
+    );
+
+    // Empty non-ignored directories appear in list_repo_files with a trailing slash,
+    // while ignored empty directories stay excluded.
+    std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+    let listed = GitReader::list_repo_files(&root).expect("list repo files");
+    assert!(
+        listed.contains(&"docs/assets/icons/".to_string()),
+        "expected empty dir marker in listing: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|entry| entry.starts_with("ignored_dir")),
+        "ignored empty dir must not appear in listing: {listed:?}"
+    );
+}

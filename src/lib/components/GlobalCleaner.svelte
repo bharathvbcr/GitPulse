@@ -40,6 +40,7 @@
   const IDLE_DAY_CHOICES = [7, 14, 30, 90];
   const CLONE_CHOICES = [2, 4, 8, 16];
   const PRIVATE_BYTE_CHOICES = [0, 50 * GIB, 100 * GIB, 200 * GIB];
+  const BUILD_CACHE_CAP_CHOICES = [1 * GIB, 2 * GIB, 4 * GIB, 8 * GIB, 16 * GIB];
   /** The draft's scopes and budget with the backend defaults filled in; the wire omits them while at default. */
   const scopes = $derived(draft ? scopesOf(draft) : null);
   const budget = $derived(draft ? cloneBudgetOf(draft) : null);
@@ -169,6 +170,9 @@
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Remove agent scratch builds" checked={scopes.agent_scratch_builds} onchange={(next) => setScope("agent_scratch_builds", next)} />Remove agent scratch builds</label>
       <p class="text-textMuted">Deletes Cargo build folders that agents leave in the scratchpad of a finished session, in scratch directories inside a repository that git ignores, and Cargo targets directly under a checkout's .claude folder (including the copies a new session worktree is seeded with). A folder qualifies only when Cargo made it, no running Claude session has its id, no process uses it, and nothing in it changed within the period below. The scratchpad and every other file in it stay. Temp directories nobody can account for are listed and never removed. A run applies these rules to what it finds then: folders that newly match since your inspection are included, and folders inside an excluded folder are not. Finished session scratchpads live in the system temp directory, so this scope is not limited to the roots above. Its approval lapses 30 days after your last inspection; a run after that skips it and says so.</p>
       <label>Period for agent scratch builds <select aria-label="Agent scratch retention days" class="gp-select ml-1" value={scopes.agent_scratch_days} onchange={(e) => setScope("agent_scratch_days", Number(e.currentTarget.value))}>{#each withCurrent(IDLE_DAY_CHOICES, scopes.agent_scratch_days) as days}<option value={days}>{days} days</option>{/each}</select></label>
+      <label class="flex items-center gap-2"><Checkbox ariaLabel="Prune shared Rust build caches above cap" checked={scopes.shared_build_caches} onchange={(next) => setScope("shared_build_caches", next)} />Prune shared Rust build caches above cap</label>
+      <p class="text-textMuted">Evicts least-recently-used blobs, manifests, and stale staging files inside <span class="font-mono">gitpulse/build-cache</span> down to 80% of the per-repository cap below. Skips any cache locked by an active <span class="font-mono">waylode-rustc</span> build.</p>
+      <label>Per-repository build-cache cap <select aria-label="Shared build-cache cap" class="gp-select ml-1" value={scopes.build_cache_max_bytes} onchange={(e) => setScope("build_cache_max_bytes", Number(e.currentTarget.value))}>{#each withCurrent(BUILD_CACHE_CAP_CHOICES, scopes.build_cache_max_bytes) as bytes}<option value={bytes}>{humanBytes(bytes)}</option>{/each}</select></label>
     </div>
     <div class="gp-card p-3 space-y-2" aria-label="Build-cache clones">
       <strong>Build-cache clones</strong>
@@ -210,6 +214,13 @@
             <strong>Long-lived data · not cleaned by Waylode</strong>
             <p class="text-textMuted">Where space is held by data this cleaner never touches. Listed so a full disk has an explanation; manage it with the tool that owns it.</p>
             {#each inventory.long_lived as item (item.path)}<p class="py-1"><span class="text-textMuted">{item.label}</span> <span class="font-mono break-all">{item.path}</span><span class="block text-textMuted" data-testid="long-lived-size">{item.error ? item.error :item.bytes === undefined || item.bytes === null ? "size unknown" : `${item.at_least ? "at least " : ""}${humanBytes(item.bytes)}`}</span></p>{/each}
+          </div>
+        {/if}
+        {#if inventory.sqlite_stores?.length}
+          <div class="space-y-1" data-testid="sqlite-stores">
+            <strong>Per-repository SQLite stores (.devcouncil)</strong>
+            <p class="text-textMuted">Maintained automatically on daily scheduled hygiene passes via incremental vacuum, companion-table retention, and atomic FTS index rebuilds.</p>
+            {#each inventory.sqlite_stores as item (item.path)}<p class="py-1"><span class="text-textMuted">{item.store}</span> <span class="font-mono break-all">{item.path}</span><span class="block text-textMuted" data-testid="sqlite-store-size">{item.error ? item.error : `${humanBytes(item.bytes)} total · ${humanBytes(item.reclaimable_bytes)} reclaimable (${item.freelist_pages.toLocaleString()} / ${item.page_count.toLocaleString()} free pages)`}</span></p>{/each}
           </div>
         {/if}
         <p class="text-textMuted">These are current logical sizes. Each file is counted once, and only files wholly inside the folder count. Fresh retention, index, activity and policy checks decide which candidates can be removed, up to the saved limits. Removal is permanent.</p>

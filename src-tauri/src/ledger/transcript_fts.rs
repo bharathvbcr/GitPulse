@@ -26,15 +26,6 @@ pub const DEFAULT_FTS_LIMIT: usize = 30;
 pub const MAX_FTS_LIMIT: usize = 200;
 
 const FTS_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS fts_docs (
-    doc_id      TEXT PRIMARY KEY,
-    source_kind TEXT NOT NULL,
-    session_id  TEXT NOT NULL,
-    file_path   TEXT,
-    timestamp   TEXT NOT NULL,
-    body        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_fts_docs_session ON fts_docs(session_id);
 CREATE TABLE IF NOT EXISTS fts_sync_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -100,12 +91,19 @@ impl TranscriptFtsStore {
         }
         let conn =
             Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        let page_count: i64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap_or(1);
+        if page_count == 0 {
+            let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+        }
         crate::engine::sqlite_wal::enter_wal(&conn, crate::engine::sqlite_wal::LEDGER_WAL_PATIENCE)
             .map_err(|e| format!("wal pragma {}: {e}", db_path.display()))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| format!("synchronous pragma: {e}"))?;
         conn.execute_batch(FTS_SCHEMA)
             .map_err(|e| format!("init FTS5 schema: {e}"))?;
+        let _ = conn.execute_batch("DROP TABLE IF EXISTS fts_docs;");
         Ok(Self { conn })
     }
 
@@ -133,18 +131,6 @@ impl TranscriptFtsStore {
             let mut del_fts = tx
                 .prepare("DELETE FROM provenance_fts WHERE doc_id = ?1")
                 .map_err(|e| e.to_string())?;
-            let mut ins_doc = tx
-                .prepare(
-                    "INSERT INTO fts_docs (doc_id, source_kind, session_id, file_path, timestamp, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(doc_id) DO UPDATE SET
-                       source_kind = excluded.source_kind,
-                       session_id  = excluded.session_id,
-                       file_path   = excluded.file_path,
-                       timestamp   = excluded.timestamp,
-                       body        = excluded.body",
-                )
-                .map_err(|e| e.to_string())?;
             let mut ins_fts = tx
                 .prepare(
                     "INSERT INTO provenance_fts (doc_id, source_kind, session_id, file_path, timestamp, body)
@@ -161,16 +147,6 @@ impl TranscriptFtsStore {
 
                 del_fts
                     .execute(params![doc.doc_id])
-                    .map_err(|e| e.to_string())?;
-                ins_doc
-                    .execute(params![
-                        doc.doc_id,
-                        source_kind,
-                        session_id,
-                        file_path,
-                        timestamp,
-                        body
-                    ])
                     .map_err(|e| e.to_string())?;
                 ins_fts
                     .execute(params![
@@ -271,34 +247,7 @@ impl TranscriptFtsStore {
                     if ev.id > max_id {
                         max_id = ev.id;
                     }
-                    let source_kind = if ev.action.starts_with("session.")
-                        || ev.action.starts_with("transcript.")
-                        || ev.action.starts_with("agent.")
-                    {
-                        "transcript"
-                    } else {
-                        "ledger"
-                    };
-                    let mut body_parts = vec![ev.action.clone(), ev.outcome.clone()];
-                    if let Some(obj) = &ev.object {
-                        body_parts.push(obj.clone());
-                    }
-                    if let Some(detail) = &ev.detail_json {
-                        body_parts.push(detail.clone());
-                    }
-                    let file_path = ev.object.clone().filter(|o| looks_like_path(o));
-                    docs.push(ProvenanceDoc {
-                        doc_id: format!("ledger:{}", ev.ulid),
-                        source_kind: source_kind.to_string(),
-                        session_id: ev
-                            .session_id
-                            .clone()
-                            .or_else(|| ev.actor_id.clone())
-                            .unwrap_or_else(|| ev.actor_kind.clone()),
-                        file_path,
-                        timestamp: ev.ts_utc,
-                        body: body_parts.join(" "),
-                    });
+                    docs.push(ledger_event_to_doc(&ev));
                 }
                 if max_id > last_id {
                     let _ = self.conn.execute(
@@ -313,25 +262,7 @@ impl TranscriptFtsStore {
         // 2) Turn checkpoints (with branch, label, ref_name, session_id).
         if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
             for cp in list.entries {
-                let ts = crate::ledger::ids::iso8601_utc(
-                    u64::try_from(cp.created_at)
-                        .unwrap_or(0)
-                        .saturating_mul(1000),
-                );
-                let branch = cp.branch.clone().unwrap_or_default();
-                let event = cp.event.clone().unwrap_or_default();
-                let body = format!(
-                    "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
-                    cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
-                );
-                docs.push(ProvenanceDoc {
-                    doc_id: format!("turn:{}", cp.id),
-                    source_kind: "turn_checkpoint".to_string(),
-                    session_id: cp.session_id.unwrap_or_else(|| "turn".to_string()),
-                    file_path: Some(cp.ref_name),
-                    timestamp: ts,
-                    body,
-                });
+                docs.push(turn_checkpoint_to_doc(&cp));
             }
         }
 
@@ -347,6 +278,256 @@ impl TranscriptFtsStore {
             })
             .unwrap_or((-1, -1, -1))
     }
+}
+
+fn ledger_event_to_doc(ev: &ledger::LedgerEvent) -> ProvenanceDoc {
+    let source_kind = if ev.action.starts_with("session.")
+        || ev.action.starts_with("transcript.")
+        || ev.action.starts_with("agent.")
+    {
+        "transcript"
+    } else {
+        "ledger"
+    };
+    let mut body_parts = vec![ev.action.clone(), ev.outcome.clone()];
+    if let Some(obj) = &ev.object {
+        body_parts.push(obj.clone());
+    }
+    if let Some(detail) = &ev.detail_json {
+        body_parts.push(detail.clone());
+    }
+    let file_path = ev.object.clone().filter(|o| looks_like_path(o));
+    ProvenanceDoc {
+        doc_id: format!("ledger:{}", ev.ulid),
+        source_kind: source_kind.to_string(),
+        session_id: ev
+            .session_id
+            .clone()
+            .or_else(|| ev.actor_id.clone())
+            .unwrap_or_else(|| ev.actor_kind.clone()),
+        file_path,
+        timestamp: ev.ts_utc.clone(),
+        body: body_parts.join(" "),
+    }
+}
+
+fn turn_checkpoint_to_doc(cp: &turn_checkpoint::TurnCheckpointSummary) -> ProvenanceDoc {
+    let ts = crate::ledger::ids::iso8601_utc(
+        u64::try_from(cp.created_at)
+            .unwrap_or(0)
+            .saturating_mul(1000),
+    );
+    let branch = cp.branch.clone().unwrap_or_default();
+    let event = cp.event.clone().unwrap_or_default();
+    let body = format!(
+        "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
+        cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
+    );
+    ProvenanceDoc {
+        doc_id: format!("turn:{}", cp.id),
+        source_kind: "turn_checkpoint".to_string(),
+        session_id: cp.session_id.clone().unwrap_or_else(|| "turn".to_string()),
+        file_path: Some(cp.ref_name.clone()),
+        timestamp: ts,
+        body,
+    }
+}
+
+/// Read-only diagnostics for an existing `transcript_fts.sqlite` database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FtsStats {
+    pub total_docs: u64,
+    pub turn_docs: u64,
+    pub ledger_docs: u64,
+    pub expired_docs: u64,
+    pub has_legacy_fts_docs: bool,
+}
+
+/// Summary of documents written during a staging rebuild of `transcript_fts.sqlite`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RebuildStats {
+    pub ledger_docs: usize,
+    pub turn_docs: usize,
+    pub total_docs: usize,
+}
+
+/// Inspects an existing `transcript_fts.sqlite` read-only with a short busy timeout.
+pub(crate) fn inspect_fts_stats(
+    db_path: &Path,
+    cutoff_utc: Option<&str>,
+    busy_timeout: std::time::Duration,
+) -> Result<FtsStats, String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(busy_timeout);
+
+    let has_legacy_fts_docs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_docs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    let has_provenance: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provenance_fts')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_provenance {
+        return Ok(FtsStats {
+            has_legacy_fts_docs,
+            ..FtsStats::default()
+        });
+    }
+
+    let total_docs: u64 = conn
+        .query_row("SELECT COUNT(*) FROM provenance_fts", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .map_err(|e| format!("count provenance_fts: {e}"))?;
+
+    let turn_docs: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM provenance_fts WHERE doc_id LIKE 'turn:%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .unwrap_or(0);
+
+    let ledger_docs: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM provenance_fts WHERE doc_id LIKE 'ledger:%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .unwrap_or(0);
+
+    let expired_docs: u64 = if let Some(cutoff) = cutoff_utc {
+        conn.query_row(
+            "SELECT COUNT(*) FROM provenance_fts WHERE timestamp < ?1",
+            params![cutoff],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(FtsStats {
+        total_docs,
+        turn_docs,
+        ledger_docs,
+        expired_docs,
+        has_legacy_fts_docs,
+    })
+}
+
+/// Rebuilds a fresh `transcript_fts.sqlite` into `staging_path` from live
+/// `ledger.sqlite` events and active `turn_checkpoint::list_turn_checkpoints`
+/// entries within `max_age_days` of `now_ms`.
+///
+/// The caller owns atomic swap and lock-safety against active readers.
+pub(crate) fn rebuild_into_staging(
+    repo_path: &str,
+    staging_path: &Path,
+    max_age_days: u32,
+    now_ms: u64,
+) -> Result<RebuildStats, String> {
+    // Ensure we start from a completely fresh file.
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = staging_path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+
+    let age_ms = u64::from(max_age_days).saturating_mul(86_400_000);
+    let cutoff_utc = crate::ledger::ids::iso8601_utc(now_ms.saturating_sub(age_ms));
+
+    let mut store = TranscriptFtsStore::open(staging_path)?;
+    let mut stats = RebuildStats::default();
+
+    // 1) Live ledger events (paginated read-only, bounded to 50 pages / 50k events).
+    if ledger::is_initialised(repo_path) {
+        const PAGE_LIMIT: u32 = 1000;
+        const MAX_PAGES: usize = 50;
+        let mut cursor: i64 = 0;
+        let mut max_id: i64 = 0;
+        for _ in 0..MAX_PAGES {
+            let query = EventQuery {
+                after: cursor,
+                limit: PAGE_LIMIT,
+                descending: false,
+                ..EventQuery::default()
+            };
+            let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) else {
+                break;
+            };
+            if page.events.is_empty() {
+                break;
+            }
+            let page_len = page.events.len();
+            let mut batch = Vec::new();
+            for ev in &page.events {
+                if ev.id > max_id {
+                    max_id = ev.id;
+                }
+                if ev.ts_utc.as_str() >= cutoff_utc.as_str() {
+                    batch.push(ledger_event_to_doc(ev));
+                }
+            }
+            if !batch.is_empty() {
+                stats.ledger_docs += store.index_docs(&batch)?;
+            }
+            if max_id <= cursor || page_len < PAGE_LIMIT as usize {
+                break;
+            }
+            cursor = max_id;
+        }
+        if max_id > 0 {
+            let _ = store.conn.execute(
+                "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id.to_string()],
+            );
+        }
+    }
+
+    // 2) Active turn checkpoints within the age ceiling.
+    if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
+        let mut batch = Vec::new();
+        for cp in &list.entries {
+            let doc = turn_checkpoint_to_doc(cp);
+            if doc.timestamp.as_str() >= cutoff_utc.as_str() {
+                batch.push(doc);
+            }
+        }
+        if !batch.is_empty() {
+            stats.turn_docs += store.index_docs(&batch)?;
+        }
+    }
+
+    stats.total_docs = stats.ledger_docs + stats.turn_docs;
+    let _ = store.checkpoint_wal_truncated();
+    drop(store);
+
+    // Clean staging WAL/SHM sidecars so the swapped-in file is self-contained.
+    for suffix in ["-wal", "-shm"] {
+        let mut p = staging_path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+
+    Ok(stats)
 }
 
 fn looks_like_path(raw: &str) -> bool {

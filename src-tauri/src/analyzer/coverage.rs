@@ -9,12 +9,13 @@ use crate::analyzer::language::LanguageDetector;
 use crate::coverage_toolchain::{
     gcovr_install_arguments, managed_venv_python, pytest_install_arguments,
     DEFAULT_JS_COVERAGE_PROVIDER, GCOVR_MODULE, JS_COVERAGE_PROVIDERS, MANAGED_VENV_DIR,
-    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, VENV_PYTHON_RELPATHS,
+    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, PYTEST_COV_PACKAGE,
+    VENV_PYTHON_RELPATHS,
 };
 use crate::deadline::ScanDeadline;
 use crate::engine::git_cli::{
-    git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
-    validate_repo,
+    git_text, git_text_capped, git_text_partial, is_sandbox_symlink_escape, sandbox_join,
+    sandbox_join_canonical, validate_repo,
 };
 use crate::engine::process::{capture_command, is_spawn_not_found};
 use crate::fs_entry::BoundedRead;
@@ -28,6 +29,65 @@ use std::time::Duration;
 
 type HitMap = BTreeMap<usize, u64>;
 type FileHitMaps = HashMap<String, HitMap>;
+
+/// File-level branch and function totals carried alongside [`FileHitMaps`]
+/// without storing per-line branch maps inside [`HitMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FileMetricCounters {
+    branches_found: usize,
+    branches_hit: usize,
+    functions_found: usize,
+    functions_hit: usize,
+}
+
+impl FileMetricCounters {
+    fn is_empty(self) -> bool {
+        self.branches_found == 0 && self.functions_found == 0
+    }
+
+    fn merge_max(&mut self, other: Self) {
+        self.branches_found = self.branches_found.max(other.branches_found);
+        self.branches_hit = self
+            .branches_hit
+            .max(other.branches_hit)
+            .min(self.branches_found);
+        self.functions_found = self.functions_found.max(other.functions_found);
+        self.functions_hit = self
+            .functions_hit
+            .max(other.functions_hit)
+            .min(self.functions_found);
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        self.branches_found = self.branches_found.saturating_add(other.branches_found);
+        self.branches_hit = self
+            .branches_hit
+            .saturating_add(other.branches_hit)
+            .min(self.branches_found);
+        self.functions_found = self.functions_found.saturating_add(other.functions_found);
+        self.functions_hit = self
+            .functions_hit
+            .saturating_add(other.functions_hit)
+            .min(self.functions_found);
+    }
+}
+
+type FileCounterMap = HashMap<String, FileMetricCounters>;
+
+#[derive(Default)]
+struct ParsedArtifact {
+    lines: FileHitMaps,
+    counters: FileCounterMap,
+}
+
+fn metric_percentage(found: usize, hit: usize) -> Option<f64> {
+    if found == 0 {
+        None
+    } else {
+        let clamped_hit = hit.min(found);
+        Some(((clamped_hit as f64 / found as f64) * 1000.0).round() / 10.0)
+    }
+}
 
 const MAX_LINE_NO: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 64;
@@ -169,27 +229,89 @@ pub struct CoverageTotals {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 impl CoverageTotals {
-    fn from_counts(found: usize, hit: usize) -> Self {
-        let percentage = if found == 0 {
+    pub(crate) fn from_counts(found: usize, hit: usize) -> Self {
+        Self::from_all_counts(found, hit, 0, 0, 0, 0)
+    }
+
+    fn from_all_counts(
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+    ) -> Self {
+        let clamped_lines_hit = lines_hit.min(lines_found);
+        let percentage = if lines_found == 0 {
             0.0
         } else {
-            ((hit as f64 / found as f64) * 1000.0).round() / 10.0
+            ((clamped_lines_hit as f64 / lines_found as f64) * 1000.0).round() / 10.0
         };
+        let clamped_branches_hit = branches_hit.min(branches_found);
+        let clamped_functions_hit = functions_hit.min(functions_found);
         Self {
-            lines_found: found,
-            lines_hit: hit,
+            lines_found,
+            lines_hit: clamped_lines_hit,
             percentage,
+            branches_found,
+            branches_hit: clamped_branches_hit,
+            branch_percentage: metric_percentage(branches_found, clamped_branches_hit),
+            functions_found,
+            functions_hit: clamped_functions_hit,
+            function_percentage: metric_percentage(functions_found, clamped_functions_hit),
         }
     }
 
     fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
+        Self::from_map_and_counters(lines, FileMetricCounters::default())
+    }
+
+    fn from_map_and_counters(lines: &BTreeMap<usize, u64>, counters: FileMetricCounters) -> Self {
         let found = lines.len();
         let hit = lines.values().filter(|h| **h > 0).count();
-        Self::from_counts(found, hit)
+        Self::from_all_counts(
+            found,
+            hit,
+            counters.branches_found,
+            counters.branches_hit,
+            counters.functions_found,
+            counters.functions_hit,
+        )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandMode {
+    All,
+    FirstSuccess,
+}
+
+impl CommandMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::FirstSuccess => "first_success",
+        }
+    }
+}
+
+fn default_command_mode() -> String {
+    CommandMode::FirstSuccess.as_str().to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +336,11 @@ pub struct CoverageFamilyStatus {
     pub tool_detail: String,
     /// Honest bound for the UI so a multi-minute generate is not a hang.
     pub duration_hint: String,
+    /// Execution contract for `suggested_commands`: `"all"` for sequential or
+    /// cumulative pipelines where every command must run, or `"first_success"`
+    /// for alternative runners that stop at the first report-producing success.
+    #[serde(default = "default_command_mode")]
+    pub command_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,10 +362,15 @@ pub struct CoverageArtifact {
     /// Hit lines past the end of their source file, dropped.
     #[serde(default)]
     pub lines_past_eof: usize,
+    /// Filesystem modification time of the artifact on disk, in Unix epoch
+    /// milliseconds. `None` when metadata could not be read or predates the
+    /// Unix epoch. `serde(default)` keeps older cached reports loadable.
+    #[serde(default)]
+    pub modified_at_ms: Option<u64>,
 }
 
 impl CoverageArtifact {
-    fn skipped(cand: &Candidate, reason: String) -> Self {
+    fn skipped(cand: &Candidate, reason: String, modified_at_ms: Option<u64>) -> Self {
         Self {
             path: cand.rel.clone(),
             format: cand.format.as_str().to_string(),
@@ -249,6 +381,7 @@ impl CoverageArtifact {
             stale_files: 0,
             unresolved_files: 0,
             lines_past_eof: 0,
+            modified_at_ms,
         }
     }
 }
@@ -261,6 +394,18 @@ pub struct FileCoverageSummary {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,6 +428,11 @@ pub struct FileCoverage {
     /// True when `lines` alone was capped at [`MAX_DETAIL_LINES`]; `totals`
     /// still reflect every recorded line.
     pub lines_truncated: bool,
+    /// True when `lines` are last-known hits from an artifact older than the
+    /// edited source file on disk (clamped to current EOF and excluded from
+    /// repository totals).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Exact retained/observed counts for one safety budget that fired during a
@@ -298,6 +448,119 @@ pub struct CoverageScanLimit {
     pub resource: String,
     pub kept: usize,
     pub total: usize,
+}
+
+/// Contiguous 1-based inclusive line range in a file (e.g. a diff hunk or
+/// an uncovered changed-line block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLineRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Changed-line coverage summary and per-line hits for one file in a Git diff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffFileCoverage {
+    pub path: String,
+    pub language: String,
+    pub color_hex: String,
+    /// Git status code: "M", "A", "R", "C", "?" (untracked), etc.
+    pub status: String,
+    /// True when this file has at least one instrumented line in the scanned
+    /// coverage artifacts.
+    pub instrumented: bool,
+    /// Total added/modified lines in the diff for this file.
+    pub changed_lines_total: usize,
+    /// Executable/instrumented changed lines found in coverage artifacts.
+    pub changed_lines_found: usize,
+    /// Covered changed lines (`hits > 0`).
+    pub changed_lines_hit: usize,
+    /// Changed-line coverage percentage (0.0 when `changed_lines_found == 0`).
+    pub percentage: f64,
+    /// Per-line hit counts for instrumented changed lines (capped at `MAX_DETAIL_LINES`).
+    #[serde(default)]
+    pub changed_lines: Vec<CoveredLine>,
+    /// Contiguous 1-based ranges of all changed lines in the new file (for gutter markers).
+    #[serde(default)]
+    pub changed_ranges: Vec<DiffLineRange>,
+    /// Contiguous 1-based ranges of uncovered (`hits == 0`) changed lines.
+    #[serde(default)]
+    pub uncovered_blocks: Vec<DiffLineRange>,
+}
+
+/// Git-aware diff-coverage rollup computed from diff hunks and merged coverage
+/// hit maps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffCoverageReport {
+    /// Baseline mode: `"working_tree"` or `"branch"`.
+    pub mode: String,
+    /// Requested base branch/ref when `mode == "branch"`, or `None` for working tree.
+    pub base_ref: Option<String>,
+    /// Resolved comparison commit OID (merge-base or HEAD), if available.
+    pub base_oid: Option<String>,
+    /// Aggregate changed-line coverage across all changed files.
+    pub totals: CoverageTotals,
+    /// Total added/modified lines across all changed files.
+    pub total_changed_lines: usize,
+    /// Per-file changed-line coverage entries, sorted by uncovered changed lines.
+    pub files: Vec<DiffFileCoverage>,
+    /// Changed programming-language source files with no coverage instrumentation.
+    pub uninstrumented_files: Vec<String>,
+    /// True when diff scanning hit a file, line, byte, or deadline cap.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoveragePolicyRule {
+    pub scope: String,
+    pub target: String,
+    pub min_lines: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageFamilyGate {
+    pub family: String,
+    pub label: String,
+    pub actual: f64,
+    pub required: f64,
+    pub delta: f64,
+    pub passed: bool,
+    pub measured: bool,
+    pub lines_found: usize,
+    pub lines_hit: usize,
+    pub failing_files: usize,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageFileGate {
+    pub path: String,
+    pub family: String,
+    pub actual: f64,
+    pub required: f64,
+    pub delta: f64,
+    pub passed: bool,
+    pub rule_scope: String,
+    pub rule_target: String,
+}
+
+/// Structured coverage gate evaluation derived from `.waylode/coverage-policy.json`
+/// or statically discovered test/floor configs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageGateEvaluation {
+    pub source_kind: String,
+    pub sources: Vec<String>,
+    pub notice: Option<String>,
+    pub overall_required: Option<f64>,
+    pub overall_delta: Option<f64>,
+    pub overall_passed: Option<bool>,
+    pub passed: bool,
+    pub failing_family_count: usize,
+    pub failing_file_count: usize,
+    pub rules: Vec<CoveragePolicyRule>,
+    pub families: Vec<CoverageFamilyGate>,
+    pub files: Vec<CoverageFileGate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +591,21 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Per-family and path-scoped coverage gate evaluation against repository
+    /// policy or discovered test configs. `serde(default)` keeps older cached
+    /// reports loadable.
+    #[serde(default)]
+    pub gate_evaluation: Option<CoverageGateEvaluation>,
+    /// Files whose coverage records were dropped from `files`, `languages`,
+    /// and `overall` because the source file on disk is newer than the
+    /// coverage artifact.
+    #[serde(default)]
+    pub stale_files: Vec<FileCoverageSummary>,
+    /// Optional Git-aware diff-coverage rollup for working-tree edits or
+    /// comparison against a base branch ref. `#[serde(default)]` preserves
+    /// backward compatibility with cached reports from older builds.
+    #[serde(default)]
+    pub diff_coverage: Option<DiffCoverageReport>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -341,6 +619,18 @@ pub struct CoverageLanguageSplit {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 // Test instrumentation: how many artifact parses this thread's scan pipeline
@@ -390,6 +680,7 @@ struct CoverageCacheEntry {
     fingerprint: Vec<(String, u64, u64, u64)>,
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
+    stale_hit_maps: std::sync::Arc<FileHitMaps>,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -467,10 +758,61 @@ fn lookup_folded(maps: &FileHitMaps, rel: &str) -> Option<HitMap> {
 
 pub struct CoverageScanner;
 
+/// Cache key for Git-aware diff-coverage rollups. Stored separately from
+/// `COVERAGE_CACHE` so Git status or baseline changes invalidate diff rollups
+/// without forcing a full re-parse of unchanged coverage artifacts.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DiffCacheKey {
+    repo: std::path::PathBuf,
+    limits_tag: u64,
+    base_ref: Option<String>,
+}
+
+struct DiffCoverageCacheEntry {
+    artifact_fingerprint: Vec<(String, u64, u64, u64)>,
+    git_fingerprint: u64,
+    diff_coverage: Option<DiffCoverageReport>,
+}
+
+static DIFF_COVERAGE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<DiffCacheKey, (DiffCoverageCacheEntry, u64)>>,
+> = std::sync::OnceLock::new();
+
+static DIFF_CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the shared artifact scan hands back to its two front ends: the full
+/// report scan (`scan_with_limits_full`) and per-file hit lookups
+/// (`scan_file_hits_with_limits`).
+struct CoreScan {
+    repo: std::path::PathBuf,
+    detected: FamilyScan,
+    report: Arc<CoverageReport>,
+    maps: Arc<FileHitMaps>,
+    stale_maps: Arc<FileHitMaps>,
+    /// Artifact fingerprint the report was validated against; diff coverage
+    /// keys its own cache on it.
+    fingerprint: Vec<(String, u64, u64, u64)>,
+    /// True when the report came from `COVERAGE_CACHE`.
+    cache_hit: bool,
+}
+
 impl CoverageScanner {
     pub fn scan(repo_path: &str) -> Result<CoverageReport, CommandError> {
-        Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())
-            .map(|(report, _)| report)
+        Self::scan_with_base(repo_path, None)
+    }
+
+    /// Scans coverage artifacts and computes Git-aware diff coverage against
+    /// either the working tree (`diff_base = None`) or a base branch/ref.
+    pub fn scan_with_base(
+        repo_path: &str,
+        diff_base: Option<&str>,
+    ) -> Result<CoverageReport, CommandError> {
+        Self::scan_with_limits_and_base(
+            repo_path,
+            ScanLimits::default().with_audit_deadline(),
+            diff_base,
+        )
+        .map(|(report, _)| report)
     }
 
     pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
@@ -496,21 +838,56 @@ impl CoverageScanner {
         if rel.is_empty() {
             return Err("Invalid file path".into());
         }
-        let (maps, truncated) = Self::scan_file_hits_with_limits(
+        let (report, maps, stale_maps) = Self::scan_file_hits_with_limits(
             repo_path,
             ScanLimits::default().with_audit_deadline(),
         )?;
+        let truncated = report.truncated;
         // Exact key first. On case-insensitive filesystems (APFS default,
         // NTFS) a user-facing path can differ in case from the artifact's
         // recorded path; fall back to an ASCII-case-insensitive match so the
         // detail view doesn't report "no coverage" for covered files.
-        let lines_map = maps
+        let live_map = maps
             .get(&rel)
             .cloned()
-            .or_else(|| lookup_folded(&maps, &rel))
-            .unwrap_or_default();
+            .or_else(|| lookup_folded(&maps, &rel));
+        let (mut lines_map, stale) = match live_map {
+            Some(m) => (m, false),
+            None => match stale_maps
+                .get(&rel)
+                .cloned()
+                .or_else(|| lookup_folded(&stale_maps, &rel))
+            {
+                Some(m) => (m, true),
+                None => (BTreeMap::new(), false),
+            },
+        };
+        // Stale hit maps describe an older revision of the file: clamp any
+        // line numbers past the current file's EOF so the gutter overlay never
+        // references lines that no longer exist on disk.
+        if stale {
+            if let (Ok(source), Some(highest)) = (
+                sandbox_join_canonical(&repo, &rel),
+                lines_map.keys().next_back().copied(),
+            ) {
+                if let Some(last_line) = eof_check(&source, highest, MAX_EOF_CHECK_BYTES).ends_at {
+                    lines_map.retain(|ln, _| *ln <= last_line);
+                }
+            }
+        }
         let lang = LanguageDetector::detect_from_path(&rel);
-        let totals = CoverageTotals::from_map(&lines_map);
+        let summary_counters = report
+            .files
+            .iter()
+            .find(|f| f.path == rel || f.path.eq_ignore_ascii_case(&rel))
+            .map(|f| FileMetricCounters {
+                branches_found: f.branches_found,
+                branches_hit: f.branches_hit,
+                functions_found: f.functions_found,
+                functions_hit: f.functions_hit,
+            })
+            .unwrap_or_default();
+        let totals = CoverageTotals::from_map_and_counters(&lines_map, summary_counters);
         let mut lines: Vec<CoveredLine> = lines_map
             .into_iter()
             .map(|(line_no, hits)| CoveredLine { line_no, hits })
@@ -530,6 +907,7 @@ impl CoverageScanner {
             // detail served from such a scan.
             truncated,
             lines_truncated,
+            stale,
         })
     }
 
@@ -537,7 +915,37 @@ impl CoverageScanner {
         repo_path: &str,
         limits: ScanLimits,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
-        let (repo, detected, report, maps) = Self::scan_core_with_limits(repo_path, limits)?;
+        Self::scan_with_limits_full(repo_path, limits, None).map(|(report, maps, _)| (report, maps))
+    }
+
+    pub fn scan_with_limits_and_base(
+        repo_path: &str,
+        limits: ScanLimits,
+        diff_base: Option<&str>,
+    ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
+        Self::scan_with_limits_full(repo_path, limits, diff_base)
+            .map(|(report, maps, _)| (report, maps))
+    }
+
+    /// Full report scan: the shared artifact core plus everything that reads
+    /// live repository state rather than the artifact fingerprint (suggested
+    /// commands, Go module discovery, coverage gates on a cache hit, and
+    /// Git-aware diff coverage against `diff_base`).
+    fn scan_with_limits_full(
+        repo_path: &str,
+        limits: ScanLimits,
+        diff_base: Option<&str>,
+    ) -> Result<(CoverageReport, Arc<FileHitMaps>, Arc<FileHitMaps>), CommandError> {
+        let normalized_base = normalize_diff_base(diff_base);
+        let CoreScan {
+            repo,
+            detected,
+            report,
+            maps,
+            stale_maps,
+            fingerprint,
+            cache_hit,
+        } = Self::scan_core_with_limits(repo_path, limits)?;
         let mut report = Arc::unwrap_or_clone(report);
         if !report.families.is_empty() {
             // Suggestions read live manifests (package.json, Cargo.toml), not
@@ -569,74 +977,91 @@ impl CoverageScanner {
             report.go_modules = go_modules;
             report.go_modules_partial = go_modules_partial;
         }
-        Ok((report, maps))
+        if cache_hit {
+            // Policy files and test configs can also change without touching
+            // LCOV artifacts, so re-evaluate gates on every cache hit.
+            report.gate_evaluation =
+                Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+                    &repo,
+                    &report.families,
+                    &report.files,
+                    &report.overall,
+                ));
+        }
+        // Diff coverage depends on Git state and the requested baseline, not
+        // only on the artifacts, so it is computed per request (it has its
+        // own cache keyed on both).
+        report.diff_coverage = compute_diff_coverage_cached(
+            &repo,
+            &limits,
+            normalized_base.as_deref(),
+            &fingerprint,
+            &maps,
+        );
+        Ok((report, maps, stale_maps))
     }
 
     /// Artifact scan for per-file line-hit lookups: shares `COVERAGE_CACHE` and
     /// exact fingerprint validation with [`Self::scan_with_limits`], but skips
-    /// `fill_suggested_commands` and `discover_go_modules` since callers only
-    /// need the merged hit maps and truncation flag.
+    /// `fill_suggested_commands`, `discover_go_modules` and diff coverage since
+    /// callers only need the merged (live and stale) hit maps, per-file
+    /// counters and the truncation flag.
     fn scan_file_hits_with_limits(
         repo_path: &str,
         limits: ScanLimits,
-    ) -> Result<(Arc<FileHitMaps>, bool), CommandError> {
-        let (_, _, report, maps) = Self::scan_core_with_limits(repo_path, limits)?;
-        Ok((maps, report.truncated))
+    ) -> Result<(Arc<CoverageReport>, Arc<FileHitMaps>, Arc<FileHitMaps>), CommandError> {
+        let core = Self::scan_core_with_limits(repo_path, limits)?;
+        Ok((core.report, core.maps, core.stale_maps))
     }
 
     fn scan_core_with_limits(
         repo_path: &str,
         limits: ScanLimits,
-    ) -> Result<
-        (
-            std::path::PathBuf,
-            FamilyScan,
-            Arc<CoverageReport>,
-            Arc<FileHitMaps>,
-        ),
-        CommandError,
-    > {
+    ) -> Result<CoreScan, CommandError> {
         let repo = validate_repo(repo_path)?;
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
             let truncated = detected.listing_partial;
-            return Ok((
+            let empty_overall = CoverageTotals::default();
+            let gate_evaluation = Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+                &repo,
+                &[],
+                &[],
+                &empty_overall,
+            ));
+            return Ok(CoreScan {
                 repo,
                 detected,
-                Arc::new(CoverageReport {
+                report: Arc::new(CoverageReport {
                     families: Vec::new(),
                     languages: Vec::new(),
                     artifacts: Vec::new(),
                     files: Vec::new(),
-                    overall: CoverageTotals::default(),
+                    overall: empty_overall,
                     // An empty report from a cut listing is "unknown", not a
                     // clean "nothing to scan".
                     truncated,
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    gate_evaluation,
+                    stale_files: Vec::new(),
+                    // Computed per request by `scan_with_limits_full`.
+                    diff_coverage: None,
                 }),
-                Arc::new(HashMap::new()),
-            ));
+                maps: Arc::new(HashMap::new()),
+                stale_maps: Arc::new(HashMap::new()),
+                fingerprint: Vec::new(),
+                cache_hit: false,
+            });
         }
 
         let mut truncated = detected.listing_partial;
         let mut limit_notices: Vec<CoverageScanLimit> = Vec::new();
         let candidates = {
-            let mut c = collect_candidates(
-                &families,
-                &detected.cargo_dirs,
-                &detected.go_mod_dirs,
-                &detected.jvm_dirs,
-            );
-            if extend_directory_candidates(
-                &repo,
-                &families,
-                &detected.cargo_dirs,
-                &detected.jvm_dirs,
-                &mut c,
-            ) {
+            let mut c = collect_candidates_for_scan(&families, &detected);
+            if extend_directory_candidates_for_scan(&repo, &families, &detected, &mut c) {
                 // A probed directory dropped an artifact-shaped entry beyond
                 // the MAX_DIR_ENTRIES window; readdir order is arbitrary, so
                 // real artifacts may have been left unseen.
@@ -707,20 +1132,37 @@ impl CoverageScanner {
                         && entry.fingerprint == fingerprint
                         && !fingerprint.is_empty() =>
                 {
-                    // Both report and hit maps are shared via Arc; callers that
-                    // only need line hits never clone the report.
-                    Some((Arc::clone(&entry.report), Arc::clone(&entry.hit_maps)))
+                    // Report and both hit maps are shared via Arc; callers
+                    // that only need line hits never clone the report.
+                    Some((
+                        Arc::clone(&entry.report),
+                        Arc::clone(&entry.hit_maps),
+                        Arc::clone(&entry.stale_hit_maps),
+                    ))
                 }
                 _ => None,
             }
         };
-        if let Some((report, maps)) = cache_hit {
-            return Ok((repo, detected, report, maps));
+        if let Some((report, maps, stale_maps)) = cache_hit {
+            return Ok(CoreScan {
+                repo,
+                detected,
+                report,
+                maps,
+                stale_maps,
+                fingerprint,
+                cache_hit: true,
+            });
         }
 
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
+        let mut stale_merged: FileHitMaps = HashMap::new();
+        let mut merged_counters: FileCounterMap = HashMap::new();
         let mut budget = EntryBudget::new(limits.max_total_entries);
+        // Stale hit maps use their own entry budget so edited files never steal
+        // capacity from live coverage records.
+        let mut stale_budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
         // reduced go-cover data don't read as authoritative.
@@ -751,16 +1193,18 @@ impl CoverageScanner {
                 });
                 break;
             }
+            let modified_at_ms = artifact_mtime_ms(&repo, &cand.rel);
             match read_artifact(&repo, &cand.rel, limits.max_artifact_bytes) {
                 ArtifactRead::Missing => continue,
                 ArtifactRead::Skipped { reason } => {
-                    artifacts.push(CoverageArtifact::skipped(&cand, reason));
+                    artifacts.push(CoverageArtifact::skipped(&cand, reason, modified_at_ms));
                 }
                 ArtifactRead::Text(text) => {
                     if cand.format == CoverageFormat::CoveragePyDb {
                         artifacts.push(CoverageArtifact::skipped(
                             &cand,
                             "binary .coverage database; export coverage.xml or lcov.info".into(),
+                            modified_at_ms,
                         ));
                         continue;
                     }
@@ -771,7 +1215,7 @@ impl CoverageScanner {
                     // Reusing the global budget for both phases charged every
                     // unique line twice and could drop an exact-fit artifact.
                     let mut artifact_budget = EntryBudget::new(limits.max_total_entries);
-                    let parsed = parse_artifact(
+                    let parsed = parse_artifact_with_counters(
                         cand.format,
                         &text,
                         &repo,
@@ -788,7 +1232,10 @@ impl CoverageScanner {
                         probes_refused += refused;
                     }
                     match parsed {
-                        Ok(map) => {
+                        Ok(ParsedArtifact {
+                            lines: map,
+                            mut counters,
+                        }) => {
                             if artifact_budget.dropped() {
                                 truncated = true;
                             }
@@ -796,9 +1243,22 @@ impl CoverageScanner {
                             // Hits for code that has since changed describe
                             // nothing: drop files edited after the report was
                             // written, and lines past the end of what is on
-                            // disk, before they can be merged by max.
-                            let (map, stale_files, lines_past_eof) =
-                                drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                            // disk, before they can be merged by max. Stale
+                            // hit maps are kept separately so the source viewer
+                            // can offer an opt-in muted overlay without
+                            // polluting repository totals.
+                            let (map, stale_map, stale_files, lines_past_eof, parsed_mtime_ms) =
+                                partition_stale_and_out_of_range(
+                                    &repo,
+                                    &cand.rel,
+                                    map,
+                                    &mut checks,
+                                );
+                            let artifact_modified_ms = parsed_mtime_ms.or(modified_at_ms);
+                            if !stale_map.is_empty() {
+                                let _ = merge_into(&mut stale_merged, stale_map, &mut stale_budget);
+                            }
+                            counters.retain(|path, _| map.contains_key(path));
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -815,7 +1275,8 @@ impl CoverageScanner {
                                 } else {
                                     "parsed but contained no coverage records".into()
                                 };
-                                let mut row = CoverageArtifact::skipped(&cand, reason);
+                                let mut row =
+                                    CoverageArtifact::skipped(&cand, reason, artifact_modified_ms);
                                 row.stale_files = stale_files;
                                 row.unresolved_files = unresolved_files;
                                 row.lines_past_eof = lines_past_eof;
@@ -826,8 +1287,9 @@ impl CoverageScanner {
                             // parse time; budget-driven drops during merge are
                             // reported via `truncated` instead of rewriting
                             // per-artifact rows retroactively.
-                            let totals = totals_of(&map);
+                            let totals = totals_of_with_counters(&map, &counters);
                             let exhausted = merge_into(&mut merged, map, &mut budget);
+                            merge_counters_into(&mut merged_counters, counters, &merged);
                             artifacts.push(CoverageArtifact {
                                 path: cand.rel,
                                 format: cand.format.as_str().to_string(),
@@ -838,6 +1300,7 @@ impl CoverageScanner {
                                 stale_files,
                                 unresolved_files,
                                 lines_past_eof,
+                                modified_at_ms: artifact_modified_ms,
                             });
                             if exhausted {
                                 truncated = true;
@@ -845,7 +1308,11 @@ impl CoverageScanner {
                             }
                         }
                         Err(reason) => {
-                            artifacts.push(CoverageArtifact::skipped(&cand, reason));
+                            artifacts.push(CoverageArtifact::skipped(
+                                &cand,
+                                reason,
+                                modified_at_ms,
+                            ));
                         }
                     }
                 }
@@ -906,6 +1373,7 @@ impl CoverageScanner {
             let excess = merged.len() - limits.max_files;
             for (_, path) in ranked.into_iter().take(excess) {
                 merged.remove(&path);
+                merged_counters.remove(&path);
             }
         }
 
@@ -913,7 +1381,8 @@ impl CoverageScanner {
             .iter()
             .map(|(path, lines)| {
                 let lang = LanguageDetector::detect_from_path(path);
-                let totals = CoverageTotals::from_map(lines);
+                let counters = merged_counters.get(path).copied().unwrap_or_default();
+                let totals = CoverageTotals::from_map_and_counters(lines, counters);
                 FileCoverageSummary {
                     path: path.clone(),
                     language: lang.name.to_string(),
@@ -921,6 +1390,12 @@ impl CoverageScanner {
                     lines_found: totals.lines_found,
                     lines_hit: totals.lines_hit,
                     percentage: totals.percentage,
+                    branches_found: totals.branches_found,
+                    branches_hit: totals.branches_hit,
+                    branch_percentage: totals.branch_percentage,
+                    functions_found: totals.functions_found,
+                    functions_hit: totals.functions_hit,
+                    function_percentage: totals.function_percentage,
                 }
             })
             .collect();
@@ -945,11 +1420,62 @@ impl CoverageScanner {
         let overall = {
             let found = files.iter().map(|f| f.lines_found).sum();
             let hit = files.iter().map(|f| f.lines_hit).sum();
-            CoverageTotals::from_counts(found, hit)
+            let branches_found = files.iter().map(|f| f.branches_found).sum();
+            let branches_hit = files.iter().map(|f| f.branches_hit).sum();
+            let functions_found = files.iter().map(|f| f.functions_found).sum();
+            let functions_hit = files.iter().map(|f| f.functions_hit).sum();
+            CoverageTotals::from_all_counts(
+                found,
+                hit,
+                branches_found,
+                branches_hit,
+                functions_found,
+                functions_hit,
+            )
         };
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
         family_list.sort_by(|a, b| a.family.cmp(&b.family));
+
+        let gate_evaluation = Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+            &repo,
+            &family_list,
+            &files,
+            &overall,
+        ));
+        // Live coverage always wins: if a file was stale in one artifact but
+        // fresh in another, drop it from the stale map.
+        stale_merged.retain(|path, _| !merged.contains_key(path));
+        if stale_merged.len() > limits.max_files {
+            let mut paths: Vec<String> = stale_merged.keys().cloned().collect();
+            paths.sort();
+            for path in paths.into_iter().skip(limits.max_files) {
+                stale_merged.remove(&path);
+            }
+        }
+        let mut stale_files: Vec<FileCoverageSummary> = stale_merged
+            .iter()
+            .map(|(path, lines)| {
+                let lang = LanguageDetector::detect_from_path(path);
+                let totals = CoverageTotals::from_map(lines);
+                FileCoverageSummary {
+                    path: path.clone(),
+                    language: lang.name.to_string(),
+                    color_hex: lang.color_hex.to_string(),
+                    lines_found: totals.lines_found,
+                    lines_hit: totals.lines_hit,
+                    percentage: totals.percentage,
+                    branches_found: totals.branches_found,
+                    branches_hit: totals.branches_hit,
+                    branch_percentage: totals.branch_percentage,
+                    functions_found: totals.functions_found,
+                    functions_hit: totals.functions_hit,
+                    function_percentage: totals.function_percentage,
+                }
+            })
+            .collect();
+        stale_files.sort_by(|a, b| a.path.cmp(&b.path));
+        let merged = Arc::new(merged);
 
         let report = Arc::new(CoverageReport {
             families: family_list,
@@ -961,15 +1487,29 @@ impl CoverageScanner {
             limit_notices,
             go_modules: Vec::new(),
             go_modules_partial: false,
+            gate_evaluation,
+            stale_files,
+            // Computed per request by `scan_with_limits_full`.
+            diff_coverage: None,
         });
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
         // as partial as this one without the time that explains it.
-        let merged = Arc::new(merged);
+        let stale_merged = Arc::new(stale_merged);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
-        if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
-            return Ok((repo, detected, report, merged));
+        let stale_entries: usize = stale_merged.values().map(BTreeMap::len).sum();
+        if deadline_cut || merged_entries.saturating_add(stale_entries) > CACHE_MAX_ENTRIES_PER_REPO
+        {
+            return Ok(CoreScan {
+                repo,
+                detected,
+                report,
+                maps: merged,
+                stale_maps: stale_merged,
+                fingerprint,
+                cache_hit: false,
+            });
         }
 
         let mut guard = cache
@@ -980,9 +1520,10 @@ impl CoverageScanner {
             key,
             (
                 CoverageCacheEntry {
-                    fingerprint,
+                    fingerprint: fingerprint.clone(),
                     report: Arc::clone(&report),
                     hit_maps: Arc::clone(&merged),
+                    stale_hit_maps: Arc::clone(&stale_merged),
                 },
                 tick,
             ),
@@ -1009,8 +1550,644 @@ impl CoverageScanner {
             }
         }
 
-        Ok((repo, detected, report, merged))
+        Ok(CoreScan {
+            repo,
+            detected,
+            report,
+            maps: merged,
+            stale_maps: stale_merged,
+            fingerprint,
+            cache_hit: false,
+        })
     }
+}
+
+/// Normalizes an optional diff baseline string. Empty strings, `"working_tree"`,
+/// and flag-like strings starting with `'-'` collapse to `None` (working tree).
+fn normalize_diff_base(diff_base: Option<&str>) -> Option<String> {
+    let trimmed = diff_base?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("working_tree")
+        || trimmed.starts_with('-')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn build_contiguous_ranges(sorted_lines: &[usize]) -> Vec<DiffLineRange> {
+    let mut ranges: Vec<DiffLineRange> = Vec::new();
+    for &line in sorted_lines {
+        if let Some(last) = ranges.last_mut() {
+            if line == last.end + 1 {
+                last.end = line;
+                continue;
+            }
+            if line <= last.end {
+                continue;
+            }
+        }
+        ranges.push(DiffLineRange {
+            start: line,
+            end: line,
+        });
+    }
+    ranges
+}
+
+/// Parses `git diff --unified=0` output into per-file changed (new-side) line sets.
+fn parse_unified_zero_diff(
+    diff_text: &str,
+    max_files: usize,
+    max_total_lines: usize,
+) -> (BTreeMap<String, BTreeSet<usize>>, bool) {
+    let mut result: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut current_path: Option<String> = None;
+    let mut total_lines = 0usize;
+    let mut truncated = false;
+
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            current_path = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed == "/dev/null" {
+                current_path = None;
+                continue;
+            }
+            let stripped = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+            let normalized = LanguageDetector::normalize_rel_path(stripped);
+            if normalized.is_empty() {
+                current_path = None;
+            } else {
+                if !result.contains_key(&normalized) && result.len() >= max_files {
+                    truncated = true;
+                    current_path = None;
+                    continue;
+                }
+                current_path = Some(normalized);
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let Some(ref path) = current_path else {
+                continue;
+            };
+            if let Some((new_start, new_count)) = parse_hunk_new_range(line) {
+                if new_count == 0 || new_start == 0 {
+                    continue;
+                }
+                let entry = result.entry(path.clone()).or_default();
+                let end = new_start
+                    .saturating_add(new_count)
+                    .min(MAX_LINE_NO.saturating_add(1));
+                for line_no in new_start..end {
+                    if total_lines >= max_total_lines {
+                        truncated = true;
+                        break;
+                    }
+                    if entry.insert(line_no) {
+                        total_lines += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (result, truncated)
+}
+
+/// Extracts `(new_start, new_count)` from a unified diff hunk header such as
+/// `@@ -10,3 +12,5 @@ fn foo()` or `@@ -0,0 +1 @@`.
+fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end_idx = rest.find(" @@")?;
+    let range_part = &rest[..end_idx];
+    for token in range_part.split_whitespace() {
+        if let Some(new_spec) = token.strip_prefix('+') {
+            if let Some((start_s, count_s)) = new_spec.split_once(',') {
+                let start = start_s.parse::<usize>().ok()?;
+                let count = count_s.parse::<usize>().ok()?;
+                return Some((start, count));
+            } else {
+                let start = new_spec.parse::<usize>().ok()?;
+                return Some((start, 1));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `git status --porcelain=v1 -z` into `(status_by_path, untracked_paths)`.
+fn parse_porcelain_status_z(raw: &str) -> (HashMap<String, String>, Vec<String>) {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut untracked: Vec<String> = Vec::new();
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let entry = parts[idx];
+        idx += 1;
+        if entry.len() < 3 {
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path_part = &entry[3..];
+        let normalized = LanguageDetector::normalize_rel_path(path_part);
+        // For renames/copies in porcelain v1 -z, the original path follows in the next NUL token.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            idx = idx.saturating_add(1);
+        }
+        if normalized.is_empty() {
+            continue;
+        }
+        if x == '?' && y == '?' {
+            statuses.insert(normalized.clone(), "?".to_string());
+            untracked.push(normalized);
+        } else if x == 'D' || y == 'D' {
+            statuses.insert(normalized, "D".to_string());
+        } else if x == 'R' || y == 'R' {
+            statuses.insert(normalized, "R".to_string());
+        } else if x == 'C' || y == 'C' {
+            statuses.insert(normalized, "C".to_string());
+        } else if x == 'A' || y == 'A' {
+            statuses.insert(normalized, "A".to_string());
+        } else {
+            statuses.insert(normalized, "M".to_string());
+        }
+    }
+    (statuses, untracked)
+}
+
+/// Parses `git diff --name-status -z -M` into `status_by_path`.
+fn parse_name_status_z(raw: &str) -> HashMap<String, String> {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let code = parts[idx];
+        idx += 1;
+        if code.is_empty() {
+            continue;
+        }
+        let lead = code.chars().next().unwrap_or('M');
+        if matches!(lead, 'R' | 'C') {
+            // Format: R100\0old_path\0new_path\0
+            if idx + 1 < parts.len() {
+                let new_path = LanguageDetector::normalize_rel_path(parts[idx + 1]);
+                if !new_path.is_empty() {
+                    statuses.insert(new_path, lead.to_string());
+                }
+            }
+            idx = idx.saturating_add(2);
+        } else {
+            if idx < parts.len() {
+                let path = LanguageDetector::normalize_rel_path(parts[idx]);
+                if !path.is_empty() {
+                    statuses.insert(path, lead.to_string());
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+    statuses
+}
+
+struct GitDiffContext {
+    head_oid: Option<String>,
+    compare_oid: Option<String>,
+    status_raw: String,
+    status_truncated: bool,
+    fingerprint: u64,
+    cacheable: bool,
+}
+
+fn collect_git_diff_context(repo: &Path, diff_base: Option<&str>) -> Option<GitDiffContext> {
+    let head_oid = git_text(repo, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let compare_oid = match diff_base {
+        Some(base_ref) => {
+            let spec = format!("{base_ref}^{{commit}}");
+            let resolved = git_text(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            if let Some(ref head) = head_oid {
+                git_text(repo, &["merge-base", &resolved, head])
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(Some(resolved))
+            } else {
+                Some(resolved)
+            }
+        }
+        None => head_oid.clone(),
+    };
+
+    let (status_raw, status_inc) = git_text_capped(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+        ],
+        DEFAULT_MAX_ARTIFACT_BYTES as usize,
+    )
+    .ok()?;
+    let status_truncated = status_inc.is_some();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(ref h) = head_oid {
+        hash = fnv1a_update(hash, h.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    if let Some(ref c) = compare_oid {
+        hash = fnv1a_update(hash, c.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    if let Some(b) = diff_base {
+        hash = fnv1a_update(hash, b.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    hash = fnv1a_update(hash, status_raw.as_bytes());
+
+    // Mix dirty working-tree file metadata (len + mtime) into the fingerprint
+    // so editing an already-modified file invalidates the diff-coverage cache.
+    let (dirty_statuses, _) = parse_porcelain_status_z(&status_raw);
+    let mut dirty_paths: Vec<&String> = dirty_statuses.keys().collect();
+    dirty_paths.sort();
+    let cacheable = !status_truncated && dirty_paths.len() <= 256;
+    if cacheable {
+        for rel in dirty_paths {
+            if let Ok(meta) = repo.join(rel).metadata() {
+                let mtime = meta
+                    .modified()
+                    .map(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64
+                    })
+                    .unwrap_or(0);
+                hash = fnv1a_update(hash, rel.as_bytes());
+                hash = fnv1a_update(hash, &meta.len().to_le_bytes());
+                hash = fnv1a_update(hash, &mtime.to_le_bytes());
+            }
+        }
+    }
+
+    Some(GitDiffContext {
+        head_oid,
+        compare_oid,
+        status_raw,
+        status_truncated,
+        fingerprint: hash,
+        cacheable,
+    })
+}
+
+fn compute_diff_coverage_cached(
+    repo: &Path,
+    limits: &ScanLimits,
+    diff_base: Option<&str>,
+    artifact_fingerprint: &[(String, u64, u64, u64)],
+    hit_maps: &FileHitMaps,
+) -> Option<DiffCoverageReport> {
+    if limits.deadline.is_some_and(|d| d.expired()) {
+        return None;
+    }
+    let ctx = collect_git_diff_context(repo, diff_base)?;
+    let key = DiffCacheKey {
+        repo: repo.to_path_buf(),
+        limits_tag: limits_tag(limits),
+        base_ref: diff_base.map(ToString::to_string),
+    };
+    let cache = DIFF_COVERAGE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if ctx.cacheable {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((entry, _)) = guard.get(&key) {
+            if entry.git_fingerprint == ctx.fingerprint
+                && entry.artifact_fingerprint == artifact_fingerprint
+            {
+                return entry.diff_coverage.clone();
+            }
+        }
+    }
+
+    let computed = compute_diff_coverage(repo, limits, diff_base, &ctx, hit_maps);
+
+    if ctx.cacheable && !limits.deadline.is_some_and(|d| d.expired()) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = DIFF_CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(
+            key,
+            (
+                DiffCoverageCacheEntry {
+                    artifact_fingerprint: artifact_fingerprint.to_vec(),
+                    git_fingerprint: ctx.fingerprint,
+                    diff_coverage: computed.clone(),
+                },
+                tick,
+            ),
+        );
+        while guard.len() > CACHE_MAX_REPOS * 3 {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    guard.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    computed
+}
+
+fn count_file_lines_capped(repo: &Path, rel: &str, max_bytes: u64) -> Option<usize> {
+    let joined = sandbox_join_canonical(repo, rel).ok()?;
+    let bytes = read_capped(&joined, max_bytes).ok()?;
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let count = if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    Some(count.min(MAX_LINE_NO))
+}
+
+fn compute_diff_coverage(
+    repo: &Path,
+    limits: &ScanLimits,
+    diff_base: Option<&str>,
+    ctx: &GitDiffContext,
+    hit_maps: &FileHitMaps,
+) -> Option<DiffCoverageReport> {
+    let mut truncated = ctx.status_truncated;
+    let (wt_statuses, untracked_paths) = parse_porcelain_status_z(&ctx.status_raw);
+    let mut status_by_path: HashMap<String, String> = HashMap::new();
+    let mut changed_lines_by_file: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+
+    if let Some(ref compare_oid) = ctx.compare_oid {
+        if let Ok((name_status_raw, inc)) = git_text_capped(
+            repo,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-status",
+                "-z",
+                "-M",
+                compare_oid.as_str(),
+                "--",
+            ],
+            DEFAULT_MAX_ARTIFACT_BYTES as usize,
+        ) {
+            if inc.is_some() {
+                truncated = true;
+            }
+            for (path, st) in parse_name_status_z(&name_status_raw) {
+                status_by_path.insert(path, st);
+            }
+        }
+
+        if !limits.deadline.is_some_and(|d| d.expired()) {
+            if let Ok((diff_raw, inc)) = git_text_capped(
+                repo,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "-M",
+                    compare_oid.as_str(),
+                    "--",
+                ],
+                DEFAULT_MAX_ARTIFACT_BYTES as usize,
+            ) {
+                if inc.is_some() {
+                    truncated = true;
+                }
+                let (parsed, diff_trunc) =
+                    parse_unified_zero_diff(&diff_raw, limits.max_files, limits.max_total_entries);
+                if diff_trunc {
+                    truncated = true;
+                }
+                changed_lines_by_file = parsed;
+            }
+        } else {
+            truncated = true;
+        }
+    } else if ctx.head_oid.is_none() {
+        // Unborn HEAD (no commits yet): treat staged/working files as added.
+        for (path, st) in &wt_statuses {
+            status_by_path.insert(path.clone(), st.clone());
+        }
+    }
+
+    // Overlay working-tree untracked files (and any unborn-HEAD staged additions).
+    let mut source_reads = 0usize;
+    let mut total_line_budget: usize = changed_lines_by_file.values().map(BTreeSet::len).sum();
+    let extra_added: Vec<String> = if ctx.head_oid.is_none() {
+        wt_statuses
+            .iter()
+            .filter(|(_, st)| st.as_str() != "D")
+            .map(|(p, _)| p.clone())
+            .collect()
+    } else {
+        untracked_paths
+    };
+
+    for rel in extra_added {
+        if limits.deadline.is_some_and(|d| d.expired()) {
+            truncated = true;
+            break;
+        }
+        status_by_path
+            .entry(rel.clone())
+            .or_insert_with(|| "?".to_string());
+        if changed_lines_by_file.contains_key(&rel) {
+            continue;
+        }
+        if changed_lines_by_file.len() >= limits.max_files {
+            truncated = true;
+            continue;
+        }
+        let lang = LanguageDetector::detect_from_path(&rel);
+        if !lang.is_programming() || LanguageDetector::is_ignored_source_path(&rel) {
+            continue;
+        }
+        if source_reads >= limits.max_source_reads {
+            truncated = true;
+            changed_lines_by_file.entry(rel).or_default();
+            continue;
+        }
+        source_reads += 1;
+        let line_count =
+            count_file_lines_capped(repo, &rel, limits.max_artifact_bytes).unwrap_or(0);
+        let entry = changed_lines_by_file.entry(rel).or_default();
+        let capped_count = line_count.min(MAX_DETAIL_LINES);
+        if capped_count < line_count {
+            truncated = true;
+        }
+        for line_no in 1..=capped_count {
+            if total_line_budget >= limits.max_total_entries {
+                truncated = true;
+                break;
+            }
+            if entry.insert(line_no) {
+                total_line_budget += 1;
+            }
+        }
+    }
+
+    // Ensure non-deleted files reported by name-status (e.g. pure renames or
+    // empty new files) are also represented up to limits.max_files.
+    for (rel, st) in &status_by_path {
+        if st == "D" || changed_lines_by_file.contains_key(rel) {
+            continue;
+        }
+        if changed_lines_by_file.len() >= limits.max_files {
+            truncated = true;
+            break;
+        }
+        let lang = LanguageDetector::detect_from_path(rel);
+        if lang.is_programming() && !LanguageDetector::is_ignored_source_path(rel) {
+            changed_lines_by_file.entry(rel.clone()).or_default();
+        }
+    }
+
+    let mut files: Vec<DiffFileCoverage> = Vec::new();
+    let mut uninstrumented_files: Vec<String> = Vec::new();
+    let mut total_changed_lines = 0usize;
+    let mut total_found = 0usize;
+    let mut total_hit = 0usize;
+
+    for (path, changed_set) in changed_lines_by_file {
+        let status = status_by_path
+            .get(&path)
+            .cloned()
+            .or_else(|| wt_statuses.get(&path).cloned())
+            .unwrap_or_else(|| "M".to_string());
+        if status == "D" {
+            continue;
+        }
+        let lang = LanguageDetector::detect_from_path(&path);
+        let file_hits = hit_maps
+            .get(&path)
+            .cloned()
+            .or_else(|| lookup_folded(hit_maps, &path));
+        let instrumented = file_hits.as_ref().is_some_and(|m| !m.is_empty());
+
+        let changed_sorted: Vec<usize> = changed_set.into_iter().collect();
+        let changed_lines_total = changed_sorted.len();
+        total_changed_lines = total_changed_lines.saturating_add(changed_lines_total);
+
+        let mut changed_lines: Vec<CoveredLine> = Vec::new();
+        let mut uncovered_lines: Vec<usize> = Vec::new();
+        let mut changed_lines_found = 0usize;
+        let mut changed_lines_hit = 0usize;
+
+        if let Some(ref map) = file_hits {
+            for &line_no in &changed_sorted {
+                if let Some(&hits) = map.get(&line_no) {
+                    changed_lines_found += 1;
+                    if hits > 0 {
+                        changed_lines_hit += 1;
+                    } else {
+                        uncovered_lines.push(line_no);
+                    }
+                    if changed_lines.len() < MAX_DETAIL_LINES {
+                        changed_lines.push(CoveredLine { line_no, hits });
+                    }
+                }
+            }
+        }
+
+        if !instrumented
+            && lang.is_programming()
+            && !LanguageDetector::is_ignored_source_path(&path)
+        {
+            uninstrumented_files.push(path.clone());
+        }
+
+        let file_totals = CoverageTotals::from_counts(changed_lines_found, changed_lines_hit);
+        total_found = total_found.saturating_add(changed_lines_found);
+        total_hit = total_hit.saturating_add(changed_lines_hit);
+
+        files.push(DiffFileCoverage {
+            path,
+            language: lang.name.to_string(),
+            color_hex: lang.color_hex.to_string(),
+            status,
+            instrumented,
+            changed_lines_total,
+            changed_lines_found,
+            changed_lines_hit,
+            percentage: file_totals.percentage,
+            changed_lines,
+            changed_ranges: build_contiguous_ranges(&changed_sorted),
+            uncovered_blocks: build_contiguous_ranges(&uncovered_lines),
+        });
+    }
+
+    // Sort by uncovered changed lines desc, then uninstrumented changed files,
+    // then total changed lines desc, then path asc.
+    files.sort_by(|a, b| {
+        let a_missed = a.changed_lines_found.saturating_sub(a.changed_lines_hit);
+        let b_missed = b.changed_lines_found.saturating_sub(b.changed_lines_hit);
+        b_missed
+            .cmp(&a_missed)
+            .then_with(|| a.instrumented.cmp(&b.instrumented))
+            .then_with(|| b.changed_lines_total.cmp(&a.changed_lines_total))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    uninstrumented_files.sort();
+
+    let mode = if diff_base.is_some() {
+        "branch".to_string()
+    } else {
+        "working_tree".to_string()
+    };
+
+    Some(DiffCoverageReport {
+        mode,
+        base_ref: diff_base.map(ToString::to_string),
+        base_oid: ctx.compare_oid.clone(),
+        totals: CoverageTotals::from_counts(total_found, total_hit),
+        total_changed_lines,
+        files,
+        uninstrumented_files,
+        truncated,
+    })
 }
 
 #[derive(Clone)]
@@ -1146,9 +2323,23 @@ const MAX_GO_COVERAGE_COMMANDS: usize = 4;
 /// Cap on Swift packages we emit a coverage command for. Matches the Go/Rust
 /// bounds so a tree of Package.swift files cannot drown the UI.
 const MAX_SWIFT_COVERAGE_COMMANDS: usize = 4;
+/// Cap on JavaScript packages we emit a coverage command for in a monorepo.
+const MAX_JS_COVERAGE_COMMANDS: usize = 4;
+/// Cap on Python subdirectories we emit a coverage command for.
+const MAX_PYTHON_COVERAGE_COMMANDS: usize = 4;
+/// Cap on CMake subdirectories we emit a coverage command for.
+const MAX_NATIVE_COVERAGE_COMMANDS: usize = 4;
+/// Cap on Composer subdirectories we emit a coverage command for.
+const MAX_PHP_COVERAGE_COMMANDS: usize = 4;
+/// Cap on Ruby Gemfile subdirectories we emit a coverage command for.
+const MAX_RUBY_COVERAGE_COMMANDS: usize = 4;
 /// Bound on `package.json` we will parse for a coverage script. A hostile
 /// multi-megabyte manifest is skipped; we do not invent npx vitest/jest.
 const MAX_PACKAGE_JSON_BYTES: u64 = 256 * 1024;
+/// Bound on `pyproject.toml` / `setup.cfg` reads for pytest testpath discovery.
+const MAX_PYTHON_CONFIG_BYTES: u64 = 256 * 1024;
+/// Bound on directory entries scanned inside a virtualenv's `site-packages`.
+const MAX_SITE_PACKAGES_ENTRIES: usize = 4_096;
 
 /// Characters the frontend tokenizer refuses (no-shell argv runner). A
 /// planned command that contains one would silently no-op in the UI.
@@ -1432,10 +2623,15 @@ fn manifest_is_file(repo: &Path, rel: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn read_root_package_json(repo: &Path) -> Option<serde_json::Value> {
-    let path = sandbox_join_canonical(repo, "package.json").ok()?;
+fn read_package_json_in(repo: &Path, dir: &str) -> Option<serde_json::Value> {
+    let rel = join_rel(dir, "package.json");
+    let path = sandbox_join_canonical(repo, &rel).ok()?;
     let bytes = read_capped(&path, MAX_PACKAGE_JSON_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn read_root_package_json(repo: &Path) -> Option<serde_json::Value> {
+    read_package_json_in(repo, "")
 }
 
 fn package_has_dep(pkg: &serde_json::Value, name: &str) -> bool {
@@ -1457,45 +2653,348 @@ fn javascript_has_vitest_coverage_provider(pkg: &serde_json::Value) -> bool {
         .any(|provider| package_has_dep(pkg, provider))
 }
 
-fn javascript_coverage_commands(repo: &Path) -> Vec<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum JsPackageManager {
+    Pnpm,
+    Yarn,
+    Bun,
+    Npm,
+}
+
+impl JsPackageManager {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+            Self::Npm => "npm",
+        }
+    }
+
+    fn from_package_manager_field(pkg: &serde_json::Value) -> Option<Self> {
+        let raw = pkg.get("packageManager")?.as_str()?.trim();
+        let name = raw.split('@').next()?.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "pnpm" => Some(Self::Pnpm),
+            "yarn" => Some(Self::Yarn),
+            "bun" => Some(Self::Bun),
+            "npm" => Some(Self::Npm),
+            _ => None,
+        }
+    }
+
+    fn from_lockfiles_in(repo: &Path, dir: &str) -> Option<Self> {
+        if manifest_is_file(repo, &join_rel(dir, "pnpm-lock.yaml")) {
+            Some(Self::Pnpm)
+        } else if manifest_is_file(repo, &join_rel(dir, "yarn.lock")) {
+            Some(Self::Yarn)
+        } else if manifest_is_file(repo, &join_rel(dir, "bun.lock"))
+            || manifest_is_file(repo, &join_rel(dir, "bun.lockb"))
+        {
+            Some(Self::Bun)
+        } else if manifest_is_file(repo, &join_rel(dir, "package-lock.json")) {
+            Some(Self::Npm)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the package manager for `dir` by inspecting `packageManager` in
+    /// `package.json` and lockfiles (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock`,
+    /// `bun.lockb`, `package-lock.json`) in `dir` then at the repository root.
+    fn resolve(repo: &Path, dir: &str) -> Self {
+        if let Some(pkg) = read_package_json_in(repo, dir) {
+            if let Some(pm) = Self::from_package_manager_field(&pkg) {
+                return pm;
+            }
+        }
+        if !dir.is_empty() {
+            if let Some(root_pkg) = read_root_package_json(repo) {
+                if let Some(pm) = Self::from_package_manager_field(&root_pkg) {
+                    return pm;
+                }
+            }
+        }
+        if let Some(pm) = Self::from_lockfiles_in(repo, dir) {
+            return pm;
+        }
+        if !dir.is_empty() {
+            if let Some(pm) = Self::from_lockfiles_in(repo, "") {
+                return pm;
+            }
+        }
+        Self::Npm
+    }
+
+    fn run_script_cmd(self, dir: &str, script: &str) -> String {
+        if dir.is_empty() {
+            format!("{} run {script}", self.program())
+        } else {
+            let qdir = quote_rel(dir);
+            match self {
+                Self::Pnpm => format!("pnpm --dir {qdir} run {script}"),
+                Self::Yarn => format!("yarn --cwd {qdir} run {script}"),
+                Self::Bun => format!("bun --cwd {qdir} run {script}"),
+                Self::Npm => format!("npm --prefix {qdir} run {script}"),
+            }
+        }
+    }
+
+    fn exec_runner_cmd(self, dir: &str, runner: &str, args: &str) -> String {
+        if dir.is_empty() {
+            match self {
+                Self::Npm => format!("npx --no-install {runner} {args}"),
+                Self::Pnpm => format!("pnpm exec {runner} {args}"),
+                Self::Yarn => format!("yarn exec {runner} {args}"),
+                Self::Bun => format!("bun run {runner} {args}"),
+            }
+        } else {
+            let qdir = quote_rel(dir);
+            match self {
+                Self::Npm => format!("npm --prefix {qdir} exec --no -- {runner} {args}"),
+                Self::Pnpm => format!("pnpm --dir {qdir} exec {runner} {args}"),
+                Self::Yarn => format!("yarn --cwd {qdir} exec {runner} {args}"),
+                Self::Bun => format!("bun --cwd {qdir} run {runner} {args}"),
+            }
+        }
+    }
+
+    fn test_cmd(self) -> &'static str {
+        match self {
+            Self::Pnpm => "pnpm test",
+            Self::Yarn => "yarn test",
+            Self::Bun => "bun test",
+            Self::Npm => "npm test",
+        }
+    }
+
+    fn bun_test_coverage_cmd(dir: &str) -> String {
+        if dir.is_empty() {
+            "bun test --coverage".to_string()
+        } else {
+            format!("bun --cwd {} test --coverage", quote_rel(dir))
+        }
+    }
+
+    fn install_dev_provider_cmd(self, dir: &str, provider: &str) -> String {
+        if dir.is_empty() {
+            match self {
+                Self::Npm => format!("npm install --save-dev {provider}"),
+                Self::Pnpm => format!("pnpm add -D {provider}"),
+                Self::Yarn => format!("yarn add -D {provider}"),
+                Self::Bun => format!("bun add -D {provider}"),
+            }
+        } else {
+            let qdir = quote_rel(dir);
+            match self {
+                Self::Npm => format!("npm --prefix {qdir} install --save-dev {provider}"),
+                Self::Pnpm => format!("pnpm --dir {qdir} add -D {provider}"),
+                Self::Yarn => format!("yarn --cwd {qdir} add -D {provider}"),
+                Self::Bun => format!("bun --cwd {qdir} add -D {provider}"),
+            }
+        }
+    }
+}
+
+fn normalized_manifest_dirs(repo: &Path, dirs: &[String], root_manifest: &str) -> Vec<String> {
+    let mut out: Vec<String> = dirs
+        .iter()
+        .filter(|d| !rel_is_command_unsafe(d) && !coverage_third_party_dir(d))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    if out.is_empty() && manifest_is_file(repo, root_manifest) {
+        out.push(String::new());
+    }
+    out
+}
+
+fn javascript_commands_for_dir(
+    repo: &Path,
+    dir: &str,
+    pm: JsPackageManager,
+) -> Vec<(String, JsPackageManager)> {
     let mut commands = Vec::new();
-    let Some(pkg) = read_root_package_json(repo) else {
+    let Some(pkg) = read_package_json_in(repo, dir) else {
         return commands;
     };
-    // Prefer a declared coverage script over a generic vitest/jest argv.
-    // `coverage` is the historical name; `test:coverage` is the npm
-    // convention ScholarLM and others actually ship. Do not pick every
-    // script whose name contains "coverage" (`test:rust:coverage` is not
-    // a JavaScript generator). Never invent `npx --no-install vitest|jest`
-    // when the checkout has no local runner — npx then fails with
-    // "missing packages and no YES option" or a missing coverage provider.
+    let push_if_safe =
+        |out: &mut Vec<(String, JsPackageManager)>, cmd: String, used_pm: JsPackageManager| {
+            if command_line_is_argv_safe(&cmd) {
+                out.push((cmd, used_pm));
+            }
+        };
+    // Prefer a declared coverage script over a generic runner argv.
+    // `coverage` is the historical name; `test:coverage` is the convention
+    // modern workspaces ship. Do not pick arbitrary scripts containing
+    // "coverage" (e.g. `test:rust:coverage`).
     if package_script(&pkg, "coverage").is_some() {
-        commands.push("npm run coverage".into());
+        push_if_safe(&mut commands, pm.run_script_cmd(dir, "coverage"), pm);
     } else if package_script(&pkg, "test:coverage").is_some() {
-        commands.push("npm run test:coverage".into());
+        push_if_safe(&mut commands, pm.run_script_cmd(dir, "test:coverage"), pm);
     } else {
-        if package_has_dep(&pkg, "vitest") && javascript_has_vitest_coverage_provider(&pkg) {
-            commands.push("npx --no-install vitest run --coverage".into());
+        let has_vitest = package_has_dep(&pkg, "vitest");
+        if has_vitest && javascript_has_vitest_coverage_provider(&pkg) {
+            push_if_safe(
+                &mut commands,
+                pm.exec_runner_cmd(dir, "vitest", "run --coverage"),
+                pm,
+            );
         }
         if package_has_dep(&pkg, "jest") || package_has_dep(&pkg, "@jest/core") {
-            commands.push("npx --no-install jest --coverage".into());
+            push_if_safe(
+                &mut commands,
+                pm.exec_runner_cmd(dir, "jest", "--coverage"),
+                pm,
+            );
+        }
+        if package_has_dep(&pkg, "c8") {
+            push_if_safe(
+                &mut commands,
+                pm.exec_runner_cmd(dir, "c8", &format!("--reporter=lcov {}", pm.test_cmd())),
+                pm,
+            );
+        }
+        if package_has_dep(&pkg, "nyc") {
+            push_if_safe(
+                &mut commands,
+                pm.exec_runner_cmd(dir, "nyc", &format!("--reporter=lcov {}", pm.test_cmd())),
+                pm,
+            );
+        }
+        if commands.is_empty()
+            && !has_vitest
+            && (pm == JsPackageManager::Bun
+                || package_has_dep(&pkg, "bun-types")
+                || package_has_dep(&pkg, "@types/bun"))
+        {
+            push_if_safe(
+                &mut commands,
+                JsPackageManager::bun_test_coverage_cmd(dir),
+                JsPackageManager::Bun,
+            );
         }
     }
     commands
 }
 
-fn javascript_unready_detail(repo: &Path) -> String {
-    match read_root_package_json(repo) {
-        None => "No package.json coverage script or local vitest/jest runner.".into(),
-        Some(pkg)
-            if package_has_dep(&pkg, "vitest") && !javascript_has_vitest_coverage_provider(&pkg) =>
-        {
-            "Vitest is present but no coverage provider (@vitest/coverage-v8 or @vitest/coverage-istanbul) is declared.".into()
-        }
-        Some(_) => {
-            "No coverage script or local vitest/jest coverage runner in package.json.".into()
+fn script_uses_vitest(script: &str) -> bool {
+    script
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
+        .any(|token| {
+            let trimmed = token.trim_matches(|c| matches!(c, '"' | '\''));
+            if trimmed.contains('=') {
+                return false;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            lower == "vitest" || lower.ends_with("/vitest") || lower.ends_with("\\vitest")
+        })
+}
+
+/// The directories whose commands [`javascript_coverage_commands_with_pm`]
+/// plans: the repository root alone when it yields a command, otherwise every
+/// tracked subproject. `true` in the second slot means the root was chosen.
+fn javascript_planned_dirs(repo: &Path, package_json_dirs: &[String]) -> (Vec<String>, bool) {
+    let dirs = normalized_manifest_dirs(repo, package_json_dirs, "package.json");
+    if dirs.iter().any(|d| d.is_empty()) {
+        let pm = JsPackageManager::resolve(repo, "");
+        if !javascript_commands_for_dir(repo, "", pm).is_empty() {
+            return (vec![String::new()], true);
         }
     }
+    (dirs.into_iter().filter(|d| !d.is_empty()).collect(), false)
+}
+
+/// Setup for planned directories whose declared `coverage` / `test:coverage`
+/// script runs Vitest without a coverage provider: the script would fail on
+/// the missing provider, so the provider install is planned in front of it.
+fn javascript_script_provider_setup(
+    repo: &Path,
+    package_json_dirs: &[String],
+) -> (Vec<String>, Vec<JsPackageManager>, Option<String>) {
+    let mut setup = Vec::new();
+    let mut managers = Vec::new();
+    let mut detail = None;
+    let (dirs, _) = javascript_planned_dirs(repo, package_json_dirs);
+    for dir in dirs.into_iter().take(MAX_JS_COVERAGE_COMMANDS) {
+        let Some(pkg) = read_package_json_in(repo, &dir) else {
+            continue;
+        };
+        let chosen = if let Some(script) = package_script(&pkg, "coverage") {
+            Some(("coverage", script))
+        } else {
+            package_script(&pkg, "test:coverage").map(|script| ("test:coverage", script))
+        };
+        let Some((name, script)) = chosen else {
+            continue;
+        };
+        // Only a project that declares vitest itself gets the provider added
+        // next to it; a script leaning on a runner hoisted from elsewhere is
+        // left as planned.
+        if !script_uses_vitest(script)
+            || !package_has_dep(&pkg, "vitest")
+            || javascript_has_vitest_coverage_provider(&pkg)
+        {
+            continue;
+        }
+        let pm = JsPackageManager::resolve(repo, &dir);
+        let cmd = pm.install_dev_provider_cmd(&dir, DEFAULT_JS_COVERAGE_PROVIDER);
+        if !command_line_is_argv_safe(&cmd) {
+            continue;
+        }
+        setup.push(cmd);
+        if !managers.contains(&pm) {
+            managers.push(pm);
+        }
+        detail.get_or_insert_with(|| {
+            format!(
+                "The {name} script runs Vitest, but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+            )
+        });
+    }
+    (setup, managers, detail)
+}
+
+fn javascript_coverage_commands_with_pm(
+    repo: &Path,
+    package_json_dirs: &[String],
+) -> Vec<(String, JsPackageManager)> {
+    let dirs = normalized_manifest_dirs(repo, package_json_dirs, "package.json");
+    if dirs.iter().any(|d| d.is_empty()) {
+        let pm = JsPackageManager::resolve(repo, "");
+        let root_cmds = javascript_commands_for_dir(repo, "", pm);
+        if !root_cmds.is_empty() {
+            return root_cmds;
+        }
+    }
+    let mut commands = Vec::new();
+    for dir in dirs.into_iter().filter(|d| !d.is_empty()) {
+        let pm = JsPackageManager::resolve(repo, &dir);
+        let dir_cmds = javascript_commands_for_dir(repo, &dir, pm);
+        for item in dir_cmds {
+            commands.push(item);
+            if commands.len() >= MAX_JS_COVERAGE_COMMANDS {
+                return commands;
+            }
+        }
+    }
+    commands
+}
+
+fn javascript_unready_detail(repo: &Path, package_json_dirs: &[String]) -> String {
+    let dirs = normalized_manifest_dirs(repo, package_json_dirs, "package.json");
+    if dirs.is_empty() {
+        return "No package.json coverage script or local vitest/jest/c8/nyc/bun runner.".into();
+    }
+    for dir in &dirs {
+        if let Some(pkg) = read_package_json_in(repo, dir) {
+            if package_has_dep(&pkg, "vitest") && !javascript_has_vitest_coverage_provider(&pkg) {
+                return "Vitest is present but no coverage provider (@vitest/coverage-v8 or @vitest/coverage-istanbul) is declared.".into();
+            }
+        }
+    }
+    "No coverage script or local vitest/jest/c8/nyc/bun coverage runner in package.json.".into()
 }
 
 /// Bound on one `Cargo.toml` read while deciding workspace membership. A
@@ -1881,6 +3380,80 @@ fn interpreter_has_console_script(repo: &Path, python_rel: &str, tool: &str) -> 
     })
 }
 
+/// Checks whether a Python distribution package is installed in the virtualenv's
+/// `site-packages` by reading directory entries only — never by executing the
+/// interpreter.
+fn interpreter_has_site_package(repo: &Path, python_rel: &str, dist_prefixes: &[&str]) -> bool {
+    let Some((bin_dir, _)) = python_rel.rsplit_once('/') else {
+        return false;
+    };
+    let Some((venv_dir, _)) = bin_dir.rsplit_once('/') else {
+        return false;
+    };
+    let Ok(venv_root) = sandbox_join(repo, venv_dir) else {
+        return false;
+    };
+
+    let mut site_dirs: Vec<std::path::PathBuf> = vec![
+        venv_root.join("Lib").join("site-packages"),
+        venv_root.join("lib").join("site-packages"),
+    ];
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = venv_root.join(lib_name);
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            for entry in entries.filter_map(|e| e.ok()).take(64) {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("python") || name.starts_with("pypy") {
+                    site_dirs.push(entry.path().join("site-packages"));
+                }
+            }
+        }
+    }
+
+    for site_dir in site_dirs {
+        let Ok(entries) = std::fs::read_dir(&site_dir) else {
+            continue;
+        };
+        for entry in entries
+            .filter_map(|e| e.ok())
+            .take(MAX_SITE_PACKAGES_ENTRIES)
+        {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let normalized = name.replace('-', "_");
+            for prefix in dist_prefixes {
+                if normalized == *prefix
+                    || normalized == format!("{prefix}.py")
+                    || (normalized.starts_with(&format!("{prefix}_"))
+                        || normalized.starts_with(&format!("{prefix}-")))
+                        && (normalized.ends_with(".dist-info")
+                            || normalized.ends_with(".egg-info")
+                            || normalized.ends_with(".egg"))
+                    || name.starts_with(&format!("{prefix}-"))
+                        && (name.ends_with(".dist-info")
+                            || name.ends_with(".egg-info")
+                            || name.ends_with(".egg"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `pytest-cov` is installed in the virtualenv, decided solely from
+/// `site-packages` metadata without ever spawning the interpreter.
+fn interpreter_has_pytest_cov(repo: &Path, python_rel: &str) -> bool {
+    interpreter_has_site_package(repo, python_rel, &["pytest_cov"])
+}
+
+/// True when `coverage` (coverage.py) is installed in the virtualenv, decided
+/// solely from filesystem metadata without spawning the interpreter.
+fn interpreter_has_coverage(repo: &Path, python_rel: &str) -> bool {
+    interpreter_has_console_script(repo, python_rel, "coverage")
+        || interpreter_has_site_package(repo, python_rel, &["coverage"])
+}
+
 /// The interpreter GitPulse creates virtualenvs with. `python3` first: on
 /// macOS and most Linux distributions a bare `python` is either absent or
 /// Python 2.
@@ -1898,6 +3471,88 @@ fn pytest_generate_command(python_rel: Option<&str>) -> String {
     }
 }
 
+/// Bound on `Package.swift` read when extracting a static package name for
+/// deterministic `llvm-cov export` paths.
+const MAX_PACKAGE_SWIFT_BYTES: u64 = 64 * 1024;
+
+/// Extracts a static `name: "<Name>"` declaration from `Package.swift` text.
+///
+/// Refuses dynamic expressions, path separators, whitespace, or shell
+/// metacharacters so the resulting binary path is deterministic and argv-safe
+/// without shell command substitution.
+fn parse_swift_package_name(text: &str) -> Option<String> {
+    let mut in_block_comment = false;
+    let mut cleaned = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_block_comment {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                in_block_comment = true;
+                continue;
+            }
+            cleaned.push(ch);
+        }
+        cleaned.push('\n');
+    }
+
+    let pkg_idx = cleaned.find("Package(")?;
+    let after_pkg = &cleaned[pkg_idx + "Package(".len()..];
+    let mut rest = after_pkg;
+    while let Some(pos) = rest.find("name") {
+        let before_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_name = &rest[pos + "name".len()..];
+        if before_ok {
+            let trimmed = after_name.trim_start();
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                let after_colon = after_colon.trim_start();
+                if let Some(after_quote) = after_colon.strip_prefix('"') {
+                    if let Some(end_quote) = after_quote.find('"') {
+                        let candidate = &after_quote[..end_quote];
+                        if !candidate.is_empty()
+                            && candidate.len() <= 128
+                            && candidate.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                            })
+                            && !candidate.starts_with('.')
+                            && !candidate.contains("..")
+                        {
+                            return Some(candidate.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        rest = after_name;
+    }
+    None
+}
+
+fn read_swift_package_name(repo: &Path, dir: &str) -> Option<String> {
+    let rel = if dir.is_empty() {
+        "Package.swift".to_string()
+    } else {
+        format!("{dir}/Package.swift")
+    };
+    let path = sandbox_join_canonical(repo, &rel).ok()?;
+    let text = String::from_utf8(read_capped(&path, MAX_PACKAGE_SWIFT_BYTES).ok()?).ok()?;
+    parse_swift_package_name(&text)
+}
+
 fn swift_test_cover_command(dir: &str) -> Option<String> {
     let command = if dir.is_empty() {
         "swift test --enable-code-coverage".to_string()
@@ -1908,7 +3563,26 @@ fn swift_test_cover_command(dir: &str) -> Option<String> {
     command_line_is_argv_safe(&command).then_some(command)
 }
 
-fn swift_coverage_commands(package_swift_dirs: &[String]) -> Vec<String> {
+fn swift_llvm_cov_export_command(dir: &str, package_name: &str) -> Option<String> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let profdata = quote_rel(&format!("{prefix}.build/debug/codecov/default.profdata"));
+    let binary_rel = if cfg!(target_os = "macos") {
+        format!(
+            "{prefix}.build/debug/{package_name}PackageTests.xctest/Contents/MacOS/{package_name}PackageTests"
+        )
+    } else {
+        format!("{prefix}.build/debug/{package_name}PackageTests.xctest")
+    };
+    let binary = quote_rel(&binary_rel);
+    let command = format!("llvm-cov export -format=lcov -instr-profile={profdata} {binary}");
+    command_line_is_argv_safe(&command).then_some(command)
+}
+
+fn swift_coverage_commands(repo: &Path, package_swift_dirs: &[String]) -> Vec<String> {
     let mut dirs: Vec<String> = package_swift_dirs
         .iter()
         .filter(|d| !rel_is_command_unsafe(d) && !coverage_third_party_dir(d))
@@ -1918,8 +3592,15 @@ fn swift_coverage_commands(package_swift_dirs: &[String]) -> Vec<String> {
     dirs.dedup();
     let mut commands = Vec::new();
     for dir in dirs.into_iter().take(MAX_SWIFT_COVERAGE_COMMANDS) {
-        if let Some(command) = swift_test_cover_command(&dir) {
-            commands.push(command);
+        let Some(package_name) = read_swift_package_name(repo, &dir) else {
+            continue;
+        };
+        if let (Some(test_cmd), Some(export_cmd)) = (
+            swift_test_cover_command(&dir),
+            swift_llvm_cov_export_command(&dir, &package_name),
+        ) {
+            commands.push(test_cmd);
+            commands.push(export_cmd);
         }
     }
     commands
@@ -1965,22 +3646,44 @@ fn go_coverage_commands(repo: &Path, go_mod_dirs: &[String], go_work_at_root: bo
     commands
 }
 
-fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
+fn jvm_coverage_commands_for_platform(
+    repo: &Path,
+    mvn_ready: bool,
+    is_windows: bool,
+) -> Vec<String> {
     let mut commands = Vec::new();
-    if manifest_is_file(repo, "gradlew") || manifest_is_file(repo, "gradlew.bat") {
+    if is_windows {
+        if manifest_is_file(repo, "gradlew.bat") {
+            commands.push(".\\gradlew test jacocoTestReport".into());
+        } else if manifest_is_file(repo, "gradlew") {
+            commands.push("./gradlew test jacocoTestReport".into());
+        }
+    } else if manifest_is_file(repo, "gradlew") || manifest_is_file(repo, "gradlew.bat") {
         commands.push("./gradlew test jacocoTestReport".into());
     }
     if manifest_is_file(repo, "pom.xml") {
         // A checked-in Maven wrapper is the project's own Maven. Requiring a
         // system `mvn` made GitPulse report "mvn is not installed" for repos
         // that ship `mvnw` precisely so nobody needs one.
-        if manifest_is_file(repo, "mvnw") || manifest_is_file(repo, "mvnw.cmd") {
+        if is_windows {
+            if manifest_is_file(repo, "mvnw.cmd") {
+                commands.push(".\\mvnw verify".into());
+            } else if manifest_is_file(repo, "mvnw") {
+                commands.push("./mvnw verify".into());
+            } else if mvn_ready {
+                commands.push("mvn verify".into());
+            }
+        } else if manifest_is_file(repo, "mvnw") || manifest_is_file(repo, "mvnw.cmd") {
             commands.push("./mvnw verify".into());
         } else if mvn_ready {
             commands.push("mvn verify".into());
         }
     }
     commands
+}
+
+fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
+    jvm_coverage_commands_for_platform(repo, mvn_ready, cfg!(windows))
 }
 
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -2113,6 +3816,7 @@ struct LanguageCoveragePlan {
     tool_ready: bool,
     tool_detail: String,
     duration_hint: String,
+    command_mode: CommandMode,
 }
 
 impl LanguageCoveragePlan {
@@ -2128,6 +3832,14 @@ impl LanguageCoveragePlan {
             tool_ready: true,
             tool_detail: String::new(),
             duration_hint,
+            command_mode: CommandMode::FirstSuccess,
+        }
+    }
+
+    fn ready_all(generate: Vec<String>, duration_hint: &str) -> Self {
+        Self {
+            command_mode: CommandMode::All,
+            ..Self::ready(generate, duration_hint)
         }
     }
 
@@ -2140,6 +3852,7 @@ impl LanguageCoveragePlan {
             tool_ready: false,
             tool_detail: detail.to_string(),
             duration_hint: String::new(),
+            command_mode: CommandMode::FirstSuccess,
         }
     }
 }
@@ -2156,7 +3869,7 @@ fn rust_coverage_plan(
         );
     }
     if llvm_cov_ready {
-        return LanguageCoveragePlan::ready(
+        return LanguageCoveragePlan::ready_all(
             generate,
             "Generating Rust coverage can take several minutes.",
         );
@@ -2172,6 +3885,7 @@ fn rust_coverage_plan(
         duration_hint:
             "Installing cargo-llvm-cov and generating Rust coverage can take several minutes."
                 .into(),
+        command_mode: CommandMode::All,
     }
 }
 
@@ -2181,54 +3895,265 @@ fn rust_coverage_plan(
 /// repository change (package.json + lockfile), not a host change.
 ///
 /// Deliberately narrow: a checkout with no test runner at all is not a missing
-/// package, it is a missing test suite, and `npm install vitest` would leave
+/// package, it is a missing test suite, and installing vitest would leave
 /// the user with a runner and nothing to run.
-fn javascript_provider_setup(repo: &Path) -> Option<(String, String)> {
-    let pkg = read_root_package_json(repo)?;
-    if !package_has_dep(&pkg, "vitest") || javascript_has_vitest_coverage_provider(&pkg) {
-        return None;
-    }
-    Some((
-        format!("npm install --save-dev {DEFAULT_JS_COVERAGE_PROVIDER}"),
-        format!(
-            "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
-        ),
-    ))
+struct JsProviderSetup {
+    setup: Vec<String>,
+    generate: Vec<String>,
+    detail: String,
+    managers: Vec<JsPackageManager>,
 }
 
-fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePlan {
-    let generate = javascript_coverage_commands(repo);
-    if !generate.is_empty() {
-        if !npm_ready {
-            // Every command this planner emits is `npm run …` or `npx …`.
-            // Publishing them without npm on PATH is a Run button that fails
-            // at spawn.
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage script cannot run. Install Node.js, then rescan.",
-            );
+fn javascript_provider_setup_in_dirs(
+    repo: &Path,
+    package_json_dirs: &[String],
+) -> Option<JsProviderSetup> {
+    let dirs = normalized_manifest_dirs(repo, package_json_dirs, "package.json");
+    let mut setup = Vec::new();
+    let mut generate = Vec::new();
+    let mut managers = Vec::new();
+    for dir in dirs {
+        let Some(pkg) = read_package_json_in(repo, &dir) else {
+            continue;
+        };
+        if !package_has_dep(&pkg, "vitest") || javascript_has_vitest_coverage_provider(&pkg) {
+            continue;
         }
-        return LanguageCoveragePlan::ready(
-            generate,
-            "Frontend coverage usually finishes in about a minute.",
-        );
+        let pm = JsPackageManager::resolve(repo, &dir);
+        let setup_cmd = pm.install_dev_provider_cmd(&dir, DEFAULT_JS_COVERAGE_PROVIDER);
+        let gen_cmd = pm.exec_runner_cmd(&dir, "vitest", "run --coverage");
+        if command_line_is_argv_safe(&setup_cmd) && command_line_is_argv_safe(&gen_cmd) {
+            setup.push(setup_cmd);
+            generate.push(gen_cmd);
+            if !managers.contains(&pm) {
+                managers.push(pm);
+            }
+            if dir.is_empty() || setup.len() >= MAX_JS_COVERAGE_COMMANDS {
+                break;
+            }
+        }
     }
-    if let Some((setup, detail)) = javascript_provider_setup(repo) {
-        if !npm_ready {
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage provider cannot be installed. Install Node.js, then rescan.",
-            );
+    if setup.is_empty() {
+        return None;
+    }
+    Some(JsProviderSetup {
+        setup,
+        generate,
+        detail: format!(
+            "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+        ),
+        managers,
+    })
+}
+
+fn javascript_coverage_plan_in_dirs(
+    repo: &Path,
+    package_json_dirs: &[String],
+    pm_ready: impl Fn(JsPackageManager) -> bool,
+) -> LanguageCoveragePlan {
+    let planned = javascript_coverage_commands_with_pm(repo, package_json_dirs);
+    if !planned.is_empty() {
+        if let Some((_, missing_pm)) = planned.iter().find(|(_, pm)| !pm_ready(*pm)) {
+            let prog = missing_pm.program();
+            return LanguageCoveragePlan::unavailable(&format!(
+                "{prog} is not installed, so the coverage script cannot run. Install {prog}, then rescan."
+            ));
+        }
+        let generate: Vec<String> = planned.into_iter().map(|(cmd, _)| cmd).collect();
+        // One command per subproject is a cumulative pipeline: every
+        // subproject's report is wanted, not the first one that succeeds.
+        let (_, root_selected) = javascript_planned_dirs(repo, package_json_dirs);
+        let command_mode = if !root_selected && generate.len() > 1 {
+            CommandMode::All
+        } else {
+            CommandMode::FirstSuccess
+        };
+        let (setup, setup_managers, setup_detail) =
+            javascript_script_provider_setup(repo, package_json_dirs);
+        if !setup.is_empty() {
+            if let Some(missing_pm) = setup_managers.into_iter().find(|pm| !pm_ready(*pm)) {
+                let prog = missing_pm.program();
+                return LanguageCoveragePlan::unavailable(&format!(
+                    "{prog} is not installed, so the coverage provider cannot be installed. Install {prog}, then rescan."
+                ));
+            }
+            return LanguageCoveragePlan {
+                generate,
+                setup,
+                tool_ready: false,
+                tool_detail: setup_detail.unwrap_or_else(|| {
+                    format!(
+                        "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+                    )
+                }),
+                duration_hint:
+                    "Installing the coverage provider and running the suite usually takes a minute or two."
+                        .into(),
+                command_mode,
+            };
         }
         return LanguageCoveragePlan {
-            generate: vec!["npx --no-install vitest run --coverage".into()],
-            setup: vec![setup],
+            command_mode,
+            ..LanguageCoveragePlan::ready(
+                generate,
+                "Frontend coverage usually finishes in about a minute.",
+            )
+        };
+    }
+    if let Some(JsProviderSetup {
+        setup,
+        generate,
+        detail,
+        managers,
+    }) = javascript_provider_setup_in_dirs(repo, package_json_dirs)
+    {
+        if let Some(missing_pm) = managers.into_iter().find(|pm| !pm_ready(*pm)) {
+            let prog = missing_pm.program();
+            return LanguageCoveragePlan::unavailable(&format!(
+                "{prog} is not installed, so the coverage provider cannot be installed. Install {prog}, then rescan."
+            ));
+        }
+        let command_mode = if generate.len() > 1 {
+            CommandMode::All
+        } else {
+            CommandMode::FirstSuccess
+        };
+        return LanguageCoveragePlan {
+            generate,
+            setup,
             tool_ready: false,
             tool_detail: detail,
             duration_hint:
                 "Installing the coverage provider and running the suite usually takes a minute or two."
                     .into(),
+            command_mode,
         };
     }
-    LanguageCoveragePlan::unavailable(&javascript_unready_detail(repo))
+    LanguageCoveragePlan::unavailable(&javascript_unready_detail(repo, package_json_dirs))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePlan {
+    javascript_coverage_plan_in_dirs(repo, &[], |_| npm_ready)
+}
+
+#[derive(Clone, Copy)]
+struct PythonToolProbes {
+    uv: bool,
+    poetry: bool,
+    coverage: bool,
+    pytest: bool,
+    host_python: Option<&'static str>,
+}
+
+impl PythonToolProbes {
+    fn live(repo: &Path) -> Self {
+        Self {
+            uv: program_on_path("uv"),
+            poetry: program_on_path("poetry"),
+            coverage: program_on_path("coverage"),
+            pytest: program_on_path("pytest"),
+            host_python: host_python_program(repo),
+        }
+    }
+}
+
+fn find_binary_coverage_db_dir(repo: &Path, python_dirs: &[String]) -> Option<String> {
+    if manifest_is_file(repo, ".coverage") {
+        return Some(String::new());
+    }
+    let dirs = normalized_manifest_dirs(repo, python_dirs, "pyproject.toml");
+    for dir in dirs {
+        if dir.is_empty() {
+            continue;
+        }
+        if manifest_is_file(repo, &join_rel(&dir, ".coverage")) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn python_coverage_export_command(
+    repo: &Path,
+    db_dir: &str,
+    venv: Option<&str>,
+    tools: &PythonToolProbes,
+) -> Option<String> {
+    let has_uv_lock =
+        manifest_is_file(repo, &join_rel(db_dir, "uv.lock")) || manifest_is_file(repo, "uv.lock");
+    let has_poetry_lock = manifest_is_file(repo, &join_rel(db_dir, "poetry.lock"))
+        || manifest_is_file(repo, "poetry.lock");
+
+    let cmd = if let Some(python) = venv.filter(|p| interpreter_has_coverage(repo, p)) {
+        if db_dir.is_empty() {
+            format!("{python} -m coverage xml")
+        } else {
+            let data = quote_rel(&join_rel(db_dir, ".coverage"));
+            let out = quote_rel(&join_rel(db_dir, "coverage.xml"));
+            format!("{python} -m coverage xml --data-file={data} -o {out}")
+        }
+    } else if has_uv_lock && tools.uv {
+        if db_dir.is_empty() {
+            "uv run coverage xml".to_string()
+        } else {
+            format!("uv run --directory {} coverage xml", quote_rel(db_dir))
+        }
+    } else if has_poetry_lock && tools.poetry {
+        if db_dir.is_empty() {
+            "poetry run coverage xml".to_string()
+        } else {
+            format!("poetry --directory {} run coverage xml", quote_rel(db_dir))
+        }
+    } else if tools.coverage {
+        if db_dir.is_empty() {
+            "coverage xml".to_string()
+        } else {
+            let data = quote_rel(&join_rel(db_dir, ".coverage"));
+            let out = quote_rel(&join_rel(db_dir, "coverage.xml"));
+            format!("coverage xml --data-file={data} -o {out}")
+        }
+    } else {
+        return None;
+    };
+    command_line_is_argv_safe(&cmd).then_some(cmd)
+}
+
+fn python_uv_or_poetry_commands(
+    repo: &Path,
+    python_dirs: &[String],
+    tools: &PythonToolProbes,
+) -> Vec<String> {
+    if manifest_is_file(repo, "uv.lock") && tools.uv {
+        return vec!["uv run pytest --cov --cov-report=xml".into()];
+    }
+    if manifest_is_file(repo, "poetry.lock") && tools.poetry {
+        return vec!["poetry run pytest --cov --cov-report=xml".into()];
+    }
+    let dirs = normalized_manifest_dirs(repo, python_dirs, "pyproject.toml");
+    let mut commands = Vec::new();
+    for dir in dirs.into_iter().filter(|d| !d.is_empty()) {
+        let cmd = if manifest_is_file(repo, &join_rel(&dir, "uv.lock")) && tools.uv {
+            Some(format!(
+                "uv run --directory {} pytest --cov --cov-report=xml",
+                quote_rel(&dir)
+            ))
+        } else if manifest_is_file(repo, &join_rel(&dir, "poetry.lock")) && tools.poetry {
+            Some(format!(
+                "poetry --directory {} run pytest --cov --cov-report=xml",
+                quote_rel(&dir)
+            ))
+        } else {
+            None
+        };
+        if let Some(cmd) = cmd.filter(|c| command_line_is_argv_safe(c)) {
+            commands.push(cmd);
+            if commands.len() >= MAX_PYTHON_COVERAGE_COMMANDS {
+                break;
+            }
+        }
+    }
+    commands
 }
 
 /// Python coverage, including the setup needed to get there.
@@ -2241,9 +4166,18 @@ fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePla
 /// `--break-system-packages`, and mutating the system Python to render a
 /// coverage number is not a trade this app gets to make on the user's behalf.
 ///
-/// An interpreter that already has pytest is used as-is — GitPulse does not
-/// impose a virtualenv on a project whose toolchain already works.
-fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoveragePlan {
+/// An interpreter that already has pytest and pytest-cov is used as-is —
+/// GitPulse does not impose a virtualenv on a project whose toolchain already
+/// works. When a binary `.coverage` database already exists and no XML/LCOV
+/// report has been parsed, a fast `coverage xml` export is planned instead of
+/// re-running the full test suite.
+fn python_coverage_plan_with_layout(
+    repo: &Path,
+    python_dirs: &[String],
+    has_python_tests: bool,
+    has_python_report: bool,
+    tools: &PythonToolProbes,
+) -> LanguageCoveragePlan {
     let venv = match existing_venv_python(repo) {
         Ok(found) => found,
         Err(reason) => {
@@ -2255,6 +4189,18 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
             ));
         }
     };
+
+    if !has_python_report {
+        if let Some(db_dir) = find_binary_coverage_db_dir(repo, python_dirs) {
+            if let Some(export_cmd) = python_coverage_export_command(repo, &db_dir, venv, tools) {
+                return LanguageCoveragePlan::ready(
+                    vec![export_cmd],
+                    "Exporting coverage.xml from .coverage takes a few seconds.",
+                );
+            }
+        }
+    }
+
     // pytest without collectable tests exits 5 ("no tests ran") and the
     // auto-generator logs that as a coverage ERROR. A lone script is a missing
     // suite, the same way JavaScript without a runner is not offered vitest.
@@ -2263,35 +4209,64 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
             "No Python tests found (pytest's test_*.py / *_test.py, conftest.py, pytest.ini, or a tests/ directory). Running pytest would collect nothing.",
         );
     }
+
+    let managed_runner_cmds = python_uv_or_poetry_commands(repo, python_dirs, tools);
+    if !managed_runner_cmds.is_empty() {
+        // Several commands here are one per subproject, each writing its own
+        // report, so every one of them must run.
+        if managed_runner_cmds.len() > 1 {
+            return LanguageCoveragePlan::ready_all(
+                managed_runner_cmds,
+                "Python coverage can take a few minutes.",
+            );
+        }
+        return LanguageCoveragePlan::ready(
+            managed_runner_cmds,
+            "Python coverage can take a few minutes.",
+        );
+    }
+
     if let Some(python) = venv {
         let generate = vec![pytest_generate_command(Some(python))];
-        if interpreter_has_pytest(repo, python) {
+        let has_pytest = interpreter_has_pytest(repo, python);
+        let has_pytest_cov = has_pytest && interpreter_has_pytest_cov(repo, python);
+        if has_pytest_cov {
             return LanguageCoveragePlan::ready(
                 generate,
                 "Python coverage can take a few minutes.",
             );
         }
+        let (setup_args, tool_detail, duration_hint) = if has_pytest {
+            (
+                PYTEST_COV_PACKAGE.to_string(),
+                format!("pytest-cov is not installed in the project virtualenv ({python})."),
+                "Installing pytest-cov and generating Python coverage can take a few minutes.",
+            )
+        } else {
+            (
+                pytest_install_arguments(),
+                format!("pytest is not installed in the project virtualenv ({python})."),
+                "Installing pytest and generating Python coverage can take a few minutes.",
+            )
+        };
         return LanguageCoveragePlan {
             generate,
-            setup: vec![format!(
-                "{python} -m pip install {}",
-                pytest_install_arguments()
-            )],
+            setup: vec![format!("{python} -m pip install {setup_args}")],
             tool_ready: false,
-            tool_detail: format!("pytest is not installed in the project virtualenv ({python})."),
-            duration_hint:
-                "Installing pytest and generating Python coverage can take a few minutes.".into(),
+            tool_detail,
+            duration_hint: duration_hint.into(),
+            command_mode: CommandMode::FirstSuccess,
         };
     }
 
-    if program_on_path("pytest") {
+    if tools.pytest {
         return LanguageCoveragePlan::ready(
             vec![pytest_generate_command(None)],
             "Python coverage can take a few minutes.",
         );
     }
 
-    let Some(host_python) = host_python_program(repo) else {
+    let Some(host_python) = tools.host_python else {
         // Nothing to build a virtualenv with. Installing a Python runtime is a
         // host-level change with no bounded command; say so instead of
         // planning a step that cannot succeed.
@@ -2314,7 +4289,19 @@ fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoverage
         duration_hint:
             "Creating the virtualenv, installing pytest and generating coverage can take a few minutes."
                 .into(),
+        command_mode: CommandMode::FirstSuccess,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoveragePlan {
+    python_coverage_plan_with_layout(
+        repo,
+        &[],
+        has_python_tests,
+        false,
+        &PythonToolProbes::live(repo),
+    )
 }
 
 /// Go coverage.
@@ -2346,7 +4333,7 @@ fn go_coverage_plan(
             "Install Go, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(generate, "Go coverage can take a few minutes.")
+    LanguageCoveragePlan::ready_all(generate, "Go coverage can take a few minutes.")
 }
 
 fn jvm_coverage_plan(repo: &Path, mvn_ready: bool) -> LanguageCoveragePlan {
@@ -2465,11 +4452,46 @@ fn gcovr_route(repo: &Path) -> GcovrRoute {
 /// CFLAGS=--coverage` *overrides* the variable rather than appending to it,
 /// which drops the flags the project needs to compile at all. A refusal that
 /// explains itself beats a Run button that breaks the build.
-fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> LanguageCoveragePlan {
-    let has_cmake_project = manifest_is_file(repo, "CMakeLists.txt");
+fn native_coverage_commands_for_dir(dir: &str, gcovr_program: &str) -> Vec<String> {
+    let (src, build_dir, lcov_path) = if dir.is_empty() {
+        (
+            ".".to_string(),
+            NATIVE_COVERAGE_BUILD_DIR.to_string(),
+            NATIVE_COVERAGE_LCOV.to_string(),
+        )
+    } else {
+        (
+            quote_rel(dir),
+            quote_rel(&join_rel(dir, NATIVE_COVERAGE_BUILD_DIR)),
+            quote_rel(&join_rel(dir, NATIVE_COVERAGE_LCOV)),
+        )
+    };
+    let cmds = vec![
+        format!(
+            "cmake -S {src} -B {build_dir} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS={flag} -DCMAKE_CXX_FLAGS={flag} -DCMAKE_EXE_LINKER_FLAGS={flag}",
+            flag = NATIVE_COVERAGE_FLAG,
+        ),
+        format!("cmake --build {build_dir}"),
+        format!("ctest --test-dir {build_dir} --output-on-failure"),
+        format!("{gcovr_program} -r {src} {build_dir} --lcov {lcov_path}"),
+    ];
+    if cmds.iter().all(|c| command_line_is_argv_safe(c)) {
+        cmds
+    } else {
+        Vec::new()
+    }
+}
+
+fn native_coverage_plan_in_dirs(
+    repo: &Path,
+    cmake_dirs: &[String],
+    cmake_ready: bool,
+    gcovr: GcovrRoute,
+) -> LanguageCoveragePlan {
+    let dirs = normalized_manifest_dirs(repo, cmake_dirs, "CMakeLists.txt");
     let has_make = manifest_is_file(repo, "Makefile") || manifest_is_file(repo, "GNUmakefile");
 
-    if !has_cmake_project {
+    if dirs.is_empty() {
         if has_make {
             return LanguageCoveragePlan::unavailable(
                 "This project builds with Make, and there is no portable way to add coverage flags to an arbitrary Makefile (`make CFLAGS=--coverage` replaces the project's own flags rather than adding to them). Generate lcov into coverage/ yourself, then rescan.",
@@ -2492,21 +4514,20 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
     };
 
     let setup = gcovr.setup();
-    let generate = vec![
-        format!(
-            "cmake -S . -B {dir} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS={flag} -DCMAKE_CXX_FLAGS={flag} -DCMAKE_EXE_LINKER_FLAGS={flag}",
-            dir = NATIVE_COVERAGE_BUILD_DIR,
-            flag = NATIVE_COVERAGE_FLAG,
-        ),
-        format!("cmake --build {NATIVE_COVERAGE_BUILD_DIR}"),
-        format!("ctest --test-dir {NATIVE_COVERAGE_BUILD_DIR} --output-on-failure"),
-        format!(
-            "{gcovr_program} -r . {NATIVE_COVERAGE_BUILD_DIR} --lcov {NATIVE_COVERAGE_LCOV}"
-        ),
-    ];
+    let target_dirs: Vec<String> = if dirs.iter().any(|d| d.is_empty()) {
+        vec![String::new()]
+    } else {
+        dirs.into_iter()
+            .take(MAX_NATIVE_COVERAGE_COMMANDS)
+            .collect()
+    };
+    let mut generate = Vec::new();
+    for dir in target_dirs {
+        generate.extend(native_coverage_commands_for_dir(&dir, &gcovr_program));
+    }
 
     if setup.is_empty() {
-        return LanguageCoveragePlan::ready(
+        return LanguageCoveragePlan::ready_all(
             generate,
             "Configuring, building and testing an instrumented C/C++ tree can take several minutes.",
         );
@@ -2521,16 +4542,27 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
         duration_hint:
             "Installing gcovr and running an instrumented C/C++ build can take several minutes."
                 .into(),
+        command_mode: CommandMode::All,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> LanguageCoveragePlan {
+    native_coverage_plan_in_dirs(repo, &[], cmake_ready, gcovr)
 }
 
 fn swift_coverage_plan(
     repo: &Path,
     package_swift_dirs: &[String],
     swift_ready: bool,
+    llvm_cov_ready: bool,
 ) -> LanguageCoveragePlan {
-    let generate = swift_coverage_commands(package_swift_dirs);
-    if generate.is_empty() {
+    let first_party: Vec<String> = package_swift_dirs
+        .iter()
+        .filter(|d| !rel_is_command_unsafe(d) && !coverage_third_party_dir(d))
+        .cloned()
+        .collect();
+    if first_party.is_empty() {
         return LanguageCoveragePlan::unavailable("No Package.swift in this repository.");
     }
     if !swift_ready {
@@ -2540,9 +4572,20 @@ fn swift_coverage_plan(
             "Install the Swift toolchain, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
+    if !llvm_cov_ready {
+        return LanguageCoveragePlan::unavailable(
+            "llvm-cov is not installed, so Swift coverage cannot be exported to lcov.info. Install LLVM or Xcode Command Line Tools, then rescan.",
+        );
+    }
+    let generate = swift_coverage_commands(repo, &first_party);
+    if generate.is_empty() {
+        return LanguageCoveragePlan::unavailable(
+            "Package.swift does not declare a static package name, so deterministic llvm-cov export paths cannot be planned.",
+        );
+    }
+    LanguageCoveragePlan::ready_all(
         generate,
-        "Swift test coverage usually finishes in a few minutes.",
+        "Swift test coverage and LCOV export usually finish in a few minutes.",
     )
 }
 
@@ -2562,24 +4605,43 @@ fn dotnet_coverage_plan(
         ));
     }
     LanguageCoveragePlan::ready(
-        vec!["dotnet test --collect:\"XPlat Code Coverage\"".into()],
+        vec![
+            "dotnet test --collect:\"XPlat Code Coverage\" --results-directory TestResults".into(),
+        ],
         ".NET test coverage usually finishes in a few minutes.",
     )
 }
 
-fn php_coverage_commands(repo: &Path) -> Vec<String> {
+fn php_coverage_commands_in_dirs(repo: &Path, composer_dirs: &[String]) -> Vec<String> {
     let mut commands = Vec::new();
+    let dirs = normalized_manifest_dirs(repo, composer_dirs, "composer.json");
     if manifest_is_file(repo, "vendor/bin/phpunit") {
         commands.push("vendor/bin/phpunit --coverage-clover coverage.xml".into());
     }
-    if manifest_is_file(repo, "composer.json") {
+    if dirs.iter().any(|d| d.is_empty()) {
         commands.push("composer test".into());
+        return commands;
+    }
+    for dir in dirs
+        .into_iter()
+        .filter(|d| !d.is_empty())
+        .take(MAX_PHP_COVERAGE_COMMANDS)
+    {
+        let cmd = format!("composer --working-dir={} test", quote_rel(&dir));
+        if command_line_is_argv_safe(&cmd) {
+            commands.push(cmd);
+        }
     }
     commands
 }
 
-fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
-    let generate = php_coverage_commands(repo);
+fn php_coverage_plan_in_dirs(
+    repo: &Path,
+    composer_dirs: &[String],
+    php_ready: bool,
+    composer_ready: bool,
+) -> LanguageCoveragePlan {
+    let generate = php_coverage_commands_in_dirs(repo, composer_dirs);
     if generate.is_empty() {
         return LanguageCoveragePlan::unavailable(
             "No composer.json or vendor/bin/phpunit in this repository.",
@@ -2593,64 +4655,226 @@ fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
             "php is not installed, so PHPUnit cannot run. Install PHP, then rescan.",
         );
     }
+    let dirs = normalized_manifest_dirs(repo, composer_dirs, "composer.json");
+    // At the root the commands are alternatives; one per subproject is a
+    // cumulative pipeline where every subproject's report is wanted.
+    let command_mode = if dirs.iter().any(|d| d.is_empty()) || generate.len() <= 1 {
+        CommandMode::FirstSuccess
+    } else {
+        CommandMode::All
+    };
     // A composer project whose vendor/ has never been installed has the
     // manifest but not the runner. `composer install` is a project-local
     // materialization of dependencies already pinned in composer.lock.
-    let vendored = manifest_is_file(repo, "vendor/bin/phpunit");
-    if !vendored && manifest_is_file(repo, "composer.json") {
-        if !program_on_path("composer") {
-            return LanguageCoveragePlan::unavailable(
-                "composer is not installed, so PHP dependencies cannot be installed. Install Composer, then rescan.",
-            );
+    if dirs.iter().any(|d| d.is_empty()) {
+        let vendored = manifest_is_file(repo, "vendor/bin/phpunit");
+        if !vendored && manifest_is_file(repo, "composer.json") {
+            if !composer_ready {
+                return LanguageCoveragePlan::unavailable(
+                    "composer is not installed, so PHP dependencies cannot be installed. Install Composer, then rescan.",
+                );
+            }
+            return LanguageCoveragePlan {
+                generate,
+                setup: vec!["composer install".into()],
+                tool_ready: false,
+                tool_detail: "PHP dependencies are not installed (no vendor/bin/phpunit).".into(),
+                duration_hint:
+                    "Installing dependencies and running the suite can take a few minutes.".into(),
+                command_mode,
+            };
         }
-        return LanguageCoveragePlan {
-            generate,
-            setup: vec!["composer install".into()],
-            tool_ready: false,
-            tool_detail: "PHP dependencies are not installed (no vendor/bin/phpunit).".into(),
-            duration_hint: "Installing dependencies and running the suite can take a few minutes."
-                .into(),
-        };
+    } else if !dirs.is_empty() {
+        let missing_vendor_dirs: Vec<String> = dirs
+            .into_iter()
+            .take(MAX_PHP_COVERAGE_COMMANDS)
+            .filter(|dir| !manifest_is_file(repo, &join_rel(dir, "vendor/bin/phpunit")))
+            .collect();
+        if !missing_vendor_dirs.is_empty() {
+            if !composer_ready {
+                return LanguageCoveragePlan::unavailable(
+                    "composer is not installed, so PHP dependencies cannot be installed. Install Composer, then rescan.",
+                );
+            }
+            let setup: Vec<String> = missing_vendor_dirs
+                .into_iter()
+                .map(|dir| format!("composer --working-dir={} install", quote_rel(&dir)))
+                .filter(|cmd| command_line_is_argv_safe(cmd))
+                .collect();
+            return LanguageCoveragePlan {
+                generate,
+                setup,
+                tool_ready: false,
+                tool_detail: "PHP dependencies are not installed (no vendor/bin/phpunit).".into(),
+                duration_hint:
+                    "Installing dependencies and running the suite can take a few minutes.".into(),
+                command_mode,
+            };
+        }
     }
-    LanguageCoveragePlan::ready(
-        generate,
-        "PHP test coverage usually finishes in about a minute.",
-    )
+    LanguageCoveragePlan {
+        command_mode,
+        ..LanguageCoveragePlan::ready(
+            generate,
+            "PHP test coverage usually finishes in about a minute.",
+        )
+    }
 }
 
-fn ruby_coverage_commands(repo: &Path) -> Vec<String> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
+    php_coverage_plan_in_dirs(repo, &[], php_ready, program_on_path("composer"))
+}
+
+fn ruby_coverage_commands_in_dirs(repo: &Path, gemfile_dirs: &[String]) -> Vec<String> {
     let mut commands = Vec::new();
-    if manifest_is_file(repo, "Gemfile") {
+    let dirs = normalized_manifest_dirs(repo, gemfile_dirs, "Gemfile");
+    if dirs.iter().any(|d| d.is_empty()) {
         commands.push("bundle exec rspec".into());
+        return commands;
+    }
+    for dir in dirs
+        .into_iter()
+        .filter(|d| !d.is_empty())
+        .take(MAX_RUBY_COVERAGE_COMMANDS)
+    {
+        let gemfile = quote_rel(&join_rel(&dir, "Gemfile"));
+        let cmd = format!("bundle exec --gemfile={gemfile} rspec");
+        if command_line_is_argv_safe(&cmd) {
+            commands.push(cmd);
+        }
     }
     commands
 }
 
-fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
-    let generate = ruby_coverage_commands(repo);
+fn ruby_coverage_plan_in_dirs(
+    repo: &Path,
+    gemfile_dirs: &[String],
+    bundle_ready: bool,
+) -> LanguageCoveragePlan {
+    let generate = ruby_coverage_commands_in_dirs(repo, gemfile_dirs);
     if generate.is_empty() {
         return LanguageCoveragePlan::unavailable("No Gemfile in this repository.");
     }
-    if !program_on_path("bundle") {
+    if !bundle_ready {
         return LanguageCoveragePlan::unavailable(
             "bundler is not installed, so Ruby dependencies cannot be installed. Install Bundler, then rescan.",
         );
     }
+    let dirs = normalized_manifest_dirs(repo, gemfile_dirs, "Gemfile");
+    // At the root the commands are alternatives; one per subproject is a
+    // cumulative pipeline where every subproject's report is wanted.
+    let command_mode = if dirs.iter().any(|d| d.is_empty()) || generate.len() <= 1 {
+        CommandMode::FirstSuccess
+    } else {
+        CommandMode::All
+    };
     // No Gemfile.lock means the bundle has never been resolved, so
     // `bundle exec` would fail before the suite ever starts.
-    if !manifest_is_file(repo, "Gemfile.lock") {
-        return LanguageCoveragePlan {
-            generate,
-            setup: vec!["bundle install".into()],
-            tool_ready: false,
-            tool_detail: "Ruby dependencies are not installed (no Gemfile.lock).".into(),
-            duration_hint: "Installing gems and running the suite can take a few minutes.".into(),
-        };
+    if dirs.iter().any(|d| d.is_empty()) {
+        if !manifest_is_file(repo, "Gemfile.lock") {
+            return LanguageCoveragePlan {
+                generate,
+                setup: vec!["bundle install".into()],
+                tool_ready: false,
+                tool_detail: "Ruby dependencies are not installed (no Gemfile.lock).".into(),
+                duration_hint: "Installing gems and running the suite can take a few minutes."
+                    .into(),
+                command_mode,
+            };
+        }
+    } else {
+        let setup: Vec<String> = dirs
+            .into_iter()
+            .take(MAX_RUBY_COVERAGE_COMMANDS)
+            .filter(|dir| !manifest_is_file(repo, &join_rel(dir, "Gemfile.lock")))
+            .map(|dir| {
+                format!(
+                    "bundle install --gemfile={}",
+                    quote_rel(&join_rel(&dir, "Gemfile"))
+                )
+            })
+            .filter(|cmd| command_line_is_argv_safe(cmd))
+            .collect();
+        if !setup.is_empty() {
+            return LanguageCoveragePlan {
+                generate,
+                setup,
+                tool_ready: false,
+                tool_detail: "Ruby dependencies are not installed (no Gemfile.lock).".into(),
+                duration_hint: "Installing gems and running the suite can take a few minutes."
+                    .into(),
+                command_mode,
+            };
+        }
     }
-    LanguageCoveragePlan::ready(
-        generate,
-        "Ruby test coverage usually finishes in about a minute.",
-    )
+    LanguageCoveragePlan {
+        command_mode,
+        ..LanguageCoveragePlan::ready(
+            generate,
+            "Ruby test coverage usually finishes in about a minute.",
+        )
+    }
+}
+
+/// True when `pubspec.yaml` declares `coverage` under `dependencies` or
+/// `dev_dependencies`, enabling `dart run coverage:format_coverage`.
+fn pubspec_has_coverage_dep(text: &str) -> bool {
+    let mut in_deps = false;
+    let mut deps_indent: Option<usize> = None;
+    for raw in text.lines() {
+        let line = match raw.split_once('#') {
+            Some((before, _)) => before,
+            None => raw,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if indent == 0 {
+            in_deps = matches!(trimmed, "dependencies:" | "dev_dependencies:");
+            deps_indent = None;
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        let target_indent = *deps_indent.get_or_insert(indent);
+        if indent < target_indent {
+            // Unexpected shallower indentation inside the section; reset.
+            deps_indent = Some(indent);
+        }
+        if indent == target_indent {
+            if let Some((key, _)) = trimmed.split_once(':') {
+                if key.trim() == "coverage" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn repo_has_dart_coverage_dep(repo: &Path) -> bool {
+    let Ok(path) = sandbox_join_canonical(repo, "pubspec.yaml") else {
+        return false;
+    };
+    let Ok(bytes) = read_capped(&path, MAX_PACKAGE_JSON_BYTES) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    pubspec_has_coverage_dep(&text)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
+    ruby_coverage_plan_in_dirs(repo, &[], program_on_path("bundle"))
 }
 
 fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> LanguageCoveragePlan {
@@ -2664,9 +4888,17 @@ fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> Langu
             "Install the Dart SDK, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
-        vec!["dart test --coverage=coverage".into()],
-        "Dart test coverage usually finishes in about a minute.",
+    if !repo_has_dart_coverage_dep(repo) {
+        return LanguageCoveragePlan::unavailable(
+            "Dart coverage requires package:coverage in pubspec.yaml to export coverage/lcov.info. Run `dart pub add --dev coverage`, then rescan.",
+        );
+    }
+    LanguageCoveragePlan::ready_all(
+        vec![
+            "dart test --coverage=coverage".into(),
+            "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib".into(),
+        ],
+        "Dart test coverage and LCOV formatting usually finish in about a minute.",
     )
 }
 
@@ -2686,6 +4918,7 @@ fn apply_language_plan(status: &mut CoverageFamilyStatus, plan: LanguageCoverage
     status.tool_ready = plan.tool_ready;
     status.tool_detail = plan.tool_detail;
     status.duration_hint = plan.duration_hint;
+    status.command_mode = plan.command_mode.as_str().to_string();
     if status.suggested_commands.is_empty() {
         status.tool_ready = false;
         if status.tool_detail.is_empty() {
@@ -2703,6 +4936,11 @@ struct CoverageCommandLayout<'a> {
     go_mod_dirs: &'a [String],
     go_work_at_root: bool,
     package_swift_dirs: &'a [String],
+    package_json_dirs: &'a [String],
+    python_dirs: &'a [String],
+    cmake_dirs: &'a [String],
+    composer_dirs: &'a [String],
+    gemfile_dirs: &'a [String],
     has_python_tests: bool,
     has_pubspec: bool,
     has_dotnet_proj: bool,
@@ -2715,6 +4953,11 @@ impl<'a> CoverageCommandLayout<'a> {
             go_mod_dirs: &detected.go_mod_dirs,
             go_work_at_root: detected.go_work_at_root,
             package_swift_dirs: &detected.package_swift_dirs,
+            package_json_dirs: &detected.package_json_dirs,
+            python_dirs: &detected.python_dirs,
+            cmake_dirs: &detected.cmake_dirs,
+            composer_dirs: &detected.composer_dirs,
+            gemfile_dirs: &detected.gemfile_dirs,
             has_python_tests: detected.has_python_tests,
             has_pubspec: detected.has_pubspec,
             has_dotnet_proj: detected.has_dotnet_proj,
@@ -2739,13 +4982,28 @@ fn fill_suggested_commands(
     };
     // Each probe is gated on its family being present: a repository with no
     // Go in it must not pay for a `go version` spawn.
-    let javascript = javascript_coverage_plan(
-        repo,
-        !family_present(families, "javascript") || program_on_path("npm"),
-    );
+    let js_present = family_present(families, "javascript");
+    let javascript = if js_present {
+        let probed = std::cell::RefCell::new(HashMap::<JsPackageManager, bool>::new());
+        javascript_coverage_plan_in_dirs(repo, layout.package_json_dirs, |pm| {
+            *probed
+                .borrow_mut()
+                .entry(pm)
+                .or_insert_with(|| program_on_path(pm.program()))
+        })
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
     let rust = rust_coverage_plan(repo, layout.cargo_dirs, llvm_cov_ready);
     let python = if family_present(families, "python") {
-        python_coverage_plan(repo, layout.has_python_tests)
+        let has_python_report = families.iter().any(|s| s.family == "python" && s.found);
+        python_coverage_plan_with_layout(
+            repo,
+            layout.python_dirs,
+            layout.has_python_tests,
+            has_python_report,
+            &PythonToolProbes::live(repo),
+        )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
@@ -2763,16 +5021,19 @@ fn fill_suggested_commands(
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let native = if family_present(families, "native") {
-        native_coverage_plan(repo, program_on_path("cmake"), gcovr_route(repo))
+        native_coverage_plan_in_dirs(
+            repo,
+            layout.cmake_dirs,
+            program_on_path("cmake"),
+            gcovr_route(repo),
+        )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let swift = if family_present(families, "swift") {
-        swift_coverage_plan(
-            repo,
-            layout.package_swift_dirs,
-            !layout.package_swift_dirs.is_empty() && program_on_path("swift"),
-        )
+        let swift_ready = !layout.package_swift_dirs.is_empty() && program_on_path("swift");
+        let llvm_cov_ready = swift_ready && program_on_path("llvm-cov");
+        swift_coverage_plan(repo, layout.package_swift_dirs, swift_ready, llvm_cov_ready)
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
@@ -2786,12 +5047,17 @@ fn fill_suggested_commands(
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let php = if family_present(families, "php") {
-        php_coverage_plan(repo, program_on_path("php"))
+        php_coverage_plan_in_dirs(
+            repo,
+            layout.composer_dirs,
+            program_on_path("php"),
+            program_on_path("composer"),
+        )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let ruby = if family_present(families, "ruby") {
-        ruby_coverage_plan(repo)
+        ruby_coverage_plan_in_dirs(repo, layout.gemfile_dirs, program_on_path("bundle"))
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
@@ -2834,9 +5100,8 @@ fn fill_suggested_commands(
     }
 }
 
-/// Output of [`detect_families`]: seeded families, cargo/Go module dirs, and
-/// whether the `ls-files` listing was cut short (git's 64 MB cap or
-/// [`LISTING_ENTRY_CAP`] entries).
+/// Output of [`detect_families`]: seeded families, tracked manifest directories,
+/// and whether the `ls-files` listing or any bounded manifest list was cut short.
 struct FamilyScan {
     families: BTreeMap<String, CoverageFamilyStatus>,
     cargo_dirs: Vec<String>,
@@ -2844,6 +5109,24 @@ struct FamilyScan {
     /// Non-root directories holding a Maven or Gradle build file: the modules
     /// whose own `target/site/jacoco` or `build/reports/jacoco` is probed.
     jvm_dirs: Vec<String>,
+    /// Directories holding a `package.json` (repo root as `""`), capped at
+    /// [`MAX_JVM_MODULES`].
+    package_json_dirs: Vec<String>,
+    /// Directories holding a `pyproject.toml` (repo root as `""`), capped at
+    /// [`MAX_JVM_MODULES`].
+    python_dirs: Vec<String>,
+    /// Directories holding a `CMakeLists.txt` (repo root as `""`), capped at
+    /// [`MAX_JVM_MODULES`].
+    cmake_dirs: Vec<String>,
+    /// Directories holding a `composer.json` (repo root as `""`), capped at
+    /// [`MAX_JVM_MODULES`].
+    composer_dirs: Vec<String>,
+    /// Directories holding a `Gemfile` (repo root as `""`), capped at
+    /// [`MAX_JVM_MODULES`].
+    gemfile_dirs: Vec<String>,
+    /// Directories holding a `.csproj`/`.fsproj`/`.vbproj`/`.sln` (repo root as
+    /// `""`), capped at [`MAX_JVM_MODULES`].
+    dotnet_dirs: Vec<String>,
     go_work_at_root: bool,
     package_swift_dirs: Vec<String>,
     has_python_tests: bool,
@@ -2852,9 +5135,25 @@ struct FamilyScan {
     listing_partial: bool,
 }
 
-/// Returns the detected coverage families, every directory that holds a
-/// `Cargo.toml` or `go.mod` (repo root as `""`), whether a root `go.work`
-/// is present, and whether the `ls-files` listing was incomplete.
+fn push_bounded_manifest_dir(
+    dirs: &mut Vec<String>,
+    dir: String,
+    cap: usize,
+    listing_partial: &mut bool,
+) {
+    if coverage_third_party_dir(&dir) || dirs.contains(&dir) {
+        return;
+    }
+    if dirs.len() >= cap {
+        *listing_partial = true;
+    } else {
+        dirs.push(dir);
+    }
+}
+
+/// Returns the detected coverage families, tracked manifest directories (repo
+/// root as `""`), whether a root `go.work` is present, and whether the
+/// `ls-files` listing or a bounded manifest list was incomplete.
 ///
 /// The listing degrades to a prefix instead of failing: on a huge checkout,
 /// erroring here would kill the whole coverage scan even though family
@@ -2872,10 +5171,17 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
             "--exclude-standard",
         ],
     )?;
+    let root_python_config = load_python_test_config(repo, "");
     let mut families: BTreeMap<String, CoverageFamilyStatus> = BTreeMap::new();
     let mut cargo_dirs: Vec<String> = Vec::new();
     let mut go_mod_dirs: Vec<String> = Vec::new();
     let mut jvm_dirs: Vec<String> = Vec::new();
+    let mut package_json_dirs: Vec<String> = Vec::new();
+    let mut python_dirs: Vec<String> = Vec::new();
+    let mut cmake_dirs: Vec<String> = Vec::new();
+    let mut composer_dirs: Vec<String> = Vec::new();
+    let mut gemfile_dirs: Vec<String> = Vec::new();
+    let mut dotnet_dirs: Vec<String> = Vec::new();
     let mut go_work_at_root = false;
     let mut package_swift_dirs: Vec<String> = Vec::new();
     let mut has_python_tests = false;
@@ -2907,15 +5213,44 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
             }
         } else if matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts") {
             let dir = rel_parent_dir(&rel);
-            if !dir.is_empty() && !coverage_third_party_dir(&dir) && !jvm_dirs.contains(&dir) {
-                if jvm_dirs.len() >= MAX_JVM_MODULES {
-                    // Modules past the bound are never probed; say so rather
-                    // than present the modules read as the whole build.
-                    listing_partial = true;
-                } else {
-                    jvm_dirs.push(dir);
-                }
+            if !dir.is_empty() {
+                push_bounded_manifest_dir(
+                    &mut jvm_dirs,
+                    dir,
+                    MAX_JVM_MODULES,
+                    &mut listing_partial,
+                );
             }
+        } else if name == "package.json" {
+            let dir = rel_parent_dir(&rel);
+            push_bounded_manifest_dir(
+                &mut package_json_dirs,
+                dir,
+                MAX_JVM_MODULES,
+                &mut listing_partial,
+            );
+        } else if name == "pyproject.toml" {
+            let dir = rel_parent_dir(&rel);
+            push_bounded_manifest_dir(&mut python_dirs, dir, MAX_JVM_MODULES, &mut listing_partial);
+        } else if name == "CMakeLists.txt" {
+            let dir = rel_parent_dir(&rel);
+            push_bounded_manifest_dir(&mut cmake_dirs, dir, MAX_JVM_MODULES, &mut listing_partial);
+        } else if name == "composer.json" {
+            let dir = rel_parent_dir(&rel);
+            push_bounded_manifest_dir(
+                &mut composer_dirs,
+                dir,
+                MAX_JVM_MODULES,
+                &mut listing_partial,
+            );
+        } else if name == "Gemfile" {
+            let dir = rel_parent_dir(&rel);
+            push_bounded_manifest_dir(
+                &mut gemfile_dirs,
+                dir,
+                MAX_JVM_MODULES,
+                &mut listing_partial,
+            );
         } else if name == "go.work" && rel_parent_dir(&rel).is_empty() {
             go_work_at_root = true;
         } else if name.eq_ignore_ascii_case("Package.swift") {
@@ -2933,9 +5268,16 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 || lower.ends_with(".sln")
             {
                 has_dotnet_proj = true;
+                let dir = rel_parent_dir(&rel);
+                push_bounded_manifest_dir(
+                    &mut dotnet_dirs,
+                    dir,
+                    MAX_JVM_MODULES,
+                    &mut listing_partial,
+                );
             }
         }
-        if is_python_test_path(&rel) {
+        if !has_python_tests && is_python_test_path_with_config(&rel, &root_python_config) {
             has_python_tests = true;
         }
         let info = LanguageDetector::detect_from_path(&rel);
@@ -2970,6 +5312,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             }
         });
         let label = if family == "rust" { "Rust" } else { info.name };
@@ -2979,18 +5322,57 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
             entry.languages.push(label.to_string());
         }
     }
+    if !has_python_tests {
+        let nested_configs: Vec<(String, PythonTestConfig)> = python_dirs
+            .iter()
+            .filter(|d| !d.is_empty())
+            .map(|dir| (dir.clone(), load_python_test_config(repo, dir)))
+            .filter(|(_, cfg)| !cfg.is_empty())
+            .collect();
+        if !nested_configs.is_empty() {
+            for rel in stdout.split('\0').take(LISTING_ENTRY_CAP) {
+                let rel = LanguageDetector::normalize_rel_path(rel);
+                if rel.is_empty() || skip_source(&rel) {
+                    continue;
+                }
+                for (dir, cfg) in &nested_configs {
+                    if let Some(sub_rel) = rel.strip_prefix(&format!("{dir}/")) {
+                        if is_python_test_path_with_config(sub_rel, cfg) {
+                            has_python_tests = true;
+                            break;
+                        }
+                    }
+                }
+                if has_python_tests {
+                    break;
+                }
+            }
+        }
+    }
     for status in families.values_mut() {
         status.languages.sort();
     }
     cargo_dirs.sort();
     go_mod_dirs.sort();
     jvm_dirs.sort();
+    package_json_dirs.sort();
+    python_dirs.sort();
+    cmake_dirs.sort();
+    composer_dirs.sort();
+    gemfile_dirs.sort();
+    dotnet_dirs.sort();
     package_swift_dirs.sort();
     Ok(FamilyScan {
         families,
         cargo_dirs,
         go_mod_dirs,
         jvm_dirs,
+        package_json_dirs,
+        python_dirs,
+        cmake_dirs,
+        composer_dirs,
+        gemfile_dirs,
+        dotnet_dirs,
         go_work_at_root,
         package_swift_dirs,
         has_python_tests,
@@ -3000,11 +5382,64 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     })
 }
 
+fn push_nested_specs(
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<Candidate>,
+    dirs: &[String],
+    specs: &[(&str, CoverageFormat)],
+    family: &str,
+) {
+    for dir in dirs {
+        if dir.is_empty() {
+            continue; // root specs already cover the repo root
+        }
+        for (tail, format) in specs {
+            let rel = format!("{dir}/{tail}");
+            if seen.insert(rel.clone()) {
+                out.push(Candidate {
+                    rel,
+                    format: *format,
+                    family: family.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn collect_candidates_for_scan(
+    families: &BTreeMap<String, CoverageFamilyStatus>,
+    scan: &FamilyScan,
+) -> Vec<Candidate> {
+    let mut out = collect_candidates(
+        families,
+        &scan.cargo_dirs,
+        &scan.go_mod_dirs,
+        &scan.jvm_dirs,
+        &scan.package_swift_dirs,
+    );
+    let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
+    let nested_ecosystems: &[(&str, &[String])] = &[
+        ("javascript", &scan.package_json_dirs),
+        ("python", &scan.python_dirs),
+        ("native", &scan.cmake_dirs),
+        ("php", &scan.composer_dirs),
+        ("ruby", &scan.gemfile_dirs),
+        ("dotnet", &scan.dotnet_dirs),
+    ];
+    for (family, dirs) in nested_ecosystems {
+        if families.contains_key(*family) {
+            push_nested_specs(&mut seen, &mut out, dirs, specs_for(family), family);
+        }
+    }
+    out
+}
+
 fn collect_candidates(
     families: &BTreeMap<String, CoverageFamilyStatus>,
     cargo_dirs: &[String],
     go_mod_dirs: &[String],
     jvm_dirs: &[String],
+    package_swift_dirs: &[String],
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     // One candidate per artifact PATH: several families can list the same
@@ -3023,47 +5458,28 @@ fn collect_candidates(
             }
         }
     }
-    for dir in cargo_dirs {
-        if dir.is_empty() {
-            continue; // root specs already cover the repo root
-        }
-        for (tail, format) in nested_rust_specs() {
-            let rel = format!("{dir}/{tail}");
-            if seen.insert(rel.clone()) {
-                out.push(Candidate {
-                    rel,
-                    format: *format,
-                    family: "rust".to_string(),
-                });
-            }
-        }
-    }
-    for dir in go_mod_dirs {
-        if dir.is_empty() {
-            continue; // root specs already cover the repo root
-        }
-        for (tail, format) in nested_go_specs() {
-            let rel = format!("{dir}/{tail}");
-            if seen.insert(rel.clone()) {
-                out.push(Candidate {
-                    rel,
-                    format: *format,
-                    family: "go".to_string(),
-                });
-            }
-        }
-    }
+    push_nested_specs(&mut seen, &mut out, cargo_dirs, nested_rust_specs(), "rust");
+    push_nested_specs(&mut seen, &mut out, go_mod_dirs, nested_go_specs(), "go");
     // Multi-module Maven/Gradle builds write each module's report under that
     // module, never at the root; the root specs above miss all of them.
     if families.contains_key("jvm") {
-        for dir in jvm_dirs {
-            for (tail, format) in nested_jvm_specs() {
+        push_nested_specs(&mut seen, &mut out, jvm_dirs, nested_jvm_specs(), "jvm");
+    }
+    if families.contains_key("swift") {
+        for dir in package_swift_dirs {
+            if dir.is_empty() {
+                continue; // root specs already cover the repo root
+            }
+            for (tail, format) in [
+                ("lcov.info", CoverageFormat::Lcov),
+                ("coverage/lcov.info", CoverageFormat::Lcov),
+            ] {
                 let rel = format!("{dir}/{tail}");
                 if seen.insert(rel.clone()) {
                     out.push(Candidate {
                         rel,
-                        format: *format,
-                        family: "jvm".to_string(),
+                        format,
+                        family: "swift".to_string(),
                     });
                 }
             }
@@ -3141,6 +5557,129 @@ fn nested_rust_dirs() -> &'static [&'static str] {
 /// chip. Within the window behavior is unchanged; past it we stop collecting
 /// candidates but still screen names, so a genuinely missed artifact still
 /// fires exactly once, at the first hit.
+fn extend_directory_candidates_for_scan(
+    repo: &Path,
+    families: &BTreeMap<String, CoverageFamilyStatus>,
+    scan: &FamilyScan,
+    out: &mut Vec<Candidate>,
+) -> bool {
+    let mut was_truncated =
+        extend_directory_candidates(repo, families, &scan.cargo_dirs, &scan.jvm_dirs, out);
+    let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
+    let nested_ecosystems: &[(&str, &[String])] = &[
+        ("javascript", &scan.package_json_dirs),
+        ("python", &scan.python_dirs),
+        ("native", &scan.cmake_dirs),
+        ("php", &scan.composer_dirs),
+        ("ruby", &scan.gemfile_dirs),
+        ("dotnet", &scan.dotnet_dirs),
+    ];
+    for (family, dirs) in nested_ecosystems {
+        if !families.contains_key(*family) {
+            continue;
+        }
+        for dir in *dirs {
+            if dir.is_empty() {
+                continue;
+            }
+            for tail in extra_dirs_for(family) {
+                let target = format!("{dir}/{tail}");
+                let Ok(joined) = sandbox_join(repo, &target) else {
+                    continue;
+                };
+                let Ok(entries) = std::fs::read_dir(&joined) else {
+                    continue;
+                };
+                for (idx, entry) in entries.filter_map(|e| e.ok()).enumerate() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if idx >= MAX_DIR_ENTRIES {
+                        if format_from_filename(&name).is_some() {
+                            was_truncated = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let Some(format) = format_from_filename(&name) else {
+                        continue;
+                    };
+                    let rel = format!("{}/{}", target.trim_end_matches('/'), name);
+                    if !seen.insert(rel.clone()) {
+                        continue;
+                    }
+                    out.push(Candidate {
+                        rel,
+                        format,
+                        family: (*family).to_string(),
+                    });
+                }
+            }
+        }
+    }
+    // Nested .NET projects get the same bounded `TestResults/<guid>/` probe the
+    // repository root gets in `extend_directory_candidates`: `dotnet test
+    // --results-directory TestResults` writes one GUID level below it.
+    if families.contains_key("dotnet") {
+        for dir in &scan.dotnet_dirs {
+            if dir.is_empty() {
+                continue;
+            }
+            let results_rel = format!("{dir}/TestResults");
+            let Ok(results_dir) = sandbox_join(repo, &results_rel) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&results_dir) else {
+                continue;
+            };
+            let mut subdirs_scanned = 0usize;
+            for entry in entries.filter_map(|e| e.ok()) {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                if subdirs_scanned >= MAX_DIR_ENTRIES {
+                    was_truncated = true;
+                    break;
+                }
+                subdirs_scanned += 1;
+                let guid_rel = format!("{results_rel}/{}", entry.file_name().to_string_lossy());
+                let Ok(guid_dir) = sandbox_join(repo, &guid_rel) else {
+                    continue;
+                };
+                let Ok(files) = std::fs::read_dir(&guid_dir) else {
+                    continue;
+                };
+                for (idx, file) in files.filter_map(|e| e.ok()).enumerate() {
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if idx >= MAX_DIR_ENTRIES {
+                        if format_from_filename(&name).is_some() {
+                            was_truncated = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let Some(format) = format_from_filename(&name) else {
+                        continue;
+                    };
+                    let rel = format!("{guid_rel}/{name}");
+                    if !seen.insert(rel.clone()) {
+                        continue;
+                    }
+                    out.push(Candidate {
+                        rel,
+                        format,
+                        family: "dotnet".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    was_truncated
+}
+
 fn extend_directory_candidates(
     repo: &Path,
     families: &BTreeMap<String, CoverageFamilyStatus>,
@@ -3204,6 +5743,33 @@ fn extend_directory_candidates(
         for dir in jvm_dirs {
             for tail in nested_jvm_dirs() {
                 scan_dir(&format!("{dir}/{tail}"), "jvm", &mut seen, out);
+            }
+        }
+    }
+    // `dotnet test --collect:"XPlat Code Coverage" --results-directory TestResults`
+    // writes `TestResults/<guid>/coverage.cobertura.xml`, one subdirectory below
+    // `TestResults`. Scan one bounded level down so root-only discovery does not
+    // miss it without turning `TestResults` into an unbounded tree walk.
+    if families.contains_key("dotnet") {
+        if let Ok(results_dir) = sandbox_join(repo, "TestResults") {
+            if let Ok(entries) = std::fs::read_dir(&results_dir) {
+                let mut subdirs_scanned = 0usize;
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    if subdirs_scanned >= MAX_DIR_ENTRIES {
+                        was_truncated = true;
+                        break;
+                    }
+                    subdirs_scanned += 1;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    scan_dir(&format!("TestResults/{name}"), "dotnet", &mut seen, out);
+                }
             }
         }
     }
@@ -3294,6 +5860,7 @@ fn read_artifact(repo: &Path, rel: &str, max_bytes: u64) -> ArtifactRead {
     }
 }
 
+#[cfg(test)]
 fn parse_artifact(
     format: CoverageFormat,
     text: &str,
@@ -3302,51 +5869,148 @@ fn parse_artifact(
     budget: &mut EntryBudget,
     go_expansion_capped: &mut bool,
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+    parse_artifact_with_counters(format, text, repo, module_dir, budget, go_expansion_capped)
+        .map(|parsed| parsed.lines)
+}
+
+fn parse_artifact_with_counters(
+    format: CoverageFormat,
+    text: &str,
+    repo: &Path,
+    module_dir: &str,
+    budget: &mut EntryBudget,
+    go_expansion_capped: &mut bool,
+) -> Result<ParsedArtifact, String> {
     begin_resolution(module_dir);
     let text = text.trim_start_matches('\u{feff}');
     match format {
-        CoverageFormat::Lcov => Ok(parse_lcov(text, repo, budget)),
-        CoverageFormat::Cobertura => Ok(parse_cobertura(text, repo, budget)),
-        CoverageFormat::GoCover => Ok(parse_go_cover(text, repo, budget, go_expansion_capped)),
+        CoverageFormat::Lcov => Ok(parse_lcov_with_counters(text, repo, budget)),
+        CoverageFormat::Cobertura => Ok(parse_cobertura_with_counters(text, repo, budget)),
+        CoverageFormat::GoCover => Ok(ParsedArtifact {
+            lines: parse_go_cover(text, repo, budget, go_expansion_capped),
+            counters: HashMap::new(),
+        }),
         CoverageFormat::Istanbul | CoverageFormat::SimpleCov => {
-            parse_json_coverage(text, repo, budget)
+            parse_json_coverage_with_counters(text, repo, budget)
         }
-        CoverageFormat::Jacoco => Ok(parse_jacoco(text, repo, budget)),
-        CoverageFormat::Clover => Ok(parse_clover(text, repo, budget)),
+        CoverageFormat::Jacoco => Ok(parse_jacoco_with_counters(text, repo, budget)),
+        CoverageFormat::Clover => Ok(ParsedArtifact {
+            lines: parse_clover(text, repo, budget),
+            counters: HashMap::new(),
+        }),
         CoverageFormat::CoveragePyDb => Err("binary coverage.py database".into()),
     }
 }
 
+#[cfg(test)]
 fn parse_lcov(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
+    parse_lcov_with_counters(text, repo, budget).lines
+}
+
+fn parse_lcov_fn_name(raw: &str) -> Option<&str> {
+    let (_, rest) = raw.split_once(',')?;
+    // llvm-cov emits `FN:<start>,<end>,<name>`; classic lcov emits `FN:<line>,<name>`.
+    let name = match rest.split_once(',') {
+        Some((maybe_end, tail))
+            if !maybe_end.is_empty() && maybe_end.trim().bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            tail
+        }
+        _ => rest,
+    };
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_lcov_with_counters(text: &str, repo: &Path, budget: &mut EntryBudget) -> ParsedArtifact {
+    #[derive(Default)]
+    struct LcovRecord {
+        lines: BTreeMap<usize, u64>,
+        brda_found: usize,
+        brda_hit: usize,
+        brf: Option<usize>,
+        brh: Option<usize>,
+        fn_declared: HashSet<String>,
+        fn_hit: HashSet<String>,
+        fnf: Option<usize>,
+        fnh: Option<usize>,
+    }
+
+    impl LcovRecord {
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.brda_found = 0;
+            self.brda_hit = 0;
+            self.brf = None;
+            self.brh = None;
+            self.fn_declared.clear();
+            self.fn_hit.clear();
+            self.fnf = None;
+            self.fnh = None;
+        }
+
+        fn build_counters(&self) -> FileMetricCounters {
+            // Authoritative BRF/BRH and FNF/FNH summaries win over raw
+            // BRDA/FNDA rows (matching scripts/check-coverage-floor.mjs).
+            let (branches_found, branches_hit) = match (self.brf, self.brh) {
+                (Some(found), Some(hit)) => (found, hit.min(found)),
+                _ if self.brda_found > 0 => (self.brda_found, self.brda_hit.min(self.brda_found)),
+                _ => (0, 0),
+            };
+            let (functions_found, functions_hit) = match (self.fnf, self.fnh) {
+                (Some(found), Some(hit)) => (found, hit.min(found)),
+                _ if !self.fn_declared.is_empty() => (
+                    self.fn_declared.len(),
+                    self.fn_hit.len().min(self.fn_declared.len()),
+                ),
+                _ => (0, 0),
+            };
+            FileMetricCounters {
+                branches_found,
+                branches_hit,
+                functions_found,
+                functions_hit,
+            }
+        }
+    }
+
     fn flush_record(
-        out: &mut HashMap<String, BTreeMap<usize, u64>>,
+        out: &mut ParsedArtifact,
         current: &mut Option<String>,
-        lines: &mut BTreeMap<usize, u64>,
+        rec: &mut LcovRecord,
         budget: &mut EntryBudget,
     ) {
         if let Some(path) = current.take() {
-            if !lines.is_empty() {
-                merge_file(out, path, std::mem::take(lines), budget);
-            } else {
-                lines.clear();
+            if !rec.lines.is_empty() {
+                let counters = rec.build_counters();
+                merge_file(
+                    &mut out.lines,
+                    path.clone(),
+                    std::mem::take(&mut rec.lines),
+                    budget,
+                );
+                if !counters.is_empty() && out.lines.contains_key(&path) {
+                    out.counters.entry(path).or_default().merge_max(counters);
+                }
             }
-        } else {
-            lines.clear();
         }
+        rec.clear();
     }
-    let mut out = HashMap::new();
+
+    let mut out = ParsedArtifact::default();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = LcovRecord::default();
     for raw in text.lines() {
+        let raw = raw.trim_end_matches('\r');
         if let Some(sf) = raw.strip_prefix("SF:") {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(&mut out, &mut current, &mut rec, budget);
             current = relativize_or_suffix(repo, sf.trim());
         } else if raw.trim() == "end_of_record" {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(&mut out, &mut current, &mut rec, budget);
         } else if let Some(da) = raw.strip_prefix("DA:") {
             // DA:<line>,<hits>[,<checksum>] — the optional checksum must be
             // ignored rather than glued onto the hits field.
@@ -3354,12 +6018,62 @@ fn parse_lcov(
             if let (Some(ln), Some(hits)) = (parts.next(), parts.next()) {
                 if let (Ok(ln), Ok(hits)) = (ln.trim().parse::<usize>(), hits.trim().parse::<u64>())
                 {
-                    record_hit_unbudgeted(&mut lines, ln, hits);
+                    record_hit_unbudgeted(&mut rec.lines, ln, hits);
                 }
+            }
+        } else if let Some(brda) = raw.strip_prefix("BRDA:") {
+            let mut parts = brda.split(',');
+            if let (Some(line), Some(block), Some(branch), Some(taken), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                if !line.trim().is_empty() && !block.trim().is_empty() && !branch.trim().is_empty()
+                {
+                    rec.brda_found = rec.brda_found.saturating_add(1);
+                    let taken = taken.trim();
+                    if taken != "-" && taken.parse::<u64>().is_ok_and(|n| n > 0) {
+                        rec.brda_hit = rec.brda_hit.saturating_add(1);
+                    }
+                }
+            }
+        } else if let Some(brf) = raw.strip_prefix("BRF:") {
+            if let Ok(found) = brf.trim().parse::<usize>() {
+                rec.brf = Some(found);
+            }
+        } else if let Some(brh) = raw.strip_prefix("BRH:") {
+            if let Ok(hit) = brh.trim().parse::<usize>() {
+                rec.brh = Some(hit);
+            }
+        } else if let Some(fn_line) = raw.strip_prefix("FN:") {
+            if let Some(name) = parse_lcov_fn_name(fn_line) {
+                rec.fn_declared.insert(name.to_string());
+            }
+        } else if let Some(fnda) = raw.strip_prefix("FNDA:") {
+            if let Some((hits, name)) = fnda.split_once(',') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    if let Ok(count) = hits.trim().parse::<u64>() {
+                        rec.fn_declared.insert(name.to_string());
+                        if count > 0 {
+                            rec.fn_hit.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(fnf) = raw.strip_prefix("FNF:") {
+            if let Ok(found) = fnf.trim().parse::<usize>() {
+                rec.fnf = Some(found);
+            }
+        } else if let Some(fnh) = raw.strip_prefix("FNH:") {
+            if let Ok(hit) = fnh.trim().parse::<usize>() {
+                rec.fnh = Some(hit);
             }
         }
     }
-    flush_record(&mut out, &mut current, &mut lines, budget);
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -3373,42 +6087,193 @@ fn strip_tag<'a>(fragment: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+fn is_self_closing_tag(fragment: &str) -> bool {
+    let head = fragment.split('>').next().unwrap_or(fragment).trim_end();
+    head.ends_with('/')
+}
+
+/// Parses Cobertura's `condition-coverage="50% (1/2)"` into `(found, hit)`.
+fn parse_cobertura_condition_coverage(value: &str) -> Option<(usize, usize)> {
+    let open = value.find('(')?;
+    let close = value[open + 1..].find(')')?;
+    let inside = &value[open + 1..open + 1 + close];
+    let (hit_str, found_str) = inside.split_once('/')?;
+    let hit = hit_str.trim().parse::<usize>().ok()?;
+    let found = found_str.trim().parse::<usize>().ok()?;
+    Some((found, hit.min(found)))
+}
+
+#[cfg(test)]
 fn parse_cobertura(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
-    let mut out = HashMap::new();
+    parse_cobertura_with_counters(text, repo, budget).lines
+}
+
+fn parse_cobertura_with_counters(
+    text: &str,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> ParsedArtifact {
+    #[derive(Default)]
+    struct CoberturaRecord {
+        lines: BTreeMap<usize, u64>,
+        class_branches_found: usize,
+        class_branches_hit: usize,
+        method_branches_found: usize,
+        method_branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+        in_methods: bool,
+        in_method: bool,
+        method_hit: bool,
+    }
+
+    impl CoberturaRecord {
+        fn finish_method(&mut self) {
+            if self.in_method {
+                if self.method_hit {
+                    self.functions_hit = self.functions_hit.saturating_add(1);
+                }
+                self.in_method = false;
+                self.method_hit = false;
+            }
+        }
+
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.class_branches_found = 0;
+            self.class_branches_hit = 0;
+            self.method_branches_found = 0;
+            self.method_branches_hit = 0;
+            self.functions_found = 0;
+            self.functions_hit = 0;
+            self.in_methods = false;
+            self.in_method = false;
+            self.method_hit = false;
+        }
+
+        fn build_counters(&mut self) -> FileMetricCounters {
+            self.finish_method();
+            // Standard Cobertura repeats `<line>` tags in both `<methods>` and
+            // `<class><lines>`. Prefer class-level branches when present to
+            // avoid double-counting.
+            let (branches_found, branches_hit) = if self.class_branches_found > 0 {
+                (
+                    self.class_branches_found,
+                    self.class_branches_hit.min(self.class_branches_found),
+                )
+            } else {
+                (
+                    self.method_branches_found,
+                    self.method_branches_hit.min(self.method_branches_found),
+                )
+            };
+            FileMetricCounters {
+                branches_found,
+                branches_hit,
+                functions_found: self.functions_found,
+                functions_hit: self.functions_hit.min(self.functions_found),
+            }
+        }
+    }
+
+    fn flush_record(
+        out: &mut ParsedArtifact,
+        current: &mut Option<String>,
+        rec: &mut CoberturaRecord,
+        budget: &mut EntryBudget,
+    ) {
+        if let Some(path) = current.take() {
+            let counters = rec.build_counters();
+            merge_file(
+                &mut out.lines,
+                path.clone(),
+                std::mem::take(&mut rec.lines),
+                budget,
+            );
+            if !counters.is_empty() && out.lines.contains_key(&path) {
+                // Multiple `<class>` elements inside one Cobertura artifact can
+                // share a `filename` (e.g. inner classes); accumulate them.
+                out.counters.entry(path).or_default().add_assign(counters);
+            }
+        }
+        rec.clear();
+    }
+
+    let mut out = ParsedArtifact::default();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = CoberturaRecord::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if let Some(root) = trimmed.strip_prefix("source>") {
             add_source_root(repo, root);
         } else if strip_tag(trimmed, "class").is_some() || strip_tag(trimmed, "file").is_some() {
-            if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
-            }
+            flush_record(&mut out, &mut current, &mut rec, budget);
             let reported = xml_attr(trimmed, "filename")
                 .or_else(|| xml_attr(trimmed, "name"))
                 .map(decode_xml_entities)
                 .unwrap_or_default();
             current = relativize_or_suffix(repo, &reported);
         } else if current.is_some() {
-            if let Some(rest) = strip_tag(trimmed, "line") {
+            if strip_tag(trimmed, "methods").is_some() {
+                if !is_self_closing_tag(trimmed) {
+                    rec.in_methods = true;
+                }
+            } else if strip_tag(trimmed, "/methods").is_some() {
+                rec.finish_method();
+                rec.in_methods = false;
+            } else if let Some(rest) = strip_tag(trimmed, "method") {
+                rec.finish_method();
+                rec.functions_found = rec.functions_found.saturating_add(1);
+                let rate_hit = xml_attr(rest, "line-rate")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some_and(|r| r > 0.0);
+                let hits_hit = xml_attr(rest, "hits")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|h| h > 0);
+                let hit = rate_hit || hits_hit;
+                if is_self_closing_tag(trimmed) {
+                    if hit {
+                        rec.functions_hit = rec.functions_hit.saturating_add(1);
+                    }
+                } else {
+                    rec.in_method = true;
+                    rec.method_hit = hit;
+                }
+            } else if strip_tag(trimmed, "/method").is_some() {
+                rec.finish_method();
+            } else if let Some(rest) = strip_tag(trimmed, "line") {
                 let ln = xml_attr(rest, "number").or_else(|| xml_attr(rest, "nr"));
                 let hits = xml_attr(rest, "hits").or_else(|| xml_attr(rest, "count"));
                 if let (Some(ln), Some(hits)) = (ln, hits) {
                     if let (Ok(ln), Ok(hits)) = (ln.parse::<usize>(), hits.parse::<u64>()) {
-                        record_hit_unbudgeted(&mut lines, ln, hits);
+                        record_hit_unbudgeted(&mut rec.lines, ln, hits);
+                        if rec.in_method && hits > 0 {
+                            rec.method_hit = true;
+                        }
+                    }
+                }
+                if xml_attr(rest, "branch").is_some_and(|b| b.eq_ignore_ascii_case("true")) {
+                    if let Some((bf, bh)) = xml_attr(rest, "condition-coverage")
+                        .and_then(parse_cobertura_condition_coverage)
+                    {
+                        if rec.in_methods {
+                            rec.method_branches_found =
+                                rec.method_branches_found.saturating_add(bf);
+                            rec.method_branches_hit = rec.method_branches_hit.saturating_add(bh);
+                        } else {
+                            rec.class_branches_found = rec.class_branches_found.saturating_add(bf);
+                            rec.class_branches_hit = rec.class_branches_hit.saturating_add(bh);
+                        }
                     }
                 }
             }
         }
     }
-    if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
-    }
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -3514,16 +6379,28 @@ fn parse_go_cover(
 /// per-file statement maps, and SimpleCov's `{"coverage": {file: {"lines":
 /// [...]}}}` (the JSON formatter) or `{suite: {"coverage": ...}}` (the
 /// `.resultset.json`). The content, not the file name, says which.
+#[cfg(test)]
 fn parse_json_coverage(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+    parse_json_coverage_with_counters(text, repo, budget).map(|parsed| parsed.lines)
+}
+
+fn parse_json_coverage_with_counters(
+    text: &str,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> Result<ParsedArtifact, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     match simplecov_suites(&value) {
-        Some(suites) => Ok(parse_simplecov(&suites, repo, budget)),
-        None => parse_istanbul_value(&value, repo, budget),
+        Some(suites) => Ok(ParsedArtifact {
+            lines: parse_simplecov(&suites, repo, budget),
+            counters: HashMap::new(),
+        }),
+        None => parse_istanbul_value_with_counters(&value, repo, budget),
     }
 }
 
@@ -3580,15 +6457,23 @@ fn parse_simplecov(
     out
 }
 
-fn parse_istanbul_value(
+fn istanbul_hit_count(value: &serde_json::Value) -> u64 {
+    value
+        .as_f64()
+        .map(|f| if f > 0.0 { f.round() as u64 } else { 0 })
+        .or_else(|| value.as_u64())
+        .unwrap_or(0)
+}
+
+fn parse_istanbul_value_with_counters(
     value: &serde_json::Value,
     repo: &Path,
     budget: &mut EntryBudget,
-) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+) -> Result<ParsedArtifact, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "istanbul root must be an object".to_string())?;
-    let mut out = HashMap::new();
+    let mut out = ParsedArtifact::default();
     for (key, file) in obj {
         let reported = file
             .get("path")
@@ -3597,69 +6482,161 @@ fn parse_istanbul_value(
         let Some(path) = relativize_or_suffix(repo, reported) else {
             continue;
         };
-        let dest = out.entry(path).or_default();
+        let dest = out.lines.entry(path.clone()).or_default();
         if let Some(lines) = file.get("l").and_then(|v| v.as_object()) {
             for (ln, hits) in lines {
                 if let Ok(ln) = ln.parse::<usize>() {
-                    let hits = hits
-                        .as_f64()
-                        .map(|f| f.round() as u64)
-                        .or_else(|| hits.as_u64())
-                        .unwrap_or(0);
-                    record_hit(dest, ln, hits, budget);
+                    record_hit(dest, ln, istanbul_hit_count(hits), budget);
                 }
             }
-            continue;
+        } else if let (Some(s), Some(map)) = (
+            file.get("s").and_then(|v| v.as_object()),
+            file.get("statementMap").and_then(|v| v.as_object()),
+        ) {
+            for (id, hits) in s {
+                let Some(ln) = map
+                    .get(id)
+                    .and_then(|stmt| stmt.get("start"))
+                    .and_then(|s| s.get("line"))
+                    .and_then(|v| v.as_u64())
+                else {
+                    continue;
+                };
+                // Istanbul records fractional hits for partial statement
+                // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
+                // instead of truncating to "uncovered".
+                record_hit(dest, ln as usize, istanbul_hit_count(hits), budget);
+            }
         }
-        let Some(s) = file.get("s").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        let Some(map) = file.get("statementMap").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (id, hits) in s {
-            let Some(ln) = map
-                .get(id)
-                .and_then(|stmt| stmt.get("start"))
-                .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-            else {
-                continue;
-            };
-            // Istanbul records fractional hits for partial statement
-            // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
-            // instead of truncating to "uncovered".
-            let hits = hits
-                .as_f64()
-                .map(|f| f.round() as u64)
-                .or_else(|| hits.as_u64())
-                .unwrap_or(0);
-            record_hit(dest, ln as usize, hits, budget);
+
+        let mut counters = FileMetricCounters::default();
+        let b_map = file.get("b").and_then(|v| v.as_object());
+        if let Some(b) = b_map {
+            for counts in b.values() {
+                if let Some(arms) = counts.as_array() {
+                    for arm in arms {
+                        counters.branches_found = counters.branches_found.saturating_add(1);
+                        if istanbul_hit_count(arm) > 0 {
+                            counters.branches_hit = counters.branches_hit.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(branch_map) = file.get("branchMap").and_then(|v| v.as_object()) {
+            for (id, meta) in branch_map {
+                if b_map.is_some_and(|b| b.contains_key(id)) {
+                    continue;
+                }
+                if let Some(locations) = meta.get("locations").and_then(|v| v.as_array()) {
+                    counters.branches_found =
+                        counters.branches_found.saturating_add(locations.len());
+                }
+            }
+        }
+
+        let f_map = file.get("f").and_then(|v| v.as_object());
+        if let Some(f) = f_map {
+            for hits in f.values() {
+                counters.functions_found = counters.functions_found.saturating_add(1);
+                if istanbul_hit_count(hits) > 0 {
+                    counters.functions_hit = counters.functions_hit.saturating_add(1);
+                }
+            }
+        }
+        if let Some(fn_map) = file.get("fnMap").and_then(|v| v.as_object()) {
+            for id in fn_map.keys() {
+                if f_map.is_some_and(|f| f.contains_key(id)) {
+                    continue;
+                }
+                counters.functions_found = counters.functions_found.saturating_add(1);
+            }
+        }
+
+        if !counters.is_empty() && !dest.is_empty() {
+            out.counters.entry(path).or_default().merge_max(counters);
         }
     }
     Ok(out)
 }
 
+#[cfg(test)]
 fn parse_jacoco(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
-    let mut out = HashMap::new();
+    parse_jacoco_with_counters(text, repo, budget).lines
+}
+
+fn parse_jacoco_with_counters(text: &str, repo: &Path, budget: &mut EntryBudget) -> ParsedArtifact {
+    #[derive(Default)]
+    struct JacocoRecord {
+        lines: BTreeMap<usize, u64>,
+        line_mb: usize,
+        line_cb: usize,
+        counter_branch: Option<(usize, usize)>,
+        counter_method: Option<(usize, usize)>,
+    }
+
+    impl JacocoRecord {
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.line_mb = 0;
+            self.line_cb = 0;
+            self.counter_branch = None;
+            self.counter_method = None;
+        }
+
+        fn build_counters(&self) -> FileMetricCounters {
+            let (branches_found, branches_hit) = self
+                .counter_branch
+                .unwrap_or((self.line_mb.saturating_add(self.line_cb), self.line_cb));
+            let (functions_found, functions_hit) = self.counter_method.unwrap_or((0, 0));
+            FileMetricCounters {
+                branches_found,
+                branches_hit: branches_hit.min(branches_found),
+                functions_found,
+                functions_hit: functions_hit.min(functions_found),
+            }
+        }
+    }
+
+    fn flush_record(
+        out: &mut ParsedArtifact,
+        current: &mut Option<String>,
+        rec: &mut JacocoRecord,
+        budget: &mut EntryBudget,
+    ) {
+        if let Some(path) = current.take() {
+            let counters = rec.build_counters();
+            merge_file(
+                &mut out.lines,
+                path.clone(),
+                std::mem::take(&mut rec.lines),
+                budget,
+            );
+            if !counters.is_empty() && out.lines.contains_key(&path) {
+                out.counters.entry(path).or_default().merge_max(counters);
+            }
+        }
+        rec.clear();
+    }
+
+    let mut out = ParsedArtifact::default();
     let mut package = String::new();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = JacocoRecord::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if strip_tag(trimmed, "package").is_some() {
+            flush_record(&mut out, &mut current, &mut rec, budget);
             package = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
                 .unwrap_or_default()
                 .replace('.', "/");
         } else if strip_tag(trimmed, "sourcefile").is_some() {
-            if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
-            }
+            flush_record(&mut out, &mut current, &mut rec, budget);
             let name = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
                 .unwrap_or_default();
@@ -3669,25 +6646,50 @@ fn parse_jacoco(
                 format!("{package}/{name}")
             };
             current = relativize_or_suffix(repo, &reported);
-        } else if current.is_some() && strip_tag(trimmed, "line").is_some() {
-            let ln = xml_attr(trimmed, "nr");
-            let ci = xml_attr(trimmed, "ci")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let mi = xml_attr(trimmed, "mi")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            if ci.saturating_add(mi) == 0 {
-                continue;
-            }
-            if let Some(ln) = ln.and_then(|v| v.parse::<usize>().ok()) {
-                record_hit_unbudgeted(&mut lines, ln, ci);
+        } else if strip_tag(trimmed, "/sourcefile").is_some() {
+            // Flush on closing `</sourcefile>` so package- and report-level
+            // `<counter>` tags are never attributed to the last source file.
+            flush_record(&mut out, &mut current, &mut rec, budget);
+        } else if current.is_some() {
+            if let Some(rest) = strip_tag(trimmed, "line") {
+                let mb = xml_attr(rest, "mb")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let cb = xml_attr(rest, "cb")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                rec.line_mb = rec.line_mb.saturating_add(mb);
+                rec.line_cb = rec.line_cb.saturating_add(cb);
+
+                let ln = xml_attr(rest, "nr");
+                let ci = xml_attr(rest, "ci")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let mi = xml_attr(rest, "mi")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if ci.saturating_add(mi) == 0 {
+                    continue;
+                }
+                if let Some(ln) = ln.and_then(|v| v.parse::<usize>().ok()) {
+                    record_hit_unbudgeted(&mut rec.lines, ln, ci);
+                }
+            } else if let Some(rest) = strip_tag(trimmed, "counter") {
+                let kind = xml_attr(rest, "type");
+                let missed = xml_attr(rest, "missed").and_then(|v| v.parse::<usize>().ok());
+                let covered = xml_attr(rest, "covered").and_then(|v| v.parse::<usize>().ok());
+                if let (Some(kind), Some(missed), Some(covered)) = (kind, missed, covered) {
+                    let total = missed.saturating_add(covered);
+                    if kind.eq_ignore_ascii_case("BRANCH") {
+                        rec.counter_branch = Some((total, covered));
+                    } else if kind.eq_ignore_ascii_case("METHOD") {
+                        rec.counter_method = Some((total, covered));
+                    }
+                }
             }
         }
     }
-    if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
-    }
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -3928,20 +6930,282 @@ fn merge_into(
     exhausted
 }
 
-fn totals_of(map: &HashMap<String, BTreeMap<usize, u64>>) -> CoverageTotals {
+fn merge_counters_into(dest: &mut FileCounterMap, src: FileCounterMap, kept_lines: &FileHitMaps) {
+    for (path, counters) in src {
+        if counters.is_empty() || !kept_lines.contains_key(&path) {
+            continue;
+        }
+        dest.entry(path).or_default().merge_max(counters);
+    }
+}
+
+fn totals_of_with_counters(
+    map: &HashMap<String, BTreeMap<usize, u64>>,
+    counters: &FileCounterMap,
+) -> CoverageTotals {
     let found = map.values().map(|l| l.len()).sum();
     let hit = map
         .values()
         .map(|l| l.values().filter(|h| **h > 0).count())
         .sum();
-    CoverageTotals::from_counts(found, hit)
+    let mut branches_found = 0usize;
+    let mut branches_hit = 0usize;
+    let mut functions_found = 0usize;
+    let mut functions_hit = 0usize;
+    for path in map.keys() {
+        if let Some(c) = counters.get(path) {
+            branches_found = branches_found.saturating_add(c.branches_found);
+            branches_hit = branches_hit.saturating_add(c.branches_hit);
+            functions_found = functions_found.saturating_add(c.functions_found);
+            functions_hit = functions_hit.saturating_add(c.functions_hit);
+        }
+    }
+    CoverageTotals::from_all_counts(
+        found,
+        hit,
+        branches_found,
+        branches_hit,
+        functions_found,
+        functions_hit,
+    )
 }
 
 fn skip_source(path: &str) -> bool {
     LanguageDetector::is_ignored_source_path(path)
 }
 
-fn is_python_test_path(rel: &str) -> bool {
+#[derive(Debug, Default, Clone)]
+struct PythonTestConfig {
+    testpaths: Vec<String>,
+    python_files: Vec<String>,
+}
+
+impl PythonTestConfig {
+    fn is_empty(&self) -> bool {
+        self.testpaths.is_empty() && self.python_files.is_empty()
+    }
+}
+
+fn normalize_testpath(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./").trim_matches('/');
+    if stripped.is_empty() || stripped.contains("..") {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn push_python_config_tokens(out: &mut Vec<String>, raw: &str, normalize_path: bool) {
+    for token in raw.split_whitespace() {
+        let item = if normalize_path {
+            normalize_testpath(token)
+        } else {
+            let t = token.trim().trim_matches('"').trim_matches('\'');
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        if let Some(item) = item {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+}
+
+/// Extracts string literals (single- or double-quoted) from a TOML value
+/// snippet (single string or array, possibly spanning multiple lines).
+fn extract_toml_string_items(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut buf = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if quote == '"' && escaped {
+                    buf.push(c);
+                    escaped = false;
+                } else if quote == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                } else {
+                    buf.push(c);
+                }
+            }
+            if !buf.is_empty() {
+                items.push(buf);
+            }
+        }
+    }
+    items
+}
+
+fn parse_pyproject_pytest(text: &str, cfg: &mut PythonTestConfig) {
+    let mut in_ini_options = false;
+    let mut active_array_key: Option<&str> = None;
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(key) = active_array_key {
+            let items = extract_toml_string_items(line);
+            for item in items {
+                if key == "testpaths" {
+                    push_python_config_tokens(&mut cfg.testpaths, &item, true);
+                } else {
+                    push_python_config_tokens(&mut cfg.python_files, &item, false);
+                }
+            }
+            if line.contains(']') {
+                active_array_key = None;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_ini_options = header == "tool.pytest.ini_options";
+            continue;
+        }
+        if !in_ini_options {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key != "testpaths" && key != "python_files" {
+            continue;
+        }
+        let items = extract_toml_string_items(val);
+        for item in items {
+            if key == "testpaths" {
+                push_python_config_tokens(&mut cfg.testpaths, &item, true);
+            } else {
+                push_python_config_tokens(&mut cfg.python_files, &item, false);
+            }
+        }
+        if val.starts_with('[') && !val.contains(']') {
+            active_array_key = Some(if key == "testpaths" {
+                "testpaths"
+            } else {
+                "python_files"
+            });
+        }
+    }
+}
+
+fn parse_setup_cfg_pytest(text: &str, cfg: &mut PythonTestConfig) {
+    let mut in_section = false;
+    let mut current_key: Option<&str> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            in_section =
+                header.eq_ignore_ascii_case("tool:pytest") || header.eq_ignore_ascii_case("pytest");
+            current_key = None;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        let (key, value) = if is_continuation {
+            let Some(k) = current_key else { continue };
+            (k, trimmed)
+        } else if let Some((k, v)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
+            let k = k.trim();
+            current_key = if k.eq_ignore_ascii_case("testpaths") {
+                Some("testpaths")
+            } else if k.eq_ignore_ascii_case("python_files") {
+                Some("python_files")
+            } else {
+                None
+            };
+            let Some(k) = current_key else { continue };
+            (k, v.trim())
+        } else {
+            current_key = None;
+            continue;
+        };
+        for token in value.split_whitespace() {
+            if key == "testpaths" {
+                if let Some(norm) = normalize_testpath(token) {
+                    if !cfg.testpaths.contains(&norm) {
+                        cfg.testpaths.push(norm);
+                    }
+                }
+            } else if key == "python_files" && !token.is_empty() {
+                let s = token.to_string();
+                if !cfg.python_files.contains(&s) {
+                    cfg.python_files.push(s);
+                }
+            }
+        }
+    }
+}
+
+fn load_python_test_config(repo: &Path, dir: &str) -> PythonTestConfig {
+    let mut cfg = PythonTestConfig::default();
+    if let Ok(path) = sandbox_join_canonical(repo, &join_rel(dir, "pyproject.toml")) {
+        if let Ok(bytes) = read_capped(&path, MAX_PYTHON_CONFIG_BYTES) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                parse_pyproject_pytest(text, &mut cfg);
+            }
+        }
+    }
+    if let Ok(path) = sandbox_join_canonical(repo, &join_rel(dir, "setup.cfg")) {
+        if let Ok(bytes) = read_capped(&path, MAX_PYTHON_CONFIG_BYTES) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                parse_setup_cfg_pytest(text, &mut cfg);
+            }
+        }
+    }
+    cfg
+}
+
+/// Case-insensitive glob matching supporting `*` and `?` in linear/polynomial
+/// time without exponential backtracking.
+fn glob_matches_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_python_test_path_with_config(rel: &str, config: &PythonTestConfig) -> bool {
     let name = file_name_of_rel(rel);
     let lower_name = name.to_ascii_lowercase();
     if lower_name == "conftest.py" || lower_name == "pytest.ini" {
@@ -3950,9 +7214,30 @@ fn is_python_test_path(rel: &str) -> bool {
     let Some(stem) = crate::fs_entry::strip_suffix_ascii_ci(&lower_name, ".py") else {
         return false;
     };
-    stem.starts_with("test_")
+    if stem.starts_with("test_")
         || stem.ends_with("_test")
         || rel.split('/').any(|c| c.eq_ignore_ascii_case("tests"))
+    {
+        return true;
+    }
+    let rel_norm = rel.trim_start_matches("./");
+    if config.testpaths.iter().any(|tp| {
+        rel_norm.eq_ignore_ascii_case(tp)
+            || rel_norm
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", tp.to_ascii_lowercase()))
+    }) {
+        return true;
+    }
+    config
+        .python_files
+        .iter()
+        .any(|pat| glob_matches_ci(pat, &lower_name))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_python_test_path(rel: &str) -> bool {
+    is_python_test_path_with_config(rel, &PythonTestConfig::default())
 }
 
 fn file_name_of_rel(rel: &str) -> &str {
@@ -3970,29 +7255,65 @@ fn rel_parent_dir(rel: &str) -> String {
 /// Sorted by volume (lines found, descending) so the UI lists the dominant
 /// language first; ties break alphabetically for stable output.
 fn language_split(files: &[FileCoverageSummary]) -> Vec<CoverageLanguageSplit> {
+    struct LangAcc {
+        files: usize,
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+        color_hex: String,
+    }
     let mut order: Vec<String> = Vec::new();
-    // (files, lines_found, lines_hit, first-seen color)
-    let mut acc: HashMap<String, (usize, usize, usize, String)> = HashMap::new();
+    let mut acc: HashMap<String, LangAcc> = HashMap::new();
     for file in files {
         let entry = acc.entry(file.language.clone()).or_insert_with(|| {
             order.push(file.language.clone());
-            (0, 0, 0, file.color_hex.clone())
+            LangAcc {
+                files: 0,
+                lines_found: 0,
+                lines_hit: 0,
+                branches_found: 0,
+                branches_hit: 0,
+                functions_found: 0,
+                functions_hit: 0,
+                color_hex: file.color_hex.clone(),
+            }
         });
-        entry.0 += 1;
-        entry.1 += file.lines_found;
-        entry.2 += file.lines_hit;
+        entry.files += 1;
+        entry.lines_found = entry.lines_found.saturating_add(file.lines_found);
+        entry.lines_hit = entry.lines_hit.saturating_add(file.lines_hit);
+        entry.branches_found = entry.branches_found.saturating_add(file.branches_found);
+        entry.branches_hit = entry.branches_hit.saturating_add(file.branches_hit);
+        entry.functions_found = entry.functions_found.saturating_add(file.functions_found);
+        entry.functions_hit = entry.functions_hit.saturating_add(file.functions_hit);
     }
     let mut split: Vec<CoverageLanguageSplit> = order
         .into_iter()
         .map(|language| {
-            let (files, found, hit, color_hex) = acc[&language].clone();
+            let entry = &acc[&language];
+            let totals = CoverageTotals::from_all_counts(
+                entry.lines_found,
+                entry.lines_hit,
+                entry.branches_found,
+                entry.branches_hit,
+                entry.functions_found,
+                entry.functions_hit,
+            );
             CoverageLanguageSplit {
                 language,
-                color_hex,
-                files,
-                lines_found: found,
-                lines_hit: hit,
-                percentage: CoverageTotals::from_counts(found, hit).percentage,
+                color_hex: entry.color_hex.clone(),
+                files: entry.files,
+                lines_found: totals.lines_found,
+                lines_hit: totals.lines_hit,
+                percentage: totals.percentage,
+                branches_found: totals.branches_found,
+                branches_hit: totals.branches_hit,
+                branch_percentage: totals.branch_percentage,
+                functions_found: totals.functions_found,
+                functions_hit: totals.functions_hit,
+                function_percentage: totals.function_percentage,
             }
         })
         .collect();
@@ -4154,6 +7475,7 @@ const ARTIFACT_DIR_SEGMENTS: &[&str] = &[
     "logs",
     "TestResults",
     ".build",
+    NATIVE_COVERAGE_BUILD_DIR,
 ];
 
 /// The module directory a report at `artifact_rel` belongs to: its directory
@@ -4404,22 +7726,44 @@ impl SourceChecks {
     }
 }
 
-/// Drops, per file, what a report cannot truthfully say about the code now on
-/// disk: files modified after the report was written (stale), and hit lines
-/// past the file's last line. Returns the kept map, the stale file count and
-/// the dropped-line count. A file that cannot be inspected is kept — it
-/// resolved to a real path already. The stale check is metadata only and
-/// always runs; the end-of-file check is byte reads and runs within `checks`.
-fn drop_stale_and_out_of_range(
+/// Convert a `SystemTime` to Unix epoch milliseconds, returning `None` for
+/// timestamps before the Unix epoch or outside `u64`.
+fn system_time_to_ms(time: std::time::SystemTime) -> Option<u64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+/// Read an artifact's filesystem modification timestamp in Unix epoch ms.
+fn artifact_mtime_ms(repo: &Path, artifact_rel: &str) -> Option<u64> {
+    std::fs::metadata(repo.join(artifact_rel))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(system_time_to_ms)
+}
+
+/// Partitions parsed artifact hits into live records (`kept`) and stale records
+/// (`stale_map`) for files edited after the report was written, while trimming
+/// live hit lines past each file's current EOF. Also returns the stale file
+/// count, dropped past-EOF line count, and the artifact's disk mtime in ms.
+fn partition_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
     map: HashMap<String, BTreeMap<usize, u64>>,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+) -> (
+    HashMap<String, BTreeMap<usize, u64>>,
+    HashMap<String, BTreeMap<usize, u64>>,
+    usize,
+    usize,
+    Option<u64>,
+) {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
+    let report_mtime_ms = report_mtime.and_then(system_time_to_ms);
     let mut kept = HashMap::with_capacity(map.len());
+    let mut stale_map = HashMap::new();
     let (mut stale, mut past_eof) = (0usize, 0usize);
     for (path, mut lines) in map {
         let Ok(source) = sandbox_join_canonical(repo, &path) else {
@@ -4433,6 +7777,9 @@ fn drop_stale_and_out_of_range(
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
             if edited > report + STALE_TOLERANCE {
                 stale += 1;
+                if !lines.is_empty() {
+                    stale_map.insert(path, lines);
+                }
                 continue;
             }
         }
@@ -4449,6 +7796,24 @@ fn drop_stale_and_out_of_range(
             kept.insert(path, lines);
         }
     }
+    (kept, stale_map, stale, past_eof, report_mtime_ms)
+}
+
+/// Drops, per file, what a report cannot truthfully say about the code now on
+/// disk: files modified after the report was written (stale), and hit lines
+/// past the file's last line. Returns the kept map, the stale file count and
+/// the dropped-line count. A file that cannot be inspected is kept — it
+/// resolved to a real path already. The stale check is metadata only and
+/// always runs; the end-of-file check is byte reads and runs within `checks`.
+#[cfg(test)]
+fn drop_stale_and_out_of_range(
+    repo: &Path,
+    artifact_rel: &str,
+    map: HashMap<String, BTreeMap<usize, u64>>,
+    checks: &mut SourceChecks,
+) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+    let (kept, _stale_map, stale, past_eof, _mtime_ms) =
+        partition_stale_and_out_of_range(repo, artifact_rel, map, checks);
     (kept, stale, past_eof)
 }
 
@@ -4968,9 +8333,10 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             },
         );
-        let cands = collect_candidates(&families, &[], &[], &[]);
+        let cands = collect_candidates(&families, &[], &[], &[], &[]);
         assert!(cands.iter().any(|c| c.rel == "lcov.info"));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::Jacoco));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::GoCover));
@@ -4993,9 +8359,10 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_command_mode(),
             },
         );
-        let cands = collect_candidates(&families, &[], &[], &[]);
+        let cands = collect_candidates(&families, &[], &[], &[], &[]);
         assert!(cands.iter().any(|c| c.rel == "coverage.xml"));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::GoCover));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::Jacoco));
@@ -5929,7 +9296,108 @@ src/main.go:4.1,4.8 1 0
             "a/b/c/d/e/python",
         ] {
             let _ = interpreter_has_pytest(repo.path(), rel);
+            let _ = interpreter_has_pytest_cov(repo.path(), rel);
         }
+    }
+
+    #[test]
+    fn pytest_cov_readiness_detects_posix_and_windows_layouts_without_spawning() {
+        // POSIX layout: .venv/lib/python3.12/site-packages/pytest_cov-*.dist-info
+        let posix_dist = git_repo();
+        std::fs::create_dir_all(posix_dist.path().join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(
+            posix_dist
+                .path()
+                .join(".venv/lib/python3.12/site-packages/pytest_cov-6.0.0.dist-info"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(posix_dist.path(), ".venv/bin/python"),
+            "POSIX dist-info metadata must mark pytest-cov present"
+        );
+
+        // POSIX layout: package directory only
+        let posix_pkg = git_repo();
+        std::fs::create_dir_all(
+            posix_pkg
+                .path()
+                .join(".venv/lib/python3.11/site-packages/pytest_cov"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(posix_pkg.path(), ".venv/bin/python"),
+            "POSIX pytest_cov package dir must mark pytest-cov present"
+        );
+
+        // Windows layout: .venv/Lib/site-packages/pytest_cov-*.dist-info
+        let win_repo = git_repo();
+        std::fs::create_dir_all(
+            win_repo
+                .path()
+                .join(".venv/Lib/site-packages/pytest_cov-5.0.0.dist-info"),
+        )
+        .unwrap();
+        assert!(
+            interpreter_has_pytest_cov(win_repo.path(), ".venv/Scripts/python.exe"),
+            "Windows Lib/site-packages metadata must mark pytest-cov present"
+        );
+
+        // Empty site-packages -> false
+        let empty = git_repo();
+        std::fs::create_dir_all(empty.path().join(".venv/lib/python3.12/site-packages")).unwrap();
+        assert!(
+            !interpreter_has_pytest_cov(empty.path(), ".venv/bin/python"),
+            "an empty site-packages must not report pytest-cov installed"
+        );
+    }
+
+    #[test]
+    fn python_plan_installs_only_pytest_cov_when_venv_already_has_pytest() {
+        let repo = git_repo();
+        write(repo.path(), "app/main.py", "print(1)\n");
+        let built = std::process::Command::new("python3")
+            .args(["-m", "venv", ".venv"])
+            .current_dir(repo.path())
+            .status_locked();
+        match built {
+            Ok(status) if status.success() => {}
+            _ => return,
+        }
+
+        let rel = managed_venv_python();
+        // Simulate pytest installed without pytest-cov.
+        let bin_dir = rel.rsplit_once('/').unwrap().0;
+        let pytest_script = if cfg!(windows) {
+            format!("{bin_dir}/pytest.exe")
+        } else {
+            format!("{bin_dir}/pytest")
+        };
+        write(repo.path(), &pytest_script, "#!/bin/sh\n");
+
+        let plan = python_coverage_plan(repo.path(), true);
+        assert!(
+            !plan.tool_ready,
+            "venv with pytest but no pytest-cov must not be ready"
+        );
+        assert_eq!(
+            plan.setup,
+            vec![format!("{rel} -m pip install pytest-cov")],
+            "setup must install pytest-cov into the repo venv"
+        );
+        assert!(plan.tool_detail.contains("pytest-cov"));
+
+        // Now add pytest_cov metadata and verify it flips to tool_ready: true.
+        std::fs::create_dir_all(
+            repo.path()
+                .join(".venv/Lib/site-packages/pytest_cov-6.0.0.dist-info"),
+        )
+        .unwrap();
+        let ready = python_coverage_plan(repo.path(), true);
+        assert!(
+            ready.tool_ready,
+            "venv with both pytest and pytest-cov must be ready"
+        );
+        assert!(ready.setup.is_empty());
     }
 
     #[test]
@@ -6072,23 +9540,42 @@ src/main.go:4.1,4.8 1 0
 
     #[test]
     fn swift_plan_requires_package_manifest() {
-        let plan = swift_coverage_plan(Path::new("."), &[], true);
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "Package.swift",
+            "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"MyApp\")\n",
+        );
+        write(
+            repo.path(),
+            "ios/Package.swift",
+            "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"IosKit\")\n",
+        );
+        let plan = swift_coverage_plan(repo.path(), &[], true, true);
         assert!(plan.generate.is_empty());
         assert!(plan.tool_detail.contains("Package.swift"));
-        let ready = swift_coverage_plan(Path::new("."), &[String::new()], true);
-        assert_eq!(
-            ready.generate,
-            vec!["swift test --enable-code-coverage".to_string()]
-        );
+        let ready = swift_coverage_plan(repo.path(), &[String::new()], true, true);
+        assert_eq!(ready.command_mode, CommandMode::All);
+        assert_eq!(ready.generate.len(), 2);
+        assert_eq!(ready.generate[0], "swift test --enable-code-coverage");
+        assert!(ready.generate[1].starts_with(
+            "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/MyAppPackageTests.xctest"
+        ));
         assert!(ready.tool_ready);
-        let nested = swift_coverage_plan(Path::new("."), &["ios".to_string()], true);
+        let nested = swift_coverage_plan(repo.path(), &["ios".to_string()], true, true);
+        assert_eq!(nested.command_mode, CommandMode::All);
+        assert_eq!(nested.generate.len(), 2);
         assert_eq!(
-            nested.generate,
-            vec!["swift test --package-path ios --enable-code-coverage".to_string()]
+            nested.generate[0],
+            "swift test --package-path ios --enable-code-coverage"
         );
+        assert!(nested.generate[1].starts_with(
+            "llvm-cov export -format=lcov -instr-profile=ios/.build/debug/codecov/default.profdata ios/.build/debug/IosKitPackageTests.xctest"
+        ));
         let vendored = swift_coverage_plan(
-            Path::new("."),
+            repo.path(),
             &["src-tauri/framework/tauri/mobile/ios-api".to_string()],
+            true,
             true,
         );
         assert!(
@@ -6430,6 +9917,93 @@ src/main.go:4.1,4.8 1 0
             .find(|f| f.family == "javascript")
             .expect("javascript family");
         assert_eq!(js.suggested_commands, vec!["npm run coverage".to_string()]);
+    }
+
+    #[test]
+    fn javascript_vitest_script_without_provider_emits_setup_step() {
+        for (script_name, lockfile, expected_run, expected_install) in [
+            (
+                "coverage",
+                None,
+                "npm run coverage",
+                "npm install --save-dev @vitest/coverage-v8",
+            ),
+            (
+                "test:coverage",
+                Some("pnpm-lock.yaml"),
+                "pnpm run test:coverage",
+                "pnpm add -D @vitest/coverage-v8",
+            ),
+            (
+                "coverage",
+                Some("yarn.lock"),
+                "yarn run coverage",
+                "yarn add -D @vitest/coverage-v8",
+            ),
+            (
+                "test:coverage",
+                Some("bun.lock"),
+                "bun run test:coverage",
+                "bun add -D @vitest/coverage-v8",
+            ),
+        ] {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "package.json",
+                &format!(
+                    r#"{{"name":"app","scripts":{{"{script_name}":"vitest run --coverage"}},"devDependencies":{{"vitest":"2.0.0"}}}}"#
+                ),
+            );
+            if let Some(lock) = lockfile {
+                write(repo.path(), lock, "");
+            }
+
+            let plan = javascript_coverage_plan(repo.path(), true);
+            assert!(
+                !plan.tool_ready,
+                "vitest script {script_name} without provider must not be ready"
+            );
+            assert_eq!(plan.generate, vec![expected_run.to_string()]);
+            assert_eq!(plan.setup, vec![expected_install.to_string()]);
+            assert!(plan.tool_detail.contains("@vitest/coverage-v8"));
+
+            // Every emitted setup and generate command must pass the MANVI gate.
+            let setup_argv: Vec<String> = plan.setup[0]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            crate::terminal::validate_manvi_action(
+                &setup_argv,
+                crate::terminal::ManviActionKind::CoverageGenerator,
+            )
+            .expect("vitest provider setup command must be allowlisted");
+        }
+    }
+
+    #[test]
+    fn javascript_vitest_script_with_istanbul_or_non_vitest_script_is_ready() {
+        let istanbul = git_repo();
+        write(
+            istanbul.path(),
+            "package.json",
+            r#"{"scripts":{"test:coverage":"vitest run --coverage"},"devDependencies":{"vitest":"2.0.0","@vitest/coverage-istanbul":"2.0.0"}}"#,
+        );
+        let plan = javascript_coverage_plan(istanbul.path(), true);
+        assert!(plan.tool_ready);
+        assert!(plan.setup.is_empty());
+        assert_eq!(plan.generate, vec!["npm run test:coverage".to_string()]);
+
+        let jest_script = git_repo();
+        write(
+            jest_script.path(),
+            "package.json",
+            r#"{"scripts":{"coverage":"jest --coverage"}}"#,
+        );
+        let plan = javascript_coverage_plan(jest_script.path(), true);
+        assert!(plan.tool_ready);
+        assert!(plan.setup.is_empty());
+        assert_eq!(plan.generate, vec!["npm run coverage".to_string()]);
     }
 
     #[test]
@@ -7571,7 +11145,7 @@ src/main.go:4.1,4.8 1 0
                 ),
                 (
                     "swift",
-                    swift_coverage_plan(repo.path(), &[String::new()], false),
+                    swift_coverage_plan(repo.path(), &[String::new()], false, false),
                 ),
                 ("dotnet", dotnet_coverage_plan(repo.path(), true, false)),
                 ("dart", dart_coverage_plan(repo.path(), true, false)),
@@ -7631,7 +11205,7 @@ src/main.go:4.1,4.8 1 0
             write(
                 repo.path(),
                 "package.json",
-                r#"{"scripts":{"coverage":"vitest run --coverage"}}"#,
+                r#"{"scripts":{"coverage":"vitest run --coverage"},"devDependencies":{"@vitest/coverage-v8":"2.0.0"}}"#,
             );
 
             let ready = javascript_coverage_plan(repo.path(), true);
@@ -7696,7 +11270,7 @@ src/main.go:4.1,4.8 1 0
                 ("php", php_coverage_plan(repo.path(), false)),
                 (
                     "swift",
-                    swift_coverage_plan(repo.path(), &[String::new()], false),
+                    swift_coverage_plan(repo.path(), &[String::new()], false, false),
                 ),
                 ("dotnet", dotnet_coverage_plan(repo.path(), true, false)),
                 ("dart", dart_coverage_plan(repo.path(), true, false)),
@@ -7786,7 +11360,13 @@ src/main.go:4.1,4.8 1 0
                 return Err("contains a single quote".into());
             }
             if command.contains('\\') {
-                return Err("contains a backslash escape".into());
+                // Leading Windows wrapper prefix (`.\gradlew`, `.\mvnw`) is
+                // preserved literally by the frontend tokenizer; any other
+                // backslash would be read as an escape.
+                let rest = command.strip_prefix(".\\").unwrap_or(command);
+                if rest.contains('\\') {
+                    return Err("contains a backslash escape".into());
+                }
             }
             if !command.matches('"').count().is_multiple_of(2) {
                 return Err("has an unbalanced double quote".into());
@@ -8056,6 +11636,21 @@ src/main.go:4.1,4.8 1 0
                 ManviActionKind::CoverageGenerator,
             )
             .expect("and its exclusion path must validate");
+
+            // Python: non-mutating `coverage run -m pytest` fallback when pytest-cov is missing.
+            for cmd in [
+                vec!["coverage", "run", "-m", "pytest"],
+                vec!["coverage", "xml"],
+                vec![".venv/bin/python", "-m", "coverage", "run", "-m", "pytest"],
+                vec![".venv/bin/python", "-m", "coverage", "xml"],
+            ] {
+                let argv: Vec<String> = cmd.into_iter().map(str::to_string).collect();
+                validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
+                    .expect("coverage run -m pytest fallback must be allowed for generator");
+                validate_manvi_action(&argv, ManviActionKind::Coverage).expect(
+                    "coverage run -m pytest fallback must be allowed for read-only coverage",
+                );
+            }
         }
 
         #[test]
@@ -8069,12 +11664,22 @@ src/main.go:4.1,4.8 1 0
             write(repo.path(), "vendor/bin/phpunit", "#!/bin/sh\nexit 0\n");
             write(repo.path(), "Gemfile", "source 'x'\n");
             write(repo.path(), "CMakeLists.txt", "project(app)\n");
+            write(
+                repo.path(),
+                "Package.swift",
+                "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\")\n",
+            );
+            write(
+                repo.path(),
+                "pubspec.yaml",
+                "name: app\ndev_dependencies:\n  coverage: ^1.7.0\n",
+            );
             let root = repo.path();
 
             let plans: Vec<(&str, LanguageCoveragePlan)> = vec![
                 (
                     "swift",
-                    swift_coverage_plan(Path::new("."), &[String::new()], true),
+                    swift_coverage_plan(root, &[String::new()], true, true),
                 ),
                 ("dotnet", dotnet_coverage_plan(Path::new("."), true, true)),
                 ("dart", dart_coverage_plan(root, true, true)),
@@ -9041,12 +12646,18 @@ mod mapping_tests {
             tool_ready: false,
             tool_detail: String::new(),
             duration_hint: String::new(),
+            command_mode: default_command_mode(),
         }];
         let layout = CoverageCommandLayout {
             cargo_dirs: &[],
             go_mod_dirs: &[],
             go_work_at_root: false,
             package_swift_dirs: &[],
+            package_json_dirs: &[],
+            python_dirs: &[],
+            cmake_dirs: &[],
+            composer_dirs: &[],
+            gemfile_dirs: &[],
             has_python_tests: false,
             has_pubspec: false,
             has_dotnet_proj: false,
@@ -9061,5 +12672,1434 @@ mod mapping_tests {
         );
         assert_eq!(families[0].suggested_commands, vec!["./mvnw verify"]);
         assert!(families[0].tool_ready);
+    }
+
+    #[test]
+    fn dotnet_plan_pins_results_directory_and_scanner_discovers_guid_cobertura() {
+        let repo = git_repo();
+        let plan = dotnet_coverage_plan(repo.path(), true, true);
+        assert_eq!(plan.command_mode, CommandMode::FirstSuccess);
+        assert_eq!(
+            plan.generate,
+            vec![r#"dotnet test --collect:"XPlat Code Coverage" --results-directory TestResults"#]
+        );
+
+        write(
+            repo.path(),
+            "App.cs",
+            "namespace Demo;\nclass App {\n    static void Main() {}\n}\n",
+        );
+        write(repo.path(), "App.csproj", "<Project />\n");
+        write(
+            repo.path(),
+            "TestResults/a1b2c3d4-e5f6-7890-abcd-ef0123456789/coverage.cobertura.xml",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.5" lines-covered="1" lines-valid="2">
+  <packages>
+    <package name="Demo">
+      <classes>
+        <class name="App" filename="App.cs">
+          <lines>
+            <line number="2" hits="1"/>
+            <line number="3" hits="0"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
+"#,
+        );
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan dotnet");
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 1);
+        let dotnet = report
+            .families
+            .iter()
+            .find(|f| f.family == "dotnet")
+            .expect("dotnet family");
+        assert!(dotnet.found);
+        assert_eq!(dotnet.command_mode, "first_success");
+    }
+
+    #[test]
+    fn swift_plan_emits_sequential_export_and_discovers_nested_lcov() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "Package.swift",
+            "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"DemoKit\")\n",
+        );
+        let plan = swift_coverage_plan(repo.path(), &[String::new()], true, true);
+        assert!(plan.tool_ready, "{}", plan.tool_detail);
+        assert_eq!(plan.command_mode, CommandMode::All);
+        assert_eq!(plan.generate.len(), 2);
+        assert_eq!(plan.generate[0], "swift test --enable-code-coverage");
+        assert!(
+            plan.generate[1].starts_with(
+                "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/DemoKitPackageTests.xctest"
+            ),
+            "unexpected swift export command: {}",
+            plan.generate[1]
+        );
+        assert!(!plan.generate[1].contains("$("));
+        assert!(!plan.generate[1].contains('`'));
+
+        let no_llvm = swift_coverage_plan(repo.path(), &[String::new()], true, false);
+        assert!(!no_llvm.tool_ready);
+        assert!(no_llvm.generate.is_empty());
+        assert!(no_llvm.tool_detail.contains("llvm-cov"));
+
+        let dynamic = git_repo();
+        write(
+            dynamic.path(),
+            "Package.swift",
+            "let package = Package(name: computeName())\n",
+        );
+        let dynamic_plan = swift_coverage_plan(dynamic.path(), &[String::new()], true, true);
+        assert!(!dynamic_plan.tool_ready);
+        assert!(dynamic_plan.generate.is_empty());
+
+        let nested = git_repo();
+        write(
+            nested.path(),
+            "Packages/DemoKit/Package.swift",
+            "let package = Package(name: \"DemoKit\")\n",
+        );
+        write(
+            nested.path(),
+            "Packages/DemoKit/Sources/Demo.swift",
+            "func hi() -> Int {\n    return 1\n}\n",
+        );
+        write(
+            nested.path(),
+            "Packages/DemoKit/lcov.info",
+            "SF:Packages/DemoKit/Sources/Demo.swift\nDA:1,1\nDA:2,1\nend_of_record\n",
+        );
+        let report =
+            CoverageScanner::scan(nested.path().to_str().unwrap()).expect("scan nested swift");
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 2);
+        let swift = report
+            .families
+            .iter()
+            .find(|f| f.family == "swift")
+            .expect("swift family");
+        assert!(swift.found);
+        assert_eq!(swift.command_mode, "all");
+    }
+
+    #[test]
+    fn dart_plan_requires_coverage_package_and_emits_sequential_lcov_pipeline() {
+        let missing_dep = git_repo();
+        write(
+            missing_dep.path(),
+            "pubspec.yaml",
+            "name: sample\ndependencies:\n  path: ^1.9.0\n",
+        );
+        let unready = dart_coverage_plan(missing_dep.path(), true, true);
+        assert!(!unready.tool_ready);
+        assert_eq!(unready.command_mode, CommandMode::All);
+        assert!(unready.generate.is_empty());
+        assert!(unready.tool_detail.contains("dart pub add --dev coverage"));
+
+        let ready_repo = git_repo();
+        write(
+            ready_repo.path(),
+            "pubspec.yaml",
+            "name: sample\ndev_dependencies:\n  coverage: ^1.10.0\n",
+        );
+        let ready = dart_coverage_plan(ready_repo.path(), true, true);
+        assert!(ready.tool_ready, "{}", ready.tool_detail);
+        assert_eq!(ready.command_mode, CommandMode::All);
+        assert_eq!(
+            ready.generate,
+            vec![
+                "dart test --coverage=coverage",
+                "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_plan_verifies_pytest_cov_filesystem_metadata() {
+        let repo = git_repo();
+        write(repo.path(), "app.py", "def f():\n    return 1\n");
+        write(
+            repo.path(),
+            "test_app.py",
+            "def test_f():\n    assert True\n",
+        );
+        let (py_rel, pytest_rel) = if cfg!(windows) {
+            (".venv/Scripts/python.exe", ".venv/Scripts/pytest.exe")
+        } else {
+            (".venv/bin/python", ".venv/bin/pytest")
+        };
+        write(repo.path(), py_rel, "");
+        write(repo.path(), pytest_rel, "");
+
+        let without_cov = python_coverage_plan(repo.path(), true);
+        assert!(
+            !without_cov.tool_ready,
+            "venv with pytest but no pytest_cov metadata must not report tool_ready"
+        );
+        assert!(
+            without_cov.setup.iter().any(|c| c.contains("pytest-cov")),
+            "{:?}",
+            without_cov.setup
+        );
+
+        let site_pkg_marker = if cfg!(windows) {
+            ".venv/Lib/site-packages/pytest_cov/__init__.py"
+        } else {
+            ".venv/lib/python3.12/site-packages/pytest_cov/__init__.py"
+        };
+        write(repo.path(), site_pkg_marker, "");
+
+        let with_cov = python_coverage_plan(repo.path(), true);
+        assert!(with_cov.tool_ready, "{}", with_cov.tool_detail);
+        assert!(with_cov.setup.is_empty());
+        assert_eq!(with_cov.command_mode, CommandMode::FirstSuccess);
+    }
+
+    #[test]
+    fn jvm_plan_emits_windows_wrappers_on_windows_platform() {
+        let win_repo = git_repo();
+        write(win_repo.path(), "gradlew.bat", "@echo off\n");
+        write(win_repo.path(), "mvnw.cmd", "@echo off\n");
+        assert_eq!(
+            jvm_coverage_commands_for_platform(win_repo.path(), true, true),
+            vec![r".\gradlew test jacocoTestReport", r".\mvnw verify"]
+        );
+
+        let unix_repo = git_repo();
+        write(unix_repo.path(), "gradlew", "#!/bin/sh\n");
+        write(unix_repo.path(), "mvnw", "#!/bin/sh\n");
+        assert_eq!(
+            jvm_coverage_commands_for_platform(unix_repo.path(), true, false),
+            vec!["./gradlew test jacocoTestReport", "./mvnw verify"]
+        );
+    }
+
+    #[test]
+    fn native_plan_declares_sequential_command_mode() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\n",
+        );
+        let plan = native_coverage_plan(repo.path(), true, GcovrRoute::OnPath);
+        assert!(plan.tool_ready);
+        assert_eq!(plan.command_mode, CommandMode::All);
+        assert_eq!(plan.generate.len(), 4);
+    }
+
+    /// AC1: Nested artifact discovery across JavaScript, Python, CMake, PHP,
+    /// Ruby, and .NET subdirectories, including extra-dir probing.
+    #[test]
+    fn nested_artifacts_are_discovered_across_all_monorepo_ecosystems() {
+        let future = std::time::SystemTime::now() + Duration::from_secs(60);
+        let touch_future = |path: std::path::PathBuf| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        };
+
+        // JavaScript
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "packages/web/package.json",
+                r#"{"name":"web"}"#,
+            );
+            write(repo.path(), "packages/web/src/app.ts", &lines(5));
+            write(
+                repo.path(),
+                "packages/web/coverage/lcov.info",
+                "SF:src/app.ts\nDA:1,1\nDA:2,0\nend_of_record\n",
+            );
+            touch_future(repo.path().join("packages/web/coverage/lcov.info"));
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report
+                    .artifacts
+                    .iter()
+                    .any(|a| a.path == "packages/web/coverage/lcov.info" && !a.skipped),
+                "JS nested lcov missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 2);
+            assert_eq!(report.overall.lines_hit, 1);
+        }
+
+        // Python
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "services/api/pyproject.toml",
+                "[project]\nname = \"api\"\n",
+            );
+            write(repo.path(), "services/api/app.py", &lines(5));
+            write(
+                repo.path(),
+                "services/api/coverage.xml",
+                r#"<coverage><packages><package><classes><class filename="app.py"><lines><line number="1" hits="1"/><line number="2" hits="0"/></lines></class></classes></package></packages></coverage>"#,
+            );
+            touch_future(repo.path().join("services/api/coverage.xml"));
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report
+                    .artifacts
+                    .iter()
+                    .any(|a| a.path == "services/api/coverage.xml" && !a.skipped),
+                "Python nested coverage.xml missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 2);
+            assert_eq!(report.overall.lines_hit, 1);
+        }
+
+        // CMake / Native
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "services/core/CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\nproject(core)\n",
+            );
+            write(repo.path(), "services/core/main.c", &lines(5));
+            write(
+                repo.path(),
+                "services/core/build-gitpulse-coverage/lcov.info",
+                "SF:main.c\nDA:1,1\nDA:2,1\nend_of_record\n",
+            );
+            touch_future(
+                repo.path()
+                    .join("services/core/build-gitpulse-coverage/lcov.info"),
+            );
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report.artifacts.iter().any(|a| a.path
+                    == "services/core/build-gitpulse-coverage/lcov.info"
+                    && !a.skipped),
+                "Native nested lcov missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 2);
+            assert_eq!(report.overall.lines_hit, 2);
+        }
+
+        // PHP
+        {
+            let repo = git_repo();
+            write(repo.path(), "backend/composer.json", r#"{"name":"app/be"}"#);
+            write(repo.path(), "backend/src/Index.php", &lines(5));
+            write(
+                repo.path(),
+                "backend/clover.xml",
+                r#"<coverage><project><file name="src/Index.php"><line num="1" type="stmt" count="1"/><line num="2" type="stmt" count="0"/></file></project></coverage>"#,
+            );
+            touch_future(repo.path().join("backend/clover.xml"));
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report
+                    .artifacts
+                    .iter()
+                    .any(|a| a.path == "backend/clover.xml" && !a.skipped),
+                "PHP nested clover.xml missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 2);
+            assert_eq!(report.overall.lines_hit, 1);
+        }
+
+        // Ruby
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "api/Gemfile",
+                "source 'https://rubygems.org'\n",
+            );
+            write(repo.path(), "api/lib/app.rb", &lines(4));
+            write(
+                repo.path(),
+                "api/coverage/.resultset.json",
+                r#"{"RSpec":{"coverage":{"lib/app.rb":{"lines":[null,1,0,2]}},"timestamp":1}}"#,
+            );
+            touch_future(repo.path().join("api/coverage/.resultset.json"));
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report
+                    .artifacts
+                    .iter()
+                    .any(|a| a.path == "api/coverage/.resultset.json" && !a.skipped),
+                "Ruby nested .resultset.json missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 3);
+            assert_eq!(report.overall.lines_hit, 2);
+        }
+
+        // .NET
+        {
+            let repo = git_repo();
+            write(repo.path(), "src/App/App.csproj", "<Project></Project>\n");
+            write(repo.path(), "src/App/Program.cs", &lines(5));
+            write(
+                repo.path(),
+                "src/App/TestResults/coverage.cobertura.xml",
+                r#"<coverage><packages><package><classes><class filename="Program.cs"><lines><line number="1" hits="1"/><line number="2" hits="0"/></lines></class></classes></package></packages></coverage>"#,
+            );
+            touch_future(
+                repo.path()
+                    .join("src/App/TestResults/coverage.cobertura.xml"),
+            );
+            let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+            assert!(
+                report
+                    .artifacts
+                    .iter()
+                    .any(|a| a.path == "src/App/TestResults/coverage.cobertura.xml" && !a.skipped),
+                ".NET nested cobertura missed: {:?}",
+                report.artifacts
+            );
+            assert_eq!(report.overall.lines_found, 2);
+            assert_eq!(report.overall.lines_hit, 1);
+        }
+    }
+
+    /// AC1: Exceeding MAX_JVM_MODULES for any tracked manifest list sets
+    /// `listing_partial` so the report discloses truncation.
+    #[test]
+    fn manifest_directory_cap_sets_listing_partial() {
+        let repo = git_repo();
+        for i in 0..=MAX_JVM_MODULES {
+            write(
+                repo.path(),
+                &format!("packages/p{i:03}/package.json"),
+                r#"{"name":"p"}"#,
+            );
+        }
+        let scan = detect_families(repo.path()).expect("detect_families");
+        assert_eq!(scan.package_json_dirs.len(), MAX_JVM_MODULES);
+        assert!(
+            scan.listing_partial,
+            "exceeding MAX_JVM_MODULES must mark listing_partial"
+        );
+    }
+
+    /// AC2: JS package manager resolution & runner detection (pnpm, yarn, bun,
+    /// c8, nyc, bun test --coverage) when npm is absent from PATH.
+    #[test]
+    fn js_planner_supports_pnpm_yarn_bun_c8_nyc_without_npm() {
+        let no_npm = |pm: JsPackageManager| pm != JsPackageManager::Npm;
+
+        // 1. pnpm monorepo with subdirectory test:coverage script
+        {
+            let repo = git_repo();
+            write(repo.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+            write(repo.path(), "package.json", r#"{"name":"root"}"#);
+            write(
+                repo.path(),
+                "packages/web/package.json",
+                r#"{"name":"web","scripts":{"test:coverage":"vitest run --coverage"}}"#,
+            );
+            let dirs = vec!["".to_string(), "packages/web".to_string()];
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &dirs, no_npm);
+            assert!(plan.tool_ready, "{:?}", plan.tool_detail);
+            assert_eq!(
+                plan.generate,
+                vec!["pnpm --dir packages/web run test:coverage".to_string()]
+            );
+        }
+
+        // 2. pnpm monorepo vitest missing provider -> pnpm --dir ... add -D
+        {
+            let repo = git_repo();
+            write(repo.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+            write(repo.path(), "package.json", r#"{"name":"root"}"#);
+            write(
+                repo.path(),
+                "packages/web/package.json",
+                r#"{"name":"web","devDependencies":{"vitest":"^2.0.0"}}"#,
+            );
+            let dirs = vec!["".to_string(), "packages/web".to_string()];
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &dirs, no_npm);
+            assert!(!plan.tool_ready);
+            assert_eq!(
+                plan.setup,
+                vec!["pnpm --dir packages/web add -D @vitest/coverage-v8".to_string()]
+            );
+            assert_eq!(
+                plan.generate,
+                vec!["pnpm --dir packages/web exec vitest run --coverage".to_string()]
+            );
+        }
+
+        // 3. yarn + c8
+        {
+            let repo = git_repo();
+            write(repo.path(), "yarn.lock", "# yarn lockfile v1\n");
+            write(
+                repo.path(),
+                "package.json",
+                r#"{"name":"app","devDependencies":{"c8":"^10.0.0"}}"#,
+            );
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &[], no_npm);
+            assert!(plan.tool_ready, "{:?}", plan.tool_detail);
+            assert_eq!(
+                plan.generate,
+                vec!["yarn exec c8 --reporter=lcov yarn test".to_string()]
+            );
+        }
+
+        // 4. packageManager field (pnpm@9) + nyc
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "package.json",
+                r#"{"name":"app","packageManager":"pnpm@9.12.0","devDependencies":{"nyc":"^17.0.0"}}"#,
+            );
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &[], no_npm);
+            assert!(plan.tool_ready, "{:?}", plan.tool_detail);
+            assert_eq!(
+                plan.generate,
+                vec!["pnpm exec nyc --reporter=lcov pnpm test".to_string()]
+            );
+        }
+
+        // 5. bun lockfile -> bun test --coverage (root and subdir)
+        {
+            let repo = git_repo();
+            write(repo.path(), "bun.lock", "{}\n");
+            write(repo.path(), "package.json", r#"{"name":"bun-app"}"#);
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &[], no_npm);
+            assert!(plan.tool_ready, "{:?}", plan.tool_detail);
+            assert_eq!(plan.generate, vec!["bun test --coverage".to_string()]);
+        }
+    }
+
+    /// AC3: Python planner handles binary .coverage exports, filesystem-only
+    /// pytest-cov detection, pyproject.toml/setup.cfg testpaths, and uv/poetry.
+    #[test]
+    fn python_planner_exports_binary_coverage_checks_pytest_cov_and_supports_uv_poetry() {
+        // 1. Binary .coverage export when no XML/LCOV report exists
+        {
+            let repo = git_repo();
+            write(repo.path(), ".coverage", "SQLite format 3\0");
+            let tools = PythonToolProbes {
+                uv: false,
+                poetry: false,
+                coverage: true,
+                pytest: false,
+                host_python: None,
+            };
+            let plan = python_coverage_plan_with_layout(repo.path(), &[], false, false, &tools);
+            assert!(plan.tool_ready, "{:?}", plan.tool_detail);
+            assert_eq!(plan.generate, vec!["coverage xml".to_string()]);
+        }
+
+        // 2. uv.lock -> uv run pytest --cov --cov-report=xml
+        {
+            let repo = git_repo();
+            write(repo.path(), "uv.lock", "version = 1\n");
+            let tools = PythonToolProbes {
+                uv: true,
+                poetry: false,
+                coverage: false,
+                pytest: false,
+                host_python: None,
+            };
+            let plan = python_coverage_plan_with_layout(repo.path(), &[], true, false, &tools);
+            assert!(plan.tool_ready);
+            assert_eq!(
+                plan.generate,
+                vec!["uv run pytest --cov --cov-report=xml".to_string()]
+            );
+        }
+
+        // 3. poetry.lock -> poetry run pytest --cov --cov-report=xml
+        {
+            let repo = git_repo();
+            write(repo.path(), "poetry.lock", "[[package]]\n");
+            let tools = PythonToolProbes {
+                uv: false,
+                poetry: true,
+                coverage: false,
+                pytest: false,
+                host_python: None,
+            };
+            let plan = python_coverage_plan_with_layout(repo.path(), &[], true, false, &tools);
+            assert!(plan.tool_ready);
+            assert_eq!(
+                plan.generate,
+                vec!["poetry run pytest --cov --cov-report=xml".to_string()]
+            );
+        }
+
+        // 4. Filesystem-only pytest-cov check (never executes Python)
+        {
+            let repo = git_repo();
+            let rel = managed_venv_python();
+            let bin_dir = rel.rsplit_once('/').unwrap().0;
+            // Write a deliberately non-Python file to prove readiness never executes it.
+            write(repo.path(), rel, "not-an-executable-python-binary\n");
+            write(repo.path(), &format!("{bin_dir}/pytest"), "#!/bin/sh\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(repo.path().join(rel), perms.clone()).unwrap();
+                std::fs::set_permissions(repo.path().join(format!("{bin_dir}/pytest")), perms)
+                    .unwrap();
+            }
+            let tools = PythonToolProbes {
+                uv: false,
+                poetry: false,
+                coverage: false,
+                pytest: false,
+                host_python: Some("python3"),
+            };
+            // Has pytest script, missing pytest-cov metadata -> must plan setup
+            let missing_cov =
+                python_coverage_plan_with_layout(repo.path(), &[], true, false, &tools);
+            assert!(
+                !missing_cov.tool_ready,
+                "venv with pytest but without pytest-cov must not be ready"
+            );
+            assert_eq!(
+                missing_cov.setup,
+                vec![format!("{rel} -m pip install pytest pytest-cov")]
+            );
+            assert!(missing_cov.tool_detail.contains("pytest-cov"));
+
+            // Add site-packages dist-info -> now ready without running python
+            write(
+                repo.path(),
+                ".venv/lib/python3.12/site-packages/pytest_cov-5.0.0.dist-info/METADATA",
+                "Name: pytest-cov\n",
+            );
+            assert!(interpreter_has_pytest_cov(repo.path(), rel));
+            let ready = python_coverage_plan_with_layout(repo.path(), &[], true, false, &tools);
+            assert!(ready.tool_ready, "{:?}", ready.tool_detail);
+            assert!(ready.setup.is_empty());
+        }
+
+        // 5. Custom testpaths & python_files from pyproject.toml and setup.cfg
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\ntestpaths = [\"specs\", \"integration\"]\npython_files = [\"check_*.py\"]\n",
+            );
+            write(repo.path(), "specs/smoke.py", "def check(): pass\n");
+            let scan = detect_families(repo.path()).expect("detect_families");
+            assert!(
+                scan.has_python_tests,
+                "pyproject.toml testpaths must enable Python test detection"
+            );
+            let cfg = load_python_test_config(repo.path(), "");
+            assert!(is_python_test_path_with_config("specs/smoke.py", &cfg));
+            assert!(is_python_test_path_with_config("pkg/check_auth.py", &cfg));
+            assert!(!is_python_test_path_with_config("pkg/helpers.py", &cfg));
+        }
+
+        {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "setup.cfg",
+                "[tool:pytest]\ntestpaths = custom_suite\npython_files = *_spec.py\n",
+            );
+            let cfg = load_python_test_config(repo.path(), "");
+            assert!(is_python_test_path_with_config("custom_suite/a.py", &cfg));
+            assert!(is_python_test_path_with_config("lib/user_spec.py", &cfg));
+            assert!(!is_python_test_path_with_config("lib/user.py", &cfg));
+        }
+    }
+
+    /// AC4: Contract test verifying every newly planned command (uv, poetry,
+    /// .coverage export, and directory-scoped JS, CMake, PHP, Ruby commands)
+    /// passes BOTH `validate_manvi_action` AND `validate_manvi_paths`.
+    #[test]
+    fn newly_planned_scoped_and_modern_commands_pass_action_and_path_gates() {
+        use crate::terminal::{validate_manvi_action, validate_manvi_paths, ManviActionKind};
+
+        let repo = git_repo();
+        write(repo.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write(
+            repo.path(),
+            "packages/web/package.json",
+            r#"{"name":"web","scripts":{"test:coverage":"vitest run --coverage"}}"#,
+        );
+        write(
+            repo.path(),
+            "packages/vitest-app/package.json",
+            r#"{"name":"v","devDependencies":{"vitest":"^2.0.0"}}"#,
+        );
+        write(
+            repo.path(),
+            "packages/yarn-c8/package.json",
+            r#"{"name":"yc8","packageManager":"yarn@4.0.0","devDependencies":{"c8":"^10.0.0"}}"#,
+        );
+        write(
+            repo.path(),
+            "packages/bun-app/package.json",
+            r#"{"name":"b","packageManager":"bun@1.2.0"}"#,
+        );
+        write(
+            repo.path(),
+            "services/py/pyproject.toml",
+            "[project]\nname=\"py\"\n",
+        );
+        write(repo.path(), "services/py/uv.lock", "version = 1\n");
+        write(
+            repo.path(),
+            "services/py2/pyproject.toml",
+            "[project]\nname=\"py2\"\n",
+        );
+        write(repo.path(), "services/py2/poetry.lock", "[[package]]\n");
+        write(
+            repo.path(),
+            "services/core/CMakeLists.txt",
+            "project(core)\n",
+        );
+        write(repo.path(), "backend/composer.json", r#"{"name":"be/app"}"#);
+        write(
+            repo.path(),
+            "api/Gemfile",
+            "source 'https://rubygems.org'\n",
+        );
+
+        let mut planned_commands: Vec<String> = Vec::new();
+
+        // Scoped JS plans
+        for dirs in [
+            vec!["packages/web".to_string()],
+            vec!["packages/vitest-app".to_string()],
+            vec!["packages/yarn-c8".to_string()],
+            vec!["packages/bun-app".to_string()],
+        ] {
+            let plan = javascript_coverage_plan_in_dirs(repo.path(), &dirs, |_| true);
+            planned_commands.extend(plan.setup);
+            planned_commands.extend(plan.generate);
+        }
+
+        // Python uv, poetry, and .coverage export plans
+        let uv_tools = PythonToolProbes {
+            uv: true,
+            poetry: true,
+            coverage: true,
+            pytest: false,
+            host_python: None,
+        };
+        let py_plan = python_coverage_plan_with_layout(
+            repo.path(),
+            &["services/py".to_string(), "services/py2".to_string()],
+            true,
+            false,
+            &uv_tools,
+        );
+        planned_commands.extend(py_plan.setup);
+        planned_commands.extend(py_plan.generate);
+
+        write(repo.path(), ".coverage", "SQLite format 3\0");
+        let export_plan =
+            python_coverage_plan_with_layout(repo.path(), &[], false, false, &uv_tools);
+        planned_commands.extend(export_plan.generate);
+
+        // Scoped CMake plan
+        let native_plan = native_coverage_plan_in_dirs(
+            repo.path(),
+            &["services/core".to_string()],
+            true,
+            GcovrRoute::OnPath,
+        );
+        assert_eq!(native_plan.generate.len(), 4);
+        planned_commands.extend(native_plan.generate);
+
+        // Scoped PHP plan
+        let php_plan = php_coverage_plan_in_dirs(repo.path(), &["backend".to_string()], true, true);
+        assert_eq!(
+            php_plan.setup,
+            vec!["composer --working-dir=backend install"]
+        );
+        assert_eq!(
+            php_plan.generate,
+            vec!["composer --working-dir=backend test"]
+        );
+        planned_commands.extend(php_plan.setup);
+        planned_commands.extend(php_plan.generate);
+
+        // Scoped Ruby plan
+        let ruby_plan = ruby_coverage_plan_in_dirs(repo.path(), &["api".to_string()], true);
+        assert_eq!(
+            ruby_plan.setup,
+            vec!["bundle install --gemfile=api/Gemfile"]
+        );
+        assert_eq!(
+            ruby_plan.generate,
+            vec!["bundle exec --gemfile=api/Gemfile rspec"]
+        );
+        planned_commands.extend(ruby_plan.setup);
+        planned_commands.extend(ruby_plan.generate);
+
+        assert!(planned_commands.len() >= 14);
+        for cmd in &planned_commands {
+            let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            validate_manvi_action(&argv, ManviActionKind::CoverageGenerator).unwrap_or_else(
+                |err| panic!("validate_manvi_action rejected planned command {cmd:?}: {err}"),
+            );
+            validate_manvi_paths(repo.path(), &argv, ManviActionKind::CoverageGenerator)
+                .unwrap_or_else(|err| {
+                    panic!("validate_manvi_paths rejected planned command {cmd:?}: {err}")
+                });
+        }
+    }
+
+    #[test]
+    fn stale_files_are_cached_separately_clamped_to_eof_and_excluded_from_totals() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = git_repo();
+        write(repo.path(), "src/fresh.rs", &lines(5));
+        // Current file on disk has only 3 lines, while the older report
+        // recorded lines 1, 2, 3, 50.
+        write(repo.path(), "src/edited.rs", &lines(3));
+        write(
+            repo.path(),
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            repo.path(),
+            "lcov.info",
+            concat!(
+                "SF:src/fresh.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
+                "SF:src/edited.rs\nDA:1,2\nDA:2,0\nDA:3,1\nDA:50,4\nend_of_record\n",
+            ),
+        );
+        let past = std::time::SystemTime::now() - Duration::from_secs(600);
+        let older_source = std::time::SystemTime::now() - Duration::from_secs(1200);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("src/fresh.rs"))
+            .unwrap()
+            .set_modified(older_source)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("lcov.info"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        // src/edited.rs keeps current mtime (newer than lcov.info).
+
+        let root = repo.path().to_str().unwrap();
+        let report = CoverageScanner::scan(root).unwrap();
+
+        // Artifact exposes its disk modification timestamp and stale count.
+        let art = report
+            .artifacts
+            .iter()
+            .find(|a| a.path == "lcov.info")
+            .unwrap();
+        assert!(!art.skipped);
+        assert_eq!(art.stale_files, 1);
+        assert!(art.modified_at_ms.is_some_and(|ms| ms > 0));
+
+        // Live totals and language split exclude the stale file completely.
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "src/fresh.rs");
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 1);
+        assert_eq!(report.languages.len(), 1);
+        assert_eq!(report.languages[0].files, 1);
+        assert_eq!(report.languages[0].lines_found, 2);
+
+        // Stale file summary is published separately.
+        assert_eq!(report.stale_files.len(), 1);
+        assert_eq!(report.stale_files[0].path, "src/edited.rs");
+
+        // Fresh file lookup is not stale.
+        let fresh_detail = CoverageScanner::file_coverage(root, "src/fresh.rs").unwrap();
+        assert!(!fresh_detail.stale);
+        assert_eq!(fresh_detail.lines.len(), 2);
+
+        // Stale file lookup returns prior hits flagged as stale and clamped to current EOF (3).
+        let stale_detail = CoverageScanner::file_coverage(root, "src/edited.rs").unwrap();
+        assert!(stale_detail.stale);
+        assert_eq!(
+            stale_detail
+                .lines
+                .iter()
+                .map(|l| (l.line_no, l.hits))
+                .collect::<Vec<_>>(),
+            vec![(1, 2), (2, 0), (3, 1)]
+        );
+        assert_eq!(stale_detail.totals.lines_found, 3);
+        assert_eq!(stale_detail.totals.lines_hit, 2);
+    }
+
+    #[test]
+    fn stale_hit_maps_respect_cache_max_entries_per_repo_budget() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = git_repo();
+        write(repo.path(), "src/big.rs", &lines(5));
+        write(
+            repo.path(),
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        );
+        // Build an LCOV artifact with CACHE_MAX_ENTRIES_PER_REPO + 5 lines for
+        // one stale file so stale_entries alone exceeds the cache budget.
+        let mut lcov = String::from("SF:src/big.rs\n");
+        for ln in 1..=(CACHE_MAX_ENTRIES_PER_REPO + 5) {
+            lcov.push_str(&format!("DA:{ln},1\n"));
+        }
+        lcov.push_str("end_of_record\n");
+        write(repo.path(), "lcov.info", &lcov);
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("lcov.info"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let limits = ScanLimits {
+            max_total_entries: CACHE_MAX_ENTRIES_PER_REPO + 100,
+            max_artifact_bytes: 16 * 1024 * 1024,
+            ..ScanLimits::default()
+        };
+        let root = repo.path().to_str().unwrap();
+        SCAN_PARSE_COUNT.with(|c| c.set(0));
+        let (first, _, _) = CoverageScanner::scan_with_limits_full(root, limits.clone(), None).unwrap();
+        assert_eq!(first.stale_files.len(), 1);
+        let parses_after_first = SCAN_PARSE_COUNT.with(|c| c.get());
+        assert_eq!(parses_after_first, 1);
+
+        // Because stale_entries exceeded CACHE_MAX_ENTRIES_PER_REPO, the entry
+        // must not have been cached and a second scan must re-parse.
+        let _ = CoverageScanner::scan_with_limits_full(root, limits, None).unwrap();
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 2);
+    }
+
+    #[test]
+    fn legacy_coverage_json_deserializes_with_defaults_for_new_fields() {
+        let artifact_json = r#"{
+            "path": "lcov.info",
+            "format": "lcov",
+            "family": "rust",
+            "skipped": false,
+            "skip_reason": null,
+            "totals": { "lines_found": 1, "lines_hit": 1, "percentage": 100.0 }
+        }"#;
+        let artifact: CoverageArtifact = serde_json::from_str(artifact_json).unwrap();
+        assert_eq!(artifact.modified_at_ms, None);
+
+        let file_json = r##"{
+            "path": "src/lib.rs",
+            "language": "Rust",
+            "color_hex": "#dea584",
+            "lines": [],
+            "totals": { "lines_found": 0, "lines_hit": 0, "percentage": 0.0 },
+            "truncated": false,
+            "lines_truncated": false
+        }"##;
+        let file: FileCoverage = serde_json::from_str(file_json).unwrap();
+        assert!(!file.stale);
+
+        let report_json = r#"{
+            "families": [],
+            "languages": [],
+            "artifacts": [],
+            "files": [],
+            "overall": { "lines_found": 0, "lines_hit": 0, "percentage": 0.0 },
+            "truncated": false
+        }"#;
+        let report: CoverageReport = serde_json::from_str(report_json).unwrap();
+        assert!(report.stale_files.is_empty());
+    }
+
+    #[test]
+    fn parse_lcov_extracts_authoritative_and_fallback_branch_function_counters() {
+        // Record 1: authoritative BRF/BRH and FNF/FNH take precedence over raw BRDA/FNDA
+        // (matches scripts/check-coverage-floor.mjs).
+        // Record 2: no summary tags — falls back to BRDA and FN/FNDA.
+        let lcov = "\
+TN:
+SF:src/authoritative.ts
+FN:1,alpha
+FN:10,beta
+FNDA:2,alpha
+FNDA:0,beta
+FNF:3
+FNH:2
+DA:1,2
+DA:2,0
+BRDA:2,0,0,1
+BRDA:2,0,1,0
+BRF:4
+BRH:3
+end_of_record
+SF:src/fallback.ts
+FN:1,one
+FN:5,two
+FNDA:1,one
+FNDA:0,two
+DA:1,1
+DA:5,0
+BRDA:2,0,0,1
+BRDA:2,0,1,-
+BRDA:2,0,2,0
+end_of_record
+";
+        let parsed =
+            parse_lcov_with_counters(lcov, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let auth = parsed.counters.get("src/authoritative.ts").expect("auth");
+        assert_eq!(auth.branches_found, 4);
+        assert_eq!(auth.branches_hit, 3);
+        assert_eq!(auth.functions_found, 3);
+        assert_eq!(auth.functions_hit, 2);
+
+        let fb = parsed.counters.get("src/fallback.ts").expect("fallback");
+        assert_eq!(fb.branches_found, 3);
+        assert_eq!(fb.branches_hit, 1);
+        assert_eq!(fb.functions_found, 2);
+        assert_eq!(fb.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_cobertura_extracts_branch_conditions_and_methods() {
+        let xml = r#"<?xml version="1.0" ?>
+<coverage version="7.6">
+  <packages>
+    <package name="pkg">
+      <classes>
+        <class name="A" filename="src/service.py">
+          <methods>
+            <method name="init" signature="()">
+              <lines><line number="2" hits="1"/></lines>
+            </method>
+            <method name="unused" signature="()">
+              <lines><line number="8" hits="0"/></lines>
+            </method>
+          </methods>
+          <lines>
+            <line number="2" hits="1" branch="true" condition-coverage="50% (1/2)"/>
+            <line number="3" hits="1" branch="false"/>
+            <line number="8" hits="0" branch="true" condition-coverage="0% (0/2)"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>"#;
+        let parsed =
+            parse_cobertura_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let c = parsed.counters.get("src/service.py").expect("service.py");
+        assert_eq!(c.branches_found, 4);
+        assert_eq!(c.branches_hit, 1);
+        assert_eq!(c.functions_found, 2);
+        assert_eq!(c.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_istanbul_extracts_branch_and_function_maps() {
+        let json = r#"{
+          "src/app.ts": {
+            "path": "src/app.ts",
+            "statementMap": { "0": { "start": { "line": 1 } }, "1": { "start": { "line": 2 } } },
+            "s": { "0": 1, "1": 0 },
+            "fnMap": { "0": { "name": "ok" }, "1": { "name": "miss" } },
+            "f": { "0": 3, "1": 0 },
+            "branchMap": { "0": { "type": "if" } },
+            "b": { "0": [2, 0, 1] }
+          }
+        }"#;
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let parsed = parse_istanbul_value_with_counters(
+            &value,
+            Path::new("/repo"),
+            &mut EntryBudget::new(1024),
+        )
+        .expect("istanbul");
+        let c = parsed.counters.get("src/app.ts").expect("app.ts");
+        assert_eq!(c.branches_found, 3);
+        assert_eq!(c.branches_hit, 2);
+        assert_eq!(c.functions_found, 2);
+        assert_eq!(c.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_jacoco_extracts_sourcefile_branch_and_method_counters_without_package_leak() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<report name="demo">
+  <package name="com/example">
+    <sourcefile name="Calc.java">
+      <line nr="10" mi="0" ci="3" mb="1" cb="3"/>
+      <line nr="14" mi="2" ci="0" mb="2" cb="0"/>
+      <counter type="BRANCH" missed="3" covered="3"/>
+      <counter type="METHOD" missed="1" covered="2"/>
+    </sourcefile>
+    <counter type="BRANCH" missed="99" covered="1"/>
+    <counter type="METHOD" missed="88" covered="2"/>
+  </package>
+  <counter type="BRANCH" missed="500" covered="0"/>
+</report>"#;
+        let parsed =
+            parse_jacoco_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let c = parsed
+            .counters
+            .get("com/example/Calc.java")
+            .expect("Calc.java");
+        assert_eq!(c.branches_found, 6);
+        assert_eq!(c.branches_hit, 3);
+        assert_eq!(c.functions_found, 3);
+        assert_eq!(c.functions_hit, 2);
+    }
+
+    #[test]
+    fn multi_artifact_merge_and_mixed_line_only_language_preserve_absent_metrics() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "src/app.ts",
+            "export const a = 1;\nexport const b = 2;\n",
+        );
+        write(repo.path(), "pkg/main.go", "package main\nfunc main() {}\n");
+        // Two LCOV artifacts covering the same TS file with complementary branch/function hits.
+        write(
+            repo.path(),
+            "coverage/lcov.info",
+            "TN:\nSF:src/app.ts\nDA:1,1\nDA:2,0\nFNF:2\nFNH:1\nBRF:4\nBRH:1\nend_of_record\n",
+        );
+        write(
+            repo.path(),
+            "lcov.info",
+            "TN:\nSF:src/app.ts\nDA:1,0\nDA:2,1\nFNF:2\nFNH:2\nBRF:4\nBRH:3\nend_of_record\n",
+        );
+        // Line-only Go coverprofile.
+        write(
+            repo.path(),
+            "coverage.out",
+            "mode: set\npkg/main.go:1.1,2.1 1 1\n",
+        );
+
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+
+        let ts_file = report
+            .files
+            .iter()
+            .find(|f| f.path == "src/app.ts")
+            .expect("src/app.ts");
+        assert_eq!(ts_file.branches_found, 4);
+        assert_eq!(ts_file.branches_hit, 3);
+        assert_eq!(ts_file.branch_percentage, Some(75.0));
+        assert_eq!(ts_file.functions_found, 2);
+        assert_eq!(ts_file.functions_hit, 2);
+        assert_eq!(ts_file.function_percentage, Some(100.0));
+
+        let go_file = report
+            .files
+            .iter()
+            .find(|f| f.path == "pkg/main.go")
+            .expect("pkg/main.go");
+        assert_eq!(go_file.branches_found, 0);
+        assert_eq!(go_file.branch_percentage, None);
+        assert_eq!(go_file.functions_found, 0);
+        assert_eq!(go_file.function_percentage, None);
+
+        let go_lang = report
+            .languages
+            .iter()
+            .find(|l| l.language == "Go")
+            .expect("Go language split");
+        assert_eq!(go_lang.branch_percentage, None);
+        assert_eq!(go_lang.function_percentage, None);
+
+        let ts_lang = report
+            .languages
+            .iter()
+            .find(|l| l.language == "TypeScript")
+            .expect("TypeScript language split");
+        assert_eq!(ts_lang.branch_percentage, Some(75.0));
+        assert_eq!(ts_lang.function_percentage, Some(100.0));
+
+        assert_eq!(report.overall.branches_found, 4);
+        assert_eq!(report.overall.branches_hit, 3);
+        assert_eq!(report.overall.branch_percentage, Some(75.0));
+        assert_eq!(report.overall.functions_found, 2);
+        assert_eq!(report.overall.functions_hit, 2);
+        assert_eq!(report.overall.function_percentage, Some(100.0));
+    }
+
+    #[test]
+    fn legacy_coverage_json_deserializes_with_default_branch_and_function_fields() {
+        let totals: CoverageTotals =
+            serde_json::from_str(r#"{"lines_found":10,"lines_hit":8,"percentage":80.0}"#)
+                .expect("legacy CoverageTotals");
+        assert_eq!(totals.branches_found, 0);
+        assert_eq!(totals.branch_percentage, None);
+        assert_eq!(totals.functions_found, 0);
+        assert_eq!(totals.function_percentage, None);
+
+        let file: FileCoverageSummary = serde_json::from_str(
+            r##"{"path":"src/a.rs","language":"Rust","lines_found":10,"lines_hit":8,"percentage":80.0,"color_hex":"#dea584"}"##,
+        )
+        .expect("legacy FileCoverageSummary");
+        assert_eq!(file.branches_found, 0);
+        assert_eq!(file.branch_percentage, None);
+
+        let lang: CoverageLanguageSplit = serde_json::from_str(
+            r##"{"language":"Rust","files":1,"lines_found":10,"lines_hit":8,"percentage":80.0,"color_hex":"#dea584"}"##,
+        )
+        .expect("legacy CoverageLanguageSplit");
+        assert_eq!(lang.functions_found, 0);
+        assert_eq!(lang.function_percentage, None);
+    }
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git command should spawn");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn diff_coverage_working_tree_tracks_changed_lines_and_uninstrumented_files() {
+        let repo = git_repo();
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n",
+        );
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "initial"]);
+
+        // Modify lines 2 and 4, and add an untracked uninstrumented source file.
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn a() {}\nfn b_mod() {}\nfn c() {}\nfn d_mod() {}\nfn e_added() {}\n",
+        );
+        write(
+            repo.path(),
+            "src/uninstrumented.rs",
+            "pub fn helper() -> i32 {\n    42\n}\n",
+        );
+        // Write LCOV after edits so the artifact is fresh.
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,3\nDA:3,1\nDA:4,0\nDA:5,0\nend_of_record\n",
+        );
+
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+        // Overall totals remain strictly repository-wide (3 hit / 5 found = 60.0%).
+        assert_eq!(report.overall.lines_found, 5);
+        assert_eq!(report.overall.lines_hit, 3);
+        assert_eq!(report.overall.percentage, 60.0);
+
+        let diff = report
+            .diff_coverage
+            .as_ref()
+            .expect("diff_coverage should be populated");
+        assert_eq!(diff.mode, "working_tree");
+        assert_eq!(diff.base_ref, None);
+        assert!(diff.base_oid.is_some());
+        assert!(!diff.truncated);
+        // Changed lines in src/lib.rs: 2 (hit=3), 4 (hit=0), 5 (hit=0) => 1/3 = 33.3%.
+        assert_eq!(diff.totals.lines_found, 3);
+        assert_eq!(diff.totals.lines_hit, 1);
+        assert_eq!(diff.totals.percentage, 33.3);
+        assert_eq!(
+            diff.uninstrumented_files,
+            vec!["src/uninstrumented.rs".to_string()]
+        );
+
+        let lib_diff = diff
+            .files
+            .iter()
+            .find(|f| f.path == "src/lib.rs")
+            .expect("src/lib.rs in diff files");
+        assert_eq!(lib_diff.status, "M");
+        assert!(lib_diff.instrumented);
+        assert_eq!(lib_diff.changed_lines_found, 3);
+        assert_eq!(lib_diff.changed_lines_hit, 1);
+        assert_eq!(
+            lib_diff.changed_ranges,
+            vec![
+                DiffLineRange { start: 2, end: 2 },
+                DiffLineRange { start: 4, end: 5 },
+            ]
+        );
+        assert_eq!(
+            lib_diff.uncovered_blocks,
+            vec![DiffLineRange { start: 4, end: 5 }]
+        );
+        assert_eq!(
+            lib_diff.changed_lines,
+            vec![
+                CoveredLine {
+                    line_no: 2,
+                    hits: 3
+                },
+                CoveredLine {
+                    line_no: 4,
+                    hits: 0
+                },
+                CoveredLine {
+                    line_no: 5,
+                    hits: 0
+                },
+            ]
+        );
+
+        let new_diff = diff
+            .files
+            .iter()
+            .find(|f| f.path == "src/uninstrumented.rs")
+            .expect("untracked source file in diff files");
+        assert_eq!(new_diff.status, "?");
+        assert!(!new_diff.instrumented);
+        assert_eq!(new_diff.changed_lines_total, 3);
+        assert_eq!(
+            new_diff.changed_ranges,
+            vec![DiffLineRange { start: 1, end: 3 }]
+        );
+    }
+
+    #[test]
+    fn diff_coverage_branch_comparison_includes_committed_feature_lines() {
+        let repo = git_repo();
+        run_git_cmd(repo.path(), &["checkout", "-b", "main"]);
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(repo.path(), "src/lib.rs", "fn base() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "main base"]);
+
+        run_git_cmd(repo.path(), &["checkout", "-b", "feature/branch-cov"]);
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn base() {}\nfn feat_a() {}\nfn feat_b() {}\n",
+        );
+        write(repo.path(), "src/new_feat.rs", "pub fn run() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "feature commit"]);
+
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,5\nDA:3,0\nend_of_record\n",
+        );
+
+        let path = repo.path().to_str().unwrap();
+        // Working tree is clean (except untracked lcov.info which is not a programming language).
+        let wt_report = CoverageScanner::scan_with_base(path, None).unwrap();
+        let wt_diff = wt_report.diff_coverage.as_ref().unwrap();
+        assert_eq!(wt_diff.mode, "working_tree");
+        assert!(wt_diff.files.is_empty());
+
+        // Branch comparison against main includes the committed feature changes.
+        let branch_report = CoverageScanner::scan_with_base(path, Some("main")).unwrap();
+        let branch_diff = branch_report.diff_coverage.as_ref().unwrap();
+        assert_eq!(branch_diff.mode, "branch");
+        assert_eq!(branch_diff.base_ref.as_deref(), Some("main"));
+        assert!(branch_diff.base_oid.is_some());
+        assert_eq!(branch_diff.totals.lines_found, 2);
+        assert_eq!(branch_diff.totals.lines_hit, 1);
+        assert_eq!(branch_diff.totals.percentage, 50.0);
+        assert_eq!(
+            branch_diff.uninstrumented_files,
+            vec!["src/new_feat.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn diff_coverage_invalidates_cache_on_git_status_and_head_changes() {
+        let repo = git_repo();
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(repo.path(), "src/lib.rs", "fn a() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+
+        let path = repo.path().to_str().unwrap();
+        let first = CoverageScanner::scan(path).unwrap();
+        assert!(first.diff_coverage.as_ref().unwrap().files.is_empty());
+
+        // Edit working tree and write coverage.
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
+        );
+        let second = CoverageScanner::scan(path).unwrap();
+        assert_eq!(second.diff_coverage.as_ref().unwrap().totals.lines_found, 1);
+        assert_eq!(second.diff_coverage.as_ref().unwrap().totals.lines_hit, 0);
+
+        // Commit the edit: HEAD changes and working tree becomes clean again.
+        run_git_cmd(repo.path(), &["add", "src/lib.rs"]);
+        run_git_cmd(repo.path(), &["commit", "-m", "add b"]);
+        let third = CoverageScanner::scan(path).unwrap();
+        assert!(third.diff_coverage.as_ref().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn legacy_coverage_report_without_diff_coverage_deserializes_cleanly() {
+        let json = r#"{
+            "families": [],
+            "languages": [],
+            "artifacts": [],
+            "files": [],
+            "overall": { "lines_found": 10, "lines_hit": 8, "percentage": 80.0 },
+            "truncated": false
+        }"#;
+        let report: CoverageReport =
+            serde_json::from_str(json).expect("legacy CoverageReport should deserialize");
+        assert!(report.diff_coverage.is_none());
+        assert_eq!(report.overall.percentage, 80.0);
+    }
+
+    #[test]
+    fn parse_unified_zero_diff_respects_file_and_line_caps() {
+        let sample = "\
+diff --git a/a.rs b/a.rs
++++ b/a.rs
+@@ -0,0 +1,5 @@
+diff --git a/b.rs b/b.rs
++++ b/b.rs
+@@ -0,0 +1,5 @@
+";
+        let (files_capped, trunc_files) = parse_unified_zero_diff(sample, 1, 100);
+        assert!(trunc_files);
+        assert_eq!(files_capped.len(), 1);
+
+        let (lines_capped, trunc_lines) = parse_unified_zero_diff(sample, 10, 3);
+        assert!(trunc_lines);
+        let total: usize = lines_capped.values().map(BTreeSet::len).sum();
+        assert_eq!(total, 3);
     }
 }
