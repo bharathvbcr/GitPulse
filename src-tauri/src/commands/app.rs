@@ -264,6 +264,25 @@ pub async fn cmd_session_alerts_save(
     .await
 }
 
+/// Reads the opt-in turn-checkpoint capture setting from `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists the opt-in turn-checkpoint capture setting and returns the stored value.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// The two Lappi switches, with what recording has done this process.
 ///
 /// Both default to off. The view travels with the switches for the same

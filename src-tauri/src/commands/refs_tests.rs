@@ -46,8 +46,20 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .iter()
         .any(|n| n.namespace == "refs/gitpulse" && n.count >= 1));
 
-    // Mutate tracked.txt further and verify restore refuses without force, then succeeds with force.
+    // Mutate tracked.txt further and verify preview reports dirty state without creating ops,
+    // restore refuses without force, then succeeds with force.
     std::fs::write(repo.join("tracked.txt"), "v3-dirty\n").unwrap();
+    let preview = tauri::async_runtime::block_on(cmd_preview_turn_checkpoint_restore(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+    ))
+    .expect("cmd_preview_turn_checkpoint_restore");
+    assert!(preview.dirty);
+    assert!(preview.parked_operation.is_none());
+    assert!(preview.dirty_files.iter().any(|f| f.path == "tracked.txt"));
+    assert_eq!(preview.changed_file_count, 1);
+
     let refused = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
         repo_str.clone(),
         None,

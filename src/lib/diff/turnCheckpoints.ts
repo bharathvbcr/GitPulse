@@ -55,6 +55,37 @@ export interface TurnCheckpointDiff {
   redacted: boolean;
 }
 
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+/** Mirrors `TurnRestoreDirtyFile` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnRestoreDirtyFile {
+  path: string;
+  status: string;
+  additions: number | null;
+  deletions: number | null;
+}
+
+/** Mirrors `TurnCheckpointRestorePreview` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnCheckpointRestorePreview {
+  checkpoint_ref: string;
+  commit: string;
+  tree: string;
+  current_branch: string | null;
+  head_oid: string | null;
+  parked_operation: string | null;
+  dirty: boolean;
+  dirty_files: TurnRestoreDirtyFile[];
+  dirty_files_truncated: boolean;
+  changed_files: string[];
+  changed_file_count: number;
+  changed_files_truncated: boolean;
+  omissions: Omissions;
+  has_omissions: boolean;
+}
+
 export interface TurnCheckpointRestore {
   checkpoint_ref: string;
   commit: string;
@@ -65,6 +96,16 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
 }
 
 export async function listTurnCheckpoints(
@@ -80,6 +121,18 @@ export async function diffTurnCheckpoint(
   against: string | null = null,
 ): Promise<TurnCheckpointDiff> {
   return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
+}
+
+export async function previewTurnCheckpointRestore(
+  repoPath: string,
+  checkpointRef: string,
+  options: { worktreePath?: string | null } = {},
+): Promise<TurnCheckpointRestorePreview> {
+  return invoke<TurnCheckpointRestorePreview>("cmd_preview_turn_checkpoint_restore", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    checkpointRef,
+  });
 }
 
 export async function restoreTurnCheckpoint(
