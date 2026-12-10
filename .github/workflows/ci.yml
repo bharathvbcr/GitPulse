@@ -125,6 +125,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Design Lint Gate
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run design:gate
+
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
         # V8 sizes its default heap from physical memory: ~4 GB on the Linux
