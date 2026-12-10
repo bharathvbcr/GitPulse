@@ -33,6 +33,7 @@
   import type { PillSessionView, TerminalPillView } from "../terminal/statusPill";
   import { stepSearchIndex, TERMINAL_SEARCH_QUERY_LIMIT } from "../terminal/tabSearch";
   import { launcherLabel, offeredSessionKind, sessionTypesFor, type SessionKind } from "../terminal/tabs";
+  import { DOCK_WORKTREE_MODES } from "../terminal/dockWorktree";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -764,6 +765,32 @@
     {/if}
     <div class="gp-menu-sep" role="separator"></div>
     <div class="px-1 py-1" role="group" aria-label="Quick start session" data-testid="terminal-pill-quick-launchers">
+      <div class="flex items-center justify-between gap-2 px-1 pb-1">
+        <span class="text-micro text-textMuted">Agent checkout</span>
+        <div
+          class="inline-flex items-center rounded border border-border/65 bg-bg p-0.5"
+          role="radiogroup"
+          aria-label="Agent checkout isolation mode"
+          data-testid="terminal-pill-worktree-mode"
+        >
+          {#each DOCK_WORKTREE_MODES as option (option.value)}
+            {@const selected = $interfaceStore.dockWorktreeMode === option.value}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              class="px-1.5 py-0.5 rounded-xs text-micro leading-none transition-colors cursor-pointer {selected
+                ? 'bg-accent/18 text-accent font-semibold'
+                : 'text-textMuted hover:text-textPrimary'}"
+              data-testid="terminal-pill-worktree-mode-{option.value}"
+              title={option.title}
+              onclick={() => interfaceStore.setDockWorktreeMode(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
+      </div>
       <div class="flex flex-wrap items-center gap-1">
         {#each quickLaunchers as item (item.kind)}
           <button

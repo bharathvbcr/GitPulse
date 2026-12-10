@@ -8,6 +8,12 @@ import {
   TERMINAL_SCROLLBACK_DEFAULT,
 } from "../terminal/viewControls";
 import { SESSION_TYPES, type SessionKind } from "../terminal/tabs";
+import {
+  DEFAULT_DOCK_WORKTREE_MODE,
+  normalizeDockWorktreeMode,
+  type DockWorktreeMode,
+} from "../terminal/dockWorktree";
+export type { DockWorktreeMode };
 import { setSignalledAsksForReader } from "../terminal/sessionActivity";
 import {
   isGraphWidthMode,
@@ -419,6 +425,13 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   terminalAgentComposer: boolean;
   terminalLauncher: SessionKind;
+  /**
+   * Default checkout isolation policy for coding agents launched from the
+   * Terminal Dock toolbar, quick-launch pill, and standard split presets.
+   * `"auto"` uses the main checkout when idle and provisions a sibling
+   * worktree when another live agent holds it or for multi-agent splits.
+   */
+  dockWorktreeMode: DockWorktreeMode;
   /** Map of dismissed coach mark IDs. */
   seenCoachMarks: Record<string, boolean>;
   /**
@@ -730,6 +743,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",
+  dockWorktreeMode: DEFAULT_DOCK_WORKTREE_MODE,
   seenCoachMarks: {},
   checkForUpdates: false,
   lastUpdateCheckAt: 0,
@@ -998,6 +1012,7 @@ function readPrefs(): InterfacePrefs {
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
+      dockWorktreeMode: normalizeDockWorktreeMode(parsed.dockWorktreeMode),
       // Clamped on read, not just on write: a height persisted by another
       // build (or hand-edited) must not be able to render a dock too small
       // to grab or tall enough to swallow the view.
@@ -1389,6 +1404,7 @@ function createInterfaceStore() {
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
+    setDockWorktreeMode: (mode: DockWorktreeMode) => patch({ dockWorktreeMode: normalizeDockWorktreeMode(mode) }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
     setCommitPaneHeight: (px: number) =>

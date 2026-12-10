@@ -919,3 +919,44 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("Dock worktree mode toggle & auto-named isolation", () => {
+  it("renders the three-state Auto | Worktree | Main segmented control next to the launcher selector and disables + while provisioning", () => {
+    const html = render(TerminalPanel, { props: { repoPath: "/work/acme-web", visible: true } }).body;
+    expect(html).toContain('data-testid="terminal-worktree-mode"');
+    expect(html).toContain('data-testid="terminal-worktree-mode-auto"');
+    expect(html).toContain('data-testid="terminal-worktree-mode-always"');
+    expect(html).toContain('data-testid="terminal-worktree-mode-main"');
+    expect(html).toContain("Auto");
+    expect(html).toContain("Worktree");
+    expect(html).toContain("Main");
+
+    const modePos = source.indexOf('data-testid="terminal-worktree-mode"');
+    const launcherPos = source.indexOf("data-terminal-launcher", modePos);
+    const newBtnPos = source.indexOf("data-terminal-new", launcherPos);
+    expect(modePos).toBeGreaterThan(-1);
+    expect(launcherPos).toBeGreaterThan(modePos);
+    expect(newBtnPos).toBeGreaterThan(launcherPos);
+    expect(source.slice(newBtnPos, newBtnPos + 300)).toContain("aria-busy={creatingWorktree}");
+    expect(source.slice(newBtnPos, newBtnPos + 300)).toContain("|| creatingWorktree}");
+  });
+
+  it("routes openBeside, terminalLaunchRequests, and split presets through shared isolation helpers and openCheckoutTab", () => {
+    expect(source).toContain("shouldIsolateDockAgentLaunch({");
+    expect(source).toContain("hasLiveMainCheckoutAgent(tabState.tabs, tabStatuses, repoPath, pathOpts)");
+    expect(source).toContain("async function provisionAutoAgentWorktree(");
+    expect(source).toContain("const provisioned = await provisionAutoAgentWorktree(launcher, baseRepo);");
+    expect(source).toContain("const isolate = shouldIsolateLaunch(\"claude\", true);");
+    expect(source).toContain("const firstProvisioned = await provisionAutoAgentWorktree(\"claude\", baseRepo);");
+    expect(source).toContain("const secondProvisioned = await provisionAutoAgentWorktree(\"agy\", baseRepo, [firstCheckout]);");
+    expect(source).toContain("const openedShell = openCheckoutTab(openedAgent.state, \"shell\", { checkout: checkoutPath });");
+  });
+
+  it("displays worktree badges in tab strip and pane header and exposes Worktrees view and removal in the tab context menu", () => {
+    expect(source).toContain('data-testid="terminal-tab-worktree-badge"');
+    expect(source).toContain("formatWorktreeBadge(tab.checkout, repoPath, pathOpts)");
+    expect(source).toContain('data-testid="terminal-tab-ctx-open-worktree"');
+    expect(source).toContain('data-testid="terminal-tab-ctx-remove-worktree"');
+    expect(source).toContain("canRemoveTabWorktree(ctxTab, tabState.tabs, tabStatuses, repoPath, pathOpts)");
+  });
+});
