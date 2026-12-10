@@ -58,8 +58,8 @@ export const dependsOnWorktreeContent = dependsOn("worktree", "index", "ignore")
  */
 export const dependsOnDocuments = dependsOn("documents", "index", "ignore");
 
-/** Disk usage covers the checkout and the git directory alike. */
-export const dependsOnStorage = dependsOn("worktree", "index", "ignore", "objects", "git_state");
+/** Disk usage covers the checkout and semantic git state (excluding raw object writes). */
+export const dependsOnStorage = dependsOn("worktree", "index", "ignore", "git_state");
 
 /**
  * The payload's change, or null when it carries none this build can trust.

@@ -67,3 +67,52 @@ fn a_checkpoint_in_the_common_dir_of_a_linked_worktree_is_noise_too() {
         &roots
     ));
 }
+
+#[test]
+fn git_object_writes_in_main_and_linked_worktrees_are_noise() {
+    let (git, roots) = roots();
+    for relative in [
+        "objects",
+        "objects/ab",
+        "objects/ab/cdef0123456789abcdef0123456789abcdef01",
+        "objects/pack/pack-0123456789abcdef.pack",
+        "objects/pack/pack-0123456789abcdef.idx",
+        "objects/info/packs",
+    ] {
+        assert!(
+            is_git_internal_noise(&git.join(relative), &roots),
+            "{relative} must be filtered as noise"
+        );
+    }
+
+    // Linked worktree: common dir objects are also noise, while semantic paths stay admitted.
+    let common = PathBuf::from("/repo/.git");
+    let private = common.join("worktrees/feature");
+    let linked_roots = vec![private.clone(), common.clone()];
+    for path in [
+        common.join("objects/ab/cdef0123456789"),
+        common.join("objects/pack/pack-0123.pack"),
+        private.join("objects/ab/cdef0123456789"),
+    ] {
+        assert!(
+            is_git_internal_noise(&path, &linked_roots),
+            "{} must be filtered as noise",
+            path.display()
+        );
+    }
+
+    for path in [
+        git.join("refs/heads/main"),
+        git.join("refs/heads/objects"),
+        git.join("HEAD"),
+        git.join("index"),
+        git.join("config"),
+        git.join("info/exclude"),
+    ] {
+        assert!(
+            !is_git_internal_noise(&path, &roots),
+            "{} must stay admitted",
+            path.display()
+        );
+    }
+}

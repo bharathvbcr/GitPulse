@@ -174,12 +174,7 @@ struct BuiltWatcher {
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
-        if let Some(common) = &target.common {
-            if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
-            }
-        }
+        let mut paths = scope::git_dir_watch_paths(&target.git_dir, target.common.as_deref());
         if let Some(root) = &target.root {
             paths.push((root.clone(), target.root_mode));
         }
@@ -1084,5 +1079,108 @@ mod tests {
                 (PathBuf::from("/repo"), RecursiveMode::NonRecursive),
             ]
         );
+    }
+
+    #[test]
+    fn whole_paths_narrows_git_dir_and_common_and_omits_objects_and_modules() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("worktree");
+        let common = temp.path().join("common.git");
+        let git_dir = common.join("worktrees/feature");
+
+        std::fs::create_dir_all(&root).unwrap();
+        // Populate semantic dirs and excluded heavy dirs in both git_dir and common.
+        for dir in [
+            git_dir.join("logs"),
+            git_dir.join("rebase-merge"),
+            git_dir.join("objects/ab"),
+            git_dir.join("modules/sub"),
+            common.join("refs/heads"),
+            common.join("logs"),
+            common.join("info"),
+            common.join("worktrees/feature"),
+            common.join("objects/00"),
+            common.join("objects/pack"),
+            common.join("modules/sub"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let (tx, _rx) = sync_channel(4);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let filter = EventFilter::new(
+            Some(&root),
+            vec![git_dir.clone(), common.clone()],
+            RecursiveMode::NonRecursive,
+        );
+        let forwarder = Arc::new(Forwarder {
+            tx,
+            overflow,
+            filter,
+        });
+        let (lifetime, _retired) = channel::<()>();
+        let target = Target {
+            git_dir: git_dir.clone(),
+            common: Some(common.clone()),
+            root: Some(root.clone()),
+            root_mode: RecursiveMode::NonRecursive,
+            narrowable: false,
+        };
+        let registration = Registration {
+            me: Weak::new(),
+            target,
+            forwarder,
+            lifetime: Mutex::new(Some(lifetime)),
+            refresh_lock: Mutex::new(()),
+            state: Mutex::new(State {
+                watcher: None,
+                plan: Plan::Whole(None),
+                registered: Vec::new(),
+                requested: WatchScope::Whole,
+                permanent: false,
+                last: None,
+                pending: false,
+                rules: Arc::new(IgnoreRules::builtin()),
+                planned_from: None,
+                initial_rules: None,
+                logged_reason: None,
+                degradation: None,
+                shut: false,
+                #[cfg(target_os = "macos")]
+                ancestors: None,
+            }),
+            reregistrations: AtomicU64::new(0),
+        };
+
+        let paths = registration.whole_paths();
+
+        // git_dir and common are watched NonRecursive.
+        assert!(paths.contains(&(git_dir.clone(), RecursiveMode::NonRecursive)));
+        assert!(paths.contains(&(common.clone(), RecursiveMode::NonRecursive)));
+        assert!(!paths.contains(&(git_dir.clone(), RecursiveMode::Recursive)));
+        assert!(!paths.contains(&(common.clone(), RecursiveMode::Recursive)));
+
+        // Existing semantic subdirs are watched Recursive.
+        assert!(paths.contains(&(git_dir.join("logs"), RecursiveMode::Recursive)));
+        assert!(paths.contains(&(git_dir.join("rebase-merge"), RecursiveMode::Recursive)));
+        assert!(paths.contains(&(common.join("refs"), RecursiveMode::Recursive)));
+        assert!(paths.contains(&(common.join("logs"), RecursiveMode::Recursive)));
+        assert!(paths.contains(&(common.join("info"), RecursiveMode::Recursive)));
+        assert!(paths.contains(&(common.join("worktrees"), RecursiveMode::Recursive)));
+
+        // Missing optional subdirs are skipped.
+        assert!(!paths.iter().any(|(p, _)| *p == git_dir.join("refs")));
+        assert!(!paths
+            .iter()
+            .any(|(p, _)| *p == git_dir.join("rebase-apply")));
+        assert!(!paths.iter().any(|(p, _)| *p == common.join("rebase-apply")));
+
+        // objects/ and modules/ are never registered.
+        assert!(!paths
+            .iter()
+            .any(|(p, _)| p.ends_with("objects") || p.ends_with("modules")));
+
+        // Worktree root is still registered with root_mode.
+        assert!(paths.contains(&(root, RecursiveMode::NonRecursive)));
     }
 }

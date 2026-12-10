@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ChangeKind, RepoChange } from "./events";
-import { CHANGE_KINDS, readRepoChange, routeRepoChange } from "./changeScope";
+import { CHANGE_KINDS, dependsOnStorage, readRepoChange, routeRepoChange } from "./changeScope";
 
 const REPO = "/repos/app";
 
@@ -57,6 +57,16 @@ describe("routing a repository change to the views that depend on it", () => {
 
   it("a pathless event still refreshes the current repository's state", () => {
     expect(route(change(["worktree"]), false, null)).toEqual(["state:current"]);
+  });
+
+  it("storage metric ignores raw object writes while reacting to worktree, index, ignore, git_state, and unknown", () => {
+    expect(dependsOnStorage(change(["objects"]))).toBe(false);
+    expect(dependsOnStorage(change(["refs", "objects"]))).toBe(false);
+    expect(dependsOnStorage(change(["refs"]))).toBe(false);
+    expect(dependsOnStorage(change(["config"]))).toBe(false);
+    for (const kind of ["worktree", "index", "ignore", "git_state", "unknown"] as ChangeKind[]) {
+      expect(dependsOnStorage(change([kind])), kind).toBe(true);
+    }
   });
 });
 

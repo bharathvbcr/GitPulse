@@ -56,6 +56,51 @@ const MAX_NESTED_SCAN: usize = 512;
 /// Entries of one split ancestor read before the layout is called too big.
 const MAX_ANCESTOR_ENTRIES: usize = MAX_REGISTERED_PATHS * 4;
 
+/// Semantic subdirectories under a git directory that are watched recursively.
+/// `objects/` (256+ shard dirs) and `modules/` are deliberately excluded so
+/// Linux `inotify` does not burn watch descriptors on object-store churn or
+/// nested submodule git dirs.
+pub(crate) const WATCHED_GIT_SUBDIRS: &[&str] = &[
+    "refs",
+    "logs",
+    "info",
+    "worktrees",
+    "rebase-merge",
+    "rebase-apply",
+];
+
+/// Builds targeted watch entries for `git_dir` (and distinct existing `common`)
+/// without recursively watching `objects/` or `modules/`.
+///
+/// Each git directory itself is registered with `RecursiveMode::NonRecursive`
+/// so top-level state files (`HEAD`, `index`, `config`, `packed-refs`,
+/// `MERGE_HEAD`) and newly created subdirectories are still observed. Existing
+/// semantic subdirectories in [`WATCHED_GIT_SUBDIRS`] are registered with
+/// `RecursiveMode::Recursive`; missing optional subdirectories are skipped so
+/// `registrar.add` never fails with `ENOENT`.
+pub(crate) fn git_dir_watch_paths(
+    git_dir: &Path,
+    common: Option<&Path>,
+) -> Vec<(PathBuf, RecursiveMode)> {
+    let mut paths = Vec::new();
+    let mut push_git_dir = |dir: &Path| {
+        paths.push((dir.to_path_buf(), RecursiveMode::NonRecursive));
+        for subdir in WATCHED_GIT_SUBDIRS {
+            let candidate = dir.join(subdir);
+            if candidate.is_dir() {
+                paths.push((candidate, RecursiveMode::Recursive));
+            }
+        }
+    };
+    push_git_dir(git_dir);
+    if let Some(common) = common {
+        if common != git_dir && common.exists() {
+            push_git_dir(common);
+        }
+    }
+    paths
+}
+
 /// How much of the worktree a watch registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WatchScope {
@@ -374,12 +419,7 @@ fn layout(
             }
         }
     }
-    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
-    if let Some(common) = common {
-        if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
-        }
-    }
+    let mut paths = git_dir_watch_paths(git_dir, common);
     let mut entries = BTreeMap::new();
     for ancestor in &ancestors {
         let base = if ancestor.is_empty() {

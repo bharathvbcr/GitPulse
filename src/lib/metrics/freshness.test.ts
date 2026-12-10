@@ -351,8 +351,13 @@ describe("metric freshness", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // `git gc`: only the object store moved.
+    // Raw object writes (`git gc`, turn checkpoints) do not invalidate either metric.
     registry.invalidate(REPO, { kinds: ["objects"], paths: [], paths_truncated: false });
+    expect(locMetric.snapshot(REPO).stale).toBeNull();
+    expect(storageMetric.snapshot(REPO).stale).toBeNull();
+
+    // Semantic git state changes invalidate storage without invalidating worktree content.
+    registry.invalidate(REPO, { kinds: ["git_state"], paths: [], paths_truncated: false });
     expect(locMetric.snapshot(REPO).stale).toBeNull();
     expect(storageMetric.snapshot(REPO).stale).toBe("repository-changed");
   });

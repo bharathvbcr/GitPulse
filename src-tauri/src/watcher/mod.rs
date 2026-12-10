@@ -933,6 +933,10 @@ fn is_generated_state_dir(name: &OsStr) -> bool {
 ///   `git status` and `git diff` a refresh runs — touches the shared index's
 ///   mtime so it does not expire, even with optional locks off. A real index
 ///   change in split-index mode always rewrites `index` itself.
+/// - `objects/**`: loose object and packfile writes (from turn checkpoints,
+///   `git gc`, or sibling worktrees) never move refs, the index, or worktree
+///   state on their own; any real commit, fetch, or checkout also moves
+///   `refs/`, `HEAD`, or `index`.
 ///
 /// The filter is deliberately scoped to the git directories: identically
 /// named files in the worktree root are tracked content with different
@@ -959,6 +963,9 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
     if is_teardown_aside_path(path, internal_roots) {
         return true;
     }
+    if is_git_objects_path(path, internal_roots) {
+        return true;
+    }
     if is_other_checkout_state(path, internal_roots) {
         return true;
     }
@@ -966,6 +973,22 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
         return true;
     }
     is_noise_leaf_name(path)
+}
+
+/// The git object store (`objects/` directly below a git directory, including
+/// the common directory of a linked worktree). Loose object writes from turn
+/// checkpoints (`git write-tree` / `git commit-tree`), `git gc`, or sibling
+/// worktrees do not move refs, the index, or worktree files on their own, so
+/// they must not trigger `repo-changed` refreshes or storage scans.
+fn is_git_objects_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+    internal_roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "objects")
+        })
+    })
 }
 
 /// A write under `refs/gitpulse/turns/` (or its reflog): a turn checkpoint
@@ -2393,6 +2416,8 @@ mod tests {
             git.join("index.lock"),
             git.join("fsmonitor--daemon/cookies/1234-0"),
             git.join("sharedindex.0123456789abcdef"),
+            git.join("objects/ab/cdef0123456789"),
+            git.join("objects/pack/pack-1234.pack"),
             root.join(".devcouncil/codeintel/devmap.sqlite"),
             root.clone(),
         ]);
@@ -2405,6 +2430,31 @@ mod tests {
             &mut change
         ));
         assert_eq!(change.take(), RepoChange::default());
+
+        // Semantic git paths and worktree files named `objects/...` remain admitted.
+        for (path, expected_kind) in [
+            (git.join("refs/heads/main"), ChangeKind::Refs),
+            (git.join("refs/heads/objects"), ChangeKind::Refs),
+            (git.join("HEAD"), ChangeKind::Refs),
+            (git.join("index"), ChangeKind::Index),
+            (git.join("config"), ChangeKind::Config),
+            (git.join("info/exclude"), ChangeKind::Ignore),
+            (root.join("objects/data.txt"), ChangeKind::Worktree),
+        ] {
+            let ev = event(vec![path.clone()]);
+            assert!(
+                record_event_signal(&ev, &roots, &root, Some(&root), &rules, &mut change),
+                "{} must stay admitted",
+                path.display()
+            );
+            let recorded = change.take();
+            assert!(
+                recorded.kinds.contains(&expected_kind),
+                "{} expected {expected_kind:?}, got {:?}",
+                path.display(),
+                recorded.kinds
+            );
+        }
 
         let mixed = event(vec![
             git.join("index.lock"),
