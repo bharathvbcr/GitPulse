@@ -76,11 +76,15 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
- * Extra `tauri build` arguments for one release runner at `version`: on a
- * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
- * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
- * `bundle > targets: "all"` applies. release.yml and ci.yml's arm-bundle job
- * read this through `--bundle-args`, so the targets bundled and the names
+ * Extra `tauri build` arguments for one release runner at `version`:
+ * - On a Linux leg building a beta, `--bundles deb,appimage`, so the bundler
+ *   skips the rpm it cannot build (see {@link rpmFor}).
+ * - On a Windows leg, `--features gui`, paired with {@link cargoArgs}
+ *   (`--no-default-features` after `--`), so the Windows bundle builds the GUI
+ *   and cross-platform CLI binaries while omitting the Unix-only `waylode-ptyd`
+ *   stub.
+ * release.yml and ci.yml's arm-bundle job read this through `--bundle-args`
+ * and `--cargo-args`, so the targets bundled and the names
  * {@link PLATFORM_INSTALLERS} expects come from one rule.
  *
  * @param {string} platform
@@ -89,7 +93,23 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
-  return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
+  if (platform.startsWith("ubuntu-") && isPrerelease(version)) return ["--bundles", "deb,appimage"];
+  if (platform.startsWith("windows-")) return ["--features", "gui"];
+  return [];
+}
+
+/**
+ * Extra Cargo arguments passed after `--` to `tauri build` for one release
+ * runner: on Windows legs, `--no-default-features` (paired with
+ * `--features gui` from {@link bundleArgs}) so `waylode-ptyd.exe` is neither
+ * built nor bundled into Windows installers.
+ *
+ * @param {string} platform
+ * @returns {string[]}
+ */
+export function cargoArgs(platform) {
+  if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
+  return platform.startsWith("windows-") ? ["--no-default-features"] : [];
 }
 
 /**
@@ -345,6 +365,8 @@ const PE_MACHINE = { x64: 0x8664, arm64: 0xaa64 };
 const MAIN_BINARY = "waylode";
 /** Executables packaged inside each headless Linux CLI tarball. */
 export const CLI_TAR_BINARIES = Object.freeze(["waylode-mcp", "waylode-hook"]);
+/** Binaries that exist only on Unix bundles and must not be shipped in Windows installers. */
+export const UNIX_ONLY_BINARIES = Object.freeze(new Set(["waylode-ptyd"]));
 
 /** The check could not read a bundle at all, which is not the same as reading it and finding it wrong. */
 class UnreadableBundle extends Error {}
@@ -1124,6 +1146,12 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
       const stem = wanted.replace(/\.exe$/, "");
       const renamed = new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}_\\d+(?:\\.exe)?$`);
       const file = files.find((candidate) => candidate.full === path.join(root, wanted));
+      if (UNIX_ONLY_BINARIES.has(binary)) {
+        if (file || [...atRoot].some((name) => renamed.test(name))) {
+          violations.push(`unexpected: ${binary}`);
+        }
+        continue;
+      }
       if (!file) { violations.push(`missing: ${binary}`); continue; }
       if ([...atRoot].some((name) => renamed.test(name))) { violations.push(`duplicate: ${binary}`); continue; }
       if (file.symlink) violations.push(`symlink: ${binary}`);
@@ -1349,8 +1377,8 @@ export function inspectAppBundle({
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, cargoArgs: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, cargoArgs: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1366,12 +1394,19 @@ function parseArgs(argv) {
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
     else if (flag === "--bundle-args") options.bundleArgs = value;
+    else if (flag === "--cargo-args") options.cargoArgs = value;
     else throw new Error(`unknown option ${flag}`);
     index += 1;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal || options.cargoArgs !== null) {
       throw new Error("--bundle-args cannot be combined with another option");
+    }
+    return options;
+  }
+  if (options.cargoArgs !== null) {
+    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+      throw new Error("--cargo-args cannot be combined with another option");
     }
     return options;
   }
@@ -1422,7 +1457,8 @@ export function usage() {
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
-      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
+      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta; `--features gui` on Windows legs; otherwise nothing)" },
+      { flag: "--cargo-args <label>", description: "instead: print the extra Cargo arguments passed after `--` to `tauri build` (`--no-default-features` on Windows legs to omit Unix-only `waylode-ptyd.exe`; otherwise nothing)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1438,6 +1474,10 @@ export function main(argv = process.argv.slice(2)) {
     const options = parseArgs(argv);
     if (options.bundleArgs !== null) {
       console.log(bundleArgs(options.bundleArgs, tauriConfVersion()).join(" "));
+      return 0;
+    }
+    if (options.cargoArgs !== null) {
+      console.log(cargoArgs(options.cargoArgs).join(" "));
       return 0;
     }
     if (options.app) {

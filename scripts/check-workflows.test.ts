@@ -1322,8 +1322,9 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
   it("does not let arm-bundle's exemption cover a new continue-on-error on the same job", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const text = readFileSync(path.join(dir, "ci.yml"), "utf8");
-    expect(text).toContain("if: github.event_name == 'workflow_dispatch'");
-    const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
+    const armIf = "if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')))";
+    expect(text).toContain(armIf);
+    const changed = text.replace(armIf, `${armIf}\n    continue-on-error: true`);
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
   });

@@ -15,7 +15,7 @@ use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
-use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::terminal::transcripts::{ArmError, Limits, Transcripts};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,

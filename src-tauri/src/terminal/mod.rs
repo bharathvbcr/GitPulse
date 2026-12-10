@@ -48,6 +48,7 @@ mod sink;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
+mod transcripts;
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
@@ -1237,7 +1238,7 @@ pub struct TerminalSessions {
 }
 
 /// Thread-safe registry of live PTY sessions for non-Unix platforms without
-/// `gitpulse-ptyd`.
+/// `waylode-ptyd`.
 #[cfg(not(unix))]
 #[derive(Clone)]
 pub struct TerminalSessions {
@@ -1247,18 +1248,63 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Each session's saved output, or why the store could not be opened:
+    /// terminals still run when the store cannot be opened, and reads report
+    /// `Unreadable` rather than claiming the session had no output.
+    transcripts: Result<Arc<transcripts::Transcripts>, String>,
+    #[cfg(test)]
+    _unit_transcript_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 #[cfg(not(unix))]
 impl Default for TerminalSessions {
     fn default() -> Self {
         let engine = Engine::default();
+        #[cfg(test)]
+        let (transcripts, unit_transcript_dir) = {
+            let tmp_base = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let unit_dir = Arc::new(
+                tempfile::Builder::new()
+                    .prefix("wt")
+                    .tempdir_in(tmp_base)
+                    .expect("unit test terminal transcript tempdir"),
+            );
+            let store = transcripts::Transcripts::open(
+                unit_dir.path().join("transcripts"),
+                transcripts::Limits::default(),
+            )
+            .map(Arc::new);
+            (store, Some(unit_dir))
+        };
+        #[cfg(not(test))]
+        let transcripts = {
+            let store = crate::tool_config::default_config_dir()
+                .ok_or_else(|| {
+                    "could not resolve a per-user directory for terminal transcripts".to_string()
+                })
+                .and_then(|dir| {
+                    transcripts::Transcripts::open(
+                        dir.join("transcripts"),
+                        transcripts::Limits::default(),
+                    )
+                })
+                .map(Arc::new);
+            if let Err(error) = &store {
+                log::error!(target: "terminal", "session output will not be saved: {error}");
+            }
+            store
+        };
         Self {
             control: engine.control.clone(),
             orchestration: engine.orchestration.clone(),
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            transcripts,
+            #[cfg(test)]
+            _unit_transcript_dir: unit_transcript_dir,
         }
     }
 }
@@ -3843,9 +3889,10 @@ pub(in crate::terminal) fn engine_session_listening_ports(
 }
 
 /// The newest `max_bytes` of a session's saved output, live or finished. Kept by
-/// the Unix terminal host (`host::transcripts`); `redact` masks secrets in the
-/// host before the bytes leave it. `run_id`, when the caller has the run,
-/// restricts the answer to that run's output: terminal ids repeat across
+/// the Unix terminal host (`waylode-ptyd`) on Unix and by the in-process
+/// [`transcripts::Transcripts`] store on non-Unix platforms; `redact` masks
+/// secrets before the bytes leave the store. `run_id`, when the caller has the
+/// run, restricts the answer to that run's output: terminal ids repeat across
 /// reboots, and a later session under the same id is `Reused`, not read as the
 /// run's.
 pub fn session_transcript(
@@ -3861,11 +3908,11 @@ pub fn session_transcript(
     }
     #[cfg(not(unix))]
     {
-        let _ = (state, session_id, max_bytes, redact, run_id);
-        Ok(TranscriptRead::Unavailable {
-            reason:
-                "Terminal transcripts are only recorded on Unix where gitpulse-ptyd hosts sessions."
-                    .into(),
+        Ok(match &state.transcripts {
+            Ok(transcripts) => transcripts.read(session_id, max_bytes, redact, run_id),
+            Err(why) => TranscriptRead::Unreadable {
+                reason: format!("could not open the terminal transcript store: {why}"),
+            },
         })
     }
 }
@@ -4976,7 +5023,44 @@ pub(crate) fn spawn_at_with_isolation(
         .spawn(events, request, output, observer)
         .map_err(CommandError::from);
     #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
+    let started_res = {
+        // Armed before spawn so a process that prints and exits immediately
+        // has its first bytes copied into the transcript store.
+        let arm_err = if let Ok(transcripts) = &state.transcripts {
+            match transcripts.arm(&session_id, request.run_id.as_deref()) {
+                Ok(tap) => {
+                    state.engine.ring_taps.arm(&session_id, tap);
+                    None
+                }
+                Err(transcripts::ArmError::Duplicate) => Some(CommandError::plain(format!(
+                    "Terminal session '{session_id}' already exists"
+                ))),
+                Err(transcripts::ArmError::Closed) => {
+                    log::warn!(
+                        target: "terminal",
+                        "a session starts without a transcript: the store has stopped"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(error) = arm_err {
+            Err(error)
+        } else {
+            let res = engine_start_session(&state.engine, request, output, events, observer);
+            if res.is_err() {
+                state.engine.ring_taps.disarm(&session_id);
+                if !state.engine.lock_sessions().contains_key(&session_id) {
+                    if let Ok(transcripts) = &state.transcripts {
+                        transcripts.discard(&session_id);
+                    }
+                }
+            }
+            res
+        }
+    };
 
     let started = match started_res {
         Ok(started) => started,
@@ -7035,7 +7119,16 @@ pub fn shutdown_sessions(state: &TerminalSessions) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        engine_shutdown_sessions(&state.engine)
+        let result = engine_shutdown_sessions(&state.engine);
+        if let Ok(transcripts) = &state.transcripts {
+            if !transcripts.flush(Duration::from_secs(3)) {
+                log::warn!(
+                    target: "terminal",
+                    "saved output was still being written when terminal sessions stopped"
+                );
+            }
+        }
+        result
     }
 }
 
