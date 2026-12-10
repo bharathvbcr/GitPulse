@@ -26,6 +26,10 @@ const GUI_CRATES = [
   "tauri-plugin-single-instance",
   "rfd",
   "wry",
+  "markdev-html",
+  "markdev-highlight",
+  "markdev-vault",
+  "syntect",
 ];
 
 /** The text of one `[table]`, comments dropped, up to the next table header. */
@@ -97,7 +101,7 @@ describe("the gui feature owns every GUI-only crate", () => {
 
   it("gates every integration test and bench that names Tauri or a gui-only module", () => {
     const guiOnly =
-      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(commands|mavi|native_rendering|host_platform|desktop|context|run\b))|quiet_app/;
+      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(commands|docs|markdown|mavi|native_rendering|host_platform|desktop|syntax|context|run\b))|quiet_app/;
     const missing: string[] = [];
     for (const [dir, kind] of [
       ["tests", "test"],
