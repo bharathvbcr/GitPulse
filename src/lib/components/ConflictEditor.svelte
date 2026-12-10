@@ -481,6 +481,10 @@
   let proposalError = $state<string | null>(null);
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
 
+  function formatProposalLabel(refName: string): string {
+    return refName.replace(/^refs\/gitpulse\/proposals\//, "");
+  }
+
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
     if (!repo) {
@@ -599,34 +603,23 @@
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
   {#if proposalRefs.length > 0 || proposalSnapshot || proposalError || resolvedProposalTree}
     <details class="recovery-panel" data-testid="odb-proposal-panel">
-      <summary>Conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+      <summary>
+        <span>Conflict proposals</span>
+        <span class="ml-1.5 font-normal text-textMuted">Saved merge suggestions from agents{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</span>
+      </summary>
       <div class="mt-2 flex flex-col gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
-          {#if proposalRefs.length > 0}
-            <select
-              class="gp-select"
-              data-testid="proposal-ref-select"
-              bind:value={selectedProposalRef}
-            >
-              {#each proposalRefs as refName (refName)}
-                <option value={refName}>{refName}</option>
-              {/each}
-            </select>
-          {/if}
-          <input
-            type="text"
-            class="gp-field min-w-56 flex-1 font-mono text-meta"
-            data-testid="proposal-ref-input"
+          <select
+            class="gp-select min-w-56 flex-1"
+            data-testid="proposal-ref-select"
+            aria-label="Saved conflict proposal"
             bind:value={selectedProposalRef}
-            placeholder="Proposal reference…"
-          />
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="proposal-refresh-btn"
-            onclick={() => void refreshProposalRefs(true)}
-          >Refresh proposals</button>
+          >
+            <option value="">Select a saved proposal…</option>
+            {#each proposalRefs as refName (refName)}
+              <option value={refName}>{formatProposalLabel(refName)}</option>
+            {/each}
+          </select>
           <button
             type="button"
             class="gp-btn"
@@ -637,6 +630,26 @@
             onclick={() => void inspectProposal()}
           >{proposalLoading ? "Loading…" : "Load proposal"}</button>
         </div>
+        <details class="rounded-md border border-edge-soft px-2 py-1.5 text-micro" data-testid="proposal-technical-details">
+          <summary class="cursor-pointer text-textMuted">Technical details · Git ref path</summary>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              class="gp-field min-w-56 flex-1 font-mono text-meta"
+              data-testid="proposal-ref-input"
+              bind:value={selectedProposalRef}
+              placeholder="refs/gitpulse/proposals/…"
+              aria-label="Git ref path for conflict proposal"
+            />
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="proposal-refresh-btn"
+              onclick={() => void refreshProposalRefs(true)}
+            >Refresh proposals</button>
+          </div>
+        </details>
         {#if proposalError}
           <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
         {/if}

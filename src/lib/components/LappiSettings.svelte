@@ -61,7 +61,10 @@
 </script>
 
 <div class="space-y-1 text-meta" data-testid="lappi-settings">
-  <h3 class="gp-label mb-1.5">Lappi</h3>
+  <div class="mb-1.5 flex items-baseline gap-1.5">
+    <h3 class="gp-label">Lappi</h3>
+    <span class="text-micro text-textMuted">· Commit-type classifier</span>
+  </div>
   <SettingToggle
     label="Ask Lappi on ambiguous commit types"
     description="Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
@@ -77,7 +80,13 @@
     onchange={(next) => void save({ ...view.settings, record_caller_data: next })}
   />
   {#if view.collect_forced_off}
-    <p class="text-textMuted" data-testid="lappi-collect-off">LAPPI_COLLECT=0 is set, so nothing is recorded.</p>
+    <div class="space-y-1 text-textMuted" data-testid="lappi-collect-off">
+      <p>Recording is disabled by an environment override, so nothing is recorded.</p>
+      <details class="text-micro">
+        <summary class="cursor-pointer hover:text-textPrimary">Technical details</summary>
+        <p class="mt-1 font-mono text-textMuted"><code>LAPPI_COLLECT=0</code> is set in the process environment.</p>
+      </details>
+    </div>
   {/if}
   {#if view.store}
     <p class="text-textMuted" data-testid="lappi-store-status">

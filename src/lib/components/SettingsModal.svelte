@@ -815,7 +815,7 @@
     { id: "language", label: "Language bar" },
     { id: "cadence", label: "Commit cadence" },
     { id: "host_load", label: "Host load meter" },
-    { id: "manvi", label: "Manvi badge" },
+    { id: "manvi", label: "Manvi badge · Policy checks" },
     { id: "palette", label: "Palette button" },
     { id: "shortcuts", label: "Shortcuts button" },
   ];
@@ -1251,7 +1251,7 @@
                     </div>
                     <div data-setting="harness-badges" hidden={!shown("harness-badges")}>
                       <SettingToggle
-                        label="Manvi status"
+                        label="Manvi · Policy checks"
                         description="Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks."
                         ariaLabel="Show Manvi status"
                         checked={$interfaceStore.showHarnessBadges}
@@ -1360,8 +1360,9 @@
                   <div class="grid grid-cols-2 gap-x-6 gap-y-1">
                     {#each VIEW_NAV as item (item.id)}
                       {@const isShown = !hiddenViews.includes(item.id)}
+                      {@const displayLabel = item.subtitle ? `${item.label} · ${item.subtitle}` : item.label}
                       <Checkbox
-                        label={item.label}
+                        label={displayLabel}
                         ariaLabel="Show {item.label} in the header"
                         checked={isShown}
                         onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
@@ -1390,7 +1391,8 @@
                     <h3 class="gp-label mb-1">Header view order</h3>
                     <div class="flex flex-col gap-1">
                       {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                        {@const navItem = VIEW_NAV.find((v) => v.id === tab)}
+                        {@const label = navItem ? (navItem.subtitle ? `${navItem.label} · ${navItem.subtitle}` : navItem.label) : tab}
                         <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
                           <span class="text-xs text-textPrimary">{label}</span>
                           <div class="flex items-center gap-1">

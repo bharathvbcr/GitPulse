@@ -713,7 +713,7 @@
   }
 </script>
 
-<section class="manvi-assist" class:quick aria-label="Manvi task assist">
+<section class="manvi-assist" class:quick aria-label="Manvi · Policy and task assist">
   {#if !quick}
     <div class="assist-head">
       <Sparkles size={13} class="text-accent shrink-0" />
@@ -748,7 +748,7 @@
 
   {#if appleOffered}
     <div class="gp-segmented engine-picks" role="group" aria-label="Which model writes this" data-testid="task-assist-engine">
-      <button type="button" class="gp-seg-btn" data-active={engine === "manvi"} aria-pressed={engine === "manvi"} disabled={disabled || acting} onclick={() => { requestedEngine = "manvi"; }}>{assistEngineName("manvi")}</button>
+      <button type="button" class="gp-seg-btn" data-active={engine === "manvi"} aria-pressed={engine === "manvi"} disabled={disabled || acting} title="Manvi · Policy checks and task drafting" onclick={() => { requestedEngine = "manvi"; }}>{assistEngineName("manvi")} <span class="text-textMuted">· Policy &amp; task assist</span></button>
       <button
         type="button"
         class="gp-seg-btn"
@@ -810,7 +810,7 @@
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if proposal && liveEnhancement(proposal, now)}
     <p class="meta" role="status">
-      {proposal.state === "running" ? "Manvi is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
+      {proposal.state === "running" ? "Manvi (policy & task assist) is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
       {#if expiredLive} The deadline passed; termination is unconfirmed.{/if}
     </p>
   {/if}

@@ -292,7 +292,7 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-missing">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="font-medium">Manvi model not configured yet</div>
+        <div class="font-medium">Manvi · Policy checks — model not configured yet</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
@@ -334,7 +334,7 @@
 
   <div class="space-y-1">
     <SettingToggle
-      label="Enable Manvi system steward (global default)"
+      label="Enable Manvi system steward · Policy checks (global default)"
       description="On by default once Manvi has a configured cloud model (explicit cloud selection, ~/.anthropic-accounts, or a saved Keychain Claude key) or local model. Runs on the interval below and wakes early when host load enters severe pressure."
       checked={settings.enabled}
       disabled={busy || !readOk}

@@ -377,7 +377,13 @@ describe("ConflictEditor rendering", () => {
     expect(source).toContain("Apply proposal resolution");
     expect(source).not.toContain("Pure-ODB");
     expect(source).not.toContain("ODB tree");
-    expect(source).not.toContain('placeholder="refs/gitpulse/proposals/…"');
+    // The raw ref path only appears inside the collapsed technical-details disclosure, never in the primary controls.
+    const technical = source.slice(
+      source.indexOf('data-testid="proposal-technical-details"'),
+      source.indexOf("</details>", source.indexOf('data-testid="proposal-technical-details"')),
+    );
+    expect(technical).toContain('placeholder="refs/gitpulse/proposals/…"');
+    expect(source.replace(technical, "")).not.toContain('placeholder="refs/gitpulse/proposals/…"');
     expect(source).toContain('data-testid="whole-file-menu"');
     expect(source).toContain("{#if !parsedDoc || Boolean(wholeChoice)}");
   });

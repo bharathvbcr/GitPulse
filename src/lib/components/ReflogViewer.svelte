@@ -39,7 +39,7 @@
   type ReflogMode = "reflog" | "ops";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
+    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded before gated agent Git operations" },
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
@@ -485,11 +485,17 @@
           </div>
         </div>
       {:else if opEntries.length === 0}
-        <EmptyState
-          icon={RotateCcw}
-          title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
-        />
+        <div class="flex flex-1 flex-col items-center justify-center">
+          <EmptyState
+            icon={RotateCcw}
+            title="No agent op snapshots"
+            hint="Gated agent Git writes record restorable snapshots automatically."
+          />
+          <details class="pb-4 text-center text-micro text-textMuted">
+            <summary class="cursor-pointer hover:text-textPrimary">Technical details</summary>
+            <p class="mt-1">Snapshots are stored under <code>refs/gitpulse/ops</code>.</p>
+          </details>
+        </div>
       {:else if shownOps.length === 0}
         <EmptyState
           icon={RotateCcw}

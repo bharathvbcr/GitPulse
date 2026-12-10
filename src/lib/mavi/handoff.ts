@@ -203,7 +203,7 @@ export function terminalConversation(
   if (!record) return { reason: "That terminal tab is gone." };
   if (record.launcher !== "claude") return { reason: "Only a Claude Code tab's conversation can move to Mavi." };
   const hosted = record.sessionId ? byTerminal(record.sessionId) : undefined;
-  if (!hosted) return { reason: "GitPulse cannot tell which Claude Code conversation this tab is running." };
+  if (!hosted) return { reason: "Waylode cannot tell which Claude Code conversation this tab is running." };
   const sub = hosted.startDir?.trim();
   const cwd = !sub || sub === "." ? hosted.repoPath : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub) ? sub : `${hosted.repoPath}/${sub}`;
   return {

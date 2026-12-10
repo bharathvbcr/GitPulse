@@ -32,6 +32,8 @@ export interface ViewRegistration {
   readonly id: ViewTab;
   /** Display name in the header tabs/menus and the default palette phrasing. */
   readonly label: string;
+  /** Optional plain-language role subtitle shown beside sub-brand names. */
+  readonly subtitle?: string;
   /**
    * What this view is for, in the header tab's tooltip. Required for the
    * same reason section summaries are: a new view cannot ship as a name
@@ -67,7 +69,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     id: "work",
     label: "Work",
     summary:
-      "Everything in flight: worktrees, pull requests, CI runs and Manvi verdicts. Branch chains, blocked items and a parked merge sort first.",
+      "Everything in flight: worktrees, pull requests, CI runs and Manvi policy verdicts. Branch chains, blocked items and a parked merge sort first.",
     paletteCommand: "Open Work — tasks, worktrees, PRs, runs and verdicts",
     // Everything in flight, and the surfaces that act on it. GitHub and MANVI
     // were separate views rendering halves of the same answer Work already
@@ -110,8 +112,9 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   mavi: {
     id: "mavi",
     label: "Mavi",
+    subtitle: "Agent threads",
     summary:
-      "Coding agents as conversations: what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
+      "Agent threads: coding agents as conversations showing what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
     paletteCommand: "Open Mavi — agent conversations and their live changes",
     // One pane, no sections: the thread rail, the conversation and the
     // changes column are one subject (a thread) read three ways.
