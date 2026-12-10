@@ -461,6 +461,19 @@ pub fn verify_revocation_list(
 // P-256 Hardware Approval Decision Verification (Opus P0-4, P0-5, R2, M2, #15)
 // ---------------------------------------------------------------------------
 
+/// Cryptographically verified outcome of [`verify_approval_decision`].
+///
+/// Both `decision` and `step_up_confirmed` are bound inside the verified
+/// hardware P-256 signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedApprovalDecision {
+    /// Verified approval verdict (`allow_once`, `deny`, or `deny_and_interrupt`).
+    pub decision: ApprovalDecisionKind,
+    /// Whether the signer attested fresh biometric step-up verification inside
+    /// the P-256 signature.
+    pub step_up_confirmed: bool,
+}
+
 /// Verifies a [`SignedApprovalDecision`] end-to-end:
 /// 1. Verifies `signer_cert` chains to the Keychain-pinned `identity_pub_ed25519`, is
 ///    unexpired, within `<= 30 day` TTL, and satisfies `revocation_policy` (mandatory —
@@ -468,7 +481,8 @@ pub fn verify_revocation_list(
 /// 2. Checks `signer_cert.device_id == decision.device_id` and extracts `approval_pub_p256`.
 /// 3. Verifies exact binding to `(expected_host_id, expected_ticket_id, expected_input_sha256)`.
 /// 4. Enforces `decision` time validity (`issued_at <= now + skew`, `now < expires_at`).
-/// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`approval_signing_bytes`].
+/// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`approval_signing_bytes`]
+///    including `decision.step_up_confirmed`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_approval_decision(
     decision: &SignedApprovalDecision,
@@ -479,7 +493,7 @@ pub fn verify_approval_decision(
     expected_input_sha256: &str,
     revocation_policy: RevocationPolicy<'_>,
     now_sec: i64,
-) -> Result<ApprovalDecisionKind> {
+) -> Result<VerifiedApprovalDecision> {
     verify_device_certificate(
         signer_cert,
         identity_pub_ed25519,
@@ -543,13 +557,17 @@ pub fn verify_approval_decision(
         &decision.nonce,
         decision.issued_at,
         decision.expires_at,
+        decision.step_up_confirmed,
     )?;
 
     p256_vk
         .verify(&signing_bytes, &der_sig)
         .map_err(|_| ProtocolError::BadSignature("P-256 approval decision".to_string()))?;
 
-    Ok(decision.decision)
+    Ok(VerifiedApprovalDecision {
+        decision: decision.decision,
+        step_up_confirmed: decision.step_up_confirmed,
+    })
 }
 
 /// Software P-256 signing helper for deterministic tests and non-hardware test harnesses.
@@ -567,6 +585,7 @@ pub fn sign_approval_decision_software(
     nonce: &str,
     issued_at: i64,
     expires_at: i64,
+    step_up_confirmed: bool,
 ) -> Result<SignedApprovalDecision> {
     use p256::ecdsa::signature::Signer as P256Signer;
     use p256::ecdsa::SigningKey as P256SigningKey;
@@ -580,6 +599,7 @@ pub fn sign_approval_decision_software(
         nonce,
         issued_at,
         expires_at,
+        step_up_confirmed,
     )?;
     let sk = P256SigningKey::from_bytes(p256_secret_scalar.into())
         .map_err(|_| ProtocolError::InvalidInput("invalid P-256 secret scalar".to_string()))?;
@@ -593,6 +613,7 @@ pub fn sign_approval_decision_software(
         issued_at,
         expires_at,
         device_id: device_id.to_string(),
+        step_up_confirmed,
         sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
     })
 }

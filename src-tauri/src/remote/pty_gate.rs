@@ -467,7 +467,7 @@ impl PtyInputGate {
         let policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
-        let kind = verify_approval_decision(
+        let verified = verify_approval_decision(
             &req.step_up,
             device_cert,
             revocations.identity_pub_ed25519(),
@@ -479,7 +479,7 @@ impl PtyInputGate {
         )
         .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
 
-        if kind != ApprovalDecisionKind::AllowOnce {
+        if verified.decision != ApprovalDecisionKind::AllowOnce {
             return Err(PtyGateDenial::StepUpMustAllowOnce);
         }
 

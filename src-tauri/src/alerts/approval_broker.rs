@@ -389,6 +389,7 @@ impl TrustedApprovalKeyStore {
             policy,
             now_sec,
         )
+        .map(|verified| verified.decision)
         .map_err(|e| map_protocol_error(e, &decision.device_id))
     }
     /// Test-only helper to seed an already-expired revocation list directly so
@@ -1947,6 +1948,7 @@ mod tests {
             nonce,
             now,
             now + 120,
+            false,
         )
         .unwrap()
     }
@@ -2382,6 +2384,7 @@ mod tests {
             "nonce-rev-1",
             now,
             now + 120,
+            false,
         )
         .unwrap();
 

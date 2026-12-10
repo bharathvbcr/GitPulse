@@ -304,6 +304,11 @@ pub struct SignedApprovalDecision {
     pub expires_at: i64,
     /// Mobile signer device identifier (must match verified `DeviceCertificate`).
     pub device_id: String,
+    /// Whether the mobile signer attested fresh biometric step-up verification
+    /// inside the P-256 signature. Defaults to `false` when omitted so legacy
+    /// payloads fail closed under `RemoteApprovalPolicy::StepUp`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub step_up_confirmed: bool,
     /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
     pub sig_p256_der_b64: String,
 }
