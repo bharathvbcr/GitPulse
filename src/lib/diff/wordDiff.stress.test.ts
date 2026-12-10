@@ -7,7 +7,7 @@ import {
   parseUnifiedDiff,
   type DiffSegment,
   type IntraLineDiff,
-} from "./wordDiff";
+} from "@waylode/core/diff";
 
 // Mirrors of wordDiff.ts's private guards so boundary tests sit exactly on
 // them; the module keeps these internal on purpose.

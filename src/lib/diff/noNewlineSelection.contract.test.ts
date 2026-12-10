@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseUnifiedDiff, type AnnotatedDiffLine } from "./wordDiff";
+import { parseUnifiedDiff, type AnnotatedDiffLine } from "@waylode/core/diff";
 import { buildFilePatchFromLines, serializeSelectivePatch } from "./patchBuilder";
 
 const IDENT = ["-c", "user.name=GitPulse Contract", "-c", "user.email=contract@gitpulse.test"];

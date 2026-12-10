@@ -2263,7 +2263,7 @@ which is the write the quarantine exists to prevent.
 
 `DiffViewer` used to word-diff the whole del-run plus add-run of a replacement block
 when its first row rendered (`annotateRange` over `replacementBlockBounds`), one LCS
-per pair on the UI thread. `annotateAround` (`src/lib/diff/wordDiff.ts`) now annotates
+per pair on the UI thread. `annotateAround` (`packages/waylode-core/src/diff/wordDiff.ts`) now annotates
 the row's own pair plus up to `WORD_DIFF_PAIR_HALO` (24) pairs each side, nearest
 first, within `WORD_DIFF_CELL_BUDGET` (1,000,000) LCS cells per call. Other pairs
 stay plain until their own row renders.
