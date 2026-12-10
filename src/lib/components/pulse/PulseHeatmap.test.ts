@@ -33,15 +33,20 @@ describe("PulseHeatmap", () => {
       props: {
         commits: [
           {
-            id: "a".repeat(40),
+            sha: "a".repeat(40),
+            parents: [],
             timestamp: Math.floor(Date.UTC(2026, 5, 10, 12, 0, 0) / 1000),
             author_name: "Ada",
             author_email: "ada@example.com",
             summary: "feat: add heatmap",
+            signature: "none",
             additions: 12,
             deletions: 3,
             files_changed: 2,
             is_merge: false,
+            is_revert: false,
+            co_authors: [],
+            binary_files: 0,
           },
         ],
         now: Date.UTC(2026, 5, 13, 12, 0, 0),

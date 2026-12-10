@@ -32,8 +32,8 @@ describe("branchRowHeight", () => {
 
 describe("sidebarRowHeight section-pager", () => {
   it("returns dedicated pager row heights per density", () => {
-    expect(sidebarRowHeight("section-pager", "spacious")).toBe(SECTION_PAGER_ROW_HEIGHT.spacious);
-    expect(sidebarRowHeight("section-pager", "compact")).toBe(SECTION_PAGER_ROW_HEIGHT.compact);
+    expect(sidebarRowHeight("section-pager", "spacious", "two-line")).toBe(SECTION_PAGER_ROW_HEIGHT.spacious);
+    expect(sidebarRowHeight("section-pager", "compact", "two-line")).toBe(SECTION_PAGER_ROW_HEIGHT.compact);
     expect(SECTION_PAGER_ROW_HEIGHT.spacious).toBeGreaterThan(SECTION_PAGER_ROW_HEIGHT.compact);
   });
 });

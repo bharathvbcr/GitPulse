@@ -3,6 +3,7 @@ import { createSession } from "./projection";
 import { createStatusPoller, STATUS_UNAVAILABLE_AFTER_FAILURES } from "./statusPoller";
 import type { FileStatus, RepoSession } from "./storeTypes";
 import { WATCH_ACTIVE, watchFailed } from "./watchState";
+import type { CadenceDecision } from "../runtime/loadCadence";
 
 function harness(options: {
   session?: RepoSession;
@@ -10,11 +11,7 @@ function harness(options: {
   isMacOS?: boolean;
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   hydrate?: () => Promise<void>;
-  decideCadence?: (input: { baseMs: number; lagMs: number; paused: boolean }) => {
-    run: boolean;
-    delayMs: number;
-    stretched: boolean;
-  };
+  decideCadence?: (input: { baseMs: number; lagMs: number; paused: boolean }) => CadenceDecision;
 } = {}) {
   let current: RepoSession | undefined =
     options.session ?? createSession({ id: "t1", path: "/repo/a", pinned: false }, { watch: WATCH_ACTIVE });
@@ -154,7 +151,7 @@ describe("createStatusPoller", () => {
         invoke: async () => rows,
         decideCadence: ({ baseMs, paused }) => {
           observedBases.push(baseMs);
-          return { run: !paused, delayMs: baseMs, stretched: false };
+          return { run: !paused, delayMs: baseMs, reason: "test cadence" };
         },
       });
 
@@ -209,7 +206,7 @@ describe("createStatusPoller", () => {
         invoke: async () => [],
         decideCadence: ({ baseMs, paused }) => {
           observedBases.push(baseMs);
-          return { run: !paused, delayMs: baseMs, stretched: false };
+          return { run: !paused, delayMs: baseMs, reason: "test cadence" };
         },
       });
 
@@ -277,7 +274,7 @@ describe("createStatusPoller", () => {
         invoke: async () => [],
         decideCadence: ({ baseMs, paused }) => {
           observedBases.push(baseMs);
-          return { run: !paused, delayMs: baseMs, stretched: false };
+          return { run: !paused, delayMs: baseMs, reason: "test cadence" };
         },
       });
       h.poller.ensure();

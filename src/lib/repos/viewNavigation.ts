@@ -40,7 +40,7 @@ export interface ViewNavigationDeps {
   /** Tells the user a switch was refused. Defaults to one toast linking to Settings → Features. */
   refuseDoor?: (destination: string) => void;
   /** Per-tab commit draft store; used to pre-fill HEAD's message when toggling Amend on. */
-  commitDrafts?: CommitDraftStore;
+  commitDrafts?: Pick<CommitDraftStore, "read" | "set">;
 }
 
 /** One notice, with a way to the switch that closed the door. */

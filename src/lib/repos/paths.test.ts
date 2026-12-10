@@ -257,6 +257,10 @@ function profile(os: HostOS): HostProfile {
     native_material: false,
     liquid_glass: false,
     high_refresh: false,
+    keep_awake: false,
+    macos_bundle_trust: false,
+    pty_host_daemon: false,
+    agent_op_hooks: false,
   };
 }
 
