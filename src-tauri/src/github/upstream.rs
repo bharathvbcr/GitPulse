@@ -45,6 +45,7 @@ pub(crate) fn upstream_repo() -> GitHubRepoRef {
     let (owner, name) = UPSTREAM_SLUG.split_once('/').unwrap_or((UPSTREAM_SLUG, ""));
     GitHubRepoRef {
         host: "github.com".to_string(),
+        port: None,
         owner: owner.to_string(),
         name: name.to_string(),
     }

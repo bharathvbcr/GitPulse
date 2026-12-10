@@ -15,8 +15,8 @@
 //! cannot tear each other down.
 
 use super::{
-    bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
-    GitHubRepoRef,
+    bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote_with_preferred,
+    probe_gh_cli, GitHubRepoRef,
 };
 use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
@@ -205,12 +205,26 @@ pub fn open_pull_request_worktree(
     let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
     let repo_key = utf8_path(&repo, "repository path")?;
     let remote_text = judged_git(&repo, &repo_key, &["remote", "-v"], gate).map_err(step_error)?;
-    let named = pick_named_github_remote(&remote_text).ok_or_else(|| {
-        refused(
-            PrWorktreeRefusalCode::FetchFailed,
-            "No GitHub remote configured",
-        )
-    })?;
+    let preferred_remote = match judged_git(
+        &repo,
+        &repo_key,
+        &["config", "--local", "--get", "waylode.remote"],
+        gate,
+    ) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Err(StepError::Gate(msg)) => return Err(step_error(StepError::Gate(msg))),
+        Err(StepError::Git(_)) => None,
+    };
+    let named = pick_named_github_remote_with_preferred(&remote_text, preferred_remote.as_deref())
+        .ok_or_else(|| {
+            refused(
+                PrWorktreeRefusalCode::FetchFailed,
+                "No GitHub remote configured",
+            )
+        })?;
     fetchable_remote_name(&named.name)?;
 
     let branch = format!("pr/{number}");
@@ -915,6 +929,7 @@ mod tests {
     fn view_argv_pins_the_host_inside_repo_and_never_passes_hostname() {
         let ghes = GitHubRepoRef {
             host: "acme.ghe.com".into(),
+            port: None,
             owner: "o".into(),
             name: "r".into(),
         };
@@ -934,6 +949,7 @@ mod tests {
         );
         let dotcom = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };

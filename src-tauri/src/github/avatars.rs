@@ -582,6 +582,7 @@ mod avatars_tests {
     fn graphql_argv_uses_raw_string_fields_and_pins_the_host() {
         let remote = GitHubRepoRef {
             host: "ghe.example.com".into(),
+            port: None,
             owner: "o".into(),
             name: "r".into(),
         };
