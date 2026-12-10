@@ -1518,4 +1518,51 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
       vi.resetModules();
     }
   });
+
+  it("defaults includeBetaUpdates from APP_VERSION when unset while preserving explicit false opt-outs", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const loadWith = async (version: string, stored?: Record<string, unknown>) => {
+      const storage = memoryStorage(
+        stored ? { gitpulse_interface_prefs: JSON.stringify(stored) } : {},
+      );
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      vi.doMock("../../diagnostics/diagnostics", async (importOriginal) => {
+        const orig = await importOriginal<typeof import("../../diagnostics/diagnostics")>();
+        return { ...orig, APP_VERSION: version };
+      });
+      const mod = await import("../interfaceStore");
+      return { store: mod.interfaceStore, storage };
+    };
+    try {
+      // Beta build with no stored prefs infers includeBetaUpdates: true while
+      // keeping checkForUpdates opt-in (false).
+      const betaFresh = await loadWith("0.2.0-beta.2");
+      expect(get(betaFresh.store).includeBetaUpdates).toBe(true);
+      expect(get(betaFresh.store).checkForUpdates).toBe(false);
+
+      // Beta build with stored prefs missing includeBetaUpdates also infers true.
+      const betaUnset = await loadWith("0.2.0-beta.2", { checkForUpdates: true });
+      expect(get(betaUnset.store).includeBetaUpdates).toBe(true);
+
+      // Explicit false opt-out on a beta build is preserved across reloads.
+      const betaOptOut = await loadWith("0.2.0-beta.2", { includeBetaUpdates: false });
+      expect(get(betaOptOut.store).includeBetaUpdates).toBe(false);
+
+      // Stable build defaults includeBetaUpdates to false when unset, but honours explicit true.
+      const stableFresh = await loadWith("1.0.0");
+      expect(get(stableFresh.store).includeBetaUpdates).toBe(false);
+      const stableOptIn = await loadWith("1.0.0", { includeBetaUpdates: true });
+      expect(get(stableOptIn.store).includeBetaUpdates).toBe(true);
+    } finally {
+      vi.doUnmock("../../diagnostics/diagnostics");
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
 });
