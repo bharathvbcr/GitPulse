@@ -73,7 +73,33 @@ describe("planAppearance: defaults", () => {
       "data-float-blur": null,
       "data-backdrop": null,
       "data-backdrop-dim": null,
+      "data-custom-theme": null,
     });
+  });
+
+  it("stamps data-custom-theme when a personal custom theme is applied and clears it when removed", () => {
+    const root = new FakeRoot();
+    const exported = exportTheme({
+      name: "Midnight",
+      appearance: "dark",
+      colors: { base: "#101420", accent: "#6eb4ff", contrast: 0.5 },
+    });
+    if (!exported.ok) throw new Error("fixture theme invalid");
+    const customTheme = exported.theme;
+    const withTheme = planAppearance(
+      prefs({ customTheme, customThemeByAppearance: { dark: customTheme, light: null } }),
+      mac,
+    );
+    expect(withTheme.attributes["data-custom-theme"]).toBe("true");
+    writeAppearance(withTheme, root);
+    expect(root.attributes.get("data-custom-theme")).toBe("true");
+    expect(root.values.get("--c-bg")).toBeDefined();
+
+    const withoutTheme = planAppearance(prefs(), mac);
+    expect(withoutTheme.attributes["data-custom-theme"]).toBeNull();
+    writeAppearance(withoutTheme, root);
+    expect(root.attributes.has("data-custom-theme")).toBe(false);
+    expect(root.values.has("--c-bg")).toBe(false);
   });
 });
 

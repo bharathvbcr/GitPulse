@@ -270,25 +270,90 @@ fn guard_protected(selector: &str) -> String {
     }
 }
 
-fn scope_selector_list(selectors: &str) -> Result<String, String> {
-    let mut scoped = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Dark,
+    Light,
+}
+
+struct ScopedSelectors {
+    regular: String,
+    palette: String,
+    theme_mode: Option<ThemeMode>,
+}
+
+/// Extracts an optional leading `.dark` or `.light` theme-mode class from a
+/// selector so mod authors can scope palette overrides to dark or light mode
+/// (since `.dark` and `.light` live on `<html>`, above `[data-waylode-moddable]`).
+fn split_theme_prefix(sel: &str) -> (Option<ThemeMode>, &str) {
+    for (prefix, mode) in [(".dark", ThemeMode::Dark), (".light", ThemeMode::Light)] {
+        if sel == prefix {
+            return (Some(mode), "");
+        }
+        if let Some(rest) = sel.strip_prefix(prefix) {
+            if rest.starts_with(char::is_whitespace) {
+                return (Some(mode), rest.trim_start());
+            }
+        }
+    }
+    (None, sel)
+}
+
+fn scope_selector_list(selectors: &str) -> Result<ScopedSelectors, String> {
+    let mut regular = Vec::new();
+    let mut palette = Vec::new();
+    let mut modes = Vec::new();
+
     for part in selectors.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reason) = selector_refusal(trimmed) {
-            return Err(format!("Selector '{trimmed}' refused: {reason}"));
+        let (mode, rest) = split_theme_prefix(trimmed);
+        if !rest.is_empty() {
+            if let Some(reason) = selector_refusal(rest) {
+                return Err(format!("Selector '{trimmed}' refused: {reason}"));
+            }
         }
-        scoped.push(format!(
-            "[data-waylode-moddable=\"true\"] {}",
-            guard_protected(trimmed)
-        ));
+        modes.push(mode);
+        let root_with_target = if rest.is_empty() {
+            guard_protected("[data-waylode-moddable=\"true\"]")
+        } else {
+            format!("[data-waylode-moddable=\"true\"] {}", guard_protected(rest))
+        };
+        match mode {
+            Some(ThemeMode::Dark) => {
+                regular.push(format!("html.dark {root_with_target}"));
+                palette.push(format!(
+                    "html.dark:not([data-custom-theme=\"true\"]) {root_with_target}"
+                ));
+            }
+            Some(ThemeMode::Light) => {
+                regular.push(format!("html.light {root_with_target}"));
+                palette.push(format!(
+                    "html.light:not([data-custom-theme=\"true\"]) {root_with_target}"
+                ));
+            }
+            None => {
+                regular.push(root_with_target.clone());
+                palette.push(format!(
+                    "html:not([data-custom-theme=\"true\"]) {root_with_target}"
+                ));
+            }
+        }
     }
-    if scoped.is_empty() {
+    if regular.is_empty() {
         return Err("Empty selector list".into());
     }
-    Ok(scoped.join(", "))
+    let theme_mode = match modes.first().copied().flatten() {
+        Some(first) if modes.iter().all(|m| *m == Some(first)) => Some(first),
+        _ => None,
+    };
+    Ok(ScopedSelectors {
+        regular: regular.join(", "),
+        palette: palette.join(", "),
+        theme_mode,
+    })
 }
 
 /// Splits declarations on \`;\` outside strings. A string holding \`;\`, and a
@@ -322,10 +387,10 @@ fn split_declarations(body: &str) -> Result<Vec<&str>, String> {
     Ok(parts)
 }
 
-/// The only custom properties a mod may read with `var()`: the app's theme
-/// tokens (colours and radii). A mod may not define a custom property of its
-/// own, so `--h: none; display: var(--h)` has nothing to smuggle through.
-pub const ALLOWED_VAR_TOKENS: &[&str] = &[
+/// The 14 `--c-*` RGB triplet palette tokens a mod may read via `rgb(var(--c-*))`
+/// or override with a strict `R G B` integer triplet. All other `--*` custom
+/// properties remain stripped so variable-smuggling attacks stay blocked.
+pub const ALLOWED_COLOR_TOKENS: &[&str] = &[
     "--c-bg",
     "--c-surface",
     "--c-surface-hover",
@@ -340,6 +405,10 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--c-warn",
     "--c-info",
     "--c-unknown",
+];
+
+/// The `--gp-r-*` radius tokens a mod may read with `var()` in length properties.
+pub const ALLOWED_RADIUS_TOKENS: &[&str] = &[
     "--gp-r-xs",
     "--gp-r-sm",
     "--gp-r-md",
@@ -347,6 +416,32 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--gp-r-xl",
     "--gp-r-full",
 ];
+
+/// Shipped dark palette defaults (matching `src/app.css`) used for contrast
+/// checks when a `.dark` mod rule overrides only one half of a text/background pair.
+const SHIPPED_DARK_DEFAULTS: &[(&str, [u8; 3])] = &[
+    ("--c-bg", [11, 14, 23]),
+    ("--c-surface", [20, 26, 41]),
+    ("--c-surface-hover", [31, 39, 58]),
+    ("--c-accent", [128, 158, 255]),
+    ("--c-on-accent", [3, 3, 6]),
+    ("--c-text", [233, 237, 248]),
+    ("--c-text-muted", [148, 161, 190]),
+];
+
+/// Shipped light palette defaults (matching `src/app.css`) used for contrast
+/// checks when a `.light` mod rule overrides only one half of a text/background pair.
+const SHIPPED_LIGHT_DEFAULTS: &[(&str, [u8; 3])] = &[
+    ("--c-bg", [243, 244, 250]),
+    ("--c-surface", [255, 255, 255]),
+    ("--c-surface-hover", [236, 238, 248]),
+    ("--c-accent", [48, 64, 175]),
+    ("--c-on-accent", [255, 255, 255]),
+    ("--c-text", [34, 40, 62]),
+    ("--c-text-muted", [99, 108, 134]),
+];
+
+const WCAG_AA_TEXT_MIN: f64 = 4.5;
 
 const MAX_AT_RULE_DEPTH: usize = 3;
 const MAX_BRACE_DEPTH: usize = 16;
@@ -665,16 +760,60 @@ fn split_number(tok: &str) -> Option<(f32, &str)> {
     n.is_finite().then_some((n, &tok[end..]))
 }
 
-/// `var(--token)` or `var(--token, fallback)`: the token's name and the fallback.
-fn parse_var(s: &str) -> Option<(&str, Option<&str>)> {
+/// Parses a strict space-separated RGB triplet of three unsigned integers in `0..=255`.
+/// Rejects functions, units, signs, decimals, commas, hex, and out-of-range values.
+fn parse_rgb_triplet(v: &str) -> Option<[u8; 3]> {
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut rgb = [0u8; 3];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rgb[i] = part.parse::<u8>().ok()?;
+    }
+    Some(rgb)
+}
+
+/// `var(--token)` or `var(--token, fallback)` where `--token` is in `allowed`.
+fn parse_var_in<'a>(s: &'a str, allowed: &[&str]) -> Option<(&'a str, Option<&'a str>)> {
     let inner = s.strip_prefix("var(")?.strip_suffix(')')?;
     let (name, fallback) = match inner.split_once(',') {
         Some((n, f)) => (n.trim(), Some(f.trim())),
         None => (inner.trim(), None),
     };
-    ALLOWED_VAR_TOKENS
-        .contains(&name)
-        .then_some((name, fallback))
+    allowed.contains(&name).then_some((name, fallback))
+}
+
+fn alpha_token_ok(tok: &str) -> bool {
+    // "none" and functions are not accepted: rgb(var(--c-text) / none) is a zero alpha.
+    split_number(tok).is_some_and(|(n, unit)| match unit {
+        "" => (0.0..=1.0).contains(&n),
+        "%" => (0.0..=100.0).contains(&n),
+        _ => false,
+    })
+}
+
+/// Validates `var(--c-*)` or `var(--c-*) / <alpha>` inside `rgb(...)` / `rgba(...)`.
+/// An optional fallback inside `var()` must itself be a valid RGB triplet.
+fn rgb_var_args_ok(inner: &str) -> bool {
+    let Some(parts) = split_top_level(inner, '/') else {
+        return false;
+    };
+    let var_part = match parts.as_slice() {
+        [v] => v.trim(),
+        [v, alpha] => {
+            if !alpha_token_ok(alpha.trim()) {
+                return false;
+            }
+            v.trim()
+        }
+        _ => return false,
+    };
+    parse_var_in(var_part, ALLOWED_COLOR_TOKENS)
+        .is_some_and(|(_, fallback)| fallback.is_none_or(|f| parse_rgb_triplet(f).is_some()))
 }
 
 fn color_args_ok(inner: &str) -> bool {
@@ -694,9 +833,11 @@ fn color_args_ok(inner: &str) -> bool {
         })
 }
 
-/// The colour grammar: hex, a named colour, rgb()/rgba()/hsl()/hsla()/oklch()
-/// with plain numeric arguments, or a theme token (with an optional colour
-/// fallback). Nothing else, so no calc(), env(), attr() or url().
+/// The colour grammar: hex, a named colour, `rgb()`/`rgba()` with either plain
+/// numeric arguments or `var(--c-*)` (optionally `/ <alpha>`), or
+/// `hsl()`/`hsla()`/`oklch()` with plain numeric arguments. Bare `var(--c-*)`
+/// is rejected because `--c-*` tokens are space-separated RGB triplets, not
+/// standalone CSS colours.
 fn valid_color(s: &str, depth: usize) -> bool {
     let s = s.trim();
     if s.is_empty() || depth > MAX_VALUE_DEPTH {
@@ -715,9 +856,8 @@ fn valid_color(s: &str, depth: usize) -> bool {
         return false;
     };
     match &s[..open] {
-        "var" => parse_var(s)
-            .is_some_and(|(_, fallback)| fallback.is_none_or(|f| valid_color(f, depth + 1))),
-        "rgb" | "rgba" | "hsl" | "hsla" | "oklch" => color_args_ok(inner),
+        "rgb" | "rgba" => rgb_var_args_ok(inner) || color_args_ok(inner),
+        "hsl" | "hsla" | "oklch" => color_args_ok(inner),
         _ => false,
     }
 }
@@ -740,8 +880,14 @@ fn color_alpha(s: &str) -> Option<f32> {
         };
     }
     let inner = s.split_once('(')?.1.strip_suffix(')')?;
+    if let Some(parts) = split_top_level(inner, '/') {
+        if parts.len() == 2 {
+            let (n, unit) = split_number(parts[1].trim())?;
+            return Some(if unit == "%" { n / 100.0 } else { n });
+        }
+    }
     let toks: Vec<&str> = inner
-        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
         .collect();
     if toks.len() != 4 {
@@ -758,10 +904,11 @@ fn visible_text_color(s: &str) -> bool {
 
 /// A length with a unit (or a bare 0), within a sane bound. The bound is in px;
 /// em, rem and ch get an eighth of it, a percentage is capped at 50 and only
-/// where `allow_pct`. A theme token is accepted as a length too.
+/// where `allow_pct`. A radius token (`--gp-r-*`) is accepted as a length too.
 fn length_ok(tok: &str, signed: bool, max_px: f32, allow_pct: bool) -> bool {
     if tok.starts_with("var(") {
-        return parse_var(tok).is_some_and(|(_, fallback)| fallback.is_none());
+        return parse_var_in(tok, ALLOWED_RADIUS_TOKENS)
+            .is_some_and(|(_, fallback)| fallback.is_none());
     }
     if tok == "0" {
         return true;
@@ -932,6 +1079,9 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
         return font_family_value(v);
     }
     let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ALLOWED_COLOR_TOKENS.contains(&prop) {
+        return parse_rgb_triplet(&v).map(|_| v);
+    }
     let colors = |count: std::ops::RangeInclusive<usize>| {
         split_spaces(&v)
             .is_some_and(|t| count.contains(&t.len()) && t.iter().all(|c| valid_color(c, 0)))
@@ -989,14 +1139,98 @@ fn strip_important(v: &str) -> (String, bool) {
     (v.to_string(), false)
 }
 
-fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<String, String> {
+fn srgb_channel_linear(c: u8) -> f64 {
+    let s = f64::from(c) / 255.0;
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    0.2126 * srgb_channel_linear(rgb[0])
+        + 0.7152 * srgb_channel_linear(rgb[1])
+        + 0.0722 * srgb_channel_linear(rgb[2])
+}
+
+fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn shipped_default(mode: ThemeMode, token: &str) -> Option<[u8; 3]> {
+    let table = match mode {
+        ThemeMode::Dark => SHIPPED_DARK_DEFAULTS,
+        ThemeMode::Light => SHIPPED_LIGHT_DEFAULTS,
+    };
+    table.iter().find(|(k, _)| *k == token).map(|(_, rgb)| *rgb)
+}
+
+/// Checks overridden `--c-*` text/background pairs against WCAG AA (4.5:1) and
+/// appends warnings when contrast drops below the threshold.
+fn check_palette_contrast(
+    theme_mode: Option<ThemeMode>,
+    overrides: &[(String, [u8; 3])],
+    warnings: &mut Vec<String>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    let mut map = std::collections::BTreeMap::<&str, [u8; 3]>::new();
+    for (k, rgb) in overrides {
+        map.insert(k.as_str(), *rgb);
+    }
+    const PAIRS: &[(&str, &str)] = &[
+        ("--c-text", "--c-bg"),
+        ("--c-text", "--c-surface"),
+        ("--c-text", "--c-surface-hover"),
+        ("--c-text-muted", "--c-bg"),
+        ("--c-text-muted", "--c-surface"),
+        ("--c-on-accent", "--c-accent"),
+    ];
+    for &(fg_key, bg_key) in PAIRS {
+        let fg_ov = map.get(fg_key).copied();
+        let bg_ov = map.get(bg_key).copied();
+        let (fg, bg) = match (fg_ov, bg_ov) {
+            (Some(f), Some(b)) => (f, b),
+            (Some(f), None) => match theme_mode.and_then(|m| shipped_default(m, bg_key)) {
+                Some(b) => (f, b),
+                None => continue,
+            },
+            (None, Some(b)) => match theme_mode.and_then(|m| shipped_default(m, fg_key)) {
+                Some(f) => (f, b),
+                None => continue,
+            },
+            (None, None) => continue,
+        };
+        let ratio = contrast_ratio(fg, bg);
+        if ratio < WCAG_AA_TEXT_MIN {
+            warnings.push(format!(
+                "Low contrast ({ratio:.1}:1, WCAG AA requires {WCAG_AA_TEXT_MIN:.1}:1) between {fg_key} and {bg_key}"
+            ));
+        }
+    }
+}
+
+struct SanitizedDecls {
+    regular: String,
+    palette: String,
+    palette_values: Vec<(String, [u8; 3])>,
+}
+
+fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<SanitizedDecls, String> {
     if let Some(reason) = contains_forbidden_token(body) {
         return Err(reason.into());
     }
     if normalized_for_inspection(body).contains(['{', '}']) {
         return Err("A brace inside a declaration is not allowed in mod CSS".into());
     }
-    let mut kept = Vec::new();
+    let mut kept_regular = Vec::new();
+    let mut kept_palette = Vec::new();
+    let mut palette_values = Vec::new();
     for decl in split_declarations(body)? {
         let trimmed = decl.trim();
         if trimmed.is_empty() {
@@ -1021,33 +1255,54 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
             continue;
         }
         let prop = prop_raw.to_ascii_lowercase();
+        let is_allowed_color_var = ALLOWED_COLOR_TOKENS.contains(&prop.as_str());
         if prop.starts_with("--") {
-            warnings.push(format!(
-                "Removed custom property '{prop}': a mod may not define one"
-            ));
-            continue;
-        }
-        if !property_allowed(&prop) {
+            if !is_allowed_color_var {
+                warnings.push(format!(
+                    "Removed custom property '{prop}': a mod may not define one"
+                ));
+                continue;
+            }
+        } else if !property_allowed(&prop) {
             warnings.push(format!("Removed '{prop}': a mod may only theme (colours, borders, shadows, fonts, padding)"));
             continue;
         }
         let decoded = normalized_for_inspection(val_raw.trim());
         let (value, important) = strip_important(&decoded);
+        if is_allowed_color_var && important {
+            warnings.push(format!(
+                "Removed '{prop}': !important is not allowed on palette token overrides"
+            ));
+            continue;
+        }
         if value.len() > MAX_VALUE_BYTES {
             warnings.push(format!("Removed '{prop}': value is too long"));
             continue;
         }
         match validate_value(&prop, &value) {
-            Some(v) => kept.push(format!(
-                "{prop}: {v}{}",
-                if important { " !important" } else { "" }
-            )),
+            Some(v) => {
+                if is_allowed_color_var {
+                    if let Some(rgb) = parse_rgb_triplet(&v) {
+                        palette_values.push((prop.clone(), rgb));
+                    }
+                    kept_palette.push(format!("{prop}: {v}"));
+                } else {
+                    kept_regular.push(format!(
+                        "{prop}: {v}{}",
+                        if important { " !important" } else { "" }
+                    ));
+                }
+            }
             None => warnings.push(format!(
                 "Removed '{prop}': value is outside what a mod may set"
             )),
         }
     }
-    Ok(kept.join("; "))
+    Ok(SanitizedDecls {
+        regular: kept_regular.join("; "),
+        palette: kept_palette.join("; "),
+        palette_values,
+    })
 }
 
 /// Index of the byte that ends the prelude at \`start\` (a \`{\` or \`;\`), or None
@@ -1158,12 +1413,19 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
         }
 
         match scope_selector_list(prelude) {
-            Ok(scoped_sel) => {
+            Ok(scoped) => {
                 let decls = sanitize_declarations(inner, warnings)?;
-                if !decls.is_empty() {
-                    out.push_str(&scoped_sel);
+                check_palette_contrast(scoped.theme_mode, &decls.palette_values, warnings);
+                if !decls.palette.is_empty() {
+                    out.push_str(&scoped.palette);
                     out.push_str(" { ");
-                    out.push_str(&decls);
+                    out.push_str(&decls.palette);
+                    out.push_str(" }\n");
+                }
+                if !decls.regular.is_empty() {
+                    out.push_str(&scoped.regular);
+                    out.push_str(" { ");
+                    out.push_str(&decls.regular);
                     out.push_str(" }\n");
                 }
             }
@@ -1422,11 +1684,18 @@ mod tests {
         dropped("--h: none");
         dropped("color: var(--not-a-token)");
         dropped("color: var(--h)");
-        dropped("background-color: var(--c-accent, var(--h))");
-        kept("color: var(--c-accent)", "color: var(--c-accent)");
+        dropped("color: var(--c-accent)");
+        dropped("background-color: var(--c-surface, #fff)");
+        dropped("background-color: rgb(var(--c-accent, var(--h)))");
+        dropped("padding: var(--c-bg)");
+        kept("color: rgb(var(--c-accent))", "color: rgb(var(--c-accent))");
         kept(
-            "background-color: var(--c-surface, #fff)",
-            "background-color: var(--c-surface, #fff)",
+            "background-color: rgb(var(--c-surface, 20 26 41))",
+            "background-color: rgb(var(--c-surface, 20 26 41))",
+        );
+        kept(
+            "background-color: rgb(var(--c-accent) / 0.2)",
+            "background-color: rgb(var(--c-accent) / 0.2)",
         );
     }
 
@@ -1495,9 +1764,10 @@ mod tests {
             "background: linear-gradient(to right, red 0%, blue 100%)",
         );
         kept(
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface)))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface)))",
         );
+        dropped("background: linear-gradient(45deg, var(--c-bg), var(--c-surface))");
         for bad in [
             "background: image-set(\"a.png\" 1x)",
             "background: linear-gradient(red)",
@@ -1733,5 +2003,172 @@ mod tests {
         ] {
             assert!(sanitize_mod_css(bad).unwrap().css.is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rgb_var_color_tokens_and_alpha_floor_are_enforced() {
+        kept("color: rgb(var(--c-text))", "color: rgb(var(--c-text))");
+        kept(
+            "color: rgb(var(--c-text) / 0.5)",
+            "color: rgb(var(--c-text) / 0.5)",
+        );
+        kept(
+            "color: rgb(var(--c-text) / 30%)",
+            "color: rgb(var(--c-text) / 30%)",
+        );
+        kept(
+            "background-color: rgb(var(--c-accent) / 0.2)",
+            "background-color: rgb(var(--c-accent) / 0.2)",
+        );
+        kept(
+            "background-color: rgba(var(--c-accent) / 20%)",
+            "background-color: rgba(var(--c-accent) / 20%)",
+        );
+        kept(
+            "border-color: rgb(var(--c-border)) rgb(var(--c-accent) / 0.4)",
+            "border-color: rgb(var(--c-border)) rgb(var(--c-accent) / 0.4)",
+        );
+        for bad in [
+            "color: var(--c-accent)",
+            "color: var(--c-text)",
+            "background-color: var(--c-bg)",
+            "color: rgb(var(--c-text) / 0)",
+            "color: rgb(var(--c-text) / 0.1)",
+            "color: rgb(var(--c-text) / 29%)",
+            "color: rgb(var(--c-text) / none)",
+            "background-color: rgb(var(--gp-r-md))",
+            "background-color: rgb(var(--h))",
+            "background-color: rgb(var(--c-bg) 0 0)",
+            "background-color: rgb(var(--c-bg), 0.5)",
+            "background-color: rgb(var(--c-bg) / calc(0.5))",
+            "background-color: rgb(var(--c-bg) / -0.5)",
+            "background-color: hsl(var(--c-accent))",
+            "background-color: oklch(var(--c-accent))",
+            "background-color: rgb(var(--c-bg, #112233))",
+            "background-color: rgb(var(--c-bg, 300 0 0))",
+        ] {
+            dropped(bad);
+        }
+    }
+
+    #[test]
+    fn allowlisted_palette_triplets_pass_and_invalid_values_are_dropped() {
+        let res = sanitize_mod_css(
+            ".dark { --c-bg: 18 20 30; --c-accent: 110 180 255; }\n\
+             .light { --c-bg: 248 249 252; --c-text: 24 30 48; }\n\
+             .dark .gp-badge { background-color: rgb(var(--c-accent) / 0.2); }",
+        )
+        .unwrap();
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert!(
+            res.css.contains(&format!(
+                "html.dark:not([data-custom-theme=\"true\"]) {ROOT}{GUARD} {{ --c-bg: 18 20 30; --c-accent: 110 180 255 }}"
+            )),
+            "css: {}",
+            res.css
+        );
+        assert!(
+            res.css.contains(&format!(
+                "html.light:not([data-custom-theme=\"true\"]) {ROOT}{GUARD} {{ --c-bg: 248 249 252; --c-text: 24 30 48 }}"
+            )),
+            "css: {}",
+            res.css
+        );
+        assert!(
+            res.css.contains(&format!(
+                "html.dark {ROOT} .gp-badge{GUARD} {{ background-color: rgb(var(--c-accent) / 0.2) }}"
+            )),
+            "css: {}",
+            res.css
+        );
+
+        // Every one of the 14 allowlisted --c-* tokens is accepted with a valid triplet.
+        assert_eq!(ALLOWED_COLOR_TOKENS.len(), 14);
+        for token in ALLOWED_COLOR_TOKENS {
+            let single = sanitize_mod_css(&format!(".gp-card {{ {token}: 18 20 30 }}")).unwrap();
+            assert!(
+                single.css.contains(&format!(
+                    "html:not([data-custom-theme=\"true\"]) {ROOT} .gp-card{GUARD} {{ {token}: 18 20 30 }}"
+                )),
+                "token {token}: {}",
+                single.css
+            );
+        }
+
+        // Malformed triplets, !important, and non-allowlisted custom properties are dropped.
+        for bad in [
+            "--h: none",
+            "--gp-r-md: 8px",
+            "--c-on-ok: 0 0 0",
+            "--c-bg: 300 0 0",
+            "--c-bg: -1 0 0",
+            "--c-bg: +1 0 0",
+            "--c-bg: 18.5 20 30",
+            "--c-bg: 18px 20 30",
+            "--c-bg: 18, 20, 30",
+            "--c-bg: #112233",
+            "--c-bg: rgb(1 2 3)",
+            "--c-bg: var(--c-surface)",
+            "--c-bg: 18 20",
+            "--c-bg: 18 20 30 40",
+            "--c-bg: 18 20 30 !important",
+        ] {
+            dropped(bad);
+        }
+        assert!(sanitize_mod_css(".dark { --c-bg: url(https://example.com); }").is_err());
+    }
+
+    #[test]
+    fn palette_contrast_warnings_fire_below_wcag_aa() {
+        let low = sanitize_mod_css(".dark { --c-bg: 30 30 30; --c-text: 45 45 45; }").unwrap();
+        assert!(
+            low.warnings.iter().any(|w| w.contains("Low contrast")
+                && w.contains("--c-text")
+                && w.contains("--c-bg")),
+            "expected contrast warning, got: {:?}",
+            low.warnings
+        );
+
+        // Single-sided override in .dark checked against shipped dark --c-text (233 237 248).
+        let low_single = sanitize_mod_css(".dark { --c-bg: 240 240 240; }").unwrap();
+        assert!(
+            low_single
+                .warnings
+                .iter()
+                .any(|w| w.contains("Low contrast")
+                    && w.contains("--c-text")
+                    && w.contains("--c-bg")),
+            "expected contrast warning against shipped dark text, got: {:?}",
+            low_single.warnings
+        );
+
+        // High-contrast override produces no warnings.
+        let high = sanitize_mod_css(".dark { --c-bg: 18 20 30; --c-text: 235 240 250; }").unwrap();
+        assert!(
+            high.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            high.warnings
+        );
+    }
+
+    #[test]
+    fn dark_and_light_prefixes_do_not_bypass_selector_refusal() {
+        for bad in [
+            ".dark [data-waylode-protected] { --c-bg: 0 0 0 }",
+            ".dark .settings-modal { --c-bg: 0 0 0 }",
+            ".light body { --c-bg: 255 255 255 }",
+            ".dark > .gp-card { --c-bg: 0 0 0 }",
+            ".dark * { --c-bg: 0 0 0 }",
+        ] {
+            let res = sanitize_mod_css(bad).unwrap();
+            assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
+            assert!(!res.warnings.is_empty(), "no warning for: {bad}");
+        }
+        // Class names merely starting with ".dark" are not treated as the html.dark prefix.
+        let res = sanitize_mod_css(".dark-card { color: red }").unwrap();
+        assert_eq!(
+            res.css.trim(),
+            format!("{ROOT} .dark-card{GUARD} {{ color: red }}")
+        );
     }
 }
