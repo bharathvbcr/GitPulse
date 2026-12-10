@@ -2798,6 +2798,212 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct CoverageReportArgs {
+        repo_path: String = repo_spec(),
+        language: Option<String> = Spec::chars(
+            "Optional case-insensitive language filter (e.g. 'Rust', 'TypeScript', 'Python')",
+            1,
+            64,
+        ),
+        path_prefix: Option<String> = path_spec(
+            "Optional repo-relative path prefix filter (e.g. 'src-tauri/src/mcp/')",
+        ),
+        max_percentage: Option<f32> = Spec::Num {
+            desc: "Optional upper bound on file coverage percentage (0..=100); keeps files with percentage <= max_percentage",
+            min: 0.0,
+            max: 100.0,
+        },
+        limit: Option<usize> = Spec::int(
+            "Maximum number of file summaries to return (default 100, max 500)",
+            1,
+            500,
+        ),
+        include_plans: Option<bool> = Spec::flag(
+            "Include per-family toolchain status, suggested_commands, and setup_commands (default true)",
+        ),
+    }
+}
+
+tool_args! {
+    struct CoverageFileArgs {
+        repo_path: String = repo_spec(),
+        file_path: String = path_spec("Repo-relative path to the source file to inspect"),
+        uncovered_only: Option<bool> = Spec::flag(
+            "When true (with group_ranges: false), include only zero-hit lines in lines (default false)",
+        ),
+        group_ranges: Option<bool> = Spec::flag(
+            "Compact consecutive zero-hit lines into [start, end] uncovered_ranges (default true)",
+        ),
+    }
+}
+
+fn coverage_totals_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "lines_found": { "type": "integer", "minimum": 0 },
+            "lines_hit": { "type": "integer", "minimum": 0 },
+            "percentage": { "type": "number" }
+        },
+        "required": ["lines_found", "lines_hit", "percentage"]
+    })
+}
+
+fn coverage_report_output_schema() -> Value {
+    let totals = coverage_totals_output_schema();
+    json!({
+        "type": "object",
+        "properties": {
+            "repo_path": { "type": "string" },
+            "overall": totals,
+            "languages": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "language": { "type": "string" },
+                        "color_hex": { "type": "string" },
+                        "files": { "type": "integer", "minimum": 0 },
+                        "lines_found": { "type": "integer", "minimum": 0 },
+                        "lines_hit": { "type": "integer", "minimum": 0 },
+                        "percentage": { "type": "number" }
+                    },
+                    "required": ["language", "color_hex", "files", "lines_found", "lines_hit", "percentage"]
+                }
+            },
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "format": { "type": "string" },
+                        "family": { "type": "string" },
+                        "skipped": { "type": "boolean" },
+                        "skip_reason": { "type": ["string", "null"] },
+                        "totals": coverage_totals_output_schema(),
+                        "stale_files": { "type": "integer", "minimum": 0 },
+                        "unresolved_files": { "type": "integer", "minimum": 0 },
+                        "lines_past_eof": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": [
+                        "path", "format", "family", "skipped", "skip_reason",
+                        "totals", "stale_files", "unresolved_files", "lines_past_eof"
+                    ]
+                }
+            },
+            "stale_files": { "type": "integer", "minimum": 0 },
+            "unresolved_files": { "type": "integer", "minimum": 0 },
+            "lines_past_eof": { "type": "integer", "minimum": 0 },
+            "families": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "family": { "type": "string" },
+                        "languages": { "type": "array", "items": { "type": "string" } },
+                        "color_hex": { "type": "string" },
+                        "expected_formats": { "type": "array", "items": { "type": "string" } },
+                        "expected_paths": { "type": "array", "items": { "type": "string" } },
+                        "found": { "type": "boolean" },
+                        "suggested_commands": { "type": "array", "items": { "type": "string" } },
+                        "setup_commands": { "type": "array", "items": { "type": "string" } },
+                        "tool_ready": { "type": "boolean" },
+                        "tool_detail": { "type": "string" },
+                        "duration_hint": { "type": "string" }
+                    },
+                    "required": [
+                        "family", "languages", "color_hex", "expected_formats",
+                        "expected_paths", "found", "suggested_commands", "setup_commands",
+                        "tool_ready", "tool_detail", "duration_hint"
+                    ]
+                }
+            },
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "language": { "type": "string" },
+                        "color_hex": { "type": "string" },
+                        "lines_found": { "type": "integer", "minimum": 0 },
+                        "lines_hit": { "type": "integer", "minimum": 0 },
+                        "percentage": { "type": "number" }
+                    },
+                    "required": ["path", "language", "color_hex", "lines_found", "lines_hit", "percentage"]
+                }
+            },
+            "files_total": { "type": "integer", "minimum": 0 },
+            "files_matched": { "type": "integer", "minimum": 0 },
+            "files_truncated": { "type": "boolean" },
+            "truncated": { "type": "boolean" },
+            "limit_notices": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "resource": { "type": "string" },
+                        "kept": { "type": "integer", "minimum": 0 },
+                        "total": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["resource", "kept", "total"]
+                }
+            },
+            "go_modules": { "type": "array", "items": { "type": "string" } },
+            "go_modules_partial": { "type": "boolean" }
+        },
+        "required": [
+            "repo_path", "overall", "languages", "artifacts",
+            "stale_files", "unresolved_files", "lines_past_eof",
+            "families", "files", "files_total", "files_matched", "files_truncated",
+            "truncated", "limit_notices", "go_modules", "go_modules_partial"
+        ]
+    })
+}
+
+fn coverage_file_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo_path": { "type": "string" },
+            "path": { "type": "string" },
+            "language": { "type": "string" },
+            "color_hex": { "type": "string" },
+            "totals": coverage_totals_output_schema(),
+            "uncovered_lines_count": { "type": "integer", "minimum": 0 },
+            "uncovered_ranges": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 1 },
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            },
+            "lines": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "line_no": { "type": "integer", "minimum": 1 },
+                        "hits": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["line_no", "hits"]
+                }
+            },
+            "truncated": { "type": "boolean" },
+            "lines_truncated": { "type": "boolean" }
+        },
+        "required": [
+            "repo_path", "path", "language", "color_hex", "totals",
+            "uncovered_lines_count", "uncovered_ranges", "lines",
+            "truncated", "lines_truncated"
+        ]
+    })
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -5921,6 +6127,22 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_coverage_report",
+            "Scan local repository test coverage",
+            "Read local test-coverage artifacts (LCOV, Cobertura, Go coverprofile, Istanbul/NYC, JaCoCo, Clover, SimpleCov) without running tests or installing toolchains. Returns overall totals, per-language splits, artifact staleness counts (stale_files, unresolved_files, lines_past_eof), advisory toolchain setup/generation plans (when include_plans is true), and filtered file summaries. Requires explicit repository trust (REPOSITORY_TRUST_REQUIRED on untrusted repos). Always inspect truncated, limit_notices, and stale_files before treating coverage as complete.",
+            CoverageReportArgs::properties(),
+            &CoverageReportArgs::required(),
+            coverage_report_output_schema(),
+        ),
+        tool(
+            "waylode_coverage_file",
+            "Inspect per-file test coverage and uncovered ranges",
+            "Read per-line test coverage for one repository file without running tests. Defaults to group_ranges: true, compacting consecutive zero-hit lines into [start, end] pairs in uncovered_ranges alongside totals, truncated, and lines_truncated; pass group_ranges: false to return per-line hit counts (optionally filtered with uncovered_only: true). Requires explicit repository trust and rejects path-traversal inputs.",
+            CoverageFileArgs::properties(),
+            &CoverageFileArgs::required(),
+            coverage_file_output_schema(),
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5945,7 +6167,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": mcp_negotiation::MODERN_PROTOCOL_VERSIONS,
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (95 canonical tools by default: 80 waylode_* + 15 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact with optional `layers: true`, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence, doc_drift) and `devmap_blast` / `devmap_suspects` (or `waylode_codeintel_blast` / `waylode_codeintel_suspects`) for Git-integrated analysis; other upstream `devmap_*` tools return an in-band error naming their `devmap` CLI fallback. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (97 canonical tools by default: 82 waylode_* + 15 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact with optional `layers: true`, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence, doc_drift) and `devmap_blast` / `devmap_suspects` (or `waylode_codeintel_blast` / `waylode_codeintel_suspects`) for Git-integrated analysis; other upstream `devmap_*` tools return an in-band error naming their `devmap` CLI fallback. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_coverage_report, waylode_coverage_file, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -8574,6 +8796,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 owner.awake_session(&req, std::time::Duration::from_secs(25))
             }
         }
+        "waylode_coverage_report" => handle_coverage_report(parse(name, arguments)?),
+        "waylode_coverage_file" => handle_coverage_file(parse(name, arguments)?),
         _ => Err(format!("Unknown tool: {requested}")),
     }
 }
@@ -8603,6 +8827,142 @@ fn worktree_radar_payload(
         // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
         "scan_errors": report.scan_errors
     })
+}
+
+/// Compact consecutive zero-hit line numbers into inclusive `[start, end]` pairs.
+fn compact_uncovered_ranges(lines: &[crate::analyzer::coverage::CoveredLine]) -> Vec<[usize; 2]> {
+    let mut ranges: Vec<[usize; 2]> = Vec::new();
+    for line in lines.iter().filter(|l| l.hits == 0) {
+        if let Some(last) = ranges.last_mut() {
+            if line.line_no <= last[1].saturating_add(1) {
+                if line.line_no > last[1] {
+                    last[1] = line.line_no;
+                }
+                continue;
+            }
+        }
+        ranges.push([line.line_no, line.line_no]);
+    }
+    ranges
+}
+
+fn handle_coverage_report(a: CoverageReportArgs) -> Result<Value, String> {
+    let report = crate::analyzer::coverage::CoverageScanner::scan(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let stale_files: usize = report
+        .artifacts
+        .iter()
+        .fold(0usize, |acc, art| acc.saturating_add(art.stale_files));
+    let unresolved_files: usize = report
+        .artifacts
+        .iter()
+        .fold(0usize, |acc, art| acc.saturating_add(art.unresolved_files));
+    let lines_past_eof: usize = report
+        .artifacts
+        .iter()
+        .fold(0usize, |acc, art| acc.saturating_add(art.lines_past_eof));
+
+    let lang_filter = a
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prefix_filter = a
+        .path_prefix
+        .as_deref()
+        .map(|p| {
+            p.replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let max_pct = a.max_percentage;
+    let limit = a.limit.unwrap_or(100).clamp(1, 500);
+    let include_plans = a.include_plans.unwrap_or(true);
+
+    let files_total = report.files.len();
+    let matched: Vec<_> = report
+        .files
+        .into_iter()
+        .filter(|file| {
+            if let Some(lang) = lang_filter {
+                if !file.language.eq_ignore_ascii_case(lang) {
+                    return false;
+                }
+            }
+            if let Some(prefix) = prefix_filter.as_deref() {
+                if !file.path.starts_with(prefix) {
+                    return false;
+                }
+            }
+            if let Some(max_p) = max_pct {
+                if file.percentage > f64::from(max_p) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let files_matched = matched.len();
+    let files_truncated = files_matched > limit;
+    let files: Vec<_> = matched.into_iter().take(limit).collect();
+    let families = if include_plans {
+        report.families
+    } else {
+        Vec::new()
+    };
+
+    Ok(json!({
+        "repo_path": a.repo_path,
+        "overall": report.overall,
+        "languages": report.languages,
+        "artifacts": report.artifacts,
+        "stale_files": stale_files,
+        "unresolved_files": unresolved_files,
+        "lines_past_eof": lines_past_eof,
+        "families": families,
+        "files": files,
+        "files_total": files_total,
+        "files_matched": files_matched,
+        "files_truncated": files_truncated,
+        "truncated": report.truncated,
+        "limit_notices": report.limit_notices,
+        "go_modules": report.go_modules,
+        "go_modules_partial": report.go_modules_partial,
+    }))
+}
+
+fn handle_coverage_file(a: CoverageFileArgs) -> Result<Value, String> {
+    let fc = crate::analyzer::coverage::CoverageScanner::file_coverage(&a.repo_path, &a.file_path)
+        .map_err(CommandError::into_message)?;
+    let uncovered_only = a.uncovered_only.unwrap_or(false);
+    let group_ranges = a.group_ranges.unwrap_or(true);
+    let uncovered_lines_count = fc.totals.lines_found.saturating_sub(fc.totals.lines_hit);
+
+    let (uncovered_ranges, lines) = if group_ranges {
+        (compact_uncovered_ranges(&fc.lines), Vec::new())
+    } else if uncovered_only {
+        (
+            Vec::new(),
+            fc.lines.into_iter().filter(|l| l.hits == 0).collect(),
+        )
+    } else {
+        (Vec::new(), fc.lines)
+    };
+
+    Ok(json!({
+        "repo_path": a.repo_path,
+        "path": fc.path,
+        "language": fc.language,
+        "color_hex": fc.color_hex,
+        "totals": fc.totals,
+        "uncovered_lines_count": uncovered_lines_count,
+        "uncovered_ranges": uncovered_ranges,
+        "lines": lines,
+        "truncated": fc.truncated,
+        "lines_truncated": fc.lines_truncated,
+    }))
 }
 
 /// What a read or a write of a task that must already exist says when this
@@ -10508,7 +10868,7 @@ mod tests {
         process_request(request(method, Some(json!(1)), params), &mut era).expect("answered")
     }
 
-    fn modern_call(method: &str, mut params: Value) -> Value {
+    pub(super) fn modern_call(method: &str, mut params: Value) -> Value {
         params["_meta"] = modern_meta();
         call(method, params).result.expect("result")
     }
@@ -13725,6 +14085,47 @@ mod tests {
                 handle_tool_call(name, &arguments),
                 &mut validated,
             );
+        }
+        // Coverage tools: seed a tracked source file + fresh LCOV artifact so
+        // both `waylode_coverage_report` and `waylode_coverage_file` return
+        // non-empty arrays and get validated against their outputSchema and
+        // held to the result budget.
+        {
+            let cov_dir = tempfile::tempdir().expect("coverage fixture dir");
+            crate::test_support::git_in(cov_dir.path(), &["init", "-q"]);
+            std::fs::create_dir_all(cov_dir.path().join("src")).expect("src dir");
+            std::fs::write(
+                cov_dir.path().join("src/sample.rs"),
+                "pub fn a() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\n",
+            )
+            .expect("write sample.rs");
+            crate::test_support::git_in(cov_dir.path(), &["add", "src/sample.rs"]);
+            crate::test_support::git_in(cov_dir.path(), &["commit", "-q", "-m", "init"]);
+            std::fs::write(
+                cov_dir.path().join("lcov.info"),
+                "SF:src/sample.rs\nDA:1,1\nDA:2,1\nDA:4,0\nDA:5,0\nend_of_record\n",
+            )
+            .expect("write lcov.info");
+            let cov_repo = cov_dir.path().to_str().unwrap();
+            for (name, arguments) in [
+                ("waylode_coverage_report", json!({ "repo_path": cov_repo })),
+                (
+                    "waylode_coverage_file",
+                    json!({ "repo_path": cov_repo, "file_path": "src/sample.rs" }),
+                ),
+            ] {
+                let tool = tools()
+                    .into_iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap();
+                check(
+                    name,
+                    "a trusted repository with a fresh lcov.info artifact",
+                    &tool["outputSchema"],
+                    handle_tool_call(name, &arguments),
+                    &mut validated,
+                );
+            }
         }
 
         // The budget probe ran on real payloads, not only on the shapes this
@@ -17666,6 +18067,8 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_coverage_report", CoverageReportArgs),
+            ("waylode_coverage_file", CoverageFileArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -17832,6 +18235,8 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_coverage_report", CoverageReportArgs),
+                ("waylode_coverage_file", CoverageFileArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
@@ -21856,6 +22261,212 @@ done
             trusted_res["coverage"]["files"].as_array().unwrap().len(),
             1,
             "{trusted_res}"
+        );
+    }
+
+    #[test]
+    fn coverage_report_and_file_tools_return_bounded_filtered_data_and_reject_traversal() {
+        use super::tests::modern_call;
+        let dir = crate::test_support::git_repo();
+        std::fs::create_dir_all(dir.path().join("src/sub")).expect("src/sub");
+        std::fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn f1() {\n    let x = 1;\n    let y = 2;\n    let z = x + y;\n    let _ = z;\n}\n",
+        )
+        .expect("write src/a.rs");
+        std::fs::write(
+            dir.path().join("src/sub/b.ts"),
+            "export function g() {\n  return 1;\n}\n",
+        )
+        .expect("write src/sub/b.ts");
+        crate::test_support::git_in(dir.path(), &["add", "src/a.rs", "src/sub/b.ts"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+
+        // Write a fresh LCOV covering both files (lines 2,3,5 uncovered in src/a.rs -> ranges [2,3] and [5,5]).
+        std::fs::write(
+            dir.path().join("lcov.info"),
+            concat!(
+                "SF:src/a.rs\n",
+                "DA:1,2\n",
+                "DA:2,0\n",
+                "DA:3,0\n",
+                "DA:4,1\n",
+                "DA:5,0\n",
+                "end_of_record\n",
+                "SF:src/sub/b.ts\n",
+                "DA:1,1\n",
+                "DA:2,1\n",
+                "end_of_record\n",
+            ),
+        )
+        .expect("write lcov.info");
+
+        let repo_path = dir.path().to_str().unwrap();
+
+        // 1. Full coverage report with default include_plans=true.
+        let report = modern_call(
+            "tools/call",
+            json!({
+                "name": "waylode_coverage_report",
+                "arguments": { "repo_path": repo_path }
+            }),
+        );
+        let sc = &report["structuredContent"];
+        assert_eq!(sc["overall"]["lines_found"], 7, "{sc}");
+        assert_eq!(sc["overall"]["lines_hit"], 4, "{sc}");
+        assert_eq!(sc["files_total"], 2, "{sc}");
+        assert_eq!(sc["files_matched"], 2, "{sc}");
+        assert_eq!(sc["files_truncated"], false, "{sc}");
+        assert_eq!(sc["stale_files"], 0, "{sc}");
+        assert!(!sc["families"].as_array().unwrap().is_empty(), "{sc}");
+        assert!(sc["languages"].as_array().unwrap().len() >= 2, "{sc}");
+
+        // 2. Filtered coverage report (language + path_prefix + max_percentage + limit + include_plans: false).
+        let filtered = modern_call(
+            "tools/call",
+            json!({
+                "name": "waylode_coverage_report",
+                "arguments": {
+                    "repo_path": repo_path,
+                    "language": "rust",
+                    "path_prefix": "src/",
+                    "max_percentage": 50.0,
+                    "limit": 1,
+                    "include_plans": false
+                }
+            }),
+        );
+        let fsc = &filtered["structuredContent"];
+        assert_eq!(fsc["files_total"], 2, "{fsc}");
+        assert_eq!(fsc["files_matched"], 1, "{fsc}");
+        assert_eq!(fsc["files"].as_array().unwrap().len(), 1, "{fsc}");
+        assert_eq!(fsc["files"][0]["path"], "src/a.rs", "{fsc}");
+        assert!(fsc["families"].as_array().unwrap().is_empty(), "{fsc}");
+
+        // 3. Per-file coverage with default group_ranges=true compacts consecutive zero-hit lines.
+        let file_ranges = modern_call(
+            "tools/call",
+            json!({
+                "name": "waylode_coverage_file",
+                "arguments": { "repo_path": repo_path, "file_path": "src/a.rs" }
+            }),
+        );
+        let fr = &file_ranges["structuredContent"];
+        assert_eq!(fr["path"], "src/a.rs", "{fr}");
+        assert_eq!(fr["totals"]["lines_found"], 5, "{fr}");
+        assert_eq!(fr["totals"]["lines_hit"], 2, "{fr}");
+        assert_eq!(fr["uncovered_lines_count"], 3, "{fr}");
+        assert_eq!(fr["uncovered_ranges"], json!([[2, 3], [5, 5]]), "{fr}");
+        assert_eq!(fr["lines"], json!([]), "{fr}");
+        assert_eq!(fr["truncated"], false, "{fr}");
+        assert_eq!(fr["lines_truncated"], false, "{fr}");
+
+        // 4. Per-file coverage with group_ranges=false and uncovered_only=true returns zero-hit lines only.
+        let file_uncovered = modern_call(
+            "tools/call",
+            json!({
+                "name": "waylode_coverage_file",
+                "arguments": {
+                    "repo_path": repo_path,
+                    "file_path": "src/a.rs",
+                    "group_ranges": false,
+                    "uncovered_only": true
+                }
+            }),
+        );
+        let fu = &file_uncovered["structuredContent"];
+        assert_eq!(fu["uncovered_ranges"], json!([]), "{fu}");
+        assert_eq!(
+            fu["lines"],
+            json!([
+                { "line_no": 2, "hits": 0 },
+                { "line_no": 3, "hits": 0 },
+                { "line_no": 5, "hits": 0 }
+            ]),
+            "{fu}"
+        );
+
+        // 5. Path traversal is rejected by sandbox_join.
+        let traversal = handle_tool_call(
+            "waylode_coverage_file",
+            &json!({ "repo_path": repo_path, "file_path": "../outside.rs" }),
+        );
+        assert!(
+            traversal.is_err(),
+            "expected traversal error: {traversal:?}"
+        );
+
+        // 6. Resource facet `waylode://coverage{+repo_path}` returns bounded summary without per-file arrays.
+        let uri = uri::repo_uri("coverage", repo_path);
+        let res = modern_call("resources/read", json!({ "uri": uri }));
+        let res_doc: Value =
+            serde_json::from_str(res["contents"][0]["text"].as_str().unwrap()).expect("json doc");
+        assert_eq!(res_doc["overall"]["lines_found"], 7, "{res_doc}");
+        assert_eq!(res_doc["files_total"], 2, "{res_doc}");
+        assert!(
+            res_doc.get("files").is_none(),
+            "resource must omit files array: {res_doc}"
+        );
+
+        // 7. Prompt `waylode_coverage_brief` embeds the coverage resource facet.
+        let prompt = modern_call(
+            "prompts/get",
+            json!({
+                "name": "waylode_coverage_brief",
+                "arguments": { "repo_path": repo_path }
+            }),
+        );
+        let blocks = prompt["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "{prompt}");
+        assert_eq!(blocks[1]["type"], "resource", "{prompt}");
+        let embedded: Value = serde_json::from_str(blocks[1]["resource"]["text"].as_str().unwrap())
+            .expect("embedded json");
+        assert_eq!(embedded["overall"]["lines_found"], 7, "{embedded}");
+    }
+
+    #[test]
+    fn coverage_tools_and_resource_refuse_untrusted_repositories_without_scanning() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().expect("untrusted dir");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap()
+            .success());
+        let repo_path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let report_err = handle_tool_call(
+            "waylode_coverage_report",
+            &json!({ "repo_path": repo_path }),
+        )
+        .expect_err("untrusted repo must be refused");
+        assert!(
+            crate::repository_trust::refused(&report_err),
+            "expected trust refusal, got: {report_err}"
+        );
+
+        let file_err = handle_tool_call(
+            "waylode_coverage_file",
+            &json!({ "repo_path": repo_path, "file_path": "src/lib.rs" }),
+        )
+        .expect_err("untrusted repo must be refused");
+        assert!(
+            crate::repository_trust::refused(&file_err),
+            "expected trust refusal, got: {file_err}"
+        );
+
+        let uri = uri::repo_uri("coverage", &repo_path);
+        let res_err = resources::read(&uri).expect_err("untrusted resource must be refused");
+        assert!(
+            crate::repository_trust::refused(res_err.message()),
+            "expected trust refusal on resource, got: {}",
+            res_err.message()
         );
     }
 }

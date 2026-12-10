@@ -3387,6 +3387,8 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_landed", &[Insights]),
     ("waylode_forge_snapshot", &[Insights]),
     ("waylode_list_refs", &[Insights]),
+    ("waylode_coverage_report", &[Insights]),
+    ("waylode_coverage_file", &[Insights]),
     ("waylode_awake_session", &[Awake]),
 ];
 
