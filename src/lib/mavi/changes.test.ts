@@ -82,3 +82,63 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 });
+
+describe("canonical tool_diff and unified diff attribution", () => {
+  it("attributes structured hunks emitted via canonical tool_diff events", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "patch", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_start",
+      tool_id: "fc-1",
+      name: "Edit",
+      input: { file_path: "/r/src/lib.rs" },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_diff",
+      tool_id: "fc-1",
+      path: "/r/src/lib.rs",
+      hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["-old", "+new", "+extra"] }],
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_end",
+      tool_id: "fc-1",
+      is_error: false,
+      output: "patched",
+    }));
+
+    const changes = collectChanges(state, "/r", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ path: "src/lib.rs", attributed: true, added: 2, removed: 1 });
+  });
+
+  it("falls back to parsing unified diff hunks from tool.result when patch is absent", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "patch", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_start",
+      tool_id: "fc-2",
+      name: "Edit",
+      input: { file_path: "/r/app.ts" },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_end",
+      tool_id: "fc-2",
+      is_error: false,
+      output: "--- a/app.ts\n+++ b/app.ts\n@@ -2,1 +2,2 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;\n",
+    }));
+
+    const changes = collectChanges(state, "/r", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ path: "app.ts", attributed: true, added: 2, removed: 1 });
+  });
+});

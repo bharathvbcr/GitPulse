@@ -29,8 +29,8 @@ use crate::workbench::conversation::{
     ClaudeTranscriptLocation,
 };
 use serde_json::{json, Value};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// The most of a transcript read: its tail, where the recent turns are.
 pub(crate) const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
@@ -116,6 +116,177 @@ pub(crate) fn load(root: &Path, conversation: &str) -> Result<History, String> {
     let (text, cut) = read_tail(&path, MAX_READ_BYTES)
         .map_err(|e| format!("Couldn't read the transcript: {e}"))?;
     Ok(convert(&text, cut))
+}
+
+/// Directory holding Mavi's local NDJSON transcript journals for non-Claude
+/// (Codex and ACP) threads, strictly on local disk under Waylode's config dir.
+pub(crate) fn journal_dir() -> Result<PathBuf, String> {
+    crate::tool_config::default_config_dir()
+        .map(|d| d.join("mavi").join("journals"))
+        .ok_or_else(|| "Couldn't locate Waylode's local config directory.".into())
+}
+
+/// Validates a thread key used to name a local NDJSON journal file.
+/// Prevents path traversal and non-ASCII filename edge cases.
+pub(crate) fn valid_journal_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn journal_path_in(dir: &Path, thread_key: &str) -> Result<PathBuf, String> {
+    if !valid_journal_key(thread_key) {
+        return Err("Invalid thread key for local transcript journal.".into());
+    }
+    Ok(dir.join(format!("{thread_key}.ndjson")))
+}
+
+fn should_persist_journal_line(value: &Value) -> bool {
+    match value.get("type").and_then(Value::as_str) {
+        Some("mavi_exit" | "mavi_history" | "mavi_history_end" | "mavi_stderr") => false,
+        Some("system") if value.get("subtype").and_then(Value::as_str) == Some("init") => false,
+        _ => true,
+    }
+}
+
+/// Appends one redacted, slimmed NDJSON line to `dir/<thread_key>.ndjson`.
+/// Drops live-only deltas (`!keep`) and session-lifecycle markers, and trims
+/// the journal file if it grows past `max_bytes`.
+pub(crate) fn append_journal_line_in_bounded(
+    dir: &Path,
+    thread_key: &str,
+    raw_line: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
+    let path = journal_path_in(dir, thread_key)?;
+    let prep = wire::prepare(raw_line.to_owned());
+    if !prep.keep {
+        return Ok(());
+    }
+    if let Some(val) = prep.value.as_ref() {
+        if !should_persist_journal_line(val) {
+            return Ok(());
+        }
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Couldn't create Mavi journal directory: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Couldn't open Mavi journal: {e}"))?;
+    writeln!(file, "{}", prep.text).map_err(|e| format!("Couldn't write Mavi journal: {e}"))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        drop(file);
+        if let Ok((tail, _)) = read_tail(&path, max_bytes) {
+            let _ = std::fs::write(&path, tail);
+        }
+    }
+    Ok(())
+}
+
+/// Appends one redacted, slimmed NDJSON line to `dir/<thread_key>.ndjson`
+/// bounded by [`MAX_READ_BYTES`].
+pub(crate) fn append_journal_line_in(
+    dir: &Path,
+    thread_key: &str,
+    raw_line: &str,
+) -> Result<(), String> {
+    append_journal_line_in_bounded(dir, thread_key, raw_line, MAX_READ_BYTES)
+}
+
+/// Appends one line to Waylode's default local journal directory.
+pub(crate) fn append_journal_line(thread_key: &str, raw_line: &str) -> Result<(), String> {
+    let dir = journal_dir()?;
+    append_journal_line_in(&dir, thread_key, raw_line)
+}
+
+/// Loads bounded prior turns from `dir/<thread_key>.ndjson` for replay on resume.
+pub(crate) fn load_journal_in(dir: &Path, thread_key: &str) -> Result<History, String> {
+    load_journal_in_bounded(dir, thread_key, MAX_READ_BYTES, MAX_LINES)
+}
+
+pub(crate) fn load_journal_in_bounded(
+    dir: &Path,
+    thread_key: &str,
+    max_bytes: u64,
+    max_lines: usize,
+) -> Result<History, String> {
+    let path = journal_path_in(dir, thread_key)?;
+    if !path.exists() {
+        return Err("No local transcript journal exists for this thread yet.".into());
+    }
+    let (text, cut) =
+        read_tail(&path, max_bytes).map_err(|e| format!("Couldn't read Mavi journal: {e}"))?;
+    let mut out: Vec<String> = Vec::new();
+    let mut turns: u32 = 0;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if !should_persist_journal_line(&val) {
+            continue;
+        }
+        match val.get("type").and_then(Value::as_str) {
+            Some("mavi_user") => {
+                turns += 1;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("history".into(), json!(true));
+                    obj.insert("turn".into(), json!(turns));
+                }
+            }
+            Some("mavi_event")
+                if val.get("kind").and_then(Value::as_str) == Some("turn_end") =>
+            {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("history".into(), json!(true));
+                }
+            }
+            Some("result") => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("mavi_history".into(), json!(true));
+                }
+            }
+            _ => {}
+        }
+        let prep = wire::prepare(val.to_string());
+        if prep.keep {
+            out.push(prep.text);
+        }
+    }
+
+    let mut truncated = cut;
+    if out.len() > max_lines {
+        out.drain(..out.len() - max_lines);
+        truncated = true;
+    }
+
+    let mut lines = Vec::with_capacity(out.len() + 2);
+    lines.push(wire::synthetic(
+        "mavi_history",
+        json!({"available": true, "turns": turns, "truncated": truncated, "source": "journal"}),
+    ));
+    lines.extend(out);
+    lines.push(wire::synthetic("mavi_history_end", json!({"turns": turns})));
+    Ok(History {
+        lines,
+        turns,
+        resumed: None,
+    })
+}
+
+/// Loads prior turns from Waylode's default local journal directory.
+pub(crate) fn load_journal(thread_key: &str) -> Result<History, String> {
+    let dir = journal_dir()?;
+    load_journal_in(&dir, thread_key)
 }
 
 /// The last `max` bytes of `path`, starting at a line boundary when cut.
@@ -733,6 +904,91 @@ mod tests {
         );
         assert!(parse_remote_tail(b"", 10).is_err());
         assert!(parse_remote_tail(b"no size\nx", 10).is_err());
+    }
+
+    #[test]
+    fn journal_rejects_path_traversal_keys() {
+        let dir = std::env::temp_dir().join("mavi-journal-invalid-key-test");
+        assert!(!valid_journal_key(""));
+        assert!(!valid_journal_key("../escape"));
+        assert!(!valid_journal_key("a/b"));
+        assert!(valid_journal_key("codex_thread-123"));
+        assert!(append_journal_line_in(&dir, "../escape", "{}").is_err());
+        assert!(load_journal_in(&dir, "../escape").is_err());
+    }
+
+    #[test]
+    fn journal_appends_redacts_skips_deltas_and_reloads_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "mavi-journal-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = "thread_codex_1";
+
+        // User turn with a secret that wire::prepare must redact.
+        let user_line = wire::synthetic(
+            "mavi_user",
+            json!({ "text": "Use token ghp_123456789012345678901234567890123456", "turn": 1 }),
+        );
+        // Live delta (should be dropped).
+        let live_delta = wire::canonical_event(&wire::CanonicalEvent::TextDelta {
+            text: "Hel".into(),
+            message_id: None,
+            block_index: None,
+            parent_tool_use_id: None,
+            final_block: false,
+        });
+        // Final block (should be kept).
+        let final_text = wire::canonical_event(&wire::CanonicalEvent::TextDelta {
+            text: "Hello world".into(),
+            message_id: Some("m-1".into()),
+            block_index: Some(0),
+            parent_tool_use_id: None,
+            final_block: true,
+        });
+        // Turn end (should be kept and marked history=true on reload).
+        let turn_end = wire::canonical_event(&wire::CanonicalEvent::TurnEnd {
+            subtype: "success".into(),
+            is_error: false,
+            duration_ms: None,
+            total_cost_usd: Some(0.05),
+            backend: Some("codex".into()),
+            history: false,
+        });
+        // Exit marker (should be skipped).
+        let exit_line = wire::synthetic("mavi_exit", json!({ "reason": "stopped" }));
+
+        for line in [&user_line, &live_delta, &final_text, &turn_end, &exit_line] {
+            append_journal_line_in(&dir, key, line).unwrap();
+        }
+
+        let raw_disk = std::fs::read_to_string(dir.join(format!("{key}.ndjson"))).unwrap();
+        assert!(!raw_disk.contains("ghp_123456789012345678901234567890123456"));
+        assert!(!raw_disk.contains("mavi_exit"));
+        assert!(!raw_disk.contains("\"final_block\":false"));
+
+        let hist = load_journal_in(&dir, key).unwrap();
+        assert_eq!(hist.turns, 1);
+        // mavi_history + user + final_text + turn_end + mavi_history_end
+        assert_eq!(hist.lines.len(), 5);
+        let head: Value = serde_json::from_str(&hist.lines[0]).unwrap();
+        assert_eq!(head["type"], "mavi_history");
+        assert_eq!(head["source"], "journal");
+        assert_eq!(head["turns"], 1);
+        let end_ev: Value = serde_json::from_str(&hist.lines[3]).unwrap();
+        assert_eq!(end_ev["kind"], "turn_end");
+        assert_eq!(end_ev["history"], true);
+
+        // Bounded reload truncates to max_lines and sets truncated=true.
+        let bounded = load_journal_in_bounded(&dir, key, MAX_READ_BYTES, 2).unwrap();
+        let bounded_head: Value = serde_json::from_str(&bounded.lines[0]).unwrap();
+        assert_eq!(bounded_head["truncated"], true);
+        assert_eq!(bounded.lines.len(), 4); // head + 2 lines + tail
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

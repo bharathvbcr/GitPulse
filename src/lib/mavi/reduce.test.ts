@@ -463,3 +463,87 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("canonical mavi_event v1 protocol", () => {
+  it("streams text_delta and thinking_delta without Claude message_start, handles plan_update, tool_diff, approval_request, and turn_end", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "fix bug", turn: 1 }));
+    applyLine(state, JSON.stringify({ type: "mavi_event", v: 1, kind: "turn_start", turn_id: "t1" }));
+    applyLine(state, JSON.stringify({ type: "mavi_event", v: 1, kind: "thinking_delta", thinking: "Checking ", final_block: false }));
+    applyLine(state, JSON.stringify({ type: "mavi_event", v: 1, kind: "thinking_delta", thinking: "Checking tests.", final_block: true }));
+    applyLine(state, JSON.stringify({ type: "mavi_event", v: 1, kind: "text_delta", text: "Hello ", final_block: false }));
+    applyLine(state, JSON.stringify({ type: "mavi_event", v: 1, kind: "text_delta", text: "Hello world!", final_block: true }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "plan_update",
+      entries: [
+        { content: "Inspect failure", status: "completed", priority: "high" },
+        { content: "Apply patch", status: "in_progress" },
+      ],
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_start",
+      tool_id: "call-1",
+      name: "Bash",
+      input: { command: "cargo test" },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "approval_request",
+      request_id: "req-1",
+      tool_id: "call-1",
+      tool_name: "Bash",
+      input: { command: "cargo test" },
+      reason: "Run cargo test",
+    }));
+    expect(openApprovals(state)).toHaveLength(1);
+
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "req-1", decision: "allow" }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "tool_end",
+      tool_id: "call-1",
+      is_error: false,
+      output: "all passed",
+    }));
+    applyLine(state, JSON.stringify({
+      type: "mavi_event",
+      v: 1,
+      kind: "turn_end",
+      ok: true,
+      subtype: "success",
+    }));
+
+    const thinking = state.items.find((i) => i.kind === "thinking");
+    expect(thinking).toMatchObject({ kind: "thinking", text: "Checking tests.", streaming: false });
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant).toMatchObject({ kind: "assistant", text: "Hello world!", streaming: false, final: true });
+    const plan = state.items.find((i) => i.kind === "plan");
+    expect(plan).toMatchObject({
+      kind: "plan",
+      entries: [
+        { content: "Inspect failure", status: "completed", priority: "high" },
+        { content: "Apply patch", status: "in_progress" },
+      ],
+    });
+    const tool = tools(state).find((t) => t.id === "call-1");
+    expect(tool).toMatchObject({ name: "Bash", status: "ok", result: "all passed" });
+    expect(tool?.approval?.state).toBe("allowed");
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", ok: true, subtype: "success" });
+  });
+
+  it("renders local history notice for journal-sourced mavi_history", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_history", available: true, turns: 3, truncated: false, source: "journal" }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Earlier in this conversation: 3 turns from local history.",
+    });
+  });
+});

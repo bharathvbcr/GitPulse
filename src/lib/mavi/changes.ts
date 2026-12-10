@@ -121,6 +121,28 @@ export function countLines(hunks: readonly MaviHunk[]): { added: number; removed
   return { added, removed };
 }
 
+function parseUnifiedDiffHunks(diff: string): MaviHunk[] {
+  const out: MaviHunk[] = [];
+  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+  for (const raw of diff.split(/\r?\n/)) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw);
+    if (match) {
+      if (current) out.push(current);
+      current = {
+        oldStart: Number(match[1]),
+        oldLines: match[2] !== undefined ? Number(match[2]) : 1,
+        newStart: Number(match[3]),
+        newLines: match[4] !== undefined ? Number(match[4]) : 1,
+        lines: [],
+      };
+    } else if (current && (raw.startsWith(" ") || raw.startsWith("+") || raw.startsWith("-"))) {
+      current.lines.push(raw);
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}
+
 function editOf(tool: ToolItem): ChangeEdit | null {
   if (!isEditTool(tool.name)) return null;
   let state: ChangeState;
@@ -131,13 +153,15 @@ function editOf(tool: ToolItem): ChangeEdit | null {
   else if (tool.status === "ok") state = "applied";
   else state = "applying";
   const reported = tool.patch && tool.patch.length ? tool.patch : null;
+  const parsedFromResult = !reported && tool.result.includes("@@ -") ? parseUnifiedDiffHunks(tool.result) : [];
+  const effective = reported ?? (parsedFromResult.length ? parsedFromResult : null);
   return {
     toolId: tool.id,
     toolName: tool.name,
     turn: tool.turn,
     state,
-    hunks: reported ?? hunksFromInput(tool),
-    fromInput: !reported,
+    hunks: effective ?? hunksFromInput(tool),
+    fromInput: !effective,
     requestId: tool.approval?.requestId ?? null,
   };
 }

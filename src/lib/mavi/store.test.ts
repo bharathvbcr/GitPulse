@@ -42,13 +42,18 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -874,5 +879,38 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("forwards backend, launcherId, and threadKey on create and resume for Codex and ACP threads", async () => {
+    const store = await freshStore();
+    const acpKey = await store.create({
+      target: local,
+      mode: "edit",
+      backend: "acp",
+      launcherId: "gemini-acp",
+      firstMessage: "inspect repo",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      backend: "acp",
+      launcherId: "gemini-acp",
+      threadKey: acpKey,
+    });
+    const rec = store.record(acpKey)!;
+    expect(rec.backend).toBe("acp");
+    expect(rec.launcherId).toBe("gemini-acp");
+    rec.conversationId = "acp_sess_77";
+    rec.sessionId = null;
+
+    await store.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      backend: "acp",
+      launcherId: "gemini-acp",
+      resume: "acp_sess_77",
+      threadKey: acpKey,
+    });
   });
 });

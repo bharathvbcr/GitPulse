@@ -62,6 +62,7 @@
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviProgress from "./MaviProgress.svelte";
+  import type { ComposerAgentKind } from "../../mavi/composerTriggers";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
@@ -116,7 +117,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: ComposerAgentKind; model: string | null; launcherId?: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,8 +145,9 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<ComposerAgentKind | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
+  let initialLauncherId = $state<string | null | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
 
@@ -156,6 +158,7 @@
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -167,6 +170,7 @@
     preferWorktree = false;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -281,8 +285,8 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(nextAgent: ComposerAgentKind, nextModel: string | null, nextLauncherId?: string | null) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId ?? null };
   }
 
   function confirmHandoff() {
@@ -294,6 +298,7 @@
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
+    initialLauncherId = chosen.launcherId ?? null;
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
@@ -728,6 +733,7 @@
               {preferWorktree}
               {initialAgent}
               {initialModel}
+              {initialLauncherId}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}

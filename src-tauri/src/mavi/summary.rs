@@ -245,6 +245,45 @@ fn extract_activity_lines(entries: &[session::MaviEntry]) -> Vec<String> {
                     lines.push(summary);
                 }
             }
+            Some("mavi_event") => match value.get("kind").and_then(Value::as_str) {
+                Some("text_delta")
+                    if value.get("final_block").and_then(Value::as_bool) == Some(true)
+                        && value
+                            .get("parent_tool_use_id")
+                            .and_then(Value::as_str)
+                            .is_none() =>
+                {
+                    if let Some(text) = value
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.push(format!(
+                            "Assistant: {}",
+                            truncate_chars(text, MAX_TEXT_FIELD_CHARS)
+                        ));
+                    }
+                }
+                Some("tool_start") => {
+                    let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    match tool_primary_arg(value.get("input")) {
+                        Some(arg) => lines.push(format!("Tool {name}: {arg}")),
+                        None => lines.push(format!("Tool {name}")),
+                    }
+                }
+                Some("turn_end") => {
+                    let subtype = value
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let is_error = value.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if is_error || subtype != "success" {
+                        lines.push(format!("Turn result: {subtype}"));
+                    }
+                }
+                _ => {}
+            },
             Some("result") => {
                 let subtype = value
                     .get("subtype")

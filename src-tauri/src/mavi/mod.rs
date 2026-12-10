@@ -438,7 +438,10 @@ fn start(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(|s| match request.backend {
+            MaviBackend::Claude => s.to_ascii_lowercase(),
+            MaviBackend::Codex | MaviBackend::Acp => s.to_owned(),
+        });
     let mut keys = Vec::new();
     if let MaviTarget::Local { root } = &target {
         keys.push(format!("root:{root}"));
@@ -564,7 +567,33 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            let journal_key = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| history::valid_journal_key(k))
+                .map(str::to_owned);
+            let mut history = if resume_id.is_some() {
+                match journal_key.as_deref() {
+                    Some(key) => history::load_journal(key)
+                        .unwrap_or_else(|why| history::unavailable(&why)),
+                    None => history::History::default(),
+                }
+            } else {
+                history::History::default()
+            };
+            history.resumed = resume_id.clone();
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                resume_id,
+                history,
+                journal_key,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,7 +619,29 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            let journal_key = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| history::valid_journal_key(k))
+                .map(str::to_owned);
+            let history = match journal_key.as_deref() {
+                Some(key) if resume_id.is_some() => history::load_journal(key)
+                    .unwrap_or_else(|why| history::unavailable(&why)),
+                Some(key) => history::load_journal(key).unwrap_or_default(),
+                None => history::History::default(),
+            };
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                emit,
+                history,
+                journal_key,
+            )?
         }
     };
     let summary = session.summary();
@@ -772,11 +823,7 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        Ok(session.set_mode_for_backend(trimmed, acknowledged.unwrap_or(false))?)
     })
     .await
 }

@@ -11,6 +11,16 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** Capabilities supported by a thread's backend (`BackendCapabilities` in session.rs). */
+export interface BackendCapabilities {
+  readonly supportsAttachments: boolean;
+  readonly supportsLiveModeSwitch: boolean;
+  readonly supportsRestartModeSwitch: boolean;
+  readonly supportsResume: boolean;
+  readonly supportsSsh: boolean;
+  readonly supportsPlanUpdates: boolean;
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
@@ -18,6 +28,7 @@ export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly capabilities?: BackendCapabilities;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
@@ -213,6 +224,19 @@ export interface BackgroundTask {
   readonly since: number | null;
 }
 
+export interface PlanEntry {
+  readonly content: string;
+  readonly status: "pending" | "in_progress" | "completed";
+  readonly priority?: string | null;
+}
+
+export interface PlanItem {
+  readonly kind: "plan";
+  readonly id: string;
+  readonly turn: number;
+  entries: PlanEntry[];
+}
+
 export interface NoticeItem {
   readonly kind: "notice";
   readonly id: string;
@@ -244,7 +268,7 @@ export interface TurnEndItem {
   readonly history: boolean;
 }
 
-export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
+export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | PlanItem | NoticeItem | TurnEndItem;
 
 /** A path that moved in the worktree during a turn (`Moved` in worktree.rs). */
 export interface MovedPath {

@@ -13,6 +13,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::history;
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,51 @@ pub enum MaviBackend {
     Acp,
 }
 
+/// Capabilities supported by a given [`MaviBackend`]. Exposed on
+/// [`MaviSummary`] so host guards and frontend UI gate features by capability
+/// rather than hardcoding backend checks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendCapabilities {
+    pub supports_attachments: bool,
+    pub supports_live_mode_switch: bool,
+    pub supports_restart_mode_switch: bool,
+    pub supports_resume: bool,
+    pub supports_ssh: bool,
+    pub supports_plan_updates: bool,
+}
+
+impl MaviBackend {
+    pub const fn capabilities(self) -> BackendCapabilities {
+        match self {
+            Self::Claude => BackendCapabilities {
+                supports_attachments: true,
+                supports_live_mode_switch: true,
+                supports_restart_mode_switch: false,
+                supports_resume: true,
+                supports_ssh: true,
+                supports_plan_updates: false,
+            },
+            Self::Codex => BackendCapabilities {
+                supports_attachments: false,
+                supports_live_mode_switch: false,
+                supports_restart_mode_switch: true,
+                supports_resume: true,
+                supports_ssh: false,
+                supports_plan_updates: false,
+            },
+            Self::Acp => BackendCapabilities {
+                supports_attachments: true,
+                supports_live_mode_switch: false,
+                supports_restart_mode_switch: false,
+                supports_resume: false,
+                supports_ssh: false,
+                supports_plan_updates: true,
+            },
+        }
+    }
+}
+
 /// Where the agent runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -100,6 +146,7 @@ pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
     pub backend: MaviBackend,
+    pub capabilities: BackendCapabilities,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -226,6 +273,11 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
+    /// Stable thread key used to persist local NDJSON transcript journals for
+    /// non-Claude backends (Codex and ACP).
+    journal_key: Option<String>,
+    /// Optional override directory for hermetic journal tests.
+    journal_dir: Option<std::path::PathBuf>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
@@ -326,6 +378,8 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            journal_key: None,
+            journal_dir: None,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -401,6 +455,35 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+        history: history::History,
+        journal_key: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_codex_in(
+            id,
+            target,
+            mode,
+            model,
+            config,
+            emit,
+            resumed,
+            history,
+            journal_key,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_codex_in(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::remote::codex_app_server::CodexLaunchConfig,
+        emit: Emit,
+        resumed: Option<String>,
+        history: history::History,
+        journal_key: Option<String>,
+        journal_dir: Option<std::path::PathBuf>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -412,6 +495,9 @@ impl Session {
             model.clone(),
             emit,
             resumed.clone(),
+            history,
+            journal_key,
+            journal_dir,
             ctrl_tx,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
@@ -419,6 +505,7 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,6 +514,35 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        history: history::History,
+        journal_key: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_acp_in(
+            id,
+            target,
+            mode,
+            model,
+            config,
+            cwd,
+            emit,
+            history,
+            journal_key,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_acp_in(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+        emit: Emit,
+        history: history::History,
+        journal_key: Option<String>,
+        journal_dir: Option<std::path::PathBuf>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -438,6 +554,9 @@ impl Session {
             model.clone(),
             emit,
             None,
+            history,
+            journal_key,
+            journal_dir,
             ctrl_tx,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
@@ -453,9 +572,13 @@ impl Session {
         model: Option<String>,
         emit: Emit,
         resumed: Option<String>,
+        history: history::History,
+        journal_key: Option<String>,
+        journal_dir: Option<std::path::PathBuf>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let valid_journal_key = journal_key.filter(|k| history::valid_journal_key(k));
         let session = Arc::new(Session {
             id,
             backend,
@@ -467,6 +590,8 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            journal_key: valid_journal_key,
+            journal_dir,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -501,6 +626,13 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
@@ -714,6 +846,7 @@ impl Session {
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
+            capabilities: self.backend.capabilities(),
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
@@ -834,6 +967,19 @@ impl Session {
         }
     }
 
+    fn persist_journal_line(&self, line: &str) {
+        let Some(key) = self.journal_key.as_deref() else {
+            return;
+        };
+        let res = match self.journal_dir.as_deref() {
+            Some(dir) => history::append_journal_line_in(dir, key, line),
+            None => history::append_journal_line(key, line),
+        };
+        if let Err(err) = res {
+            log::warn!(target: "mavi", "failed to append Mavi journal for {key}: {err}");
+        }
+    }
+
     fn has_backend_ctrl(&self) -> bool {
         self.backend != MaviBackend::Claude
     }
@@ -861,12 +1007,10 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
+        let caps = self.backend.capabilities();
+        if !caps.supports_attachments && !attachments.is_empty() {
             return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
+                "This thread's backend does not support attachments; send text only.".into(),
             );
         }
         let local_root = match &self.target {
@@ -929,6 +1073,7 @@ impl Session {
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
+                attachments: attachments.to_vec(),
             })
         } else {
             self.write(line)
@@ -1028,6 +1173,77 @@ impl Session {
         Ok(())
     }
 
+    /// Changes the running agent's permission mode according to its
+    /// [`BackendCapabilities`]: live `set_permission_mode` for Claude, or
+    /// controlled restart-and-resume for Codex.
+    pub(crate) fn set_mode_for_backend(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        let caps = self.backend.capabilities();
+        if caps.supports_live_mode_switch {
+            let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+                &mavi_mode,
+                acknowledged,
+            )?;
+            return self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT);
+        }
+        if caps.supports_restart_mode_switch {
+            let (approval_policy, sandbox_mode) =
+                super::codex::codex_policy_for_mode(&mavi_mode, acknowledged)?;
+            {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                match core.phase {
+                    MaviPhase::Ended => {
+                        return Err("The agent has ended. Choose the mode and resume.".into())
+                    }
+                    MaviPhase::Working | MaviPhase::Approval => {
+                        return Err(
+                            "Wait for the current turn to finish before changing Codex mode."
+                                .into(),
+                        )
+                    }
+                    MaviPhase::Ready | MaviPhase::Idle => {
+                        if core.mode == mavi_mode {
+                            return Ok(self.summary_of(&core));
+                        }
+                    }
+                }
+            }
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_backend(super::codex::BackendControl::RestartWithMode {
+                approval_policy,
+                sandbox_mode,
+                reply: reply_tx,
+            })?;
+            match reply_rx.recv_timeout(CONTROL_TIMEOUT) {
+                Ok(Ok(())) => {
+                    let (summary, mode_entry) = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        let entry = Self::apply_confirmed_mode(&mut core, &mavi_mode);
+                        (self.summary_of(&core), entry)
+                    };
+                    if let Some(entry) = mode_entry {
+                        self.persist_journal_line(&entry.line);
+                        self.emit_entries(vec![entry]);
+                    }
+                    self.emit_status();
+                    Ok(summary)
+                }
+                Ok(Err(err)) => Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    Err("Codex did not restart in the new permission mode in time.".into())
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    Err("Codex ended before completing the permission mode restart.".into())
+                }
+            }
+        } else {
+            Err("This thread's backend does not support changing permission mode while running.".into())
+        }
+    }
+
     /// Changes the running agent's permission mode via `control_request`
     /// `set_permission_mode`, waiting for the processor thread to apply Claude
     /// Code's `control_response` before returning the updated `MaviSummary`.
@@ -1045,12 +1261,9 @@ impl Session {
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
-        if self.has_backend_ctrl() {
+        if !self.backend.capabilities().supports_live_mode_switch {
             return Err(
-                "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
-                    .into(),
+                "This thread's backend does not support live control-stream mode switching.".into(),
             );
         }
         let (request_id, rx) = {
@@ -1216,6 +1429,7 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         Self::push(&mut core, line, true)
                     };
+                    self.persist_journal_line(&entry.line);
                     batch.push(entry);
                     // A note answers something the person did: shown at once.
                     self.flush(&mut batch, &mut status_dirty);
@@ -1551,10 +1765,14 @@ impl Session {
             dirty |= self.track(&mut core, value);
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
+        if prepared.keep {
+            self.persist_journal_line(&entry.line);
+        }
         let mode_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
-        if mode_entry.is_some() {
+        if let Some(ref me) = mode_entry {
+            self.persist_journal_line(&me.line);
             dirty = true;
         }
         if let Some((tx, outcome)) = pending_reply {
@@ -1620,6 +1838,53 @@ impl Session {
                 core.phase = MaviPhase::Working;
                 dirty = true;
             }
+            Some("mavi_event") => match value.get("kind").and_then(Value::as_str) {
+                Some("tool_start") => {
+                    let name = value
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+                        if let Some(path) = value
+                            .pointer("/input/file_path")
+                            .or_else(|| value.pointer("/input/notebook_path"))
+                            .and_then(Value::as_str)
+                        {
+                            let shown = self.relative(path);
+                            if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
+                                core.touched.push(shown);
+                                dirty = true;
+                            }
+                        }
+                        if let Some(files) = value.pointer("/input/files").and_then(Value::as_array)
+                        {
+                            for path in files.iter().filter_map(Value::as_str) {
+                                let shown = self.relative(path);
+                                if !core.touched.contains(&shown)
+                                    && core.touched.len() < MAX_TOUCHED
+                                {
+                                    core.touched.push(shown);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("tool_diff") => {
+                    if let Some(path) = value.get("path").and_then(Value::as_str) {
+                        let shown = self.relative(path);
+                        if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
+                            core.touched.push(shown);
+                            dirty = true;
+                        }
+                    }
+                }
+                Some("tool_end") if core.phase == MaviPhase::Approval && core.pending.len() == 0 => {
+                    core.phase = MaviPhase::Working;
+                    dirty = true;
+                }
+                _ => {}
+            },
             Some("mavi_codex_diff") => {
                 for path in value
                     .get("files")
@@ -3231,6 +3496,9 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*)
       printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-codex-99"}}}}\n'
       ;;
+    *'"method":"thread/resume"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-codex-99"}}}}\n'
+      ;;
     *'"method":"turn/start"'*)
       printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
       printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
@@ -3260,17 +3528,22 @@ done
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
         };
+        let journal_dir = root.join("journals");
+        let thread_key = "codex-test-thread-1";
         let (emit, seen) = collector();
-        let session = Session::spawn_codex(
+        let session = Session::spawn_codex_in(
             "mavi-codex-test".into(),
             MaviTarget::Local {
                 root: root.to_string_lossy().into_owned(),
             },
             "ask".into(),
             Some("gpt-5-codex".into()),
-            cfg,
+            cfg.clone(),
             emit,
             None,
+            history::History::default(),
+            Some(thread_key.into()),
+            Some(journal_dir.clone()),
         )
         .unwrap();
 
@@ -3279,6 +3552,8 @@ done
             || { session.summary().conversation_id.as_deref() == Some("thr-codex-99") }
         ));
         assert_eq!(session.summary().backend, MaviBackend::Codex);
+        assert!(session.summary().capabilities.supports_restart_mode_switch);
+        assert!(!session.summary().capabilities.supports_attachments);
 
         session.send("Update app.rs").unwrap();
         assert!(crate::test_support::wait_until(
@@ -3301,6 +3576,15 @@ done
         assert_eq!(summary.last_turn.as_deref(), Some("ok"));
         assert!((summary.cost_usd - 0.08).abs() < 1e-6);
         assert!(summary.touched.contains(&"app.rs".to_string()));
+
+        // Verify local NDJSON journal persisted the turn and reloads cleanly.
+        let reloaded = history::load_journal_in(&journal_dir, thread_key).unwrap();
+        assert_eq!(reloaded.turns, 1);
+        assert!(reloaded.lines.iter().any(|l| l.contains("\"kind\":\"tool_diff\"")));
+
+        // Verify controlled restart-and-resume mode switch for Codex.
+        let switched = session.set_mode_for_backend("edit".into(), false).unwrap();
+        assert_eq!(switched.mode, "edit");
 
         let recorded_answer: Value =
             serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();

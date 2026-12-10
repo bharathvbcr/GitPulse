@@ -248,6 +248,7 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
@@ -280,5 +281,24 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+  });
+
+  it("includes Codex models and configured ACP launchers with launcherId", () => {
+    const options = buildAgentModelOptions({
+      codex: [{ id: "o3", label: "Codex o3" }],
+      acpLaunchers: [{ id: "gemini-acp", label: "Gemini ACP" }],
+    });
+    expect(options.find((o) => o.id === "codex:o3")).toMatchObject({
+      agent: "codex",
+      model: "o3",
+      label: "Codex o3",
+    });
+    expect(options.find((o) => o.id === "acp:gemini-acp")).toMatchObject({
+      agent: "acp",
+      launcherId: "gemini-acp",
+      label: "Gemini ACP",
+      isAgentDefault: true,
+    });
+    expect(filterAgentModels(options, "gemini-acp").map((o) => o.id)).toEqual(["acp:gemini-acp"]);
   });
 });

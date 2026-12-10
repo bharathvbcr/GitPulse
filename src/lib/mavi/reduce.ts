@@ -22,6 +22,8 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  PlanEntry,
+  PlanItem,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -246,6 +248,248 @@ function unfinished<K extends "assistant" | "thinking">(
     }
   }
   return found;
+}
+
+function openStreaming<K extends "assistant" | "thinking">(
+  state: ThreadState,
+  kind: K,
+  messageId: string | null,
+): Extract<TimelineItem, { kind: K }> | undefined {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const item = state.items[i]!;
+    if (item.turn < state.turn) break;
+    if (item.kind !== kind) continue;
+    const candidate = item as AssistantItem | ThinkingItem;
+    if (candidate.final) continue;
+    if (!messageId || candidate.messageId === messageId) {
+      return candidate as Extract<TimelineItem, { kind: K }>;
+    }
+  }
+  return undefined;
+}
+
+function parsePlanEntries(raw: unknown): PlanEntry[] {
+  const out: PlanEntry[] = [];
+  for (const item of arr(raw)) {
+    const o = obj(item);
+    if (!o) continue;
+    const content = str(o.content) ?? str(o.title) ?? str(o.text) ?? "";
+    if (!content.trim()) continue;
+    const rawStatus = (str(o.status) ?? "pending").toLowerCase();
+    const status: PlanEntry["status"] =
+      rawStatus === "completed" || rawStatus === "done"
+        ? "completed"
+        : rawStatus === "in_progress" || rawStatus === "running"
+          ? "in_progress"
+          : "pending";
+    out.push({
+      content,
+      status,
+      priority: str(o.priority),
+    });
+  }
+  return out;
+}
+
+function onCanonicalEvent(state: ThreadState, line: Json, s: Scratch): void {
+  const kind = str(line.kind);
+  if (!kind) return;
+  const parent = str(line.parent_tool_use_id);
+  switch (kind) {
+    case "turn_start": {
+      state.activity = null;
+      break;
+    }
+    case "text_delta": {
+      if (parent) break;
+      const text = str(line.text) ?? "";
+      const messageId = str(line.message_id);
+      const isFinal = line.final_block === true;
+      const open = openStreaming(state, "assistant", messageId);
+      if (isFinal) {
+        if (open) {
+          open.text = text;
+          open.streaming = false;
+          open.final = true;
+        } else if (text.trim()) {
+          const mid = messageId ?? `m${uid(state)}`;
+          push(state, {
+            kind: "assistant",
+            id: `${mid}:t${uid(state)}`,
+            turn: state.turn,
+            messageId: mid,
+            text,
+            streaming: false,
+            final: true,
+          });
+        }
+      } else if (text) {
+        if (open) {
+          open.text += text;
+        } else {
+          const mid = messageId ?? `m${uid(state)}`;
+          push(state, {
+            kind: "assistant",
+            id: `${mid}:${num(line.block_index) ?? uid(state)}`,
+            turn: state.turn,
+            messageId: mid,
+            text,
+            streaming: true,
+            final: false,
+          });
+        }
+      }
+      break;
+    }
+    case "thinking_delta": {
+      if (parent) break;
+      const thinking = str(line.thinking) ?? "";
+      const messageId = str(line.message_id);
+      const isFinal = line.final_block === true;
+      const open = openStreaming(state, "thinking", messageId);
+      if (isFinal) {
+        if (open) {
+          if (thinking) open.text = thinking;
+          open.streaming = false;
+          open.final = true;
+        } else {
+          const mid = messageId ?? `m${uid(state)}`;
+          push(state, {
+            kind: "thinking",
+            id: `${mid}:h${uid(state)}`,
+            turn: state.turn,
+            messageId: mid,
+            text: thinking,
+            streaming: false,
+            final: true,
+          });
+        }
+      } else if (thinking) {
+        if (open) {
+          open.text += thinking;
+        } else {
+          const mid = messageId ?? `m${uid(state)}`;
+          push(state, {
+            kind: "thinking",
+            id: `${mid}:${num(line.block_index) ?? uid(state)}`,
+            turn: state.turn,
+            messageId: mid,
+            text: thinking,
+            streaming: true,
+            final: false,
+          });
+        }
+      }
+      break;
+    }
+    case "tool_start": {
+      const id = str(line.tool_id);
+      if (!id) break;
+      const name = str(line.name) ?? "tool";
+      const input = obj(line.input) ?? {};
+      const tool = toolById(state, id) ?? newTool(state, id, name, input, parent);
+      tool.name = name;
+      tool.input = input;
+      tool.partialInput = "";
+      break;
+    }
+    case "tool_diff": {
+      const path = str(line.path);
+      if (!path) break;
+      const parsedHunks = hunks(line.hunks);
+      const unifiedDiff = str(line.unified_diff);
+      const toolId = str(line.tool_id);
+      const existing = toolId ? toolById(state, toolId) : undefined;
+      const existingPath = existing ? str(existing.input.file_path) ?? str(existing.input.path) : null;
+      if (existing && (!existingPath || existingPath === path)) {
+        if (!existingPath) existing.input = { ...existing.input, file_path: path };
+        if (parsedHunks && parsedHunks.length > 0) existing.patch = parsedHunks;
+        if (unifiedDiff && !existing.result) existing.result = unifiedDiff;
+      } else {
+        const diffId = toolId ? `diff:${toolId}:${path}` : `diff:${state.turn}:${path}`;
+        const tool = toolById(state, diffId) ?? newTool(state, diffId, "Edit", { file_path: path }, null);
+        tool.input = { ...tool.input, file_path: path };
+        tool.status = "ok";
+        if (parsedHunks && parsedHunks.length > 0) tool.patch = parsedHunks;
+        if (unifiedDiff) tool.result = unifiedDiff;
+      }
+      break;
+    }
+    case "tool_end": {
+      const id = str(line.tool_id);
+      if (!id) break;
+      const tool = toolById(state, id) ?? newTool(state, id, "tool", {}, parent);
+      const text = str(line.output) ?? "";
+      tool.result = text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n…` : text;
+      const isError = line.is_error === true;
+      if (!isError) tool.status = "ok";
+      else if (tool.approval?.state === "denied") tool.status = "denied";
+      else if (/interrupted/i.test(text) && text.length < 200) tool.status = "interrupted";
+      else tool.status = "error";
+      if (tool.approval?.state === "open") tool.approval.state = "void";
+      const parsedHunks = hunks(line.hunks);
+      if (parsedHunks && parsedHunks.length > 0) tool.patch = parsedHunks;
+      if (str(line.background_task_id)) tool.background = true;
+      break;
+    }
+    case "approval_request": {
+      const requestId = str(line.request_id);
+      if (!requestId) break;
+      const toolId = str(line.tool_id) ?? `req:${requestId}`;
+      const sent = obj(line.input) ?? {};
+      const hidden = typeof sent.mavi_input_hidden === "string";
+      const input = hidden ? {} : sent;
+      const tool = toolById(state, toolId) ?? newTool(state, toolId, str(line.tool_name) ?? "tool", input, null);
+      if (Object.keys(tool.input).length === 0) tool.input = input;
+      tool.approval = {
+        requestId,
+        state: "open",
+        reason: str(line.reason),
+        ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+      };
+      break;
+    }
+    case "plan_update": {
+      const entries = parsePlanEntries(line.entries);
+      if (entries.length === 0) break;
+      let existing: PlanItem | undefined;
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!;
+        if (item.turn < state.turn) break;
+        if (item.kind === "plan") {
+          existing = item;
+          break;
+        }
+      }
+      if (existing) {
+        existing.entries = entries;
+      } else {
+        push(state, {
+          kind: "plan",
+          id: `plan:${state.turn}:${uid(state)}`,
+          turn: state.turn,
+          entries,
+        });
+      }
+      break;
+    }
+    case "turn_end": {
+      onResult(
+        state,
+        {
+          subtype: line.subtype,
+          is_error: line.is_error,
+          duration_ms: line.duration_ms,
+          total_cost_usd: line.total_cost_usd,
+          mavi_history: line.history === true,
+        },
+        s,
+      );
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
@@ -625,12 +869,13 @@ function onMavi(state: ThreadState, line: Json): void {
       if (line.available === true) {
         const turns = num(line.turns) ?? 0;
         if (turns > 0) {
+          const sourceLabel = str(line.source) === "journal" ? "local history" : "Claude Code's transcript";
           push(state, {
             kind: "notice",
             id: `history:${uid(state)}`,
             turn: 0,
             tone: "info",
-            text: `Earlier in this conversation: ${turns === 1 ? "1 turn" : `${turns} turns`} from Claude Code's transcript${line.truncated === true ? ", the oldest not shown" : ""}.`,
+            text: `Earlier in this conversation: ${turns === 1 ? "1 turn" : `${turns} turns`} from ${sourceLabel}${line.truncated === true ? ", the oldest not shown" : ""}.`,
           });
         }
       } else {
@@ -684,6 +929,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
   if (!json) return;
   const s = scratchOf(state);
   const type = str(json.type) ?? "";
+  if (type === "mavi_event") return onCanonicalEvent(state, json, s);
   if (type.startsWith("mavi_")) return onMavi(state, json);
   switch (type) {
     case "stream_event":

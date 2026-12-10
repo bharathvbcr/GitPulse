@@ -413,6 +413,24 @@
               {/if}
             </div>
           {/if}
+        {:else if row.item.kind === "plan"}
+          <div class="mavi-row gp-notice" data-tone="info" role="status">
+            <div class="text-meta font-medium text-textPrimary mb-1">Plan</div>
+            <ul class="space-y-1 text-meta">
+              {#each row.item.entries as entry, i (`${row.item.id}:${i}`)}
+                <li class="flex items-start gap-1.5">
+                  {#if entry.status === "completed"}
+                    <CircleCheck size={12} class="mt-0.5 text-ok shrink-0" aria-hidden="true" />
+                  {:else if entry.status === "in_progress"}
+                    <LoaderCircle size={12} class="mt-0.5 text-accent shrink-0 animate-spin" aria-hidden="true" />
+                  {:else}
+                    <Info size={12} class="mt-0.5 text-textMuted shrink-0" aria-hidden="true" />
+                  {/if}
+                  <span class={entry.status === "completed" ? "line-through text-textMuted" : "text-textPrimary"}>{entry.content}</span>
+                </li>
+              {/each}
+            </ul>
+          </div>
         {:else if row.item.kind === "notice"}
           <div
             class="mavi-row gp-notice whitespace-pre-wrap"

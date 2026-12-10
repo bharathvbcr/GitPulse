@@ -21,11 +21,14 @@ export interface SlashCommandItem {
   readonly requiresStartPage?: boolean;
 }
 
+export type ComposerAgentKind = "claude" | "agy" | "codex" | "acp";
+
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: ComposerAgentKind;
   readonly agentLabel: string;
   readonly model: string | null;
+  readonly launcherId?: string | null;
   readonly label: string;
   readonly detail: string;
   readonly isAgentDefault?: boolean;
@@ -373,11 +376,13 @@ export function filterRepoFiles(
 
 /**
  * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * aliases/catalog, Codex, configured ACP launchers, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
+  acpLaunchers?: readonly { id: string; label: string }[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -390,6 +395,15 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
     {
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
+      isAgentDefault: true,
+    },
+    {
       id: "agy",
       agent: "agy",
       agentLabel: "Antigravity",
@@ -399,6 +413,20 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
   ];
+
+  for (const launcher of catalogs.acpLaunchers ?? []) {
+    const cleanLabel = launcher.label.trim() || launcher.id;
+    options.push({
+      id: `acp:${launcher.id}`,
+      agent: "acp",
+      agentLabel: "ACP",
+      model: null,
+      launcherId: launcher.id,
+      label: cleanLabel,
+      detail: `ACP launcher (${launcher.id})`,
+      isAgentDefault: true,
+    });
+  }
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -442,6 +470,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Antigravity model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 

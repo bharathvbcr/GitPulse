@@ -39,6 +39,522 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum cumulative decoded byte size of all inline image attachments in one turn (20 MiB).
 pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
+/// Schema version for canonical `mavi_event` timeline lines.
+pub const CANONICAL_EVENT_VERSION: u8 = 1;
+
+/// One structured diff hunk, matching `MaviHunk` on the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    /// Each line starts with `" "`, `"-"`, or `"+"`.
+    pub lines: Vec<String>,
+}
+
+/// Versioned backend-agnostic Mavi timeline event (`type: "mavi_event"`, `v: 1`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CanonicalEvent {
+    TurnStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+    },
+    TextDelta {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        final_block: bool,
+    },
+    ThinkingDelta {
+        thinking: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        final_block: bool,
+    },
+    ToolStart {
+        tool_id: String,
+        name: String,
+        #[serde(default)]
+        input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
+    },
+    ToolDiff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_id: Option<String>,
+        path: String,
+        #[serde(default)]
+        hunks: Vec<CanonicalHunk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unified_diff: Option<String>,
+    },
+    ToolEnd {
+        tool_id: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hunks: Option<Vec<CanonicalHunk>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_task_id: Option<String>,
+    },
+    ApprovalRequest {
+        request_id: String,
+        tool_id: String,
+        tool_name: String,
+        #[serde(default)]
+        input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    PlanUpdate {
+        #[serde(default)]
+        entries: Vec<Value>,
+    },
+    TurnEnd {
+        subtype: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        #[serde(default)]
+        history: bool,
+    },
+}
+
+/// Serializes a [`CanonicalEvent`] into a versioned `mavi_event` NDJSON line.
+pub(crate) fn canonical_event(event: &CanonicalEvent) -> String {
+    let mut value = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("type".into(), Value::String("mavi_event".into()));
+        obj.insert("v".into(), json!(CANONICAL_EVENT_VERSION));
+    }
+    value.to_string()
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old_part, new_part) = ranges.split_once(" +")?;
+    let parse_pair = |part: &str| -> Option<(u32, u32)> {
+        if let Some((start, count)) = part.split_once(',') {
+            Some((start.parse().ok()?, count.parse().ok()?))
+        } else {
+            Some((part.parse().ok()?, 1))
+        }
+    };
+    let (old_start, old_lines) = parse_pair(old_part)?;
+    let (new_start, new_lines) = parse_pair(new_part)?;
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+fn clean_diff_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed == "/dev/null" {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("b/")
+        .or_else(|| trimmed.strip_prefix("a/"))
+        .unwrap_or(trimmed);
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+/// Parses a unified diff string (single-file or multi-file `diff --git` / `+++`)
+/// into structured `(path, Vec<CanonicalHunk>)` entries.
+pub(crate) fn parse_unified_diff_by_file(
+    diff: &str,
+    fallback_paths: &[String],
+) -> Vec<(String, Vec<CanonicalHunk>)> {
+    let mut files: Vec<(String, Vec<CanonicalHunk>)> = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_hunks: Vec<CanonicalHunk> = Vec::new();
+    let mut current_hunk: Option<CanonicalHunk> = None;
+
+    let flush_hunk =
+        |hunk: &mut Option<CanonicalHunk>, hunks: &mut Vec<CanonicalHunk>| {
+            if let Some(h) = hunk.take() {
+                if hunks.len() < MAX_PATCH_HUNKS {
+                    hunks.push(h);
+                }
+            }
+        };
+
+    let flush_file = |path: &mut Option<String>,
+                      hunk: &mut Option<CanonicalHunk>,
+                      hunks: &mut Vec<CanonicalHunk>,
+                      out: &mut Vec<(String, Vec<CanonicalHunk>)>| {
+        flush_hunk(hunk, hunks);
+        if let Some(p) = path.take() {
+            if !hunks.is_empty() {
+                out.push((p, std::mem::take(hunks)));
+            }
+        }
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_file(&mut current_path, &mut current_hunk, &mut current_hunks, &mut files);
+            if let Some((_, rhs)) = rest.rsplit_once(" b/") {
+                current_path = clean_diff_path(rhs);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if !current_hunks.is_empty() || current_hunk.is_some() {
+                flush_file(&mut current_path, &mut current_hunk, &mut current_hunks, &mut files);
+            }
+            if let Some(p) = clean_diff_path(rest) {
+                current_path = Some(p);
+            }
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
+            flush_hunk(&mut current_hunk, &mut current_hunks);
+            if current_path.is_none() {
+                current_path = fallback_paths.first().cloned();
+            }
+            current_hunk = Some(CanonicalHunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(hunk) = current_hunk.as_mut() {
+            if line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
+                hunk.lines.push(line.to_owned());
+            }
+        }
+    }
+    flush_file(&mut current_path, &mut current_hunk, &mut current_hunks, &mut files);
+
+    // Bare +/- diff snippet with no @@ header: wrap into a synthetic hunk for the fallback path.
+    if files.is_empty() && !diff.trim().is_empty() {
+        if let Some(path) = fallback_paths.first() {
+            let lines: Vec<String> = diff
+                .lines()
+                .filter(|l| l.starts_with('+') || l.starts_with('-') || l.starts_with(' '))
+                .map(str::to_owned)
+                .collect();
+            if !lines.is_empty() {
+                let old_lines = lines.iter().filter(|l| !l.starts_with('+')).count() as u32;
+                let new_lines = lines.iter().filter(|l| !l.starts_with('-')).count() as u32;
+                files.push((
+                    path.clone(),
+                    vec![CanonicalHunk {
+                        old_start: 1,
+                        old_lines,
+                        new_start: 1,
+                        new_lines,
+                        lines,
+                    }],
+                ));
+            }
+        }
+    }
+
+    files
+}
+
+fn parse_structured_hunks(value: Option<&Value>) -> Option<Vec<CanonicalHunk>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len().min(MAX_PATCH_HUNKS));
+    for item in arr.iter().take(MAX_PATCH_HUNKS) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let lines: Vec<String> = obj
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|ls| {
+                ls.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CanonicalHunk {
+            old_start: obj.get("oldStart").and_then(Value::as_u64).unwrap_or(0) as u32,
+            old_lines: obj.get("oldLines").and_then(Value::as_u64).unwrap_or(0) as u32,
+            new_start: obj.get("newStart").and_then(Value::as_u64).unwrap_or(0) as u32,
+            new_lines: obj.get("newLines").and_then(Value::as_u64).unwrap_or(0) as u32,
+            lines,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Translates a Claude Code stream-JSON line into one or more [`CanonicalEvent`]s.
+pub(crate) fn translate_claude_line(value: &Value) -> Vec<CanonicalEvent> {
+    let mut out = Vec::new();
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+    let parent = value
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    match kind {
+        "stream_event" => {
+            let Some(event) = value.get("event") else {
+                return out;
+            };
+            let ev_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+            let block_index = event.get("index").and_then(Value::as_u64).map(|i| i as u32);
+            match ev_type {
+                "message_start" => {
+                    let msg_id = event
+                        .pointer("/message/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    out.push(CanonicalEvent::TurnStart {
+                        turn_id: msg_id,
+                        backend: Some("claude".into()),
+                    });
+                }
+                "content_block_delta" => {
+                    let Some(delta) = event.get("delta") else {
+                        return out;
+                    };
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                out.push(CanonicalEvent::TextDelta {
+                                    text: text.to_owned(),
+                                    message_id: None,
+                                    block_index,
+                                    parent_tool_use_id: parent,
+                                    final_block: false,
+                                });
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                                out.push(CanonicalEvent::ThinkingDelta {
+                                    thinking: thinking.to_owned(),
+                                    message_id: None,
+                                    block_index,
+                                    parent_tool_use_id: parent,
+                                    final_block: false,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_start" => {
+                    if let Some(block) = event.get("content_block") {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let tool_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            out.push(CanonicalEvent::ToolStart {
+                                tool_id,
+                                name,
+                                input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+                                parent_tool_use_id: parent,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            let msg_id = value
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let blocks = value
+                .pointer("/message/content")
+                .and_then(Value::as_array);
+            for (idx, block) in blocks.into_iter().flatten().enumerate() {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            out.push(CanonicalEvent::TextDelta {
+                                text: text.to_owned(),
+                                message_id: msg_id.clone(),
+                                block_index: Some(idx as u32),
+                                parent_tool_use_id: parent.clone(),
+                                final_block: true,
+                            });
+                        }
+                    }
+                    Some("thinking") | Some("redacted_thinking") => {
+                        let thinking = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        out.push(CanonicalEvent::ThinkingDelta {
+                            thinking,
+                            message_id: msg_id.clone(),
+                            block_index: Some(idx as u32),
+                            parent_tool_use_id: parent.clone(),
+                            final_block: true,
+                        });
+                    }
+                    Some("tool_use") => {
+                        let Some(tool_id) = block.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_owned();
+                        out.push(CanonicalEvent::ToolStart {
+                            tool_id: tool_id.to_owned(),
+                            name,
+                            input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+                            parent_tool_use_id: parent.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "user" => {
+            let meta = value.get("tool_use_result");
+            let hunks = parse_structured_hunks(meta.and_then(|m| m.get("structuredPatch")));
+            let file_path = meta
+                .and_then(|m| m.get("filePath").or_else(|| m.get("file_path")))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let background_task_id = meta
+                .and_then(|m| m.get("backgroundTaskId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let blocks = value
+                .pointer("/message/content")
+                .and_then(Value::as_array);
+            for block in blocks.into_iter().flatten() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(tool_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                let output = match block.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                if let (Some(path), Some(patch_hunks)) = (file_path.clone(), hunks.clone()) {
+                    out.push(CanonicalEvent::ToolDiff {
+                        tool_id: Some(tool_id.to_owned()),
+                        path,
+                        hunks: patch_hunks,
+                        unified_diff: None,
+                    });
+                }
+                out.push(CanonicalEvent::ToolEnd {
+                    tool_id: tool_id.to_owned(),
+                    is_error,
+                    output,
+                    hunks: hunks.clone(),
+                    background_task_id: background_task_id.clone(),
+                });
+            }
+        }
+        "control_request"
+            if value.pointer("/request/subtype").and_then(Value::as_str)
+                == Some("can_use_tool") =>
+        {
+            if let Some(request_id) = value.get("request_id").and_then(Value::as_str) {
+                let tool_id = value
+                    .pointer("/request/tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(request_id)
+                    .to_owned();
+                let tool_name = value
+                    .pointer("/request/tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let input = value
+                    .pointer("/request/input")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let reason = value
+                    .pointer("/request/description")
+                    .or_else(|| value.pointer("/request/decision_reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                out.push(CanonicalEvent::ApprovalRequest {
+                    request_id: request_id.to_owned(),
+                    tool_id,
+                    tool_name,
+                    input,
+                    reason,
+                });
+            }
+        }
+        "result" => {
+            let subtype = value
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let is_error = value.get("is_error").and_then(Value::as_bool) == Some(true)
+                || subtype != "success";
+            out.push(CanonicalEvent::TurnEnd {
+                subtype,
+                is_error,
+                duration_ms: value.get("duration_ms").and_then(Value::as_u64),
+                total_cost_usd: value.get("total_cost_usd").and_then(Value::as_f64),
+                backend: value
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| Some("claude".into())),
+                history: value.get("mavi_history").and_then(Value::as_bool) == Some(true),
+            });
+        }
+        _ => {}
+    }
+
+    out
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MaviAttachmentInput {
@@ -114,6 +630,16 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         .unwrap_or_default();
     let signal = match kind {
         "result" => Signal::TurnEnded,
+        "mavi_event" => match value.get("kind").and_then(Value::as_str) {
+            Some("turn_end") => Signal::TurnEnded,
+            Some("approval_request") => match value.get("request_id").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() && id.len() <= 200 => Signal::PermissionRequest {
+                    request_id: id.to_owned(),
+                },
+                _ => Signal::None,
+            },
+            _ => Signal::None,
+        },
         "control_request"
             if value.pointer("/request/subtype").and_then(Value::as_str)
                 == Some("can_use_tool") =>
@@ -962,10 +1488,20 @@ impl Pending {
         }
         let input = line
             .pointer("/request/input")
+            .or_else(|| {
+                (line.get("type").and_then(Value::as_str) == Some("mavi_event"))
+                    .then(|| line.get("input"))
+                    .flatten()
+            })
             .cloned()
             .unwrap_or_else(|| json!({}));
         let tool = line
             .pointer("/request/tool_name")
+            .or_else(|| {
+                (line.get("type").and_then(Value::as_str) == Some("mavi_event"))
+                    .then(|| line.get("tool_name"))
+                    .flatten()
+            })
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
@@ -1283,6 +1819,29 @@ pub(crate) fn slim(value: &mut Value) {
                 }
             }
         }
+        Some("mavi_event") => match value.get("kind").and_then(Value::as_str) {
+            Some("tool_end") => {
+                if let Some(Value::String(output)) = value.get_mut("output") {
+                    if let Some(cut) = cut_text(output, MAX_RESULT_TEXT) {
+                        *output = cut;
+                    }
+                }
+                if let Some(Value::Array(hunks)) = value.get_mut("hunks") {
+                    hunks.truncate(MAX_PATCH_HUNKS);
+                }
+            }
+            Some("tool_diff") => {
+                if let Some(Value::Array(hunks)) = value.get_mut("hunks") {
+                    hunks.truncate(MAX_PATCH_HUNKS);
+                }
+                if let Some(Value::String(diff)) = value.get_mut("unified_diff") {
+                    if let Some(cut) = cut_text(diff, MAX_RESULT_TEXT) {
+                        *diff = cut;
+                    }
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -1314,6 +1873,13 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
             "input".into(),
             json!({"mavi_input_hidden": why, "bytes": bytes}),
         );
+    } else if copy.get("type").and_then(Value::as_str) == Some("mavi_event") {
+        if let Some(obj) = copy.as_object_mut() {
+            obj.insert(
+                "input".into(),
+                json!({"mavi_input_hidden": why, "bytes": bytes}),
+            );
+        }
     }
     dc_redact::redact_secrets(&copy.to_string())
 }
@@ -1336,6 +1902,21 @@ pub(crate) fn prepare(line: String) -> Prepared {
         };
     };
     if value.get("type").and_then(Value::as_str) == Some("stream_event") {
+        return Prepared {
+            signal,
+            text: capped(line),
+            keep: false,
+            value: Some(value),
+            raw: None,
+        };
+    }
+    if value.get("type").and_then(Value::as_str) == Some("mavi_event")
+        && matches!(
+            value.get("kind").and_then(Value::as_str),
+            Some("text_delta" | "thinking_delta")
+        )
+        && value.get("final_block").and_then(Value::as_bool) != Some(true)
+    {
         return Prepared {
             signal,
             text: capped(line),
@@ -1995,6 +2576,133 @@ mod tests {
         assert_eq!(
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
+        );
+    }
+
+    #[test]
+    fn canonical_event_round_trips_and_classifies_signals() {
+        let delta = canonical_event(&CanonicalEvent::TextDelta {
+            text: "hello ".into(),
+            message_id: Some("m1".into()),
+            block_index: Some(0),
+            parent_tool_use_id: None,
+            final_block: false,
+        });
+        let prep_delta = prepare(delta);
+        assert!(!prep_delta.keep, "non-final text_delta is live-only");
+        assert_eq!(prep_delta.value.as_ref().unwrap()["v"], CANONICAL_EVENT_VERSION);
+
+        let final_text = canonical_event(&CanonicalEvent::TextDelta {
+            text: "hello world".into(),
+            message_id: Some("m1".into()),
+            block_index: Some(0),
+            parent_tool_use_id: None,
+            final_block: true,
+        });
+        let prep_final = prepare(final_text);
+        assert!(prep_final.keep, "final text_delta is kept for replay/journal");
+
+        let approval = canonical_event(&CanonicalEvent::ApprovalRequest {
+            request_id: "req-42".into(),
+            tool_id: "tool-42".into(),
+            tool_name: "Bash".into(),
+            input: json!({ "command": "cargo test" }),
+            reason: Some("Run tests".into()),
+        });
+        let prep_appr = prepare(approval);
+        assert_eq!(
+            prep_appr.signal,
+            Signal::PermissionRequest {
+                request_id: "req-42".into()
+            }
+        );
+        let mut pending = Pending::default();
+        assert!(pending.record("req-42", prep_appr.raw.as_ref().unwrap()));
+        let (tool, input) = pending.peek("req-42").unwrap();
+        assert_eq!(tool, "Bash");
+        assert_eq!(input["command"], "cargo test");
+
+        let end = canonical_event(&CanonicalEvent::TurnEnd {
+            subtype: "success".into(),
+            is_error: false,
+            duration_ms: Some(120),
+            total_cost_usd: Some(0.05),
+            backend: Some("codex".into()),
+            history: false,
+        });
+        let prep_end = prepare(end);
+        assert_eq!(prep_end.signal, Signal::TurnEnded);
+        assert!(prep_end.keep);
+    }
+
+    #[test]
+    fn parses_unified_diff_into_structured_hunks_by_file() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n-old\n+new\n+more\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -5 +5 @@\n-x\n+y\n";
+        let files = parse_unified_diff_by_file(diff, &[]);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "src/a.rs");
+        assert_eq!(files[0].1.len(), 1);
+        assert_eq!(files[0].1[0].old_start, 1);
+        assert_eq!(files[0].1[0].new_lines, 3);
+        assert_eq!(files[0].1[0].lines, vec![" fn a() {}", "-old", "+new", "+more"]);
+        assert_eq!(files[1].0, "src/b.rs");
+        assert_eq!(files[1].1[0].old_start, 5);
+        assert_eq!(files[1].1[0].old_lines, 1);
+    }
+
+    #[test]
+    fn translates_claude_stream_json_into_canonical_events() {
+        let delta_ev = translate_claude_line(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "Hi" }
+            }
+        }));
+        assert_eq!(
+            delta_ev,
+            vec![CanonicalEvent::TextDelta {
+                text: "Hi".into(),
+                message_id: None,
+                block_index: Some(0),
+                parent_tool_use_id: None,
+                final_block: false,
+            }]
+        );
+
+        let tool_res = translate_claude_line(&json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok", "is_error": false }]
+            },
+            "tool_use_result": {
+                "filePath": "src/app.rs",
+                "structuredPatch": [{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 2, "lines": [" a", "+b"] }]
+            }
+        }));
+        assert_eq!(tool_res.len(), 2);
+        assert!(matches!(tool_res[0], CanonicalEvent::ToolDiff { .. }));
+        assert!(matches!(tool_res[1], CanonicalEvent::ToolEnd { .. }));
+
+        let turn_end = translate_claude_line(&json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 250,
+            "total_cost_usd": 0.04
+        }));
+        assert_eq!(
+            turn_end,
+            vec![CanonicalEvent::TurnEnd {
+                subtype: "success".into(),
+                is_error: false,
+                duration_ms: Some(250),
+                total_cost_usd: Some(0.04),
+                backend: Some("claude".into()),
+                history: false,
+            }]
         );
     }
 }

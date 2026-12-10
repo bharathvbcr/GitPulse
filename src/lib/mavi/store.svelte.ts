@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,6 +191,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  launcherId?: string | null;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -580,11 +583,14 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend && options.backend !== "claude") request.backend = options.backend;
+    if (options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
+    const backend = summary.backend ?? options.backend ?? "claude";
     const now = Date.now();
     const record: ThreadRecord = {
       key: threadKey,
@@ -593,11 +599,13 @@ class MaviStore {
       target,
       mode: options.mode,
       model: options.model ?? null,
-      conversationId: null,
+      conversationId: summary.conversation_id ?? null,
       createdAt: now,
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(backend !== "claude" ? { backend } : {}),
+      ...(options.launcherId ? { launcherId: options.launcherId } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
@@ -630,16 +638,21 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend && record.backend !== "claude") base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    if (record.conversationId) {
+    const seedsTranscript =
+      Boolean(record.conversationId) || record.backend === "codex" || record.backend === "acp";
+    if (seedsTranscript) {
       // The host seeds the conversation's earlier turns from Claude Code's
-      // transcript into the new session, so the timeline is rebuilt from that
-      // replay instead of keeping this run's partial copy beside it.
+      // transcript or the local Mavi journal into the new session, so the
+      // timeline is rebuilt from that replay instead of keeping this run's
+      // partial copy beside it.
       this.timelines[key] = emptyThread();
       await this.#load(record);
     } else {
