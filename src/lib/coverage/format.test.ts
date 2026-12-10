@@ -50,4 +50,15 @@ describe("coverage format helpers", () => {
   it("renders finite above-hundred percentages as-is", () => {
     expect(formatCoveragePercent(105.42)).toBe("105.4%");
   });
+
+  it("evaluates coverageBarColor against custom pass and warn gate thresholds", () => {
+    // Numeric pass threshold (90% -> warn at 60%)
+    expect(coverageBarColor(90, 90)).toBe("#34d399");
+    expect(coverageBarColor(88.2, 90)).toBe("#fbbf24");
+    expect(coverageBarColor(59.9, 90)).toBe("#f87171");
+    // Explicit pass + warn object
+    expect(coverageBarColor(81.3, { pass: 80, warn: 60 })).toBe("#34d399");
+    expect(coverageBarColor(65, { pass: 80, warn: 60 })).toBe("#fbbf24");
+    expect(coverageBarColor(55, { pass: 80, warn: 60 })).toBe("#f87171");
+  });
 });
