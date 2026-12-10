@@ -932,6 +932,58 @@ pub fn expand_protected_home_paths(home_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `name` is a repository dotenv file (`.env` or `.env.*`) that may
+/// hold secrets and should be blocked from reads in `Contained` mode.
+///
+/// Template/documentation files (`.env.example`, `.env.sample`, `.env.template`)
+/// are intentionally excluded so agents can inspect schema placeholders.
+pub fn is_protected_dotenv_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" {
+        return true;
+    }
+    if !lower.starts_with(".env.") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    )
+}
+
+/// Discovers repository `.env` and `.env.*` files under `repo_root` (and its
+/// resolved git toplevel when `repo_root` is a subdirectory) that should be
+/// denied for reads in `Contained` mode, excluding `.env.example`,
+/// `.env.sample`, and `.env.template`.
+///
+/// Returned paths are deduplicated and sorted for deterministic sandbox rules.
+pub fn expand_protected_repo_dotenv_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let mut dirs = vec![toplevel.clone()];
+    if repo_root != toplevel {
+        dirs.push(repo_root.to_path_buf());
+    }
+    let mut paths = BTreeSet::new();
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_protected_dotenv_filename)
+                {
+                    paths.insert(path);
+                }
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
 /// Resolves the write-protected git administrative paths for a checkout (or subdir) and optional common-dir.
 pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path>) -> Vec<PathBuf> {
     let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());

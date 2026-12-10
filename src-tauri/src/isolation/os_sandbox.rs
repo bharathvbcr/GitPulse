@@ -7,7 +7,8 @@
 //!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, expand_protected_repo_dotenv_paths, resolve_git_toplevel,
+    EgressMode, IsolationSpawnSpec, SandboxOwner,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -138,6 +139,16 @@ fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
     out
 }
 
+fn collect_effective_deny_read(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = spec.deny_read.iter().map(PathBuf::from).collect();
+    if let Some(repo) = &spec.repo_root {
+        out.extend(expand_protected_repo_dotenv_paths(Path::new(repo)));
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|p| seen.insert(canonicalize_for_sandbox(p)));
+    out
+}
+
 /// Builds a macOS Seatbelt SBPL profile from an [`IsolationSpawnSpec`].
 ///
 /// Note on Threat Model: uses `(allow default)` with explicit `(deny file-write*)`
@@ -213,10 +224,11 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         sbpl.push_str(")\n");
     }
 
-    if !spec.deny_read.is_empty() {
+    let deny_read_paths = collect_effective_deny_read(spec);
+    if !deny_read_paths.is_empty() {
         sbpl.push_str("(deny file-read* file-write* file-link file-clone\n");
-        for path in &spec.deny_read {
-            let canon = canonicalize_for_sandbox(Path::new(path));
+        for path in &deny_read_paths {
+            let canon = canonicalize_for_sandbox(path);
             let escaped = escape_sbpl_string(&canon.to_string_lossy());
             sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
             sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
@@ -360,10 +372,11 @@ pub fn build_linux_bwrap_args(
 
     bwrap.extend(host_broker_mask_args(Path::new("/"), host_uid()));
 
-    // Mask protected home directories (`~/.ssh`, `~/.aws`, ...) and regular secret files,
-    // skipping nonexistent paths so bwrap never aborts on absent optional dotfiles.
-    for path in &spec.deny_read {
-        let canon = canonicalize_for_sandbox(Path::new(path));
+    // Mask protected home directories (`~/.ssh`, `~/.aws`, ...), repository `.env` files,
+    // and regular secret files, skipping nonexistent paths so bwrap never aborts on absent
+    // optional dotfiles.
+    for path in collect_effective_deny_read(spec) {
+        let canon = canonicalize_for_sandbox(&path);
         if canon.is_dir() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--tmpfs".to_owned(), s]);
@@ -660,6 +673,69 @@ mod tests {
             assert!(
                 sbpl.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))"),
                 "{mode:?} profile must deny the Keychain daemon:\n{sbpl}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_seatbelt_and_linux_bwrap_deny_repo_dotenv_files_and_allow_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh = tmp.path().join("fake-ssh");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+        ] {
+            std::fs::write(repo.join(name), "KEY=val\n").unwrap();
+        }
+
+        let spec = sample_spec(&repo, &repo.join(".git"), &ssh);
+        let env_canon = canonicalize_for_sandbox(&repo.join(".env"))
+            .to_string_lossy()
+            .into_owned();
+        let env_local_canon = canonicalize_for_sandbox(&repo.join(".env.local"))
+            .to_string_lossy()
+            .into_owned();
+
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains(&format!("(literal \"{env_canon}\")")),
+            "SBPL must deny .env:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains(&format!("(literal \"{env_local_canon}\")")),
+            "SBPL must deny .env.local:\n{sbpl}"
+        );
+        for excluded in [".env.example", ".env.sample", ".env.template"] {
+            assert!(
+                !sbpl.contains(excluded),
+                "SBPL must not deny {excluded}:\n{sbpl}"
+            );
+        }
+
+        let bwrap = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let has_devnull_mask = |target: &str| {
+            bwrap
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == target)
+        };
+        assert!(
+            has_devnull_mask(&env_canon),
+            "bwrap must mask .env with /dev/null: {bwrap:?}"
+        );
+        assert!(
+            has_devnull_mask(&env_local_canon),
+            "bwrap must mask .env.local with /dev/null: {bwrap:?}"
+        );
+        for excluded in [".env.example", ".env.sample", ".env.template"] {
+            assert!(
+                !bwrap.iter().any(|arg| arg.contains(excluded)),
+                "bwrap must not mask {excluded}: {bwrap:?}"
             );
         }
     }
