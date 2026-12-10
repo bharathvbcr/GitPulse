@@ -232,6 +232,20 @@ pub fn view(repo_path: &str) -> TaskView {
     view_filtered(repo_path, None)
 }
 
+/// Active leases for a repository, without loading evidence, gaps, or runs.
+///
+/// Lease checks during stale-worktree scans and cleanup sweeps only need
+/// `task_leases`; avoiding the other tables keeps those sweeps proportional to
+/// active leases rather than historical evidence/gap/run volume. Returns an
+/// empty list when the store is absent and `Err` when opening or querying
+/// fails, so callers can fail closed.
+pub fn leases(repo_path: &str) -> Result<Vec<TaskLease>, String> {
+    let Some(store) = open(repo_path)? else {
+        return Ok(Vec::new());
+    };
+    read_leases(&store)
+}
+
 /// Like [`view`], optionally filtering evidence / gaps / runs by task id.
 pub fn view_filtered(repo_path: &str, task_id: Option<&str>) -> TaskView {
     let path = store_path(repo_path).display().to_string();
@@ -245,16 +259,12 @@ pub fn view_filtered(repo_path: &str, task_id: Option<&str>) -> TaskView {
     }
 }
 
-fn read_view(
-    store: &dc_store::Store,
-    path: String,
-    task_id: Option<&str>,
-) -> Result<TaskView, String> {
+fn read_leases(store: &dc_store::Store) -> Result<Vec<TaskLease>, String> {
     // `observe_leases` judges expiry in memory and never writes, which a
     // read-only handle requires. A lapsed lease is left as it is and not
     // listed (it is no longer held); one whose expiry cannot be read is listed
     // with that text, for its row alone.
-    let leases = store
+    Ok(store
         .observe_leases()
         .map_err(|e| format!("{e}"))?
         .into_iter()
@@ -272,7 +282,15 @@ fn read_view(
                 _ => None,
             },
         })
-        .collect();
+        .collect())
+}
+
+fn read_view(
+    store: &dc_store::Store,
+    path: String,
+    task_id: Option<&str>,
+) -> Result<TaskView, String> {
+    let leases = read_leases(store)?;
 
     let (evidence_rows, evidence_truncated) = store
         .evidence_list(task_id)
@@ -1002,5 +1020,76 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(&db, permissions).unwrap();
+    }
+
+    #[test]
+    fn leases_returns_empty_for_absent_store_and_err_for_corrupt_store() {
+        let absent = tempfile::tempdir().unwrap();
+        assert!(leases(absent.path().to_str().unwrap()).unwrap().is_empty());
+
+        let broken = tempfile::tempdir().unwrap();
+        let broken_repo = broken.path().to_str().unwrap();
+        let broken_db = store_path(broken_repo);
+        std::fs::create_dir_all(broken_db.parent().unwrap()).unwrap();
+        std::fs::write(&broken_db, b"not a sqlite database").unwrap();
+        assert!(leases(broken_repo).is_err());
+    }
+
+    #[test]
+    fn leases_filters_expired_keeps_live_and_bad_expiry_and_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(dc_store::Store::open(&db).unwrap());
+        lease_row(&db, "live", Some("2999-01-01T00:00:00Z"));
+        lease_row(&db, "lapsed", Some("2001-01-01T00:00:00Z"));
+        lease_row(&db, "garbled", Some("sometime next week"));
+        lease_row(&db, "forever", None);
+
+        let active = leases(repo).unwrap();
+        let listed: Vec<(&str, Option<&str>)> = active
+            .iter()
+            .map(|l| (l.task_id.as_str(), l.expiry_error.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("forever", None),
+                ("garbled", Some("sometime next week")),
+                ("live", None),
+            ]
+        );
+        // Read-only: the lapsed lease row is not swept in place.
+        assert_eq!(lease_status(&db, "lapsed"), "active");
+    }
+
+    #[test]
+    fn leases_does_not_query_evidence_gaps_or_verification_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(dc_store::Store::open(&db).unwrap());
+        lease_row(&db, "live", Some("2999-01-01T00:00:00Z"));
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE evidence;
+                 DROP TABLE gaps;
+                 DROP TABLE verification_runs;",
+            )
+            .unwrap();
+
+        let active = leases(repo).expect("leases should only read task_leases");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].task_id, "live");
+
+        let v = view(repo);
+        assert!(!v.available);
+        assert!(
+            !v.error.is_empty(),
+            "view must fail when evidence/gaps/runs tables are missing"
+        );
     }
 }

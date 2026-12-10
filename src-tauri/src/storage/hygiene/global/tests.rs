@@ -4609,3 +4609,41 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+#[test]
+fn leases_clear_reads_task_leases_without_evidence_gaps_or_runs_tables() {
+    let (_temp, _cleaner, code) = fixture();
+    let worktree = repo(&code, "lane");
+    let path = worktree.to_str().unwrap();
+    let db = crate::tasks::store_path(path);
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(dc_store::Store::open(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO task_leases (id, task_id, owner, lease_token, status, branch, created_at, expires_at)
+             VALUES ('l-1', 'TASK-1', 'agent', 'token', 'active', 'feature', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z');
+             DROP TABLE evidence;
+             DROP TABLE gaps;
+             DROP TABLE verification_runs;",
+        )
+        .unwrap();
+
+    let view = crate::tasks::view(path);
+    assert!(!view.available);
+    assert!(
+        !view.error.is_empty(),
+        "tasks::view must fail when evidence/gaps/runs tables are dropped"
+    );
+
+    super::leases_clear(path, Some(Some("other")))
+        .expect("non-matching branch lease should allow cleanup without reading other tables");
+
+    let err = super::leases_clear(path, Some(Some("feature")))
+        .expect_err("matching branch lease should block cleanup");
+    assert_eq!(err.message(), "Repository has active task leases");
+
+    let err =
+        super::leases_clear(path, None).expect_err("repo-wide check should see the active lease");
+    assert_eq!(err.message(), "Repository has active task leases");
+}
