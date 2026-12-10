@@ -252,6 +252,58 @@ impl Gate {
     where
         F: FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static,
     {
+        self.run_with_options(key, wait, false, work)
+    }
+
+    /// Like [`run`], but bypasses the completed/incomplete minimum interval
+    /// when no pass is currently in flight. A pass already in flight is still
+    /// joined so two passes never race on the same key.
+    pub fn run_forced<F>(&self, key: &str, wait: Duration, work: F) -> CatchUp
+    where
+        F: FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static,
+    {
+        self.run_with_options(key, wait, true, work)
+    }
+
+    /// Schedules a bounded, coalesced pass on a background worker without
+    /// waiting for it to finish. Returns `true` if a new worker was started,
+    /// or `false` if a pass is already in flight, the minimum interval has not
+    /// elapsed, or spawning failed.
+    pub fn trigger<F>(&self, key: &str, wait: Duration, work: F) -> bool
+    where
+        F: FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static,
+    {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = slots.entry(key.to_string()).or_default();
+        if slot.running.is_some() {
+            return false;
+        }
+        if let Some(last) = &slot.last {
+            let interval = self.intervals.after(&last.result, slot.incomplete_streak);
+            if (self.clock)().saturating_duration_since(last.at) < interval {
+                return false;
+            }
+        }
+        let flight = Arc::new(Flight {
+            done: Mutex::new(None),
+            ready: Condvar::new(),
+            progress: Progress::default(),
+        });
+        if let Err(error) = spawn(&self.slots, &self.clock, key, &flight, wait, work) {
+            log::warn!(target: "ingest", "background catch-up could not start for {key}: {error}");
+            return false;
+        }
+        slot.running = Some(flight);
+        true
+    }
+
+    fn run_with_options<F>(&self, key: &str, wait: Duration, force: bool, work: F) -> CatchUp
+    where
+        F: FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static,
+    {
         let started = Instant::now();
         let flight = {
             let mut slots = self
@@ -259,7 +311,7 @@ impl Gate {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let slot = slots.entry(key.to_string()).or_default();
-            if slot.running.is_none() {
+            if !force && slot.running.is_none() {
                 if let Some(last) = &slot.last {
                     let interval = self.intervals.after(&last.result, slot.incomplete_streak);
                     if (self.clock)().saturating_duration_since(last.at) < interval {
@@ -772,5 +824,153 @@ mod tests {
         advance(1);
         pass(false);
         assert_eq!(count(), 9);
+    }
+
+    #[test]
+    fn run_forced_bypasses_completed_interval_when_idle() {
+        let (clock, _offset) = manual_clock();
+        let gate = Gate::with_clock(quick(), clock);
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let counted = Arc::clone(&runs);
+        let first = gate.run("/repo", Duration::from_secs(5), move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            CatchUp {
+                recorded: n as i64,
+                ..CatchUp::default()
+            }
+        });
+        assert_eq!(first.recorded, 1);
+
+        // Normal run inside the 60s interval returns cached result.
+        let counted = Arc::clone(&runs);
+        let cached = gate.run("/repo", Duration::from_secs(5), move |_, _| {
+            counted.fetch_add(100, Ordering::SeqCst);
+            CatchUp::default()
+        });
+        assert_eq!(cached.recorded, 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Forced run inside the 60s interval bypasses cache and starts a new pass.
+        let counted = Arc::clone(&runs);
+        let forced = gate.run_forced("/repo", Duration::from_secs(5), move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            CatchUp {
+                recorded: n as i64,
+                ..CatchUp::default()
+            }
+        });
+        assert_eq!(forced.recorded, 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn run_forced_still_joins_an_in_flight_pass() {
+        let gate = Arc::new(Gate::new(quick()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let counted = Arc::clone(&runs);
+        let first = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                gate.run("/repo", Duration::from_secs(10), move |_, _| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    hold.recv().ok();
+                    CatchUp {
+                        recorded: 11,
+                        ..CatchUp::default()
+                    }
+                })
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let forced_joiner = {
+            let gate = Arc::clone(&gate);
+            let counted = Arc::clone(&runs);
+            std::thread::spawn(move || {
+                gate.run_forced("/repo", Duration::from_secs(10), move |_, _| {
+                    counted.fetch_add(100, Ordering::SeqCst);
+                    CatchUp::default()
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().recorded, 11);
+        assert_eq!(forced_joiner.join().unwrap().recorded, 11);
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "forced caller must join in-flight pass"
+        );
+    }
+
+    #[test]
+    fn trigger_schedules_non_blocking_pass_and_coalesces_duplicates() {
+        let (clock, offset) = manual_clock();
+        let gate = Gate::with_clock(quick(), clock);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let counted = Arc::clone(&runs);
+        let started = gate.trigger("/repo", Duration::from_secs(10), move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            hold.recv().ok();
+            let _ = done_tx.send(());
+            CatchUp {
+                recorded: 5,
+                ..CatchUp::default()
+            }
+        });
+        assert!(started, "first trigger must schedule work");
+
+        // Second trigger while in flight is coalesced.
+        let counted = Arc::clone(&runs);
+        let dup_in_flight = gate.trigger("/repo", Duration::from_secs(10), move |_, _| {
+            counted.fetch_add(100, Ordering::SeqCst);
+            CatchUp::default()
+        });
+        assert!(!dup_in_flight, "trigger while in flight must coalesce");
+
+        release.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background worker finished");
+
+        // Wait until the worker clears slot.running and records slot.last.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = gate.run("/repo", Duration::from_secs(1), |_, _| CatchUp {
+                recorded: -1,
+                ..CatchUp::default()
+            });
+            if result.recorded == 5 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Trigger inside the completed interval is coalesced.
+        let dup_interval = gate.trigger("/repo", Duration::from_secs(5), |_, _| CatchUp::default());
+        assert!(!dup_interval, "trigger inside interval must coalesce");
+
+        // After interval elapses, trigger starts a new pass.
+        *offset.lock().unwrap() += Duration::from_secs(60);
+        let (done2_tx, done2_rx) = std::sync::mpsc::channel::<()>();
+        let counted = Arc::clone(&runs);
+        let after_interval = gate.trigger("/repo", Duration::from_secs(5), move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = done2_tx.send(());
+            CatchUp::default()
+        });
+        assert!(after_interval);
+        done2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second background worker finished");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 }

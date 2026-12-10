@@ -1682,6 +1682,29 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Triggers an asynchronous, coalesced catch-up when a `TurnEnd` hook arrives
+/// for a trusted repository. Untrusted repositories and `TurnStart` events
+/// never trigger catch-up.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn maybe_trigger_turn_end_catch_up(event: TurnEvent, root: &str) -> bool {
+    maybe_trigger_turn_end_catch_up_with(event, root, crate::ingest::trigger_catch_up_coalesced)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn maybe_trigger_turn_end_catch_up_with(
+    event: TurnEvent,
+    root: &str,
+    trigger: impl FnOnce(&str) -> bool,
+) -> bool {
+    if event != TurnEvent::TurnEnd {
+        return false;
+    }
+    if crate::repository_trust::require(Path::new(root)).is_err() {
+        return false;
+    }
+    trigger(root)
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
@@ -1765,6 +1788,10 @@ pub(crate) fn serve_turn_checkpoint_with(
         }),
         cfg.now_ms,
     );
+    // Schedule an asynchronous, coalesced catch-up after TurnEnd so newly
+    // finished agent transcripts are ingested and announced via `ledger-appended`
+    // without blocking the hook reply.
+    let _ = maybe_trigger_turn_end_catch_up(event, &root);
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }
 
