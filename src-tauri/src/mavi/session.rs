@@ -3256,6 +3256,7 @@ done
             program: script,
             args: vec![],
             cwd: root.clone(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
