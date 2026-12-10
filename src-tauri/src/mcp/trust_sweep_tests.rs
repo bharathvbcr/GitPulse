@@ -209,6 +209,15 @@ fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independen
 #[test]
 fn every_write_tool_is_refused_for_an_inert_repository() {
     let _profile = board_profile();
+    let serial = crate::test_support::env::env_serial();
+    let cfg_dir = tempfile::tempdir().expect("cfg dir");
+    let tools_json = cfg_dir.path().join("tools.json");
+    std::fs::write(&tools_json, r#"{"version":1,"mcp":{"coverage_run":true}}"#)
+        .expect("write tools.json");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+        .invalidating(crate::tool_config::invalidate_cache);
+
     let inert = inert();
     let mut admitted = Vec::new();
     for tool in advertised(false) {

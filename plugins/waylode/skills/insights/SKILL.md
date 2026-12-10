@@ -11,7 +11,7 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **86 canonical tools** (**74 `waylode_*`** + **12 `devmap_*`**) and **4 MCP Prompts** (**46** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **74 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **90 canonical tools** (**78 `waylode_*`** + **12 `devmap_*`**) and **5 MCP Prompts** (**49** read-only tools with `readOnlyHint: true`, and **41** mutating tools — **34** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **78 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
 Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
 
@@ -38,8 +38,11 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`clean`, `conflict` with paths, `unknown`; `truncated` above 64 pairs) |
 | `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
-| `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |
+| `waylode_provenance` | Verification freshness and local ledger coverage baseline for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`, `coverage`) |
 | `waylode_landed` | Whether a commit reached a base (`ff`, `merge`, `squash`, `rebase`, `tree`, `reverted`, `landed_at`) |
+| `waylode_coverage_report` | Local coverage scan without running tests: overall & per-language totals, planned `suggested_commands`, toolchain readiness, artifact freshness, uncovered file gaps, and ledger baseline delta (see `waylode:coverage`) |
+| `waylode_coverage_file` | Per-line hit counts and collapsed `missed_ranges` for one repo-relative file (see `waylode:coverage`) |
+| `waylode_coverage_diff` | Changed-line coverage delta intersecting `git diff` added/modified lines with local coverage artifacts and ledger baselines (see `waylode:coverage`) |
 | `waylode_turn_checkpoints` | Read-only list of per-turn worktree snapshots or bounded patch by `id` |
 | `waylode_host_load` | Host load tier, binding resource, `defer_background`, `recommended_max_workers`, and governor relief state (see `waylode:load`) |
 | `waylode_awake_status` | Host-wide Keep Awake state (macOS): session, lid/battery/thermal readings, sudoers and LaunchAgent backstop readiness, waiting audio outputs, throttled browsers; `repo_path` optional and ignored |
@@ -80,6 +83,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_session_teardown` | destructive | Safely wind down single or idle repo sessions, stop managed runs, deregister peers, and release lanes (`dry_run: true` first) |
 | `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS) |
 | `waylode_awake_session` | write | Start, extend, or end the running app's host-wide Keep Awake session (`action`: `start`/`extend`/`end`, optional `duration_secs`, `auto_agents`, `screen_awake`) over its single-instance mailbox; macOS only, refused when Waylode is not running or while the `awake` tool family is off (the default), and not repository-scoped |
+| `waylode_coverage_run` | write | Execute one planner-generated command from `CoverageFamilyStatus.suggested_commands` with bounded timeout, rescan artifacts, and persist a local ledger coverage snapshot; requires explicit repository trust, `harness::guard_command`, clear host load, and `"mcp": {"coverage_run": true}` in `tools.json` (off by default; see `waylode:coverage`) |
 
 ### MCP Prompts (user-invocable templates)
 
@@ -89,6 +93,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_collision_triage` | `repo_path` | `collisions` — triage overlapping dirty files across worktrees and shared checkouts |
 | `waylode_handoff` | `repo_path` | `context`, `changes` — summarize a worktree's in-flight state for the next agent or human |
 | `waylode_session_brief` | `repo_path` | `insights` — full repository snapshot with unavailable facets called out explicitly |
+| `waylode_coverage_brief` | `repo_path` | `coverage` — local coverage totals, artifact freshness, uncovered gaps, and ledger baseline delta |
 
 ## Host load
 
@@ -106,9 +111,9 @@ waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --co
 waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
 printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
 waylode-mcp read waylode://server/manifest    # resources and URI templates
-waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast, coverage
 # Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
-#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}, waylode://coverage{+repo_path}
 ```
 
 `call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin.

@@ -34,6 +34,7 @@ pub mod bindings;
 mod blob_id;
 mod cap;
 mod consolidated;
+pub mod coverage;
 pub mod freshness;
 pub mod ids;
 pub mod land_identity;
@@ -233,6 +234,23 @@ CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS coverage_snapshots (
+  id                 INTEGER PRIMARY KEY,
+  repo_path          TEXT NOT NULL,
+  commit_sha         TEXT NOT NULL,
+  overall_found      INTEGER NOT NULL,
+  overall_hit        INTEGER NOT NULL,
+  overall_percentage REAL NOT NULL,
+  languages_json     TEXT NOT NULL,
+  artifacts_count    INTEGER NOT NULL,
+  stale_files        INTEGER NOT NULL DEFAULT 0,
+  truncated          INTEGER NOT NULL DEFAULT 0,
+  recorded_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_snapshots_repo_commit
+  ON coverage_snapshots(repo_path, commit_sha, id DESC);
+CREATE INDEX IF NOT EXISTS idx_coverage_snapshots_repo_latest
+  ON coverage_snapshots(repo_path, id DESC);
 "#;
 
 /// This build's event schema version, written into every row.

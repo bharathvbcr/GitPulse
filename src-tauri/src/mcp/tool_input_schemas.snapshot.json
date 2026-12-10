@@ -2033,6 +2033,150 @@
     ],
     "type": "object"
   },
+  "waylode_coverage_diff": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base Git ref or commit SHA to diff against (when omitted, diffs working tree against HEAD) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head_ref": {
+        "description": "Optional head Git ref or commit SHA (requires base_ref; computes merge-base diff base_ref...head_ref) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "max_files": {
+        "description": "Maximum changed file entries to return (default 200, max 1000)",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "paths": {
+        "description": "Optional repo-relative paths to restrict the git diff (each item at most 1024 bytes)",
+        "items": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_coverage_file": {
+    "additionalProperties": false,
+    "properties": {
+      "file_path": {
+        "description": "Repository-relative file path to inspect (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "max_lines": {
+        "description": "Maximum line hit entries to return (default 500, max 5000)",
+        "maximum": 5000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "uncovered_only": {
+        "description": "Return only lines with 0 hits (default false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo_path",
+      "file_path"
+    ],
+    "type": "object"
+  },
+  "waylode_coverage_report": {
+    "additionalProperties": false,
+    "properties": {
+      "family": {
+        "description": "Optional language family filter (e.g. 'rust', 'js', 'python', 'go') (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "include_covered": {
+        "description": "Include 100%-covered files in the file list (default true; set false to list only files with missed lines)",
+        "type": "boolean"
+      },
+      "language": {
+        "description": "Optional language name filter (case-insensitive, e.g. 'Rust', 'TypeScript') (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "max_files": {
+        "description": "Maximum file summary entries to return (default 200, max 1000)",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_coverage_run": {
+    "additionalProperties": false,
+    "properties": {
+      "command": {
+        "description": "Optional exact command string from CoverageFamilyStatus.suggested_commands (arbitrary shell strings are rejected) (at most 1024 characters)",
+        "maxLength": 1024,
+        "minLength": 1,
+        "type": "string"
+      },
+      "family": {
+        "description": "Optional coverage family to run (e.g. 'rust', 'js', 'python', 'go') (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "timeout_secs": {
+        "description": "Bounded execution timeout in seconds (default 180, max 600)",
+        "maximum": 600,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_delete_task": {
     "additionalProperties": false,
     "properties": {

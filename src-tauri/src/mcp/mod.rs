@@ -46,6 +46,7 @@ mod adversarial_probe_tests;
 mod adversarial_tests;
 mod budget;
 pub mod complete;
+mod coverage_tools;
 pub mod devmap_parity;
 #[cfg(test)]
 mod git_argv_injection_tests;
@@ -2519,6 +2520,88 @@ tool_args! {
             "Optional repository path (ignored; Keep Awake is host-wide)",
             1,
             4096,
+        ),
+    }
+}
+
+tool_args! {
+    struct CoverageReportArgs {
+        repo_path: String = repo_spec(),
+        family: Option<String> = Spec::chars(
+            "Optional language family filter (e.g. 'rust', 'js', 'python', 'go')",
+            1,
+            64,
+        ),
+        language: Option<String> = Spec::chars(
+            "Optional language name filter (case-insensitive, e.g. 'Rust', 'TypeScript')",
+            1,
+            64,
+        ),
+        max_files: Option<usize> = Spec::int(
+            "Maximum file summary entries to return (default 200, max 1000)",
+            1,
+            coverage_tools::MAX_FILES_CAP as u64,
+        ),
+        include_covered: Option<bool> = Spec::flag(
+            "Include 100%-covered files in the file list (default true; set false to list only files with missed lines)",
+        ),
+    }
+}
+
+tool_args! {
+    struct CoverageFileArgs {
+        repo_path: String = repo_spec(),
+        file_path: String = path_spec("Repository-relative file path to inspect"),
+        uncovered_only: Option<bool> = Spec::flag(
+            "Return only lines with 0 hits (default false)",
+        ),
+        max_lines: Option<usize> = Spec::int(
+            "Maximum line hit entries to return (default 500, max 5000)",
+            1,
+            coverage_tools::MAX_LINES_CAP as u64,
+        ),
+    }
+}
+
+tool_args! {
+    struct CoverageDiffArgs {
+        repo_path: String = repo_spec(),
+        base_ref: Option<String> = path_spec(
+            "Optional base Git ref or commit SHA to diff against (when omitted, diffs working tree against HEAD)",
+        ),
+        head_ref: Option<String> = path_spec(
+            "Optional head Git ref or commit SHA (requires base_ref; computes merge-base diff base_ref...head_ref)",
+        ),
+        paths: Option<Vec<String>> = Spec::bytes_array(
+            "Optional repo-relative paths to restrict the git diff",
+            256,
+            1024,
+        ),
+        max_files: Option<usize> = Spec::int(
+            "Maximum changed file entries to return (default 200, max 1000)",
+            1,
+            coverage_tools::MAX_FILES_CAP as u64,
+        ),
+    }
+}
+
+tool_args! {
+    struct CoverageRunArgs {
+        repo_path: String = repo_spec(),
+        family: Option<String> = Spec::chars(
+            "Optional coverage family to run (e.g. 'rust', 'js', 'python', 'go')",
+            1,
+            64,
+        ),
+        command: Option<String> = Spec::chars(
+            "Optional exact command string from CoverageFamilyStatus.suggested_commands (arbitrary shell strings are rejected)",
+            1,
+            1024,
+        ),
+        timeout_secs: Option<u64> = Spec::int(
+            "Bounded execution timeout in seconds (default 180, max 600)",
+            1,
+            coverage_tools::MAX_RUN_TIMEOUT_SECS,
         ),
     }
 }
@@ -5106,7 +5189,8 @@ fn build_tools() -> Vec<Value> {
                     "merge_base": { "type": ["string", "null"] },
                     "ahead": { "type": ["integer", "null"] },
                     "behind": { "type": ["integer", "null"] },
-                    "base_relation_reason": { "type": "string" }
+                    "base_relation_reason": { "type": "string" },
+                    "coverage": { "type": ["object", "null"] }
                 },
                 "required": [
                     "commit_sha", "distance", "confidence", "is_fresh", "unmeasured_reason",
@@ -5176,6 +5260,156 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_coverage_report",
+            "Repository coverage report",
+            "Scan local coverage artifacts for the repository without executing tests. Returns overall and per-language totals, detected families with planner-generated suggested_commands and toolchain readiness, artifact freshness/staleness diagnostics, bounded file summaries sorted by uncovered gaps, and the latest local ledger baseline delta.",
+            CoverageReportArgs::properties(),
+            &CoverageReportArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "overall": { "type": "object" },
+                    "families": { "type": "array", "items": { "type": "object" } },
+                    "languages": { "type": "array", "items": { "type": "object" } },
+                    "artifacts": { "type": "array", "items": { "type": "object" } },
+                    "artifacts_parsed": { "type": "integer", "minimum": 0 },
+                    "files": { "type": "array", "items": { "type": "object" } },
+                    "files_total": { "type": "integer", "minimum": 0 },
+                    "files_returned": { "type": "integer", "minimum": 0 },
+                    "files_truncated": { "type": "boolean" },
+                    "truncated": { "type": "boolean" },
+                    "limit_notices": { "type": "array", "items": { "type": "object" } },
+                    "has_stale_artifacts": { "type": "boolean" },
+                    "stale_files_total": { "type": "integer", "minimum": 0 },
+                    "unresolved_files_total": { "type": "integer", "minimum": 0 },
+                    "lines_past_eof_total": { "type": "integer", "minimum": 0 },
+                    "baseline": { "type": ["object", "null"] },
+                    "delta_from_baseline": { "type": ["number", "null"] }
+                },
+                "required": [
+                    "ok", "repo_path", "overall", "families", "languages", "artifacts",
+                    "artifacts_parsed", "files", "files_total", "files_returned",
+                    "files_truncated", "truncated", "limit_notices", "has_stale_artifacts",
+                    "stale_files_total", "unresolved_files_total", "lines_past_eof_total",
+                    "baseline", "delta_from_baseline"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_coverage_file",
+            "Per-file coverage lines",
+            "Read per-line coverage hits and contiguous uncovered line ranges for one repository-relative file from local coverage artifacts without running tests. Preserves scan truncation flags so missing lines on a truncated scan are never misread as uncovered.",
+            CoverageFileArgs::properties(),
+            &CoverageFileArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "path": { "type": "string" },
+                    "language": { "type": "string" },
+                    "color_hex": { "type": "string" },
+                    "totals": { "type": "object" },
+                    "lines": { "type": "array", "items": { "type": "object" } },
+                    "lines_total": { "type": "integer", "minimum": 0 },
+                    "lines_returned": { "type": "integer", "minimum": 0 },
+                    "lines_truncated": { "type": "boolean" },
+                    "missed_ranges": { "type": "array", "items": { "type": "array" } },
+                    "missed_ranges_truncated": { "type": "boolean" },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": [
+                    "ok", "repo_path", "path", "language", "color_hex", "totals",
+                    "lines", "lines_total", "lines_returned", "lines_truncated",
+                    "missed_ranges", "missed_ranges_truncated", "truncated"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_coverage_diff",
+            "Changed-line coverage delta",
+            "Compute added and modified line numbers from git diff (against base_ref or working tree) and intersect them with local coverage artifacts to report changed-line coverage percentages, uncovered diff ranges, stale/truncated scan flags, and delta against the local ledger baseline.",
+            CoverageDiffArgs::properties(),
+            &CoverageDiffArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "base_ref": { "type": ["string", "null"] },
+                    "head_ref": { "type": ["string", "null"] },
+                    "unborn_head": { "type": "boolean" },
+                    "overall": { "type": "object" },
+                    "repo_overall": { "type": "object" },
+                    "artifacts_parsed": { "type": "integer", "minimum": 0 },
+                    "files": { "type": "array", "items": { "type": "object" } },
+                    "files_total": { "type": "integer", "minimum": 0 },
+                    "files_returned": { "type": "integer", "minimum": 0 },
+                    "files_truncated": { "type": "boolean" },
+                    "truncated": { "type": "boolean" },
+                    "limit_notices": { "type": "array", "items": { "type": "object" } },
+                    "has_stale_artifacts": { "type": "boolean" },
+                    "stale_files_total": { "type": "integer", "minimum": 0 },
+                    "unresolved_files_total": { "type": "integer", "minimum": 0 },
+                    "lines_past_eof_total": { "type": "integer", "minimum": 0 },
+                    "baseline": { "type": ["object", "null"] },
+                    "baseline_delta_pct": { "type": ["number", "null"] }
+                },
+                "required": [
+                    "ok", "repo_path", "base_ref", "head_ref", "unborn_head", "overall",
+                    "repo_overall", "artifacts_parsed", "files", "files_total",
+                    "files_returned", "files_truncated", "truncated", "limit_notices",
+                    "has_stale_artifacts", "stale_files_total", "unresolved_files_total",
+                    "lines_past_eof_total", "baseline", "baseline_delta_pct"
+                ]
+            }),
+        ),
+        mutating_tool(
+            "waylode_coverage_run",
+            "Run planned coverage command",
+            "Execute a repository-planned coverage command from CoverageFamilyStatus.suggested_commands with a bounded timeout, immediately rescan local coverage artifacts, and record a local ledger baseline snapshot on success. Refused until \"mcp\": {\"coverage_run\": true} is enabled in tools.json, requires explicit repository trust and harness::guard_command approval, rejects arbitrary shell strings, and defers cleanly under high host load.",
+            CoverageRunArgs::properties(),
+            &CoverageRunArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "executed": { "type": "boolean" },
+                    "deferred": { "type": "boolean" },
+                    "retry_after_ms": { "type": "integer", "minimum": 0 },
+                    "tier": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "family": { "type": "string" },
+                    "command": { "type": "string" },
+                    "tool_ready": { "type": "boolean" },
+                    "tool_detail": { "type": "string" },
+                    "setup_commands": { "type": "array", "items": { "type": "string" } },
+                    "exit_code": { "type": ["integer", "null"] },
+                    "partial": { "type": "boolean" },
+                    "truncated": { "type": "boolean" },
+                    "overall": { "type": "object" },
+                    "languages": { "type": "array", "items": { "type": "object" } },
+                    "artifacts": { "type": "array", "items": { "type": "object" } },
+                    "artifacts_parsed": { "type": "integer", "minimum": 0 },
+                    "has_stale_artifacts": { "type": "boolean" },
+                    "stale_files_total": { "type": "integer", "minimum": 0 },
+                    "unresolved_files_total": { "type": "integer", "minimum": 0 },
+                    "lines_past_eof_total": { "type": "integer", "minimum": 0 },
+                    "limit_notices": { "type": "array", "items": { "type": "object" } },
+                    "snapshot_recorded": { "type": "boolean" },
+                    "snapshot": { "type": ["object", "null"] },
+                    "snapshot_error": { "type": ["string", "null"] },
+                    "stdout_tail": { "type": "string" },
+                    "stderr_tail": { "type": "string" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "executed", "deferred", "repo_path"]
+            }),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5200,7 +5434,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (90 canonical tools by default: 78 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_coverage_report, waylode_coverage_file, waylode_coverage_diff, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), coverage execution (waylode_coverage_run, refused until \"mcp\": {\"coverage_run\": true} is enabled in tools.json), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; verify changed-line coverage with waylode_coverage_diff; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources (including waylode://coverage{+repo_path}); waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7328,11 +7562,44 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // "looked and found nothing".
             crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            Ok(json!(crate::engine::provenance::compute_freshness(
+            let freshness = crate::engine::provenance::compute_freshness(
                 &a.repo_path,
                 &a.commit_sha,
-                a.base_branch.as_deref()
-            )))
+                a.base_branch.as_deref(),
+            );
+            let mut payload = json!(freshness);
+            if let Some(obj) = payload.as_object_mut() {
+                let commit_snapshot = crate::ledger::coverage::snapshot_for_commit_readonly(
+                    &a.repo_path,
+                    &freshness.commit_sha,
+                )
+                .ok()
+                .flatten();
+                let latest_snapshot =
+                    crate::ledger::coverage::latest_snapshot_readonly(&a.repo_path)
+                        .ok()
+                        .flatten();
+                let coverage_val = match (commit_snapshot, latest_snapshot) {
+                    (Some(snap), latest) => {
+                        let delta_vs_latest = latest.as_ref().map(|l| {
+                            ((snap.overall_percentage - l.overall_percentage) * 10.0).round() / 10.0
+                        });
+                        json!({
+                            "snapshot": snap,
+                            "latest_baseline": latest,
+                            "delta_vs_latest": delta_vs_latest,
+                        })
+                    }
+                    (None, Some(latest)) => json!({
+                        "snapshot": Value::Null,
+                        "latest_baseline": latest,
+                        "delta_vs_latest": Value::Null,
+                    }),
+                    (None, None) => Value::Null,
+                };
+                obj.insert("coverage".to_string(), coverage_val);
+            }
+            Ok(payload)
         }
         "waylode_landed" => {
             let a: LandedArgs = parse(name, arguments)?;
@@ -7394,6 +7661,44 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 };
                 owner.awake_session(&req, std::time::Duration::from_secs(25))
             }
+        }
+        "waylode_coverage_report" => {
+            let a: CoverageReportArgs = parse(name, arguments)?;
+            coverage_tools::coverage_report_document(
+                &a.repo_path,
+                a.family.as_deref(),
+                a.language.as_deref(),
+                a.max_files,
+                a.include_covered,
+            )
+        }
+        "waylode_coverage_file" => {
+            let a: CoverageFileArgs = parse(name, arguments)?;
+            coverage_tools::coverage_file_document(
+                &a.repo_path,
+                &a.file_path,
+                a.uncovered_only,
+                a.max_lines,
+            )
+        }
+        "waylode_coverage_diff" => {
+            let a: CoverageDiffArgs = parse(name, arguments)?;
+            coverage_tools::coverage_diff_document(
+                &a.repo_path,
+                a.base_ref.as_deref(),
+                a.head_ref.as_deref(),
+                a.paths.as_deref(),
+                a.max_files,
+            )
+        }
+        "waylode_coverage_run" => {
+            let a: CoverageRunArgs = parse(name, arguments)?;
+            coverage_tools::coverage_run(
+                &a.repo_path,
+                a.family.as_deref(),
+                a.command.as_deref(),
+                a.timeout_secs,
+            )
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }
@@ -9665,6 +9970,7 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_coverage_run"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -10696,6 +11002,18 @@ mod tests {
             "waylode_awake_session",
             "no waiting audio devices, throttled browsers, or warnings in headless fixture",
         ),
+        (
+            "waylode_coverage_file",
+            "fixture repositories contain no parsed coverage artifact for README.md; line bounds are held by coverage_tools tests",
+        ),
+        (
+            "waylode_coverage_diff",
+            "clean fixture repositories have no changed lines; diff bounds are held by coverage_tools tests",
+        ),
+        (
+            "waylode_coverage_run",
+            "fixture probe exercises host-load deferral without running a test suite; execution bounds are held by coverage_tools tests",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -11347,6 +11665,20 @@ mod tests {
             crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
         }
         call_writer(
+            "waylode_coverage_file",
+            json!({ "repo_path": wt_repo, "file_path": "README.md" }),
+            &mut validated,
+        );
+        with_awake_family_on(|| {
+            coverage_tools::TEST_FORCE_DEFER_LOAD.with(|c| c.set(true));
+            call_writer(
+                "waylode_coverage_run",
+                json!({ "repo_path": wt_repo }),
+                &mut validated,
+            );
+            coverage_tools::TEST_FORCE_DEFER_LOAD.with(|c| c.set(false));
+        });
+        call_writer(
             "waylode_inbox_post",
             json!({
                 "repo_path": wt_repo,
@@ -11988,6 +12320,7 @@ mod tests {
             "waylode_stack_restack",
             "waylode_claim_transfer",
             "waylode_awake_session",
+            "waylode_coverage_run",
         ] {
             assert!(matches!(
                 crate::tool_config::mcp_tool_gate(name),
@@ -12003,8 +12336,11 @@ mod tests {
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::TempDir::new().expect("tempdir");
         let tools_json = dir.path().join("tools.json");
-        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
-            .expect("write tools.json");
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"mcp":{"awake":true,"coverage_run":true}}"#,
+        )
+        .expect("write tools.json");
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
             .invalidating(crate::tool_config::invalidate_cache);
@@ -12067,6 +12403,102 @@ mod tests {
             crate::tool_config::mcp_tool_refusal("waylode_awake_status"),
             None
         );
+    }
+
+    #[test]
+    fn coverage_run_is_refused_until_the_coverage_run_family_is_enabled() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let call = || {
+            handle_tool_call(
+                "waylode_coverage_run",
+                &json!({ "repo_path": "/no/such/repo" }),
+            )
+        };
+        let refused_by_family = |answer: &Result<Value, String>| {
+            answer.as_ref().is_err_and(|e| {
+                e.contains("'coverage_run' tool family") && e.contains("tools.json")
+            })
+        };
+
+        for config in [
+            None,
+            Some(r#"{"version":1,"mcp":{"insights":true}}"#),
+            Some(r#"{"version":1,"mcp":{"coverage_run":false}}"#),
+        ] {
+            if let Some(text) = config {
+                std::fs::write(&tools_json, text).expect("write tools.json");
+            }
+            crate::tool_config::invalidate_cache();
+            let answer = call();
+            assert!(refused_by_family(&answer), "{config:?}: {answer:?}");
+        }
+
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"coverage_run":true}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        let answer = call();
+        assert!(!refused_by_family(&answer), "{answer:?}");
+    }
+
+    #[test]
+    fn provenance_includes_ledger_coverage_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn;
+            let status = std::process::Command::new("git")
+                .args(args)
+                .status_locked()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", repo]);
+        git(&["-C", repo, "config", "user.name", "Test"]);
+        git(&["-C", repo, "config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("lib.rs"), "pub fn f() -> i32 {\n    1\n}\n").unwrap();
+        git(&["-C", repo, "add", "lib.rs"]);
+        git(&["-C", repo, "commit", "-q", "-m", "initial"]);
+        let sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["-C", repo, "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        crate::test_support::trust_repo(dir.path());
+
+        std::fs::create_dir_all(dir.path().join("coverage")).unwrap();
+        std::fs::write(
+            dir.path().join("coverage/lcov.info"),
+            "SF:lib.rs\nDA:1,5\nDA:2,0\nLF:2\nLH:1\nend_of_record\n",
+        )
+        .unwrap();
+        let report = crate::analyzer::coverage::CoverageScanner::scan(repo).expect("scan");
+        crate::ledger::coverage::record_snapshot(repo, &sha, &report).expect("record snapshot");
+
+        let provenance = handle_tool_call(
+            "waylode_provenance",
+            &json!({ "repo_path": repo, "commit_sha": sha }),
+        )
+        .expect("waylode_provenance");
+        assert_eq!(provenance["coverage"]["snapshot"]["commit_sha"], sha);
+        assert_eq!(
+            provenance["coverage"]["snapshot"]["overall_percentage"],
+            50.0
+        );
+        assert_eq!(
+            provenance["coverage"]["latest_baseline"]["overall_percentage"],
+            50.0
+        );
+        assert_eq!(provenance["coverage"]["delta_vs_latest"], 0.0);
     }
 
     #[test]
@@ -14426,6 +14858,7 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            ("waylode_coverage_run", json!({ "repo_path": repo })),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -14461,17 +14894,19 @@ mod tests {
         // Every probe is run and every miss is reported together, so one
         // wrongly shaped probe does not hide the others.
         let mut unrefused = Vec::new();
-        for (name, args) in table {
-            let (error, message) = tool_json(name, args);
-            let refused = error
-                && message
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(crate::repository_trust::REQUIRED);
-            if !refused {
-                unrefused.push(format!("{name}: {message}"));
+        with_awake_family_on(|| {
+            for (name, args) in table {
+                let (error, message) = tool_json(name, args);
+                let refused = error
+                    && message
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(crate::repository_trust::REQUIRED);
+                if !refused {
+                    unrefused.push(format!("{name}: {message}"));
+                }
             }
-        }
+        });
         assert!(
             unrefused.is_empty(),
             "tools that did not refuse an inert repository: {unrefused:#?}"
@@ -15683,6 +16118,10 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_coverage_report", CoverageReportArgs),
+            ("waylode_coverage_file", CoverageFileArgs),
+            ("waylode_coverage_diff", CoverageDiffArgs),
+            ("waylode_coverage_run", CoverageRunArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +16276,10 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_coverage_report", CoverageReportArgs),
+                ("waylode_coverage_file", CoverageFileArgs),
+                ("waylode_coverage_diff", CoverageDiffArgs),
+                ("waylode_coverage_run", CoverageRunArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

@@ -2194,6 +2194,11 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Gated coverage command execution (`waylode_coverage_run`), which runs a
+    /// repository-planned coverage generator command. Off until the person
+    /// enables it with `"mcp": {"coverage_run": true}` in `tools.json`.
+    #[serde(default)]
+    pub coverage_run: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2206,6 +2211,7 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            coverage_run: false,
         }
     }
 }
@@ -3265,6 +3271,7 @@ pub enum McpFamily {
     Tasks,
     Insights,
     Awake,
+    CoverageRun,
 }
 
 impl McpFamily {
@@ -3278,6 +3285,7 @@ impl McpFamily {
             Self::Tasks => "tasks",
             Self::Insights => "insights",
             Self::Awake => "awake",
+            Self::CoverageRun => "coverage_run",
         }
     }
 
@@ -3290,6 +3298,7 @@ impl McpFamily {
             Self::Tasks => mcp.tasks,
             Self::Insights => mcp.insights,
             Self::Awake => mcp.awake,
+            Self::CoverageRun => mcp.coverage_run,
         }
     }
 
@@ -3310,7 +3319,7 @@ pub enum McpGate {
     Ungated(&'static str),
 }
 
-use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+use McpFamily::{Awake, Browser, CoverageRun, Devmap, Insights, Tasks, Terminal, Worktrees};
 
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
@@ -3339,6 +3348,10 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
+    ("waylode_coverage_report", &[Insights]),
+    ("waylode_coverage_file", &[Insights]),
+    ("waylode_coverage_diff", &[Insights]),
+    ("waylode_coverage_run", &[CoverageRun]),
     ("waylode_awake_session", &[Awake]),
 ];
 
@@ -3459,9 +3472,8 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
     const DEVMAP: &[McpFamily] = &[Devmap];
     const WORKTREES: &[McpFamily] = &[Worktrees];
     match facet {
-        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
-            Some(McpGate::Families(INSIGHTS))
-        }
+        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign"
+        | "coverage" => Some(McpGate::Families(INSIGHTS)),
         "tasks" => Some(McpGate::Families(TASKS)),
         "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
         "radar" => Some(McpGate::Families(WORKTREES)),
@@ -5099,6 +5111,34 @@ mod tests {
         );
         let message = refusal_message("tool", "devmap_search", McpFamily::Devmap);
         assert!(message.contains("\"devmap\": false"), "{message}");
+    }
+
+    #[test]
+    fn the_coverage_run_family_starts_off_while_read_tools_stay_on() {
+        let defaults = McpFamilySettings::default();
+        assert!(!defaults.coverage_run);
+        assert_eq!(
+            refused("waylode_coverage_run", &defaults),
+            Some("coverage_run")
+        );
+        assert_eq!(refused("waylode_coverage_report", &defaults), None);
+        assert_eq!(refused("waylode_coverage_file", &defaults), None);
+        assert_eq!(refused("waylode_coverage_diff", &defaults), None);
+        assert_eq!(mcp_resource_refusal_with("coverage", &defaults), None);
+
+        let older = parse_config(r#"{"version":1,"mcp":{"devmap":false}}"#).unwrap();
+        assert!(!older.mcp.coverage_run);
+        let enabled = parse_config(r#"{"version":1,"mcp":{"coverage_run":true}}"#).unwrap();
+        assert!(enabled.mcp.coverage_run);
+        assert_eq!(refused("waylode_coverage_run", &enabled.mcp), None);
+
+        let message = refusal_message("tool", "waylode_coverage_run", McpFamily::CoverageRun);
+        assert!(
+            message.contains("off until it is enabled")
+                && message.contains("\"coverage_run\": true")
+                && message.contains("tools.json"),
+            "{message}"
+        );
     }
 
     #[test]

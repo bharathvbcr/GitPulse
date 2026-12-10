@@ -14,7 +14,7 @@ use crate::coverage_toolchain::{
 use crate::deadline::ScanDeadline;
 use crate::engine::git_cli::{
     git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
-    validate_repo,
+    validate_repo_git_safe,
 };
 use crate::engine::process::capture_command;
 use crate::fs_entry::BoundedRead;
@@ -474,7 +474,7 @@ impl CoverageScanner {
     }
 
     pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         // Lexical containment first: `../` and absolute paths stay errors.
         sandbox_join(&repo, file_path)?;
         let rel = match sandbox_join_canonical(&repo, file_path) {
@@ -535,7 +535,7 @@ impl CoverageScanner {
         repo_path: &str,
         limits: ScanLimits,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
@@ -7983,7 +7983,8 @@ src/main.go:4.1,4.8 1 0
             let repo = git_repo();
             write(repo.path(), "svc/go.mod", "module svc\n");
             write(repo.path(), "bench/stress_test.py", "import sys\n");
-            let root = validate_repo(repo.path().to_str().expect("utf-8")).expect("repo");
+            let root = crate::engine::git_cli::validate_repo(repo.path().to_str().expect("utf-8"))
+                .expect("repo");
 
             // Go: one `-C <module>` command per discovered module.
             let go: Vec<String> = vec![

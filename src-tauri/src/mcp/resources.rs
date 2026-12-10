@@ -131,6 +131,11 @@ const FACETS: &[Facet] = &[
         title: "Change blast radius",
         description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
     },
+    Facet {
+        name: "coverage",
+        title: "Test coverage report",
+        description: "Language-aware local coverage scan (overall and per-language totals, artifact freshness, planned coverage commands, uncovered file gaps, and local ledger baseline delta). Never executes tests.",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -776,6 +781,8 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "blast" => Ok(json!(crate::codeintel::blast::blast_report(
             repo, None, None, None
         ))),
+        "coverage" => super::coverage_tools::coverage_report_document(repo, None, None, None, None)
+            .map_err(ReadError::Internal),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")
@@ -1070,7 +1077,8 @@ mod tests {
                 "waylode_stack_restack",
                 "waylode_checkpoint_restore",
                 "waylode_worktree_commit",
-                "waylode_awake_session"
+                "waylode_awake_session",
+                "waylode_coverage_run"
             ])
         );
         assert_eq!(

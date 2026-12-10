@@ -748,17 +748,20 @@ impl Session {
         Self::open_with(|_, _| {})
     }
 
-    /// [`Session::open`] with the `awake` tool family switched on by a
-    /// `tools.json` under the session's own HOME, so `waylode_awake_session`,
-    /// which starts off and is refused before its arguments are read, reaches
-    /// argument validation like every other tool. That HOME holds no running
-    /// app, so a call inside the bounds is answered "not running", never acted
-    /// on.
-    fn open_with_awake_family_on() -> Self {
+    /// [`Session::open`] with the off-by-default `awake` and `coverage_run` tool
+    /// families switched on by a `tools.json` under the session's own HOME, so
+    /// tools that start off and are refused before their arguments are read
+    /// reach argument validation like every other tool. That HOME holds no
+    /// running app and no trusted repositories, so a call inside the bounds is
+    /// answered with a normal error, never acted on.
+    fn open_with_opt_in_families_on() -> Self {
         Self::open_with(|home, command| {
             let tools_json = home.join("tools.json");
-            std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
-                .expect("write tools.json");
+            std::fs::write(
+                &tools_json,
+                r#"{"version":1,"mcp":{"awake":true,"coverage_run":true}}"#,
+            )
+            .expect("write tools.json");
             command.env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
         })
     }
@@ -1079,10 +1082,11 @@ fn a_refusal_with_a_hundred_thousand_violations_still_gets_an_answer() {
 
 /// Every integer argument of every advertised tool, at its edges, as written
 /// by a client: an integer literal and a whole float. The off-by-default
-/// `awake` family is switched on so its tool's bounds are probed too.
+/// `awake` and `coverage_run` families are switched on so their tools' bounds
+/// are probed too.
 #[test]
 fn every_integer_argument_is_held_to_its_advertised_bounds_on_the_wire() {
-    let mut session = Session::open_with_awake_family_on();
+    let mut session = Session::open_with_opt_in_families_on();
     let tools = advertised_tools(&mut session);
     let mut id = 1000u64;
     let mut checked = 0;
@@ -1144,7 +1148,7 @@ fn every_integer_argument_is_held_to_its_advertised_bounds_on_the_wire() {
 /// the bound a client reads is the bound the binary enforces.
 #[test]
 fn every_string_argument_is_held_to_its_advertised_limit_on_the_wire() {
-    let mut session = Session::open();
+    let mut session = Session::open_with_opt_in_families_on();
     let tools = advertised_tools(&mut session);
     let mut id = 5000u64;
     let mut checked = 0;
