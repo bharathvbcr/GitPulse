@@ -7,10 +7,13 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [features]
-default = ["mathml"]
+default = ["mathml", "mermaid"]
 # Typesets `$…$` / `$$…$$` as MathML so browsers draw real math without
 # script. Without it, math renders as its LaTeX source in a code element.
 mathml = ["dep:pulldown-latex"]
+# Renders `mermaid` fenced code blocks as sanitized inline SVG without
+# client JavaScript. Without it, Mermaid blocks stay as plain code fences.
+mermaid = []
 
 [dependencies]
 markdev-md = { path = "../markdev-md" }

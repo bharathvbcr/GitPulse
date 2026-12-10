@@ -3072,6 +3072,199 @@ html.light .gp-markdown {
   text-align: center;
   white-space: pre;
 }
+.gp-markdown .mermaid-diagram {
+  margin: 1em 0;
+  border: 1px solid rgb(var(--c-border) / 0.75);
+  border-radius: var(--gp-r-md);
+  background: rgb(var(--c-surface-hover) / 0.45);
+  overflow: hidden;
+}
+.gp-markdown .mermaid-canvas {
+  display: flex;
+  justify-content: center;
+  padding: 1rem;
+  background: rgb(var(--c-surface));
+  overflow-x: auto;
+}
+.gp-markdown .mermaid-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.gp-markdown .mermaid-svg .md-node {
+  fill: rgb(var(--c-surface-hover));
+  stroke: rgb(var(--c-accent));
+  stroke-width: 1.35;
+}
+.gp-markdown .mermaid-svg .md-node-accent {
+  stroke: rgb(var(--md-tip));
+}
+.gp-markdown .mermaid-svg .md-node-muted {
+  stroke: rgb(var(--c-border));
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-node-divider {
+  fill: none;
+  stroke: rgb(var(--c-border) / 0.8);
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-subgraph {
+  fill: rgb(var(--c-surface-hover) / 0.4);
+  stroke: rgb(var(--c-border));
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.gp-markdown .mermaid-svg .md-subgraph-title,
+.gp-markdown .mermaid-svg .md-edge-label,
+.gp-markdown .mermaid-svg .md-er-type {
+  fill: rgb(var(--c-text-muted));
+  font-size: 11.5px;
+  font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+.gp-markdown .mermaid-svg .md-label {
+  fill: rgb(var(--c-text));
+  font-size: 13px;
+  font-weight: 500;
+}
+.gp-markdown .mermaid-svg .md-label-bold {
+  font-weight: 650;
+}
+.gp-markdown .mermaid-svg .md-label-muted {
+  fill: rgb(var(--c-text-muted));
+  font-size: 12px;
+}
+.gp-markdown .mermaid-svg .md-edge {
+  fill: none;
+  stroke: rgb(var(--c-accent));
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.gp-markdown .mermaid-svg .md-edge-accent {
+  stroke: rgb(var(--md-tip));
+}
+.gp-markdown .mermaid-svg .md-edge-dashed {
+  stroke-dasharray: 5 3;
+}
+.gp-markdown .mermaid-svg .md-edge-thick {
+  stroke-width: 2.5;
+}
+.gp-markdown .mermaid-svg .md-lifeline {
+  fill: none;
+  stroke: rgb(var(--c-border));
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+.gp-markdown .mermaid-svg .md-arrow,
+.gp-markdown .mermaid-svg .md-state-start {
+  fill: rgb(var(--c-accent));
+  stroke: none;
+}
+.gp-markdown .mermaid-svg .md-uml-hollow,
+.gp-markdown .mermaid-svg .md-state-end-outer {
+  fill: rgb(var(--c-surface));
+  stroke: rgb(var(--c-accent));
+  stroke-width: 1.4;
+}
+.gp-markdown .mermaid-svg .md-edge-label-bg {
+  fill: rgb(var(--c-surface));
+  stroke: rgb(var(--c-border) / 0.8);
+  stroke-width: 0.75;
+}
+.gp-markdown .mermaid-svg .md-note-box {
+  fill: rgb(var(--c-surface-hover));
+  stroke: rgb(var(--c-border));
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-er-key {
+  fill: rgb(var(--c-accent));
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+.gp-markdown .mermaid-svg .md-er-key-accent {
+  fill: rgb(var(--md-tip));
+}
+.gp-markdown .mermaid-svg .md-er-name {
+  fill: rgb(var(--c-text));
+  font-size: 12px;
+  font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+.gp-markdown .mermaid-svg .md-er-circle {
+  fill: rgb(var(--c-surface));
+  stroke: rgb(var(--md-tip));
+  stroke-width: 1.5;
+}
+.gp-markdown .mermaid-svg .md-gantt-bg {
+  fill: rgb(var(--c-surface-hover) / 0.45);
+  stroke: rgb(var(--c-border) / 0.8);
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-gantt-grid {
+  fill: none;
+  stroke: rgb(var(--c-border) / 0.65);
+  stroke-width: 0.75;
+  stroke-dasharray: 3 3;
+}
+.gp-markdown .mermaid-svg .md-gantt-section {
+  fill: rgb(var(--c-border) / 0.25);
+  stroke: none;
+}
+.gp-markdown .mermaid-svg .md-gantt-bar,
+.gp-markdown .mermaid-svg .md-gantt-active {
+  fill: rgb(var(--c-accent) / 0.85);
+  stroke: rgb(var(--c-accent));
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-gantt-done {
+  fill: rgb(var(--md-tip) / 0.78);
+  stroke: rgb(var(--md-tip));
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-svg .md-gantt-crit {
+  fill: rgb(var(--md-caution, 248 81 73) / 0.85);
+  stroke: rgb(var(--md-caution, 248 81 73));
+  stroke-width: 1;
+}
+.gp-markdown .mermaid-source {
+  border-top: 1px solid rgb(var(--c-border) / 0.65);
+}
+.gp-markdown .mermaid-source > summary {
+  padding: 0.45rem 0.85rem;
+  color: rgb(var(--c-text-muted));
+  font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  user-select: none;
+}
+.gp-markdown .mermaid-source > summary:hover {
+  color: rgb(var(--c-text));
+}
+.gp-markdown .mermaid-source > pre {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid rgb(var(--c-border) / 0.6);
+  border-radius: 0;
+}
+.gp-markdown .mermaid-fallback {
+  margin: 1em 0;
+  border: 1px solid rgb(var(--md-caution, 248 81 73) / 0.5);
+  border-radius: var(--gp-r-md);
+  overflow: hidden;
+}
+.gp-markdown .mermaid-error {
+  margin: 0;
+  padding: 0.55rem 0.85rem;
+  font-size: var(--text-meta);
+  color: rgb(var(--md-caution, 248 81 73));
+  background: rgb(var(--md-caution, 248 81 73) / 0.08);
+  border-bottom: 1px solid rgb(var(--md-caution, 248 81 73) / 0.3);
+}
+.gp-markdown .mermaid-fallback > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
 .gp-markdown sup {
   font-size: var(--text-micro);
   vertical-align: super;
