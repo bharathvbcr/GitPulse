@@ -435,6 +435,8 @@ pub async fn run_relay_supervisor(
             state_dir: state_dir.to_path_buf(),
             after_epoch: host_epoch,
             after_seq: 0,
+            heartbeat_interval: None,
+            read_timeout: None,
         };
 
         let end = run_host_tunnel_once(

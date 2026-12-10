@@ -34,6 +34,10 @@ export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 export const RESYNC_TIMEOUT_MS = 10_000;
 export const DEFAULT_MUTATION_TIMEOUT_MS = 15_000;
 export const MAX_RESOLVED_TICKETS = 100;
+/** Default interval between encrypted application-level `ping` keepalives on an idle tunnel. */
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+/** Default deadline to receive a `pong` or any inbound frame after a keepalive probe before recycling the tunnel. */
+export const DEFAULT_LIVENESS_TIMEOUT_MS = 10_000;
 
 export type ConnectionState =
   | "disconnected"
@@ -122,6 +126,8 @@ export interface ControlPlaneClientOptions {
   readonly resyncTimeoutMs?: number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly heartbeatIntervalMs?: number;
+  readonly livenessTimeoutMs?: number;
 }
 
 /**
@@ -198,10 +204,14 @@ export class ControlPlaneClient {
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
+  private activeTunnelEpoch: number | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInboundAtMs = 0;
   private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
@@ -218,6 +228,8 @@ export class ControlPlaneClient {
   private readonly resyncTimeoutMs: number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly heartbeatIntervalMs: number;
+  private readonly livenessTimeoutMs: number;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -236,6 +248,14 @@ export class ControlPlaneClient {
     this.resyncTimeoutMs = options.resyncTimeoutMs ?? RESYNC_TIMEOUT_MS;
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.heartbeatIntervalMs = Math.max(
+      1,
+      options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
+    );
+    this.livenessTimeoutMs = Math.max(
+      1,
+      options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS,
+    );
   }
 
   getDeviceId(): string {
@@ -268,30 +288,50 @@ export class ControlPlaneClient {
     this.closedByUser = false;
     this.clearReconnectTimer();
     this.clearResyncTimer();
+    this.clearHeartbeatTimers();
+    if (this.tunnel) {
+      this.detachAndCloseTunnel(1000, "reconnect_superseded");
+      // The superseded tunnel's onclose is ignored by the socket identity guards, so fail
+      // its in-flight host-confirmed mutations here instead of leaving them to time out.
+      this.failInFlightMutationsOnDisconnect(
+        this.state.connectionState,
+        "Tunnel superseded by a reconnect before host confirmation arrived.",
+      );
+    }
 
     const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
     const existingQuery = parsed.search ? parsed.search.slice(1) : "";
     const queryPrefix = existingQuery ? `${existingQuery}&` : "";
-    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
+    const connectEpoch = this.state.hostEpoch;
+    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${connectEpoch}&after_seq=${this.state.lastSeq}`;
 
     this.setState({ connectionState: "connecting" });
     const socket = this.options.transport.connectEncrypted(requestUri);
     this.tunnel = socket;
+    this.activeTunnelEpoch = connectEpoch;
 
     socket.onopen = () => {
+      if (this.tunnel !== socket) return;
       this.reconnectAttempt = 0;
+      this.lastInboundAtMs = this.now();
       this.setState({ connectionState: "connected" });
+      this.scheduleNextHeartbeat(socket);
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
     };
 
     socket.onmessage = (event) => {
+      if (this.tunnel !== socket) return;
+      this.recordInboundActivity(socket);
       this.handleRawMessage(event.data);
     };
 
     socket.onclose = (event) => {
+      if (this.tunnel !== socket) return;
       this.tunnel = null;
+      this.activeTunnelEpoch = null;
+      this.clearHeartbeatTimers();
       this.clearResyncTimer();
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.failInFlightMutationsOnDisconnect(
@@ -314,6 +354,7 @@ export class ControlPlaneClient {
     };
 
     socket.onerror = () => {
+      if (this.tunnel !== socket) return;
       // onclose handles backoff & resync
     };
   }
@@ -322,8 +363,8 @@ export class ControlPlaneClient {
     this.closedByUser = true;
     this.clearReconnectTimer();
     this.clearResyncTimer();
-    this.tunnel?.close(1000, "client_disconnect");
-    this.tunnel = null;
+    this.clearHeartbeatTimers();
+    this.detachAndCloseTunnel(1000, "client_disconnect");
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
@@ -331,6 +372,34 @@ export class ControlPlaneClient {
       this.state.connectionState,
       "Tunnel disconnected before host confirmation arrived.",
     );
+  }
+
+  /**
+   * Probes tunnel liveness or recycles the socket on OS foreground resume and
+   * network interface changes. Never reconnects after revocation or explicit user disconnect.
+   */
+  probeLiveness(options?: { forceReconnect?: boolean }): void {
+    if (this.state.connectionState === "revoked" || this.closedByUser) {
+      return;
+    }
+    if (
+      options?.forceReconnect ||
+      this.state.connectionState === "disconnected" ||
+      !this.tunnel
+    ) {
+      this.reconnectAttempt = 0;
+      this.connect();
+      return;
+    }
+    if (this.state.connectionState === "connected") {
+      const elapsedMs = this.now() - this.lastInboundAtMs;
+      if (elapsedMs >= this.heartbeatIntervalMs + this.livenessTimeoutMs) {
+        this.reconnectAttempt = 0;
+        this.connect();
+        return;
+      }
+      this.sendHeartbeatPing(this.tunnel);
+    }
   }
 
   requestInboxSnapshot(): void {
@@ -685,10 +754,13 @@ export class ControlPlaneClient {
   applyEvent(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         this.clearResyncTimer();
+        const cursor = this.advanceCursor(event.host_epoch, event.seq, true);
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: event.seq,
+          ...cursor,
           resyncing: false,
           lastSyncedAtMs: this.now(),
           sessions: [...event.sessions],
@@ -703,6 +775,9 @@ export class ControlPlaneClient {
       }
 
       case "session_delta": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         const existingIdx = this.state.sessions.findIndex(
           (s) => s.session_key === event.session.session_key,
         );
@@ -713,8 +788,7 @@ export class ControlPlaneClient {
           nextSessions.push(event.session);
         }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           sessions: nextSessions,
         });
@@ -722,12 +796,14 @@ export class ControlPlaneClient {
       }
 
       case "approval_created": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         const filtered = this.state.openTickets.filter(
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           openTickets: [event.ticket, ...filtered],
         });
@@ -735,6 +811,9 @@ export class ControlPlaneClient {
       }
 
       case "approval_resolved": {
+        if (event.host_epoch !== undefined && event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         const resolved = this.extractApprovalResolved(event);
         if (!resolved) {
           break;
@@ -760,9 +839,7 @@ export class ControlPlaneClient {
         }
 
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq:
-            event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           openTickets: remaining,
           resolvedTickets: nextResolvedTickets,
@@ -814,11 +891,13 @@ export class ControlPlaneClient {
       }
 
       case "steering_expired": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         const mutationId = `confirm:${event.request_id}`;
         const existingMutation = this.state.pendingMutations[mutationId];
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.advanceCursor(event.host_epoch, event.seq),
           pendingMutations: existingMutation
             ? {
                 ...this.state.pendingMutations,
@@ -842,9 +921,11 @@ export class ControlPlaneClient {
       }
 
       case "pty_consent_granted": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           ptyGrants: {
             ...this.state.ptyGrants,
@@ -855,11 +936,13 @@ export class ControlPlaneClient {
       }
 
       case "pty_consent_revoked": {
+        if (event.host_epoch < this.state.hostEpoch) {
+          return;
+        }
         const nextGrants = { ...this.state.ptyGrants };
         delete nextGrants[event.session_key];
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           ptyGrants: nextGrants,
         });
@@ -881,7 +964,35 @@ export class ControlPlaneClient {
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
+        if (event.current_epoch < this.state.hostEpoch) {
+          return;
+        }
+        const epochChanged =
+          event.current_epoch > this.state.hostEpoch ||
+          (this.activeTunnelEpoch !== null && event.current_epoch !== this.activeTunnelEpoch);
+
+        if (epochChanged) {
+          // Host restarted or advanced its Noise epoch: reset sequence cursor and
+          // re-handshake Noise IK on `<host_id>:<current_epoch>` with zero backoff.
+          this.setState({
+            hostEpoch: event.current_epoch,
+            lastSeq: 0,
+            resyncing: true,
+          });
+          this.pushBanner({
+            severity: "info",
+            kind: "cursor_gap",
+            title: "Resyncing Control Plane",
+            message: `Host epoch advanced to ${event.current_epoch} (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); re-handshaking Noise IK session.`,
+          });
+          if (this.tunnel && !this.closedByUser && this.state.connectionState !== "revoked") {
+            this.reconnectAttempt = 0;
+            this.connect();
+          }
+          break;
+        }
+
+        // Opus R6: Relay ring dropped frames within the same epoch; request authoritative inbox_snapshot.
         this.setState({
           hostEpoch: event.current_epoch,
         });
@@ -929,10 +1040,26 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "ping": {
+        // Reply only while a tunnel is live; sendControlFrame fails closed otherwise.
+        if (this.tunnel && this.state.connectionState === "connected") {
+          this.sendControlFrame({
+            type: "pong",
+            ts_ms: event.ts_ms,
+          });
+        }
+        break;
+      }
+
+      case "pong": {
+        if (this.tunnel) {
+          this.recordInboundActivity(this.tunnel);
+        }
+        break;
+      }
+
       case "approval_decide":
       case "snapshot_resync_req":
-      case "ping":
-      case "pong":
         break;
     }
   }
@@ -1216,8 +1343,8 @@ export class ControlPlaneClient {
     this.closedByUser = true;
     this.clearReconnectTimer();
     this.clearResyncTimer();
-    this.tunnel?.close(1000, "revoked");
-    this.tunnel = null;
+    this.clearHeartbeatTimers();
+    this.detachAndCloseTunnel(1000, "revoked");
     this.setState({
       connectionState: "revoked",
       resyncing: false,
@@ -1236,7 +1363,113 @@ export class ControlPlaneClient {
     });
   }
 
+  private advanceCursor(
+    eventEpoch: number | undefined,
+    eventSeq: number | undefined,
+    authoritative = false,
+  ): { hostEpoch: number; lastSeq: number } {
+    if (eventEpoch !== undefined && eventEpoch > this.state.hostEpoch) {
+      return {
+        hostEpoch: eventEpoch,
+        lastSeq: eventSeq ?? 0,
+      };
+    }
+    if (eventEpoch !== undefined && eventEpoch < this.state.hostEpoch) {
+      return {
+        hostEpoch: this.state.hostEpoch,
+        lastSeq: this.state.lastSeq,
+      };
+    }
+    if (eventSeq === undefined) {
+      return {
+        hostEpoch: this.state.hostEpoch,
+        lastSeq: this.state.lastSeq,
+      };
+    }
+    return {
+      hostEpoch: this.state.hostEpoch,
+      lastSeq: authoritative ? eventSeq : Math.max(this.state.lastSeq, eventSeq),
+    };
+  }
+
+  private detachAndCloseTunnel(code: number, reason: string): void {
+    const existing = this.tunnel;
+    this.tunnel = null;
+    this.activeTunnelEpoch = null;
+    existing?.close(code, reason);
+  }
+
+  private recordInboundActivity(socket: EncryptedTunnelSocket): void {
+    if (this.tunnel !== socket) return;
+    this.lastInboundAtMs = this.now();
+    this.clearLivenessTimer();
+    if (this.state.connectionState === "connected") {
+      this.scheduleNextHeartbeat(socket);
+    }
+  }
+
+  private scheduleNextHeartbeat(socket: EncryptedTunnelSocket): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = this.scheduleTimer(() => {
+      this.heartbeatTimer = null;
+      if (this.tunnel !== socket || this.state.connectionState !== "connected") {
+        return;
+      }
+      this.sendHeartbeatPing(socket);
+    }, this.heartbeatIntervalMs);
+  }
+
+  private sendHeartbeatPing(socket: EncryptedTunnelSocket): void {
+    if (this.tunnel !== socket || this.state.connectionState !== "connected") {
+      return;
+    }
+    this.clearHeartbeatTimer();
+    this.sendControlFrame({
+      type: "ping",
+      ts_ms: this.now(),
+    });
+    if (this.livenessTimer === null) {
+      this.livenessTimer = this.scheduleTimer(() => {
+        this.livenessTimer = null;
+        if (this.tunnel !== socket) {
+          return;
+        }
+        this.clearHeartbeatTimers();
+        this.clearResyncTimer();
+        this.detachAndCloseTunnel(4000, "heartbeat_timeout");
+        this.setState({ connectionState: "disconnected", resyncing: false });
+        this.failInFlightMutationsOnDisconnect(
+          "disconnected",
+          "Tunnel liveness deadline expired before host confirmation arrived.",
+        );
+        if (!this.closedByUser) {
+          this.scheduleReconnect();
+        }
+      }, this.livenessTimeoutMs);
+    }
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== null) {
+      this.clearTimer(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearLivenessTimer(): void {
+    if (this.livenessTimer !== null) {
+      this.clearTimer(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private clearHeartbeatTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearLivenessTimer();
+  }
+
   private scheduleReconnect(): void {
+    this.clearReconnectTimer();
     const delay = computeReconnectDelayMs(this.reconnectAttempt, this.random);
     this.reconnectAttempt += 1;
     this.reconnectTimer = this.scheduleTimer(() => {
