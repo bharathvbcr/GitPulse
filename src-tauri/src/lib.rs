@@ -92,6 +92,7 @@ pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
+pub mod stdio_rpc;
 pub mod storage;
 pub mod supervisor;
 pub mod syntax;
