@@ -496,6 +496,14 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-get-tree-window",
+    "allow-cmd-toggle-tree-dir",
+    "allow-cmd-query-workspace-files",
+    "allow-cmd-evict-workspace-tree",
+    "allow-cmd-open-document",
+    "allow-cmd-get-document-lines",
+    "allow-cmd-search-document",
+    "allow-cmd-close-document"
   ]
 }

@@ -918,7 +918,7 @@ pub(crate) fn with_test_git_path<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> 
 /// [`git_command_with_env`], mirroring the [`capture_command`] /
 /// [`capture_command_with_env`] split so the environment stays injectable for
 /// tests instead of being read from under them.
-fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
+pub(crate) fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     #[cfg(test)]
     let path_var = TEST_GIT_PATH
         .with(|slot| slot.borrow().clone())

@@ -52,7 +52,7 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import { queryWorkspaceFiles } from "../../files/workspaceTreeClient";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -196,23 +196,26 @@
 
   let repoFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
+  let loadedRepoKey = "";
+  let repoFileQuerySeq = 0;
 
-  function ensureRepoFiles() {
+  function ensureRepoFiles(query = "") {
     const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
+    if (!repo) return;
+    const key = `${repo}\0${query}`;
+    if (loadedRepoKey === key && (repoFiles.length > 0 || repoFilesLoading)) return;
+    loadedRepoKey = key;
+    const seq = ++repoFileQuerySeq;
     repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
+    void queryWorkspaceFiles(repo, query, 80)
+      .then((res) => {
+        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFiles = res.files;
       })
       .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
+        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFiles = [];
       })
       .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
+        if (seq === repoFileQuerySeq && $currentRepoPath === repo) repoFilesLoading = false;
       });
   }
 
@@ -258,7 +261,7 @@
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
     if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
+    if (activeTrigger.kind === "@") ensureRepoFiles(activeTrigger.query);
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
   });
 
