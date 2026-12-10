@@ -26,7 +26,7 @@ cited DevCouncil path to a file that exists.
 | Ledger event | **GitPulse** — `GitPulse/src-tauri/src/ledger/mod.rs`; it owns the resident watcher and the UI | `event.schema.json` |
 | Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; Manvi builds it through a symlink | `lease.schema.md` |
 | Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` | *(crate API; the store's compatibility rule is `MIN_READER_SCHEMA_VERSION` there)* |
-| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`; Manvi runs it | *(binary CLI, no wire contract)* |
+| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`; Manvi runs it | `protocols/dcverify/stdio.v1.json` |
 
 Owning an artifact means: the owner's source is authoritative, the owner's
 change lands first, and every consumer's copy is checked against it by a test
