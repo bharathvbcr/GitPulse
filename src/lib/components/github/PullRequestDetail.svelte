@@ -214,6 +214,27 @@
     }
   }
 
+  let contextNotice = $state<string | null>(null);
+
+  async function loadPrFileLines(filePath: string): Promise<readonly string[] | null> {
+    const headOid = detail?.head_oid;
+    if (!repoPath || !headOid) return null;
+    contextNotice = null;
+    try {
+      const raw = await invoke<string>("cmd_get_file_content", {
+        repoPath,
+        filePath,
+        commitId: headOid,
+      });
+      const split = raw.split(/\r?\n/);
+      if (split.length > 0 && split[split.length - 1] === "") split.pop();
+      return split;
+    } catch (error) {
+      contextNotice = failure("load context for", filePath, error);
+      return null;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -222,6 +243,7 @@
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
+    contextNotice = null;
     try {
       const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
@@ -247,6 +269,7 @@
     diff = null;
     diffLoading = false;
     diffError = null;
+    contextNotice = null;
     loadedDiffKey = "";
     return () => {
       diffGuard?.cancel();
@@ -363,6 +386,14 @@
             </button>
           </div>
         {/if}
+        {#if contextNotice}
+          <div class="gp-notice text-micro" data-tone="warn" role="status" data-testid="pr-context-notice">
+            <span class="min-w-0 flex-1">{contextNotice}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" data-variant="ghost" onclick={() => (contextNotice = null)}>
+              Dismiss
+            </button>
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -371,6 +402,7 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          loadFileLines={loadPrFileLines}
         />
       {/if}
     {:else}

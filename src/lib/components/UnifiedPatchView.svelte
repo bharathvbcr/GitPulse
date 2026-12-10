@@ -1,6 +1,11 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import {
+    expandUnifiedPatchFile,
+    splitUnifiedPatch,
+    UNIFIED_CONTEXT_EXPAND_STEP,
+    type UnifiedFileStatus,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
@@ -13,6 +18,7 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    loadFileLines?: (filePath: string) => Promise<readonly string[] | null>;
   }
 
   let {
@@ -25,6 +31,7 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    loadFileLines,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -87,6 +94,13 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let fileLinesCache = $state<Map<string, readonly string[]>>(new Map());
+  let expandedAboveByFile = $state<Map<string, Map<number, number>>>(new Map());
+  let expandedBelowByFile = $state<Map<string, Map<number, number>>>(new Map());
+  let expandingKey = $state<string | null>(null);
+
+  const EMPTY_EXPAND_MAP: ReadonlyMap<number, number> = new Map();
+  const canExpandContext = $derived(Boolean(loadFileLines && !truncated));
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -107,7 +121,51 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+    fileLinesCache = new Map();
+    expandedAboveByFile = new Map();
+    expandedBelowByFile = new Map();
+    expandingKey = null;
+    draftAnchor = null;
   });
+
+  async function expandHunk(
+    fileKey: string,
+    filePath: string,
+    hunkIdx: number,
+    direction: "above" | "below",
+  ): Promise<void> {
+    if (!canExpandContext || !loadFileLines || !filePath) return;
+    const opKey = `${fileKey}:${hunkIdx}`;
+    if (expandingKey === opKey) return;
+    const activePatch = patch;
+    expandingKey = opKey;
+    try {
+      if (!fileLinesCache.has(filePath)) {
+        const loaded = await loadFileLines(filePath);
+        if (patch !== activePatch || !loaded) return;
+        const nextCache = new Map(fileLinesCache);
+        nextCache.set(filePath, loaded);
+        fileLinesCache = nextCache;
+      }
+      if (patch !== activePatch) return;
+      if (direction === "above") {
+        const nextOuter = new Map(expandedAboveByFile);
+        const nextInner = new Map(nextOuter.get(fileKey) ?? []);
+        nextInner.set(hunkIdx, (nextInner.get(hunkIdx) ?? 0) + UNIFIED_CONTEXT_EXPAND_STEP);
+        nextOuter.set(fileKey, nextInner);
+        expandedAboveByFile = nextOuter;
+      } else {
+        const nextOuter = new Map(expandedBelowByFile);
+        const nextInner = new Map(nextOuter.get(fileKey) ?? []);
+        nextInner.set(hunkIdx, (nextInner.get(hunkIdx) ?? 0) + UNIFIED_CONTEXT_EXPAND_STEP);
+        nextOuter.set(fileKey, nextInner);
+        expandedBelowByFile = nextOuter;
+      }
+      draftAnchor = null;
+    } finally {
+      if (expandingKey === opKey) expandingKey = null;
+    }
+  }
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -248,19 +306,57 @@
                 No line hunks (mode/rename change only).
               </div>
             {:else}
+              {@const expandedFile = expandUnifiedPatchFile(
+                file,
+                fileLinesCache.get(file.path),
+                expandedAboveByFile.get(key) ?? EMPTY_EXPAND_MAP,
+                expandedBelowByFile.get(key) ?? EMPTY_EXPAND_MAP,
+              )}
               {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
               {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
-              {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
+              {@const totalLines = expandedFile.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
               {@const shownLines = Math.min(limit, totalLines)}
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
-                {#each file.hunks as hunk, hunkIdx (hunkIdx)}
-                  {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
+                {#each expandedFile.hunks as hunk, hunkIdx (hunkIdx)}
+                  {@const priorLines = expandedFile.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
-                    <div class="bg-accent/5 text-textMuted px-2.5 py-0.5 select-none">
-                      {hunk.header}
+                    <div class="flex items-center gap-2 bg-accent/5 text-textMuted px-2.5 py-0.5 select-none">
+                      <span class="truncate">{hunk.header}</span>
+                      {#if canExpandContext && file.status !== "deleted" && !file.binary}
+                        {#if hunk.canExpandAbove > 0}
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                            data-size="sm"
+                            data-variant="ghost"
+                            data-testid="unified-expand-above"
+                            disabled={expandingKey === `${key}:${hunkIdx}`}
+                            aria-label="Expand context above hunk"
+                            title={`Expand ${Math.min(UNIFIED_CONTEXT_EXPAND_STEP, hunk.canExpandAbove)} context lines above`}
+                            onclick={() => void expandHunk(key, file.path, hunkIdx, "above")}
+                          >
+                            ↑ +{Math.min(UNIFIED_CONTEXT_EXPAND_STEP, hunk.canExpandAbove)}
+                          </button>
+                        {/if}
+                        {#if hunk.canExpandBelow}
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                            data-size="sm"
+                            data-variant="ghost"
+                            data-testid="unified-expand-below"
+                            disabled={expandingKey === `${key}:${hunkIdx}`}
+                            aria-label="Expand context below hunk"
+                            title="Expand context lines below"
+                            onclick={() => void expandHunk(key, file.path, hunkIdx, "below")}
+                          >
+                            ↓ +{hunk.canExpandBelowCount !== null ? Math.min(UNIFIED_CONTEXT_EXPAND_STEP, hunk.canExpandBelowCount) : UNIFIED_CONTEXT_EXPAND_STEP}
+                          </button>
+                        {/if}
+                      {/if}
                     </div>
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}

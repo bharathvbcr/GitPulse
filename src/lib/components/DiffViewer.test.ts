@@ -181,6 +181,64 @@ describe("DiffViewer source contracts", () => {
     expect(patch!.hunks[1].lines.every((l) => !l.is_selected)).toBe(true);
   });
 
+  it("expands downward between non-final hunks and clamps against upward expansion of the next hunk", () => {
+    // Staged working-tree diffs and branch ranges should both be eligible for expansion.
+    expect(source).not.toContain("!(isWorkingTreeFile && isStaged)");
+    expect(source).toContain("fromIndex: !targetCommitId && isWorkingTreeFile && isStaged");
+    expect(source).toContain('$repoStore.selectionKind === "range"');
+
+    const raw = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -4,2 +4,2 @@ function demo()",
+      " line4",
+      "+line5",
+      "@@ -9,1 +10,1 @@",
+      " line9",
+    ].join("\n");
+    const base = parseUnifiedDiff(raw);
+    const fileLines = new Map<string, readonly string[]>([
+      [
+        "a.ts",
+        ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10", "line11"],
+      ],
+    ]);
+
+    // Before fileLines are loaded, hunk 0 knows the exact gap (lines 6..9 = 4 lines) to hunk 1.
+    const initial = expandDiffLinesWithContext(base, "a.ts", new Map(), new Map(), new Map());
+    const initialHdrs = initial.lines.filter((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    expect(initial.hunkMetaByHeaderLine.get(initialHdrs[0])).toMatchObject({
+      canExpandAbove: 3,
+      canExpandBelow: true,
+      canExpandBelowCount: 4,
+    });
+
+    // Expand hunk 0 downward by 2 (lines 6, 7) and hunk 1 upward by 10 (clamped to lines 8, 9).
+    const clamped = expandDiffLinesWithContext(
+      base,
+      "a.ts",
+      fileLines,
+      new Map([["a.ts\u00001", 10]]),
+      new Map([["a.ts\u00000", 2]]),
+    );
+    const newNos = clamped.lines.filter((l) => l.newNo !== undefined).map((l) => l.newNo);
+    expect(newNos).toEqual([4, 5, 6, 7, 8, 9, 10]);
+
+    const clampedHdrs = clamped.lines.filter((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    expect(clampedHdrs[0].content).toBe("@@ -4,4 +4,4 @@ function demo()");
+    expect(clampedHdrs[1].content).toBe("@@ -7,3 +8,3 @@");
+    expect(clamped.hunkMetaByHeaderLine.get(clampedHdrs[0])).toMatchObject({
+      canExpandBelow: false,
+      canExpandBelowCount: 0,
+    });
+    expect(clamped.hunkMetaByHeaderLine.get(clampedHdrs[1])).toMatchObject({
+      canExpandAbove: 0,
+      canExpandBelow: true,
+      canExpandBelowCount: 1,
+    });
+  });
+
   it("wires DevMap inline Go-to-Definition (Cmd-click, F12, gd) and caller/callee pills", () => {
     expect(source).toContain("resolveSymbolDefinition");
     expect(source).toContain("handleDiffTokenClick");

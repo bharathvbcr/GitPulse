@@ -23,5 +23,33 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Showing first 400 of 900 lines in big.ts");
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
+    expect(body).not.toContain('data-testid="unified-expand-above"');
+    expect(body).not.toContain('data-testid="unified-expand-below"');
+  });
+
+  it("renders hunk expand controls when loadFileLines is provided and hides them when truncated", () => {
+    const patch = [
+      "diff --git a/src/demo.ts b/src/demo.ts",
+      "--- a/src/demo.ts",
+      "+++ b/src/demo.ts",
+      "@@ -10,2 +10,2 @@ function demo()",
+      " line10",
+      "+line11",
+    ].join("\n");
+    const loader = async () => null;
+
+    const enabled = render(UnifiedPatchView, {
+      props: { patch, loadFileLines: loader },
+    });
+    expect(enabled.body).toContain('data-testid="unified-expand-above"');
+    expect(enabled.body).toContain("↑ +9");
+    expect(enabled.body).toContain('data-testid="unified-expand-below"');
+    expect(enabled.body).toContain("↓ +20");
+
+    const truncatedView = render(UnifiedPatchView, {
+      props: { patch, truncated: true, loadFileLines: loader },
+    });
+    expect(truncatedView.body).not.toContain('data-testid="unified-expand-above"');
+    expect(truncatedView.body).not.toContain('data-testid="unified-expand-below"');
   });
 });
