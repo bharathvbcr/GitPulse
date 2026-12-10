@@ -70,6 +70,21 @@ export function isDailyOverrideActive(
 }
 
 /**
+ * Returns milliseconds until `daily_override_until_utc` expires (plus a small buffer),
+ * or `null` when no active future daily override is set.
+ */
+export function nextDailyOverrideExpiryDelayMs(
+  config: Pick<SpendBreakerConfig, "daily_override_until_utc"> | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  const raw = config?.daily_override_until_utc?.trim();
+  if (!raw) return null;
+  const untilMs = Date.parse(raw);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
+  return Math.min(Math.max(1, untilMs - nowMs + 250), 2_147_483_647);
+}
+
+/**
  * Computes a future UTC ISO-8601 expiry timestamp for a daily cap snooze:
  * - `"1h"`: one hour from `nowMs`
  * - `"utc_day"`: next UTC midnight (`00:00:00.000Z`), i.e. rest of the current UTC day
@@ -208,6 +223,7 @@ export function computeLiveSpendHud(input: {
   maviSummaries?: readonly MaviSummary[];
   runTokens?: TokenTotals | null;
   model?: string | null;
+  nowMs?: number;
 }): LiveSpendHudModel {
   const summary = input.summary ?? null;
   const maviSummaries = input.maviSummaries ?? [];
@@ -259,7 +275,7 @@ export function computeLiveSpendHud(input: {
   } else if (
     summary?.breakers.enabled &&
     summary.breakers.daily_cap_usd &&
-    !isDailyOverrideActive(summary.breakers) &&
+    !isDailyOverrideActive(summary.breakers, input.nowMs) &&
     costUsd >= summary.breakers.daily_cap_usd * 0.8
   ) {
     alertLevel = "warn";

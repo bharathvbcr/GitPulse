@@ -5,6 +5,7 @@
     computeLiveSpendHud,
     formatCompactTokens,
     formatUsd,
+    nextDailyOverrideExpiryDelayMs,
     openSpendBreakersSettings,
     SPEND_BREAKERS_UPDATED_EVENT,
     spendApi,
@@ -28,6 +29,7 @@
   } = $props();
 
   let summary = $state<SpendSummary | null>(null);
+  let nowMs = $state(Date.now());
   let fetchSeq = 0;
 
   async function refreshSpend(repo: string) {
@@ -35,7 +37,10 @@
     const mine = ++fetchSeq;
     try {
       const next = await spendApi.summary(repo);
-      if (mine === fetchSeq) summary = next;
+      if (mine === fetchSeq && repoPath === repo) {
+        summary = next;
+        nowMs = Date.now();
+      }
     } catch {
       // Backend spend endpoint may be unavailable or pending Wave-2 integration;
       // live Mavi + RunTimeline metrics still render cleanly.
@@ -45,6 +50,7 @@
   $effect(() => {
     const repo = repoPath;
     if (!repo) {
+      ++fetchSeq;
       summary = null;
       return;
     }
@@ -59,6 +65,19 @@
     return () => window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onUpdated);
   });
 
+  $effect(() => {
+    const until = summary?.breakers.daily_override_until_utc;
+    const repo = repoPath;
+    if (!until) return;
+    const delay = nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: until }, Date.now());
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      nowMs = Date.now();
+      if (repo) void refreshSpend(repo);
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
   const maviSummaries = $derived(
     maviStore.records
       .map((r) => maviStore.summaryOf(r))
@@ -71,6 +90,7 @@
       maviSummaries,
       runTokens,
       model,
+      nowMs,
     }),
   );
 

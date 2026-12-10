@@ -6,6 +6,7 @@ import {
   formatUsd,
   inferContextWindowTokens,
   isDailyOverrideActive,
+  nextDailyOverrideExpiryDelayMs,
   openSpendBreakersSettings,
   SPEND_BREAKERS_SETTING_ID,
   validateSpendCapInput,
@@ -124,6 +125,42 @@ describe("spendHud", () => {
     expect(isDailyOverrideActive({ daily_override_until_utc: oneHour }, now + 3_600_000)).toBe(false);
     expect(isDailyOverrideActive({}, now)).toBe(false);
     expect(isDailyOverrideActive({ daily_override_until_utc: "not-a-date" }, now)).toBe(false);
+
+    expect(nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: oneHour }, now)).toBe(3_600_250);
+    expect(nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: oneHour }, now + 3_600_000)).toBeNull();
+    expect(nextDailyOverrideExpiryDelayMs({}, now)).toBeNull();
+  });
+
+  it("suppresses daily 80% warning while daily snooze is active and resumes warning after expiry", () => {
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0);
+    const until = new Date(now + 60_000).toISOString();
+    const summary: SpendSummary = {
+      repo_path: "/repo",
+      period_ym: "2026-12",
+      today_utc: "2026-12-10",
+      today_cost_usd: 22.0,
+      month_cost_usd: 22.0,
+      total_input_tokens: 100_000,
+      total_output_tokens: 20_000,
+      total_cache_read_tokens: 0,
+      total_cache_creation_tokens: 0,
+      sessions: [],
+      breakers: {
+        enabled: true,
+        daily_cap_usd: 25,
+        session_cap_usd: 5,
+        daily_override_until_utc: until,
+        waived_sessions: [],
+      },
+      breaker_status: {
+        armed: true,
+        tripped: false,
+        daily_tripped: false,
+        tripped_sessions: [],
+      },
+    };
+    expect(computeLiveSpendHud({ summary, nowMs: now }).alertLevel).toBe("ok");
+    expect(computeLiveSpendHud({ summary, nowMs: now + 60_001 }).alertLevel).toBe("warn");
   });
 
   it("dispatches waylode:open-settings targeting agents and spend-breakers", () => {

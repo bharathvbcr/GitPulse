@@ -433,7 +433,7 @@ impl Default for SpendBreakerConfig {
     }
 }
 
-const MAX_WAIVED_SESSIONS: usize = 256;
+const MAX_WAIVED_SESSIONS: usize = 128;
 const MAX_WAIVED_SESSION_ID_BYTES: usize = 256;
 
 /// Returns `true` when `daily_override_until_utc` is a valid UTC timestamp strictly after `now_ms`.
@@ -546,6 +546,11 @@ pub fn save_breaker_config_in_dir(
     let path = config_dir.join(SPEND_BREAKERS_FILE);
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("Could not serialize {SPEND_BREAKERS_FILE}: {e}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "Spend breaker configuration exceeds the {MAX_CONFIG_BYTES}-byte limit."
+        ));
+    }
     write_private_file_atomic(&path, &bytes, SPEND_BREAKERS_FILE)?;
     Ok(normalized)
 }
@@ -1378,5 +1383,36 @@ mod tests {
                 "{daily_refusal}"
             );
         });
+    }
+
+    #[test]
+    fn max_waived_sessions_config_round_trips_under_load_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let max_waivers: Vec<String> = (0..MAX_WAIVED_SESSIONS)
+            .map(|i| format!("s{i:03}-{}", "a".repeat(MAX_WAIVED_SESSION_ID_BYTES - 5)))
+            .collect();
+        let cfg = SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(40.0),
+            session_cap_usd: Some(8.0),
+            daily_override_until_utc: Some("2026-12-10T23:59:59.000Z".to_string()),
+            waived_sessions: max_waivers,
+        };
+        let saved = save_breaker_config_in_dir(dir.path(), &cfg).unwrap();
+        let loaded = load_breaker_config_in_dir(Some(dir.path()));
+        assert_eq!(loaded, saved);
+
+        let too_many: Vec<String> = (0..=MAX_WAIVED_SESSIONS)
+            .map(|i| format!("sess-{i}"))
+            .collect();
+        let err = save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                waived_sessions: too_many,
+                ..SpendBreakerConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("At most"), "{err}");
     }
 }

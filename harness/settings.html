@@ -401,6 +401,67 @@
               }] : [],
             };
           }
+          if (cmd === "cmd_spend_summary") {
+            if (!window.__gpSpend) {
+              window.__gpSpend = {
+                breakers: {
+                  enabled: true,
+                  daily_cap_usd: 25,
+                  session_cap_usd: 5,
+                  waived_sessions: [],
+                },
+                saves: [],
+              };
+            }
+            const b = structuredClone(window.__gpSpend.breakers);
+            const waived = new Set(b.waived_sessions ?? []);
+            const dailyActive = b.daily_override_until_utc && Date.parse(b.daily_override_until_utc) > Date.now();
+            const dailyTripped = Boolean(b.enabled && b.daily_cap_usd && !dailyActive && 12.5 >= b.daily_cap_usd);
+            const sessionTripped = Boolean(b.enabled && b.session_cap_usd && !waived.has("sess-hot") && 6.2 >= b.session_cap_usd);
+            const trippedSessions = sessionTripped ? ["sess-hot"] : [];
+            return {
+              repo_path: args?.repoPath ?? "/repo",
+              period_ym: "2026-12",
+              today_utc: "2026-12-10",
+              today_cost_usd: 12.5,
+              month_cost_usd: 48.0,
+              total_input_tokens: 120000,
+              total_output_tokens: 25000,
+              total_cache_read_tokens: 0,
+              total_cache_creation_tokens: 0,
+              sessions: [
+                {
+                  session_id: "sess-hot",
+                  agent_kind: "claude",
+                  model: "claude-sonnet-4-6",
+                  input_tokens: 120000,
+                  output_tokens: 25000,
+                  cache_read_tokens: 0,
+                  cache_creation_tokens: 0,
+                  cost_usd: 6.2,
+                  cost_nano_usd: 6200000000,
+                  tripped: sessionTripped,
+                },
+              ],
+              breakers: b,
+              breaker_status: {
+                armed: b.enabled,
+                tripped: dailyTripped || trippedSessions.length > 0,
+                daily_tripped: dailyTripped,
+                tripped_sessions: trippedSessions,
+                reason: sessionTripped ? "Session sess-hot reached cap." : undefined,
+              },
+            };
+          }
+          if (cmd === "cmd_spend_breakers_save") {
+            if (!window.__gpSpend) {
+              window.__gpSpend = { breakers: {}, saves: [] };
+            }
+            const saved = structuredClone(args.config);
+            window.__gpSpend.breakers = saved;
+            window.__gpSpend.saves.push(saved);
+            return structuredClone(saved);
+          }
           if (cmd === "cmd_system_permissions_status") {
             return {
               os: "macos",
@@ -1018,6 +1079,79 @@
           check("opening with a pending request lands on its card", !panel("agents").hidden && document.activeElement === document.getElementById("manvi-section-model"));
           await open(false);
           check("closing clears the flash", document.querySelectorAll(".gp-focus-flash").length === 0);
+
+          // Spend circuit breakers: deep-link reveal, no-repo safety guard, save/validation/override interactions, and LiveSpendHud click.
+          await open(true);
+          tab("appearance").click();
+          await wait(60);
+          window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents", setting: "spend-breakers" } }));
+          await wait(300);
+          const spendRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "spend-breakers");
+          check("waylode:open-settings deep-link reveals Spend Breakers in Agents", !panel("agents").hidden && Boolean(spendRow) && inView(spendRow));
+          const noRepoSaveBtn = spendRow?.querySelector('[data-testid="spend-breakers-save-btn"]');
+          check("without an open repository, Spend Breakers controls stay disabled so defaults cannot overwrite stored caps", Boolean(noRepoSaveBtn?.disabled));
+          await open(false);
+
+          const [{ default: SpendBreakersSetting }, { default: LiveSpendHud }] = await Promise.all([
+            import("../src/lib/components/SpendBreakersSetting.svelte"),
+            import("../src/lib/components/LiveSpendHud.svelte"),
+          ]);
+          const spendHost = document.createElement("div");
+          document.body.appendChild(spendHost);
+          const spendInst = mount(SpendBreakersSetting, { target: spendHost, props: { active: true, repoPath: "/repo" } });
+          const hudHost = document.createElement("div");
+          document.body.appendChild(hudHost);
+          const hudInst = mount(LiveSpendHud, { target: hudHost, props: { variant: "statusbar", repoPath: "/repo" } });
+
+          check("SpendBreakersSetting loads stored config and enables controls", await until(() => {
+            const btn = spendHost.querySelector('[data-testid="spend-breakers-save-btn"]');
+            return Boolean(btn && !btn.disabled);
+          }));
+          const dailyInput = spendHost.querySelector('[data-testid="spend-daily-cap-input"]');
+          dailyInput.value = "0";
+          dailyInput.dispatchEvent(new Event("input", { bubbles: true }));
+          spendHost.querySelector('[data-testid="spend-breakers-save-btn"]').click();
+          await wait(50);
+          check("invalid cap 0 shows inline validation error without calling save", Boolean(spendHost.querySelector('[data-testid="spend-breakers-validation-error"]')) && (window.__gpSpend?.saves.length ?? 0) === 0);
+
+          const toggleBtn = spendHost.querySelector('button[role="switch"]');
+          toggleBtn.click();
+          await wait(50);
+          check("toggle stays synced with stored enabled state when cap input is invalid", toggleBtn.getAttribute("aria-checked") === "true" && (window.__gpSpend?.saves.length ?? 0) === 0);
+
+          dailyInput.value = "42";
+          dailyInput.dispatchEvent(new Event("input", { bubbles: true }));
+          spendHost.querySelector('[data-testid="spend-breakers-save-btn"]').click();
+          check("saving a valid cap persists via cmd_spend_breakers_save", await until(() =>
+            window.__gpSpend?.saves.at(-1)?.daily_cap_usd === 42
+            && Boolean(spendHost.querySelector('[data-testid="spend-breakers-save-notice"]')?.textContent?.includes("saved"))
+            && !spendHost.querySelector('[data-testid="spend-snooze-1h-btn"]')?.disabled));
+
+          spendHost.querySelector('[data-testid="spend-snooze-1h-btn"]').click();
+          check("clicking Snooze daily 1h persists a future daily_override_until_utc and shows the active override badge", await until(() =>
+            Boolean(spendHost.querySelector('[data-testid="spend-daily-override-badge"]'))
+            && Boolean(window.__gpSpend?.breakers?.daily_override_until_utc)
+            && Boolean(spendHost.querySelector('[data-testid="spend-breakers-save-notice"]')?.textContent?.includes("snoozed"))
+            && !spendHost.querySelector('[data-testid="spend-waive-session-sess-hot"]')?.disabled));
+
+          spendHost.querySelector('[data-testid="spend-waive-session-sess-hot"]').click();
+          check("clicking Waive session adds the tripped session to waived_sessions", await until(() =>
+            (window.__gpSpend?.breakers?.waived_sessions ?? []).includes("sess-hot")));
+
+          let receivedDeepLink = null;
+          const onOpenSettings = (e) => { receivedDeepLink = e.detail; };
+          window.addEventListener("waylode:open-settings", onOpenSettings);
+          hudHost.querySelector('[data-testid="statusbar-spend-hud"]').click();
+          window.removeEventListener("waylode:open-settings", onOpenSettings);
+          check("clicking LiveSpendHud dispatches waylode:open-settings targeting agents/spend-breakers",
+            receivedDeepLink?.section === "agents" && receivedDeepLink?.setting === "spend-breakers");
+
+          const { unmount } = await import("svelte");
+          unmount(spendInst);
+          unmount(hudInst);
+          spendHost.remove();
+          hudHost.remove();
+
           check("no script errors while driving the page", crashes.length === 0);
         } catch (error) {
           check(`harness crashed: ${error?.message ?? error}`, false);

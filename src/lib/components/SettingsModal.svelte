@@ -201,6 +201,7 @@
 
   async function revealSetting(section: SettingsSectionId, settingId: string) {
     query = "";
+    modifiedOnly = false;
     activeSection = section;
     await tick();
     const panelEl = document.getElementById(`settings-panel-${section}`);
@@ -221,6 +222,7 @@
       const section = detail?.section;
       if (!isSettingsSectionId(section)) return;
       query = "";
+      modifiedOnly = false;
       activeSection = section;
       const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
       if (setting) {

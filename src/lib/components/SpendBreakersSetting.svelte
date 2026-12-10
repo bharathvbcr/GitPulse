@@ -6,6 +6,7 @@
     computeDailySnoozeUntilUtc,
     formatUsd,
     isDailyOverrideActive,
+    nextDailyOverrideExpiryDelayMs,
     SPEND_BREAKER_DEFAULTS,
     SPEND_BREAKER_MAX_USD,
     SPEND_BREAKERS_UPDATED_EVENT,
@@ -46,10 +47,14 @@
   );
 
   let loading = $state(false);
+  let loaded = $state<boolean>(untrack(() => initialSummary !== null || !isTauri()));
+  let loadedRepo = $state<string | null>(untrack(() => (initialSummary ? repoPath : null)));
+  let loadFailed = $state(false);
   let saving = $state(false);
   let validationError = $state<string | null>(null);
   let saveError = $state<string | null>(null);
   let saveNotice = $state<string | null>(null);
+  let nowMs = $state<number>(Date.now());
   let fetchSeq = 0;
 
   function applyConfig(next: SpendBreakerConfig) {
@@ -63,20 +68,25 @@
     enabled = config.enabled;
     dailyCapInput = config.daily_cap_usd === null ? "" : String(config.daily_cap_usd);
     sessionCapInput = config.session_cap_usd === null ? "" : String(config.session_cap_usd);
+    nowMs = Date.now();
   }
 
   async function loadSummary(repo: string) {
     if (!isTauri() || !repo) return;
     const mine = ++fetchSeq;
     loading = true;
+    loadFailed = false;
     saveError = null;
     try {
       const next = await spendApi.summary(repo);
-      if (mine !== fetchSeq) return;
+      if (mine !== fetchSeq || repoPath !== repo) return;
       summary = next;
+      loadedRepo = repo;
+      loaded = true;
       applyConfig(next.breakers);
     } catch (err) {
-      if (mine === fetchSeq) {
+      if (mine === fetchSeq && repoPath === repo) {
+        loadFailed = true;
         saveError = formatError(err);
       }
     } finally {
@@ -87,14 +97,53 @@
   }
 
   $effect(() => {
-    if (!active || !repoPath) return;
     const repo = repoPath;
+    if (!repo) {
+      untrack(() => {
+        ++fetchSeq;
+        summary = null;
+        loadedRepo = null;
+        loading = false;
+        loadFailed = false;
+        if (isTauri() && !initialSummary) {
+          loaded = false;
+        }
+      });
+      return;
+    }
+    untrack(() => {
+      if (repo !== loadedRepo) {
+        summary = null;
+        if (isTauri()) {
+          loaded = false;
+          loadFailed = false;
+        }
+      }
+    });
+    if (!active) return;
     untrack(() => {
       void loadSummary(repo);
     });
   });
 
-  const dailyOverrideActive = $derived(isDailyOverrideActive(config));
+  $effect(() => {
+    const until = config.daily_override_until_utc;
+    const isActive = active;
+    const repo = repoPath;
+    if (!until) return;
+    const delay = nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: until }, Date.now());
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      nowMs = Date.now();
+      if (isActive && repo && isTauri()) {
+        void loadSummary(repo);
+      }
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
+  const controlsDisabled = $derived(saving || loading || !loaded);
+  const dailyOverrideActive = $derived(isDailyOverrideActive(config, nowMs));
   const waivedSessions = $derived(config.waived_sessions ?? []);
   const trippedSessions = $derived(summary?.breaker_status.tripped_sessions ?? []);
   const hasAnyOverride = $derived(dailyOverrideActive || waivedSessions.length > 0);
@@ -138,6 +187,11 @@
   }
 
   async function persistConfig(next: SpendBreakerConfig, notice: string) {
+    if (!loaded) return;
+    const targetRepo = repoPath;
+    // Invalidate any earlier in-flight loadSummary call so a late response
+    // cannot overwrite the settings we are about to save.
+    ++fetchSeq;
     saving = true;
     saveError = null;
     saveNotice = null;
@@ -145,9 +199,15 @@
       const saved = await spendApi.saveBreakers(next);
       applyConfig(saved);
       saveNotice = notice;
-      if (repoPath && isTauri()) {
+      if (targetRepo && isTauri()) {
+        const refreshSeq = ++fetchSeq;
         try {
-          summary = await spendApi.summary(repoPath);
+          const refreshed = await spendApi.summary(targetRepo);
+          if (refreshSeq === fetchSeq && repoPath === targetRepo) {
+            summary = refreshed;
+            loadedRepo = targetRepo;
+            nowMs = Date.now();
+          }
         } catch {
           // Keep saved config even if summary refresh fails.
         }
@@ -179,7 +239,7 @@
   }
 
   async function toggleEnabled(nextEnabled: boolean) {
-    enabled = nextEnabled;
+    if (!loaded) return;
     const caps = parseValidatedCaps();
     if (!caps) return;
     await persistConfig(
@@ -315,9 +375,19 @@
         <span>Month: <strong class="text-textPrimary">{formatUsd(summary.month_cost_usd)}</strong></span>
       </div>
     {:else if !repoPath}
-      <span class="text-micro text-textMuted">Open a repository to view live spend totals.</span>
+      <span class="text-micro text-textMuted">Open a repository to load and edit spend breakers.</span>
     {:else if loading}
       <span class="text-micro text-textMuted">Loading spend…</span>
+    {:else if loadFailed}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="spend-breakers-retry-btn"
+        onclick={() => repoPath && void loadSummary(repoPath)}
+      >
+        Try again
+      </button>
     {/if}
   </div>
 
@@ -336,7 +406,7 @@
     description="Blocks agent PreToolUse hooks when today's spend or an individual session reaches its USD cap."
     ariaLabel="Enforce local AI spend caps"
     checked={enabled}
-    disabled={saving}
+    disabled={controlsDisabled}
     onchange={(next) => void toggleEnabled(next)}
   />
 
@@ -358,7 +428,7 @@
             class="gp-field text-meta font-mono tabular-nums flex-1 min-w-0"
             data-size="sm"
             data-testid="spend-daily-cap-input"
-            disabled={saving}
+            disabled={controlsDisabled}
             value={dailyCapInput}
             oninput={(e) => {
               dailyCapInput = (e.currentTarget as HTMLInputElement).value;
@@ -371,7 +441,7 @@
               type="button"
               class="gp-btn shrink-0"
               data-size="sm"
-              disabled={saving}
+              disabled={controlsDisabled}
               aria-label="Clear daily cap"
               data-testid="spend-daily-cap-clear"
               onclick={() => {
@@ -402,7 +472,7 @@
             class="gp-field text-meta font-mono tabular-nums flex-1 min-w-0"
             data-size="sm"
             data-testid="spend-session-cap-input"
-            disabled={saving}
+            disabled={controlsDisabled}
             value={sessionCapInput}
             oninput={(e) => {
               sessionCapInput = (e.currentTarget as HTMLInputElement).value;
@@ -415,7 +485,7 @@
               type="button"
               class="gp-btn shrink-0"
               data-size="sm"
-              disabled={saving}
+              disabled={controlsDisabled}
               aria-label="Clear per-session cap"
               data-testid="spend-session-cap-clear"
               onclick={() => {
@@ -458,7 +528,7 @@
         class="gp-btn"
         data-size="sm"
         data-variant="primary"
-        disabled={saving}
+        disabled={controlsDisabled}
         data-testid="spend-breakers-save-btn"
       >
         {saving ? "Saving…" : "Save caps"}
@@ -467,7 +537,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={saving}
+        disabled={controlsDisabled}
         data-testid="spend-breakers-restore-btn"
         onclick={() => void restoreDefaults()}
       >
@@ -488,7 +558,7 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          disabled={saving}
+          disabled={controlsDisabled}
           data-testid="spend-breakers-clear-overrides-btn"
           onclick={() => void clearAllOverrides()}
         >
@@ -506,7 +576,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={saving || !enabled}
+        disabled={controlsDisabled || !enabled}
         data-testid="spend-snooze-1h-btn"
         onclick={() => void snoozeDaily("1h")}
       >
@@ -516,7 +586,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={saving || !enabled}
+        disabled={controlsDisabled || !enabled}
         data-testid="spend-snooze-day-btn"
         onclick={() => void snoozeDaily("utc_day")}
       >
@@ -533,7 +603,7 @@
             class="hover:text-textPrimary transition-colors cursor-pointer"
             aria-label="Clear daily snooze"
             data-testid="spend-daily-override-clear-btn"
-            disabled={saving}
+            disabled={controlsDisabled}
             onclick={() => void clearDailySnooze()}
           >
             <X size={12} />
@@ -558,7 +628,7 @@
               type="button"
               class="gp-btn shrink-0"
               data-size="sm"
-              disabled={saving}
+              disabled={controlsDisabled}
               data-testid={`spend-waive-session-${sid}`}
               onclick={() => void waiveSession(sid)}
             >
@@ -586,7 +656,7 @@
               type="button"
               class="gp-btn shrink-0"
               data-size="sm"
-              disabled={saving}
+              disabled={controlsDisabled}
               data-testid={`spend-revoke-waiver-${sid}`}
               onclick={() => void revokeSessionWaiver(sid)}
             >
