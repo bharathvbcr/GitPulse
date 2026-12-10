@@ -775,6 +775,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     currentPath: derived({ subscribe }, (state) => state.currentPath),
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
+    tags: field((state) => state.tags),
     openTabs: field((state) => state.openTabs),
     currentBranch: field((state) => state.currentBranch),
     watch: field((state) => state.watch),

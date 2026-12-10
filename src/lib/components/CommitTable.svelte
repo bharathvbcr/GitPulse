@@ -170,7 +170,11 @@
   // here after lanes were solved. The store keeps the array identity across
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
-  let filteredRows = $derived($graphStore.rows);
+  const graphRowsStore = graphStore.rows;
+  const graphRefsStore = graphStore.refs;
+  const repoTagsStore = repoStore.tags;
+
+  let filteredRows = $derived($graphRowsStore);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -330,7 +334,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
 
   let totalCommits = $derived(filteredRows.length);
 
@@ -455,7 +459,7 @@
   const repoSelectedId = $derived($repoStore.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
   let currentId = $derived(
-    resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphStore.rows),
+    resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphRowsStore),
   );
 
   function selectedId(): string | null {
@@ -792,7 +796,7 @@
   let landedSignature = "";
   let wasLoading = false;
   $effect(() => {
-    const rows = $graphStore.rows;
+    const rows = $graphRowsStore;
     const loading = $graphStore.isLoading;
     const path = $currentRepoPath;
     const signature = listFilterSignature;

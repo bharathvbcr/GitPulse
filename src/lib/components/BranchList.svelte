@@ -193,13 +193,19 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(450);
 
-  let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
-  let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
+  // Fine-grained field stores: notify only when each array reference changes,
+  // avoiding branch-tree and count rebuilds on unrelated repoStore publishes.
+  const branchesStore = repoStore.branches;
+  const tagsStore = repoStore.tags;
+  const statusesStore = repoStore.statuses;
+
+  let workAdd = $derived($statusesStore.reduce((n, s) => n + (s.additions || 0), 0));
+  let workDel = $derived($statusesStore.reduce((n, s) => n + (s.deletions || 0), 0));
   let statsPending = $derived($repoStore.statsPending ?? false);
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(groupBranches($branchesStore, $tagsStore, pinnedNames));
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
   let allRows = $derived(flattenRows(filteredSections, isCollapsed));
 
@@ -238,15 +244,15 @@
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
   // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  let localCount = $derived($branchesStore.filter((b) => !b.is_remote).length);
+  let remoteCount = $derived($branchesStore.filter((b) => b.is_remote).length);
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
   let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
+    $branchesStore.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
-  let activeCount = $derived($repoStore.branches.length - staleCount);
+  let activeCount = $derived($branchesStore.length - staleCount);
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -403,7 +409,7 @@
    * otherwise. The reset depends on the repository alone.
    */
   const freshness = freshnessStore.consumer("branches");
-  const branchInfos = $derived($repoStore.branches);
+  const branchInfos = $derived($branchesStore);
   const branchTips = $derived([...new Set(branchInfos.map((b) => b.tip_commit_id))]);
   const defaultBranchName = $derived(
     branchInfos.find((b) => b.is_default && !b.is_remote)?.name ?? null,
@@ -648,7 +654,7 @@
   // against the branch as it exists NOW (is_current/is_remote gating), not
   // the snapshot captured at right-click time.
   function liveBranch(stale: BranchInfo): BranchInfo {
-    return $repoStore.branches.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ?? stale;
+    return $branchesStore.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ?? stale;
   }
 
   async function copyText(value: string) {
@@ -1274,7 +1280,7 @@
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
     <div class="gp-label">
-      Branches ({$repoStore.branches.length})
+      Branches ({$branchesStore.length})
     </div>
     <div class="flex flex-nowrap gap-1 min-w-0">
       <button
@@ -1342,7 +1348,7 @@
   {:else if $repoStore.tagsTruncated}
     <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
       <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
+      <span>Showing the newest {$tagsStore.length} tags. Older tags exist and are not listed.</span>
     </p>
   {/if}
 
