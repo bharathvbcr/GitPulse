@@ -12,6 +12,7 @@
     loadForgeListPage,
     postForgeNote,
     type ForgeKind,
+    type ForgeListSection,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
@@ -53,13 +54,27 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
-  let forgePaging = $state(false);
-  let forgePagingError = $state<string | null>(null);
+  let activeForgeRef = $state<ForgeRepoRef | null>(null);
+  let forgeContextGen = 0;
+  let forgePaging = $state<Record<ForgeListSection, boolean>>({
+    prs: false,
+    issues: false,
+    runs: false,
+  });
+  let forgePagingError = $state<Record<ForgeListSection, string | null>>({
+    prs: null,
+    issues: null,
+    runs: null,
+  });
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
 
   // Trackers state
+  type TrackerQuerySnapshot =
+    | { kind: "linear"; teamKey: string | null; limit: number }
+    | { kind: "jira"; siteBaseUrl: string; jql: string; email: string | null; limit: number };
+
   let trackerKind = $state<"linear" | "jira">("linear");
   let linearTeamKey = $state("");
   let jiraBaseUrl = $state("https://acme.atlassian.net");
@@ -72,7 +87,33 @@
   let trackerTotal = $state<number | null>(null);
   let trackerPaging = $state(false);
   let trackerPagingError = $state<string | null>(null);
+  let activeTrackerQuery = $state<TrackerQuerySnapshot | null>(null);
+  let trackerQueryGen = 0;
   let selectedIds = $state<Set<string>>(new Set());
+
+  function resetForgePaging() {
+    forgeContextGen += 1;
+    forgePaging = { prs: false, issues: false, runs: false };
+    forgePagingError = { prs: null, issues: null, runs: null };
+  }
+
+  function resetTrackerResults() {
+    trackerQueryGen += 1;
+    fetchedTasks = [];
+    trackerHasMore = false;
+    trackerNextCursor = null;
+    trackerTotal = null;
+    trackerPaging = false;
+    trackerPagingError = null;
+    activeTrackerQuery = null;
+    selectedIds = new Set();
+  }
+
+  function selectTrackerKind(nextKind: "linear" | "jira") {
+    if (trackerKind === nextKind) return;
+    trackerKind = nextKind;
+    resetTrackerResults();
+  }
 
   $effect(() => {
     if (isOpen) {
@@ -112,8 +153,13 @@
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          resetForgePaging();
+          const gen = forgeContextGen;
+          const loaded = await loadForgeContext(found);
+          if (gen !== forgeContextGen) return;
+          forgeContext = loaded;
+          activeForgeRef = found;
+          selectedPrNumber = loaded.pull_requests[0]?.number ?? null;
         }
       }
     } catch (err) {
@@ -132,40 +178,78 @@
     busy = true;
     error = null;
     notice = null;
-    forgePagingError = null;
+    resetForgePaging();
+    const gen = forgeContextGen;
     try {
-      forgeContext = await loadForgeContext(ref);
-      selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const loaded = await loadForgeContext(ref);
+      if (gen !== forgeContextGen) return;
+      forgeContext = loaded;
+      activeForgeRef = ref;
+      selectedPrNumber = loaded.pull_requests[0]?.number ?? null;
+      notice = `Loaded ${loaded.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${loaded.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
-      error = formatError(err);
+      if (gen === forgeContextGen) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if (gen === forgeContextGen) {
+        busy = false;
+      }
     }
   }
 
-  async function handleLoadMoreForgePrs() {
-    const ref = currentForgeRef();
-    if (!ref || !forgeContext || forgePaging) return;
-    forgePaging = true;
-    forgePagingError = null;
+  async function handleLoadMoreForge(section: ForgeListSection) {
+    const ref = activeForgeRef ?? currentForgeRef();
+    if (!ref || !forgeContext || forgePaging[section]) return;
+    const gen = forgeContextGen;
+    const cursor =
+      section === "prs"
+        ? (forgeContext.prs_next_cursor ?? null)
+        : section === "issues"
+          ? (forgeContext.issues_next_cursor ?? null)
+          : (forgeContext.runs_next_cursor ?? null);
+    forgePaging = { ...forgePaging, [section]: true };
+    forgePagingError = { ...forgePagingError, [section]: null };
     try {
       const page = await loadForgeListPage({
         repo: ref,
-        section: "prs",
-        cursor: forgeContext.prs_next_cursor ?? null,
+        section,
+        cursor,
       });
-      forgeContext = {
-        ...forgeContext,
-        pull_requests: dedupeByKey(forgeContext.pull_requests, page.pull_requests, (pr) => pr.number),
-        prs_truncated: page.has_more,
-        prs_total: page.total_count ?? forgeContext.prs_total ?? null,
-        prs_next_cursor: page.next_cursor,
-      };
+      if (gen !== forgeContextGen || !forgeContext) return;
+      if (section === "prs") {
+        forgeContext = {
+          ...forgeContext,
+          pull_requests: dedupeByKey(forgeContext.pull_requests, page.pull_requests, (pr) => pr.number),
+          prs_truncated: page.has_more,
+          prs_total: page.total_count ?? forgeContext.prs_total ?? null,
+          prs_next_cursor: page.next_cursor,
+        };
+      } else if (section === "issues") {
+        forgeContext = {
+          ...forgeContext,
+          issues: dedupeByKey(forgeContext.issues, page.issues, (issue) => issue.number),
+          issues_truncated: page.has_more,
+          issues_total: page.total_count ?? forgeContext.issues_total ?? null,
+          issues_next_cursor: page.next_cursor,
+        };
+      } else {
+        forgeContext = {
+          ...forgeContext,
+          workflow_runs: dedupeByKey(forgeContext.workflow_runs, page.workflow_runs, (run) => run.id),
+          runs_truncated: page.has_more,
+          runs_total: page.total_count ?? forgeContext.runs_total ?? null,
+          runs_next_cursor: page.next_cursor,
+        };
+      }
     } catch (err) {
-      forgePagingError = formatError(err);
+      if (gen === forgeContextGen) {
+        forgePagingError = { ...forgePagingError, [section]: formatError(err) };
+      }
     } finally {
-      forgePaging = false;
+      if (gen === forgeContextGen) {
+        forgePaging = { ...forgePaging, [section]: false };
+      }
     }
   }
 
@@ -192,45 +276,68 @@
     busy = true;
     error = null;
     notice = null;
+    trackerQueryGen += 1;
+    const gen = trackerQueryGen;
+    trackerPaging = false;
     trackerPagingError = null;
+    const snapshot: TrackerQuerySnapshot =
+      trackerKind === "linear"
+        ? { kind: "linear", teamKey: linearTeamKey || null, limit: fetchLimit }
+        : {
+            kind: "jira",
+            siteBaseUrl: jiraBaseUrl,
+            jql: jiraJql,
+            email: jiraEmail || null,
+            limit: fetchLimit,
+          };
     try {
       const page =
-        trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit)
+        snapshot.kind === "linear"
+          ? await importLinearIssues(snapshot.teamKey, snapshot.limit)
           : await importJiraIssues({
-              siteBaseUrl: jiraBaseUrl,
-              jql: jiraJql,
-              email: jiraEmail || null,
-              limit: fetchLimit,
+              siteBaseUrl: snapshot.siteBaseUrl,
+              jql: snapshot.jql,
+              email: snapshot.email,
+              limit: snapshot.limit,
             });
+      if (gen !== trackerQueryGen) return;
+      activeTrackerQuery = snapshot;
       fetchedTasks = page.items;
       trackerHasMore = page.has_more;
       trackerNextCursor = page.next_cursor;
       trackerTotal = page.total_count;
       selectedIds = new Set(page.items.map((item) => item.id));
-      notice = `Fetched ${page.items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      notice = `Fetched ${page.items.length} issue(s) from ${snapshot.kind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
-      error = formatError(err);
+      if (gen === trackerQueryGen) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if (gen === trackerQueryGen) {
+        busy = false;
+      }
     }
   }
 
   async function handleLoadMoreTrackerIssues() {
-    if (trackerPaging || !trackerHasMore) return;
+    if (trackerPaging || !trackerHasMore || !activeTrackerQuery) return;
+    const gen = trackerQueryGen;
+    const snapshot = activeTrackerQuery;
+    const cursor = trackerNextCursor;
     trackerPaging = true;
     trackerPagingError = null;
     try {
       const page =
-        trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit, trackerNextCursor)
+        snapshot.kind === "linear"
+          ? await importLinearIssues(snapshot.teamKey, snapshot.limit, cursor)
           : await importJiraIssues({
-              siteBaseUrl: jiraBaseUrl,
-              jql: jiraJql,
-              email: jiraEmail || null,
-              limit: fetchLimit,
-              cursor: trackerNextCursor,
+              siteBaseUrl: snapshot.siteBaseUrl,
+              jql: snapshot.jql,
+              email: snapshot.email,
+              limit: snapshot.limit,
+              cursor,
             });
+      if (gen !== trackerQueryGen) return;
       const prevIds = new Set(fetchedTasks.map((t) => t.id));
       fetchedTasks = dedupeByKey(fetchedTasks, page.items, (t) => t.id);
       trackerHasMore = page.has_more;
@@ -242,9 +349,13 @@
       }
       selectedIds = nextSelected;
     } catch (err) {
-      trackerPagingError = formatError(err);
+      if (gen === trackerQueryGen) {
+        trackerPagingError = formatError(err);
+      }
     } finally {
-      trackerPaging = false;
+      if (gen === trackerQueryGen) {
+        trackerPaging = false;
+      }
     }
   }
 
@@ -412,20 +523,20 @@
                     </li>
                   {/each}
                 </ul>
-                {#if forgeContext.prs_truncated || forgePagingError}
+                {#if forgeContext.prs_truncated || forgePagingError.prs}
                   <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="forge-prs-pagination-footer">
                     <span class="font-mono">
-                      {formatRemoteSummary(forgeContext.pull_requests.length, forgeContext.prs_total, forgeContext.prs_truncated ?? false)} {forgePrNoun(manualKind).toLowerCase()}s
+                      {formatRemoteSummary(forgeContext.pull_requests.length, forgeContext.prs_total, forgeContext.prs_truncated ?? false)} {forgePrNoun(activeForgeRef?.kind ?? manualKind).toLowerCase()}s
                     </span>
-                    {#if forgePagingError}
+                    {#if forgePagingError.prs}
                       <div class="flex min-w-0 items-center gap-2 text-danger" role="alert">
-                        <span class="min-w-0 truncate">{forgePagingError}</span>
+                        <span class="min-w-0 truncate">{forgePagingError.prs}</span>
                         <button
                           type="button"
                           class="gp-btn shrink-0"
                           data-size="sm"
-                          disabled={forgePaging}
-                          onclick={() => void handleLoadMoreForgePrs()}
+                          disabled={forgePaging.prs}
+                          onclick={() => void handleLoadMoreForge("prs")}
                           data-testid="forge-retry-more-prs"
                         >
                           Try again
@@ -436,11 +547,11 @@
                         type="button"
                         class="gp-btn"
                         data-size="sm"
-                        disabled={forgePaging}
-                        onclick={() => void handleLoadMoreForgePrs()}
+                        disabled={forgePaging.prs}
+                        onclick={() => void handleLoadMoreForge("prs")}
                         data-testid="forge-load-more-prs"
                       >
-                        {#if forgePaging}
+                        {#if forgePaging.prs}
                           <span class="inline-flex items-center gap-1.5"><LoaderCircle size={11} class="animate-spin" /> Loading…</span>
                         {:else}
                           Load more
@@ -449,6 +560,130 @@
                     {/if}
                   </div>
                 {/if}
+              {/if}
+
+              {#if forgeContext.issues.length > 0 || forgeContext.issues_truncated}
+                <div class="flex flex-col gap-1.5" data-testid="forge-issues-section">
+                  <div class="gp-label">Issues ({formatRemoteCount(forgeContext.issues.length, forgeContext.issues_total, forgeContext.issues_truncated)})</div>
+                  <ul class="flex flex-col gap-1 max-h-40 overflow-y-auto">
+                    {#each forgeContext.issues as issue (issue.number)}
+                      <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40">
+                        <div class="min-w-0 flex-1">
+                          <div class="text-xs font-medium text-textPrimary truncate">
+                            #{issue.number} {issue.title}
+                          </div>
+                          <div class="text-micro text-textMuted font-mono truncate">
+                            {issue.state}{issue.labels.length > 0 ? ` · ${issue.labels.join(", ")}` : ""}
+                          </div>
+                        </div>
+                        {#if issue.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open issue in browser" onclick={() => void openExternal(issue.url)}>
+                            <ExternalLink size={12} />
+                          </button>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                  {#if forgeContext.issues_truncated || forgePagingError.issues}
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="forge-issues-pagination-footer">
+                      <span class="font-mono">
+                        {formatRemoteSummary(forgeContext.issues.length, forgeContext.issues_total, forgeContext.issues_truncated)} issues
+                      </span>
+                      {#if forgePagingError.issues}
+                        <div class="flex min-w-0 items-center gap-2 text-danger" role="alert">
+                          <span class="min-w-0 truncate">{forgePagingError.issues}</span>
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0"
+                            data-size="sm"
+                            disabled={forgePaging.issues}
+                            onclick={() => void handleLoadMoreForge("issues")}
+                            data-testid="forge-retry-more-issues"
+                          >
+                            Try again
+                          </button>
+                        </div>
+                      {:else}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={forgePaging.issues}
+                          onclick={() => void handleLoadMoreForge("issues")}
+                          data-testid="forge-load-more-issues"
+                        >
+                          {#if forgePaging.issues}
+                            <span class="inline-flex items-center gap-1.5"><LoaderCircle size={11} class="animate-spin" /> Loading…</span>
+                          {:else}
+                            Load more
+                          {/if}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if forgeContext.workflow_runs.length > 0 || forgeContext.runs_truncated}
+                <div class="flex flex-col gap-1.5" data-testid="forge-runs-section">
+                  <div class="gp-label">Pipelines ({formatRemoteCount(forgeContext.workflow_runs.length, forgeContext.runs_total, forgeContext.runs_truncated ?? false)})</div>
+                  <ul class="flex flex-col gap-1 max-h-40 overflow-y-auto">
+                    {#each forgeContext.workflow_runs as run (run.id)}
+                      <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40">
+                        <div class="min-w-0 flex-1">
+                          <div class="text-xs font-medium text-textPrimary truncate">
+                            #{run.id} {run.name || run.title || "Pipeline"}
+                          </div>
+                          <div class="text-micro text-textMuted font-mono truncate">
+                            {run.head_branch || "default"} · {run.conclusion || run.status || "unknown"}
+                          </div>
+                        </div>
+                        {#if run.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open pipeline in browser" onclick={() => void openExternal(run.url)}>
+                            <ExternalLink size={12} />
+                          </button>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                  {#if forgeContext.runs_truncated || forgePagingError.runs}
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="forge-runs-pagination-footer">
+                      <span class="font-mono">
+                        {formatRemoteSummary(forgeContext.workflow_runs.length, forgeContext.runs_total, forgeContext.runs_truncated ?? false)} pipelines
+                      </span>
+                      {#if forgePagingError.runs}
+                        <div class="flex min-w-0 items-center gap-2 text-danger" role="alert">
+                          <span class="min-w-0 truncate">{forgePagingError.runs}</span>
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0"
+                            data-size="sm"
+                            disabled={forgePaging.runs}
+                            onclick={() => void handleLoadMoreForge("runs")}
+                            data-testid="forge-retry-more-runs"
+                          >
+                            Try again
+                          </button>
+                        </div>
+                      {:else}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={forgePaging.runs}
+                          onclick={() => void handleLoadMoreForge("runs")}
+                          data-testid="forge-load-more-runs"
+                        >
+                          {#if forgePaging.runs}
+                            <span class="inline-flex items-center gap-1.5"><LoaderCircle size={11} class="animate-spin" /> Loading…</span>
+                          {:else}
+                            Load more
+                          {/if}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
@@ -489,7 +724,7 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "linear"}
                   data-active={trackerKind === "linear"}
-                  onclick={() => (trackerKind = "linear")}
+                  onclick={() => selectTrackerKind("linear")}
                 >
                   Linear
                 </button>
@@ -498,7 +733,7 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "jira"}
                   data-active={trackerKind === "jira"}
-                  onclick={() => (trackerKind = "jira")}
+                  onclick={() => selectTrackerKind("jira")}
                 >
                   Jira
                 </button>

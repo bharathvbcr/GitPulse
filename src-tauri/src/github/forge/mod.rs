@@ -206,8 +206,10 @@ pub struct ForgePage<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeListSection {
+    #[serde(rename = "prs", alias = "pull_requests")]
     PullRequests,
     Issues,
+    #[serde(rename = "runs", alias = "pipelines")]
     Pipelines,
 }
 
@@ -928,5 +930,33 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn forge_list_section_deserializes_frontend_and_canonical_names() {
+        assert_eq!(
+            serde_json::from_str::<ForgeListSection>("\"prs\"").unwrap(),
+            ForgeListSection::PullRequests
+        );
+        assert_eq!(
+            serde_json::from_str::<ForgeListSection>("\"pull_requests\"").unwrap(),
+            ForgeListSection::PullRequests
+        );
+        assert_eq!(
+            serde_json::from_str::<ForgeListSection>("\"runs\"").unwrap(),
+            ForgeListSection::Pipelines
+        );
+        assert_eq!(
+            serde_json::from_str::<ForgeListSection>("\"pipelines\"").unwrap(),
+            ForgeListSection::Pipelines
+        );
+        assert_eq!(
+            serde_json::to_string(&ForgeListSection::PullRequests).unwrap(),
+            "\"prs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ForgeListSection::Pipelines).unwrap(),
+            "\"runs\""
+        );
     }
 }

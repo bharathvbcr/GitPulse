@@ -245,8 +245,10 @@ pub struct GitHubRunsReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitHubListSection {
+    #[serde(rename = "prs", alias = "pull_requests")]
     PullRequests,
     Issues,
+    #[serde(rename = "runs", alias = "workflow_runs")]
     WorkflowRuns,
     Releases,
     Workflows,
@@ -1482,6 +1484,16 @@ fn summarize_graphql_rollup(commits: Option<&GhGraphQlCommits>) -> String {
     else {
         return "none".into();
     };
+    let rollup_state = rollup.state.as_deref().unwrap_or("").to_ascii_uppercase();
+    if check_state_is_failure(&rollup_state) {
+        return "failure".into();
+    }
+    if check_state_is_pending(&rollup_state) {
+        return "pending".into();
+    }
+    if rollup_state == "SUCCESS" {
+        return "success".into();
+    }
     if let Some(contexts) = rollup.contexts.as_ref() {
         let non_empty: Vec<serde_json::Value> = contexts
             .nodes
@@ -1493,18 +1505,10 @@ fn summarize_graphql_rollup(commits: Option<&GhGraphQlCommits>) -> String {
             return summarize_checks(&Some(serde_json::Value::Array(non_empty)));
         }
     }
-    match rollup
-        .state
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "" => "none".into(),
-        s if check_state_is_failure(s) => "failure".into(),
-        s if check_state_is_pending(s) => "pending".into(),
-        "SUCCESS" => "success".into(),
-        _ => "unknown".into(),
+    if rollup_state.is_empty() {
+        "none".into()
+    } else {
+        "unknown".into()
     }
 }
 
@@ -1648,10 +1652,44 @@ struct GhWorkflowRunsRestResponse {
     workflow_runs: Vec<GhWorkflowRunRest>,
 }
 
+fn is_valid_iso8601_utc_timestamp(ts: &str) -> bool {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 20 {
+        return false;
+    }
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .into_iter()
+            .all(|idx| bytes[idx].is_ascii_digit())
+}
+
+fn parse_workflow_runs_cursor(cursor: Option<&str>) -> Result<(u32, Option<String>), CommandError> {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((1, None));
+    };
+    if let Some((page_part, ts_part)) = raw.split_once('|') {
+        let page = actions::parse_rest_page_cursor(Some(page_part))?;
+        if !is_valid_iso8601_utc_timestamp(ts_part) {
+            return Err(CommandError::from(
+                "Invalid workflow runs cursor: expected ISO-8601 UTC timestamp.",
+            ));
+        }
+        return Ok((page, Some(ts_part.to_string())));
+    }
+    let page = actions::parse_rest_page_cursor(Some(raw))?;
+    Ok((page, None))
+}
+
 fn parse_workflow_runs_rest_page(
     stdout: &[u8],
     page: u32,
     page_size: usize,
+    created_before: Option<&str>,
 ) -> Result<GitHubPage<WorkflowRunInfo>, String> {
     let parsed: GhWorkflowRunsRestResponse = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh workflow-run REST output: {e}"))?;
@@ -1685,7 +1723,21 @@ fn parse_workflow_runs_rest_page(
         Some(total) => !items.is_empty() && loaded_so_far < total,
         None => items.len() >= page_size,
     };
-    let next_cursor = truncated.then(|| (page.saturating_add(1)).to_string());
+    let bound = created_before
+        .filter(|ts| is_valid_iso8601_utc_timestamp(ts))
+        .map(str::to_string)
+        .or_else(|| {
+            items
+                .iter()
+                .map(|run| run.created_at.as_str())
+                .filter(|ts| is_valid_iso8601_utc_timestamp(ts))
+                .max()
+                .map(str::to_string)
+        });
+    let next_cursor = truncated.then(|| match bound {
+        Some(ts) => format!("{}|{ts}", page.saturating_add(1)),
+        None => page.saturating_add(1).to_string(),
+    });
     Ok(GitHubPage {
         items,
         truncated,
@@ -1699,12 +1751,16 @@ fn list_workflow_runs_page(
     cursor: Option<&str>,
     page_size: usize,
 ) -> Result<GitHubPage<WorkflowRunInfo>, CommandError> {
-    let page = actions::parse_rest_page_cursor(cursor)?;
+    let (page, created_before) = parse_workflow_runs_cursor(cursor)?;
     let cap = page_size.clamp(1, 100);
-    let endpoint = format!(
+    let mut endpoint = format!(
         "repos/{}/{}/actions/runs?per_page={cap}&page={page}",
         remote.owner, remote.name
     );
+    if let Some(ref ts) = created_before {
+        endpoint.push_str("&created=%3C%3D");
+        endpoint.push_str(ts);
+    }
     let output = capture_gh_api(remote, &endpoint, Duration::from_secs(45))?;
     if !output.success {
         let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
@@ -1714,7 +1770,8 @@ fn list_workflow_runs_page(
             bounded_error(err.trim().to_string()).into()
         });
     }
-    parse_workflow_runs_rest_page(&output.stdout, page, cap).map_err(CommandError::from)
+    parse_workflow_runs_rest_page(&output.stdout, page, cap, created_before.as_deref())
+        .map_err(CommandError::from)
 }
 
 #[allow(dead_code)]
@@ -4357,12 +4414,99 @@ mod tests {
             }]
         });
         let run_page =
-            parse_workflow_runs_rest_page(&serde_json::to_vec(&run_json).unwrap(), 1, 20).unwrap();
+            parse_workflow_runs_rest_page(&serde_json::to_vec(&run_json).unwrap(), 1, 20, None)
+                .unwrap();
         assert_eq!(run_page.total_count, Some(45));
         assert!(run_page.truncated);
-        assert_eq!(run_page.next_cursor.as_deref(), Some("2"));
+        assert_eq!(
+            run_page.next_cursor.as_deref(),
+            Some("2|2026-12-01T00:00:00Z")
+        );
         assert_eq!(run_page.items[0].id, 777);
         assert_eq!(run_page.items[0].started_at, "2026-12-01T00:00:10Z");
+    }
+
+    #[test]
+    fn github_list_section_deserializes_frontend_and_canonical_names() {
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"prs\"").unwrap(),
+            GitHubListSection::PullRequests
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"pull_requests\"").unwrap(),
+            GitHubListSection::PullRequests
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"runs\"").unwrap(),
+            GitHubListSection::WorkflowRuns
+        );
+        assert_eq!(
+            serde_json::from_str::<GitHubListSection>("\"workflow_runs\"").unwrap(),
+            GitHubListSection::WorkflowRuns
+        );
+        assert_eq!(
+            serde_json::to_string(&GitHubListSection::PullRequests).unwrap(),
+            "\"prs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GitHubListSection::WorkflowRuns).unwrap(),
+            "\"runs\""
+        );
+    }
+
+    #[test]
+    fn graphql_rollup_state_failure_overrides_truncated_green_contexts() {
+        let pr_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 1,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [{
+                            "number": 99,
+                            "title": "Many checks PR",
+                            "state": "OPEN",
+                            "headRefName": "feat/checks",
+                            "baseRefName": "main",
+                            "url": "https://github.com/acme/alpha/pull/99",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "updatedAt": "2026-12-01T01:00:00Z",
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "statusCheckRollup": {
+                                            "state": "FAILURE",
+                                            "contexts": {
+                                                "nodes": [
+                                                    { "conclusion": "SUCCESS", "status": "COMPLETED" }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let page = parse_pr_graphql_page(&serde_json::to_vec(&pr_json).unwrap()).unwrap();
+        assert_eq!(page.items[0].ci_status, "failure");
+    }
+
+    #[test]
+    fn workflow_runs_cursor_validates_timestamp_and_rejects_malformed() {
+        assert_eq!(parse_workflow_runs_cursor(None).unwrap(), (1, None));
+        assert_eq!(parse_workflow_runs_cursor(Some("3")).unwrap(), (3, None));
+        assert_eq!(
+            parse_workflow_runs_cursor(Some("2|2026-12-01T00:00:00Z")).unwrap(),
+            (2, Some("2026-12-01T00:00:00Z".to_string()))
+        );
+        assert!(parse_workflow_runs_cursor(Some("2|not-a-timestamp")).is_err());
+        assert!(parse_workflow_runs_cursor(Some("2|2026-12-01T00:00:00Z&evil=1")).is_err());
+        assert!(parse_workflow_runs_cursor(Some("0|2026-12-01T00:00:00Z")).is_err());
     }
 
     #[test]
@@ -4379,6 +4523,13 @@ mod tests {
         let args = gh_graphql_page_args(&assembly_remote(), "query {}", 999, Some("cur1"));
         assert!(args.contains(&"first=100".to_string()));
         assert!(args.contains(&"after=cur1".to_string()));
+
+        // Verify page-fetch entrypoints reject invalid cursors directly before invoking `gh`.
+        let remote = assembly_remote();
+        assert!(list_pull_requests_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_issues_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_releases_page(&remote, Some("bad\ncursor"), 20).is_err());
+        assert!(list_workflow_runs_page(&remote, Some("2|bad-ts"), 20).is_err());
     }
 
     /// Regression: a failed `gh pr list` became an empty, untruncated list

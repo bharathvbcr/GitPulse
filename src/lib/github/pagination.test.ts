@@ -10,6 +10,7 @@ import {
   formatRemoteCount,
   formatRemoteSummary,
   loadGitHubListPage,
+  mergeFreshFirstPage,
 } from "./pagination";
 
 describe("github/pagination", () => {
@@ -31,6 +32,22 @@ describe("github/pagination", () => {
       { id: 1, title: "first" },
       { id: 2, title: "second-updated" },
       { id: 3, title: "third" },
+    ]);
+  });
+
+  it("merges fresh first page on top of loaded pages so fresh/live rows win on duplicates", () => {
+    const fresh = [
+      { id: 4, status: "in_progress" },
+      { id: 2, status: "completed" },
+    ];
+    const existing = [
+      { id: 2, status: "in_progress" },
+      { id: 1, status: "completed" },
+    ];
+    expect(mergeFreshFirstPage(fresh, existing, (item) => item.id)).toEqual([
+      { id: 4, status: "in_progress" },
+      { id: 2, status: "completed" },
+      { id: 1, status: "completed" },
     ]);
   });
 

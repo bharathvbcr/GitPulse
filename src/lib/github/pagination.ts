@@ -31,6 +31,34 @@ export function dedupeByKey<T>(
 }
 
 /**
+ * Merge a freshly fetched first page (or live poll) on top of already-loaded
+ * rows. Fresh items keep their order at the front and always win on duplicate
+ * keys; previously loaded older rows not present in `fresh` follow in their
+ * original order.
+ */
+export function mergeFreshFirstPage<T>(
+  fresh: readonly T[],
+  existing: readonly T[],
+  keyOf: (item: T) => string | number,
+): T[] {
+  const result: T[] = [];
+  const seen = new Set<string | number>();
+  for (const item of fresh) {
+    const key = keyOf(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  for (const item of existing) {
+    const key = keyOf(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
+}
+
+/**
  * Compact badge/chip count for a remote list:
  * - Exact total when the provider reported `totalCount` (clamped up to `loaded`).
  * - Floor format (`50+`) when `truncated` is true and no exact total is available.

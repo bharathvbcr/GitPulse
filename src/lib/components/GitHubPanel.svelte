@@ -71,6 +71,7 @@
     formatRemoteCount,
     formatRemoteSummary,
     loadGitHubListPage,
+    mergeFreshFirstPage,
   } from "../github/pagination";
   import {
     canCancelRun,
@@ -258,16 +259,24 @@
    * transport error never replaces real rows with an empty list.
    */
   const runsFromPoll = $derived(liveRuns?.checked === true);
-  let extraRunsLoaded = $state(false);
+  let extraLoaded = $state<Record<GitHubListSection, boolean>>({
+    prs: false,
+    issues: false,
+    workflows: false,
+    runs: false,
+    releases: false,
+  });
+  let contextGen = 0;
+  let workflowsGen = 0;
   const runs = $derived(
     runsFromPoll
-      ? extraRunsLoaded
-        ? dedupeByKey(liveRuns?.runs ?? [], ctx?.workflow_runs ?? [], (r) => r.id)
+      ? extraLoaded.runs
+        ? mergeFreshFirstPage(liveRuns?.runs ?? [], ctx?.workflow_runs ?? [], (r) => r.id)
         : (liveRuns?.runs ?? [])
       : (ctx?.workflow_runs ?? []),
   );
   const runsTruncated = $derived(
-    extraRunsLoaded
+    extraLoaded.runs
       ? (ctx?.runs_truncated ?? false)
       : runsFromPoll
         ? (liveRuns?.truncated ?? false)
@@ -279,7 +288,7 @@
       : (ctx?.runs_total ?? null),
   );
   const runsNextCursor = $derived(
-    extraRunsLoaded
+    extraLoaded.runs
       ? (ctx?.runs_next_cursor ?? null)
       : runsFromPoll
         ? (liveRuns?.next_cursor ?? ctx?.runs_next_cursor ?? null)
@@ -303,7 +312,9 @@
   });
 
   function resetPagingState() {
-    extraRunsLoaded = false;
+    contextGen += 1;
+    workflowsGen += 1;
+    extraLoaded = { prs: false, issues: false, workflows: false, runs: false, releases: false };
     pagingSection = { prs: false, issues: false, workflows: false, runs: false, releases: false };
     pagingError = { prs: null, issues: null, workflows: null, runs: null, releases: null };
   }
@@ -312,6 +323,7 @@
     const repo = $repoStore.currentPath;
     if (!repo || pagingSection[section]) return;
 
+    const gen = section === "workflows" ? workflowsGen : contextGen;
     let cursor: string | null = null;
     if (section === "prs") cursor = ctx?.prs_next_cursor ?? null;
     else if (section === "issues") cursor = ctx?.issues_next_cursor ?? null;
@@ -324,7 +336,8 @@
 
     try {
       const page = await loadGitHubListPage({ repoPath: repo, section, cursor });
-      if ($repoStore.currentPath !== repo) return;
+      const activeGen = section === "workflows" ? workflowsGen : contextGen;
+      if ($repoStore.currentPath !== repo || gen !== activeGen) return;
 
       if (section === "workflows") {
         if (!workflows) return;
@@ -336,6 +349,7 @@
           next_cursor: page.next_cursor,
         };
         workflows = merged;
+        extraLoaded = { ...extraLoaded, workflows: true };
         workflowsCache.set(repo, merged);
       } else if (ctx) {
         let nextCtx: GitHubContext = ctx;
@@ -363,7 +377,6 @@
             runs_total: page.total_count ?? runsTotal ?? null,
             runs_next_cursor: page.next_cursor,
           };
-          extraRunsLoaded = true;
         } else if (section === "releases") {
           nextCtx = {
             ...ctx,
@@ -373,15 +386,18 @@
             releases_next_cursor: page.next_cursor,
           };
         }
+        extraLoaded = { ...extraLoaded, [section]: true };
         ctx = nextCtx;
         ctxCache.set(repo, nextCtx);
       }
     } catch (err) {
-      if ($repoStore.currentPath === repo) {
+      const activeGen = section === "workflows" ? workflowsGen : contextGen;
+      if ($repoStore.currentPath === repo && gen === activeGen) {
         pagingError = { ...pagingError, [section]: formatError(err) };
       }
     } finally {
-      if ($repoStore.currentPath === repo) {
+      const activeGen = section === "workflows" ? workflowsGen : contextGen;
+      if ($repoStore.currentPath === repo && gen === activeGen) {
         pagingSection = { ...pagingSection, [section]: false };
       }
     }
@@ -605,8 +621,10 @@
         reportRefreshFailure(next.error);
         return;
       }
+      contextGen += 1;
       ctx = next;
-      extraRunsLoaded = false;
+      extraLoaded = { ...extraLoaded, prs: false, issues: false, runs: false, releases: false };
+      pagingSection = { ...pagingSection, prs: false, issues: false, runs: false, releases: false };
       pagingError = { ...pagingError, prs: null, issues: null, runs: null, releases: null };
       // The full context is the newer read, so the poll's older snapshot must
       // stop superseding it. Without this, a Refresh after a paused poll shows
@@ -654,11 +672,40 @@
         return;
       }
       backgroundError = null;
-      ctx = next;
+      const merged: GitHubContext = ctx
+        ? {
+            ...next,
+            pull_requests: extraLoaded.prs
+              ? mergeFreshFirstPage(next.pull_requests, ctx.pull_requests, (p) => p.number)
+              : next.pull_requests,
+            prs_truncated: extraLoaded.prs ? ctx.prs_truncated : next.prs_truncated,
+            prs_next_cursor: extraLoaded.prs ? ctx.prs_next_cursor : next.prs_next_cursor,
+            issues: extraLoaded.issues
+              ? mergeFreshFirstPage(next.issues, ctx.issues, (i) => i.number)
+              : next.issues,
+            issues_truncated: extraLoaded.issues ? ctx.issues_truncated : next.issues_truncated,
+            issues_next_cursor: extraLoaded.issues ? ctx.issues_next_cursor : next.issues_next_cursor,
+            workflow_runs: extraLoaded.runs
+              ? mergeFreshFirstPage(next.workflow_runs, runs, (r) => r.id)
+              : next.workflow_runs,
+            runs_truncated: extraLoaded.runs ? ctx.runs_truncated : next.runs_truncated,
+            runs_next_cursor: extraLoaded.runs ? ctx.runs_next_cursor : next.runs_next_cursor,
+            releases: extraLoaded.releases
+              ? mergeFreshFirstPage(next.releases, ctx.releases, (r) => r.tag_name || r.name)
+              : next.releases,
+            releases_truncated: extraLoaded.releases
+              ? ctx.releases_truncated
+              : next.releases_truncated,
+            releases_next_cursor: extraLoaded.releases
+              ? ctx.releases_next_cursor
+              : next.releases_next_cursor,
+          }
+        : next;
+      ctx = merged;
       liveRuns = null;
       fetchedAt = Date.now();
       velocityNow = Date.now();
-      ctxCache.set(repo, next);
+      ctxCache.set(repo, merged);
     } catch (err) {
       if ($repoStore.currentPath === repo) {
         backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
@@ -687,7 +734,10 @@
     try {
       const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
       if (!guard.isLive()) return;
+      workflowsGen += 1;
       workflows = next;
+      extraLoaded = { ...extraLoaded, workflows: false };
+      pagingSection = { ...pagingSection, workflows: false };
       pagingError = { ...pagingError, workflows: null };
       workflowsCache.set(repo, next);
     } catch (err) {
