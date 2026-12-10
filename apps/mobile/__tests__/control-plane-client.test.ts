@@ -295,6 +295,151 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+
+  it("fetches on-demand bounded diffs via session_diff_req / session_diff_resp", async () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    const diffPromise = client.requestSessionDiff({
+      request_id: "diff-req-1",
+      session_key: "agy:repo:1",
+      file_path: "src/main.rs",
+      staged: false,
+      page_offset: 0,
+    });
+
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "session_diff_req",
+        req: expect.objectContaining({
+          request_id: "diff-req-1",
+          session_key: "agy:repo:1",
+          file_path: "src/main.rs",
+          staged: false,
+          page_offset: 0,
+        }),
+      }),
+    );
+
+    client.applyEvent({
+      type: "session_diff_resp",
+      resp: {
+        request_id: "diff-req-1",
+        session_key: "agy:repo:1",
+        files: [
+          {
+            path: "src/main.rs",
+            additions: 1,
+            deletions: 1,
+            unified_diff: "@@ -1,1 +1,1 @@\n-old\n+new\n",
+          },
+        ],
+        total_files: 3,
+        page_offset: 0,
+        has_more: true,
+        truncated: false,
+      },
+    });
+
+    const resp = await diffPromise;
+    expect(resp.files).toHaveLength(1);
+    expect(resp.files[0]?.path).toBe("src/main.rs");
+    expect(resp.has_more).toBe(true);
+    expect(resp.total_files).toBe(3);
+  });
+
+  it("sends hardware-signed agent_lifecycle_req, updates session presence, and rejects invalid signatures", async () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [
+        {
+          ...makeAntigravityIdleSession(),
+          session_key: "codex:repo:1",
+          harness: "codex",
+          presence: "running",
+          fully_idle: false,
+        },
+      ],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    const lifecyclePromise = client.sendAgentLifecycle({
+      request_id: "life-req-1",
+      session_key: "codex:repo:1",
+      action: "stop",
+      signed: {
+        host_id: "host-1",
+        session_key: "codex:repo:1",
+        request_id: "life-req-1",
+        action: "stop",
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_000_300,
+        nonce: "nonce-life-1",
+        device_id: "ios-device-1",
+        sig_p256_der_b64: "MEUCIQDlife==",
+      },
+    });
+
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "agent_lifecycle_req",
+        req: expect.objectContaining({
+          request_id: "life-req-1",
+          session_key: "codex:repo:1",
+          action: "stop",
+        }),
+      }),
+    );
+
+    client.applyEvent({
+      type: "agent_lifecycle_resp",
+      resp: {
+        request_id: "life-req-1",
+        session_key: "codex:repo:1",
+        action: "stop",
+        status: "applied",
+        presence: "stopped",
+        fully_idle: true,
+        updated_at_ms: 1_700_000_050_000,
+      },
+    });
+
+    const resp = await lifecyclePromise;
+    expect(resp.status).toBe("applied");
+    const updatedSession = client.getState().sessions.find((s) => s.session_key === "codex:repo:1");
+    expect(updatedSession?.presence).toBe("stopped");
+    expect(updatedSession?.fully_idle).toBe(true);
+
+    // Rejects mismatched signed action
+    await expect(
+      client.sendAgentLifecycle({
+        request_id: "life-req-2",
+        session_key: "codex:repo:1",
+        action: "resume",
+        signed: {
+          host_id: "host-1",
+          session_key: "codex:repo:1",
+          request_id: "life-req-2",
+          action: "stop",
+          issued_at: 1_700_000_000,
+          expires_at: 1_700_000_300,
+          nonce: "nonce-life-2",
+          device_id: "ios-device-1",
+          sig_p256_der_b64: "MEUCIQDlife==",
+        },
+      }),
+    ).rejects.toThrow(/do not match SignedAgentLifecycle/i);
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {
