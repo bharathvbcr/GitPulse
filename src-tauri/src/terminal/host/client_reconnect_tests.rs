@@ -139,3 +139,168 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
     );
     stop.store(true, Ordering::Release);
 }
+
+#[test]
+fn reconnect_slow_interval_records_trouble_recovers_and_clears_trouble() {
+    assert_eq!(RECONNECT_SLOW_INTERVAL, Duration::from_secs(30));
+    let jittered = jittered_reconnect_delay(RECONNECT_SLOW_INTERVAL, RECONNECT_DELAYS.len());
+    assert!(
+        jittered >= Duration::from_secs(24) && jittered <= Duration::from_secs(36),
+        "expected 30s +/-20% slow reconnect jitter, got {jittered:?}"
+    );
+
+    let dir = tempfile::Builder::new()
+        .prefix("rs")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>> = Arc::default();
+
+    let bind_and_serve =
+        |socket_path: &std::path::Path,
+         stop: &Arc<AtomicBool>,
+         writers: &Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>| {
+            let listener = UnixListener::bind(socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = stop.clone();
+            let writers = writers.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                    writers.lock().unwrap().push(writer.clone());
+                    std::thread::spawn(move || {
+                        while let Ok(Some((header, _))) = read_frame(&mut stream) {
+                            let Ok(env) = decode::<Envelope>(&header) else {
+                                break;
+                            };
+                            let ok = match env.request {
+                                Request::Hello { .. } => serde_json::json!({
+                                    "protocol": PROTOCOL,
+                                    "build": crate::updates::CURRENT_VERSION,
+                                    "pid": std::process::id(),
+                                    "sessions": 1
+                                }),
+                                Request::List => serde_json::json!([{
+                                    "id": "term-slow",
+                                    "shell": "sh",
+                                    "cwd": "/",
+                                    "repo": "/",
+                                    "launcher": null,
+                                    "run_id": null,
+                                    "detached": false,
+                                    "ending": false,
+                                    "parent_session_id": null,
+                                    "title": null,
+                                    "quiet_ms": null,
+                                    "protected": false
+                                }]),
+                                Request::Receipts => serde_json::json!([]),
+                                _ => serde_json::Value::Null,
+                            };
+                            let reply = HostFrame::Reply {
+                                id: env.id,
+                                ok: Some(ok),
+                                error: None,
+                            };
+                            if write_frame(&mut *writer.lock().unwrap(), &reply, &[]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        };
+
+    let client = HostClient::for_unit_test_with_shared_state(
+        HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some("/nonexistent/waylode-ptyd".into()),
+            idle_exit: None,
+            log_dir: None,
+        },
+        Default::default(),
+        Default::default(),
+        |_| Err("host still offline".into()),
+    );
+
+    // Exhaust fast delays immediately and enter the slow-interval polling loop.
+    let inner = client.inner.clone();
+    let reconnect_thread = std::thread::spawn(move || {
+        let fast = [Duration::ZERO, Duration::ZERO];
+        inner.reconnect_with_slow_interval(&fast, true, Duration::from_millis(150));
+    });
+
+    // Wait until the slow loop records RECONNECT_TROUBLE.
+    let trouble_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < trouble_deadline {
+        if client.trouble().iter().any(|t| t == RECONNECT_TROUBLE) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        client.trouble().iter().any(|t| t == RECONNECT_TROUBLE),
+        "expected RECONNECT_TROUBLE after fast delays exhausted, got: {:?}",
+        client.trouble()
+    );
+
+    // Bring the host back online; the slow loop should reconnect, adopt, and
+    // clear RECONNECT_TROUBLE.
+    bind_and_serve(&socket, &stop, &writers);
+    reconnect_thread.join().unwrap();
+
+    assert_eq!(client.holds_session("term-slow"), Some(true));
+    assert!(
+        !client.trouble().iter().any(|t| t == RECONNECT_TROUBLE),
+        "RECONNECT_TROUBLE must be cleared after recovery, got: {:?}",
+        client.trouble()
+    );
+    stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn reconnect_slow_loop_exits_promptly_when_leaving() {
+    let dir = tempfile::Builder::new()
+        .prefix("rl")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let client = HostClient::for_unit_test_with_shared_state(
+        HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some("/nonexistent/waylode-ptyd".into()),
+            idle_exit: None,
+            log_dir: None,
+        },
+        Default::default(),
+        Default::default(),
+        |_| Err("host offline".into()),
+    );
+    let inner = client.inner.clone();
+    let handle = std::thread::spawn(move || {
+        inner.reconnect_with_slow_interval(&[Duration::ZERO], true, RECONNECT_SLOW_INTERVAL);
+    });
+
+    let trouble_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < trouble_deadline {
+        if client.trouble().iter().any(|t| t == RECONNECT_TROUBLE) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(client.trouble().iter().any(|t| t == RECONNECT_TROUBLE));
+
+    let started = Instant::now();
+    client.inner.leaving.store(true, Ordering::Release);
+    handle.join().unwrap();
+    assert!(
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+        "slow reconnect loop should exit promptly when leaving, took {:?}",
+        started.elapsed()
+    );
+}
