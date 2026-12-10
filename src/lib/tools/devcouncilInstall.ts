@@ -5,6 +5,7 @@
  * The in-app ladder installs `devmap` or `manvi`; this module also powers the
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
+import type { HostOS } from "../platform";
 import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
@@ -89,6 +90,72 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
     installHint: "Required only when fetching prebuilt GitHub release archives.",
   },
 };
+
+const WINDOWS_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via winget or rustup.rs, then restart Waylode so PATH refreshes.",
+    command: "winget install Rustlang.Rustup",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint:
+      "Required to compile tree-sitter grammars for DevMap. Install Visual Studio Build Tools with the C++ workload, then restart Waylode.",
+    command: "winget install Microsoft.VisualStudio.2022.BuildTools",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go (matching go.mod) via winget or go.dev/dl/, then reopen Waylode.",
+    command: "winget install GoLang.Go",
+  },
+  curl: PREREQ_REMEDIATION.curl,
+};
+
+const LINUX_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: PREREQ_REMEDIATION.cargo,
+  c_compiler: {
+    label: "C compiler",
+    installHint:
+      "Required to compile tree-sitter grammars for DevMap. Install GCC/Clang via your distribution's package manager (for Debian/Ubuntu: build-essential).",
+    command: "sudo apt-get install build-essential",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint:
+      "Install Go (matching go.mod) from go.dev/dl/ or your distribution's package manager, then reopen Waylode.",
+  },
+  curl: PREREQ_REMEDIATION.curl,
+};
+
+const UNKNOWN_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: PREREQ_REMEDIATION.cargo,
+  c_compiler: {
+    label: "C compiler",
+    installHint:
+      "Required to compile tree-sitter grammars for DevMap. Install a C compiler toolchain for your platform, then restart Waylode.",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go (matching go.mod) from go.dev/dl/, then reopen Waylode.",
+  },
+  curl: PREREQ_REMEDIATION.curl,
+};
+
+/** OS-specific prerequisite remediation table keyed by HostOS. */
+export const PREREQ_REMEDIATION_BY_OS: Readonly<Record<HostOS, Record<string, PrereqRemediation>>> = {
+  macos: PREREQ_REMEDIATION,
+  windows: WINDOWS_PREREQ_REMEDIATION,
+  linux: LINUX_PREREQ_REMEDIATION,
+  unknown: UNKNOWN_PREREQ_REMEDIATION,
+};
+
+/** Looks up OS-appropriate installation guidance for a preflight prerequisite. */
+export function getPrereqRemediation(
+  name: string,
+  os: HostOS = "macos",
+): PrereqRemediation | undefined {
+  return PREREQ_REMEDIATION_BY_OS[os]?.[name] ?? PREREQ_REMEDIATION[name];
+}
 
 export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
   already_on_path: {

@@ -72,6 +72,7 @@
   import {
     SETTINGS_SECTIONS,
     isSettingsSectionId,
+    settingsSectionSummary,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -1121,7 +1122,7 @@
               <div class="flex items-start justify-between gap-4 mb-6">
                 <div>
                   <h2 class="gp-surface-title">{entry.label}</h2>
-                  <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
+                  <p class="text-textMuted text-xs mt-1">{settingsSectionSummary(entry, $hostPlatform.os)}</p>
                 </div>
                 {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
                   <button

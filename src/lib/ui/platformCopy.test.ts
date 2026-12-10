@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { HostOS } from "../platform";
 import {
+  agentOpsEmptyHint,
+  agentOpsTabTitle,
   bundleInstallTip,
   repositoryAccessGuidance,
   closedAppSchedulingReason,
   desktopNotificationsSupported,
   fileManagerName,
+  keepAwakeSummary,
   launchAtLoginMechanism,
   liquidGlassRequirement,
+  nonMacPermissionsSummary,
   notificationPermissionHint,
   notificationUnavailableReason,
   osDisplayName,
+  privacyPermissionsSummary,
   shortcutKeyLabel,
   shortcutKeyLabels,
   shortcutTextLabel,
@@ -40,6 +45,8 @@ describe("platform vocabulary", () => {
       launchAtLoginMechanism(os),
       osDisplayName(os),
       notificationUnavailableReason(os, false, null) ?? "",
+      privacyPermissionsSummary(os),
+      keepAwakeSummary(os),
     ];
     for (const text of strings) {
       for (const word of MAC_WORDS) {
@@ -342,5 +349,32 @@ describe("bundleInstallTip", () => {
     const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
     expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
     expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
+  });
+});
+
+describe("nonMacPermissionsSummary", () => {
+  it.each(["windows", "linux"] as const)(
+    "states desktop notifications are not yet available on %s and points to the in-app inbox",
+    (os) => {
+      const text = nonMacPermissionsSummary(os);
+      expect(text).toContain(osDisplayName(os));
+      expect(text).toContain("Desktop notifications are not yet available");
+      expect(text).toContain("in-app inbox");
+      expect(text).not.toContain("permissions and desktop notifications");
+    },
+  );
+});
+
+describe("agentOps copy helpers", () => {
+  it("keeps macOS wording unchanged and adds a macOS-only capture note on other hosts", () => {
+    expect(agentOpsTabTitle("macos")).toBe("Pre-write snapshots recorded under refs/gitpulse/ops");
+    expect(agentOpsEmptyHint("macos")).toBe(
+      "Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops.",
+    );
+    for (const os of ["windows", "linux"] as const) {
+      expect(agentOpsTabTitle(os)).toContain("macOS-only");
+      expect(agentOpsEmptyHint(os)).toContain("macOS-only");
+      expect(agentOpsEmptyHint(os)).toContain(osDisplayName(os));
+    }
   });
 });

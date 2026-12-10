@@ -138,6 +138,8 @@ describe("KeepTerminalsSetting", () => {
       },
     });
     expect(body).toContain("On Windows, terminal sessions run inside Waylode and end when Waylode quits.");
+    expect(body).toContain("Detached terminal hosting is not");
+    expect(body).toContain("the toggle above applies only to hosted Manvi managed agent runs.");
     expect(body).toContain("held in-process (end when Waylode quits)");
     expect(body).not.toContain("Terminal sessions run in a separate host process");
     expect(body).not.toContain("gitpulse-ptyd");

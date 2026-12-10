@@ -7,6 +7,7 @@
     Copy,
     Cpu,
     Globe,
+    Info,
     Lock,
     Moon,
     Play,
@@ -448,6 +449,7 @@
 <div class="flex flex-col gap-4" data-awake-settings>
   {#if !isMac && !filtering}
     <div class="gp-notice" data-tone="info" role="status" data-awake-unsupported>
+      <Info size={14} class="shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">
         {keepAwakeUnavailableNotice()}
       </div>
@@ -476,6 +478,7 @@
     </div>
   {/if}
 
+  {#if isMac}
   <!-- 1. Live Session & Ventilation -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
@@ -1138,7 +1141,7 @@
           <input
             type="text"
             class="gp-field min-w-0 flex-1"
-            placeholder="e.g. Bharath’s iPhone"
+            placeholder="e.g. My iPhone"
             maxlength={64}
             spellcheck="false"
             autocomplete="off"
@@ -1209,4 +1212,5 @@
       </p>
     </div>
   </section>
+  {/if}
 </div>

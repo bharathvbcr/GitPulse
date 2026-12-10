@@ -20,6 +20,7 @@
   import type { Guarded } from "../stores/harnessStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
@@ -30,6 +31,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
+  import { agentOpsEmptyHint, agentOpsTabTitle } from "../ui/platformCopy";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatDate, plural, shortHash } from "../format";
@@ -37,10 +39,10 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
 
   type ReflogMode = "reflog" | "ops";
-  const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
+  let modeOptions = $derived<readonly { value: ReflogMode; label: string; title: string }[]>([
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
-  ];
+    { value: "ops", label: "Agent ops", title: agentOpsTabTitle($hostPlatform.os) },
+  ]);
 
   const REFLOG_ENTRY_LIMIT = 200;
   const OP_LIST_LIMIT = 50;
@@ -315,7 +317,7 @@
     <SettingSegment
       ariaLabel="Reflog source"
       size="sm"
-      options={MODE_OPTIONS}
+      options={modeOptions}
       value={mode}
       onselect={selectMode}
     />
@@ -488,7 +490,7 @@
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          hint={agentOpsEmptyHint($hostPlatform.os)}
         />
       {:else if shownOps.length === 0}
         <EmptyState

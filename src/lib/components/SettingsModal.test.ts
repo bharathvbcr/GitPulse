@@ -412,6 +412,14 @@ describe("SettingsModal is wired to the search catalog", () => {
   });
 
   it("puts each control in the panel its catalog entry names", () => {
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: true,
+      high_refresh: true,
+    });
     const body = open();
     for (const entry of SETTINGS_CATALOG) {
       expect(
@@ -419,6 +427,7 @@ describe("SettingsModal is wired to the search catalog", () => {
         `${entry.id} is not inside the ${entry.section} panel`,
       ).toContain(`data-setting="${entry.id}"`);
     }
+    resetHostPlatformForTests();
   });
 
   it("hides each row the filter drops, unless the whole category goes with it", () => {
@@ -847,6 +856,25 @@ describe("SettingsModal Keep Awake panel", () => {
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);
+    }
+
+    for (const os of ["windows", "linux"] as const) {
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+      });
+      const nonMacBody = open();
+      const nonMacAwake = panel(nonMacBody, "awake");
+      expect(nonMacAwake).toContain("Keep Awake is only available on macOS.");
+      expect(nonMacAwake).not.toContain("Keep your Mac awake");
+      expect(nonMacAwake).not.toContain('data-setting="awake-');
+
+      const nonMacPermissions = panel(nonMacBody, "permissions");
+      expect(nonMacPermissions).not.toContain("macOS privacy access");
     }
     resetHostPlatformForTests();
   });
