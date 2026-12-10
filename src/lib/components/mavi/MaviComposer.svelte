@@ -71,6 +71,9 @@
     onChangeMode,
     onChangeModel,
     onChangeEffort,
+    reconfiguring = false,
+    reconfigureBlockedReason = null,
+    onReconfigure,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -122,6 +125,12 @@
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     onChangeModel?: (model: string | null) => Promise<void>;
     onChangeEffort?: (effort: EffortLevel) => Promise<void>;
+    /** A `--resume` restart with new settings is in flight for this thread. */
+    reconfiguring?: boolean;
+    /** Why a `--resume` restart cannot run right now (turn running, no conversation yet). */
+    reconfigureBlockedReason?: string | null;
+    /** Restarts a Claude thread in place with `--resume` and the given model/effort. */
+    onReconfigure?: (next: { model: string | null; effort: EffortLevel | null }) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -153,8 +162,12 @@
   let nonClaudeBackend = $derived(backend !== "claude");
   let effortDisabledReason = $derived.by(() => {
     if (nonClaudeBackend) return "Live reasoning effort switching is available for Claude threads only.";
+    // Without per-turn effort support the store falls back to a `--resume`
+    // restart, which has the same preconditions as any in-place reconfigure.
+    if (perTurnEffortActive === false && reconfigureBlockedReason) return reconfigureBlockedReason;
     return undefined;
   });
+  let effortBlocked = $derived(nonClaudeBackend || (perTurnEffortActive === false && Boolean(reconfigureBlockedReason)));
   let fileInputEl: HTMLInputElement | undefined = $state();
 
   // Justified: the draft is read once; this composer is keyed by thread, so a
@@ -729,9 +742,9 @@
             <MaviEffortPicker
               {effort}
               place="above"
-              disabled={disabled || nonClaudeBackend}
+              disabled={disabled || effortBlocked}
               disabledReason={effortDisabledReason}
-              busy={changingEffort}
+              busy={changingEffort || reconfiguring}
               testId="mavi-composer-effort-pill"
               onSelect={handleChangeEffort}
             />

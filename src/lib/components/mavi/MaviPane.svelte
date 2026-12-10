@@ -80,7 +80,7 @@
   import { threadRepoPath } from "../../mavi/gitStatus";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { formatUsd } from "../../insights/spendHud";
-  import { isEffortLevel } from "../../terminal/agentDefaults";
+  import { isEffortLevel, type EffortLevel } from "../../terminal/agentDefaults";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -343,6 +343,11 @@
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
+  async function reconfigureThread(next: { model: string | null; effort: EffortLevel | null }) {
+    if (!record) return;
+    await maviStore.reconfigure(record.key, next);
+  }
+
   async function confirmHandoff() {
     if (!pendingHandoff) return;
     const chosen = pendingHandoff;
@@ -550,6 +555,20 @@
   let reconnecting = $derived(summary?.phase === "reconnecting" || !!summary?.reconnecting);
   let running = $derived(!!summary && summary.phase !== "ended");
   let isClaudeThread = $derived((activeHarness ? activeHarness.id === "claude" : true) && (!summary || summary.backend === "claude"));
+  let reconfiguring = $derived(record ? !!maviStore.reconfiguring[record.key] : false);
+  let reconfigureBlockedReason = $derived.by(() => {
+    if (!record) return null;
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      return "Wait for this turn to finish or stop it first before changing model or effort.";
+    }
+    if (summary && summary.background_tasks > 0) {
+      return "Wait for running background tasks to finish before changing model or effort.";
+    }
+    if (!record.conversationId && !summary?.conversation_id) {
+      return "Wait for the conversation to initialize before changing model or effort.";
+    }
+    return null;
+  });
   let uploading = $derived(record ? maviStore.uploading[record.key] ?? null : null);
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
@@ -1112,6 +1131,9 @@
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             onChangeModel={(next) => maviStore.setModel(record.key, next)}
             onChangeEffort={(next) => maviStore.setEffort(record.key, next)}
+            {reconfiguring}
+            {reconfigureBlockedReason}
+            onReconfigure={isClaudeThread ? reconfigureThread : undefined}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
