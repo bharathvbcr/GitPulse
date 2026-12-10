@@ -1,6 +1,7 @@
 import type { RebaseOutcome, RebasePlanRange, RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -850,6 +851,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
     if (outcome.status === "fetched") {
       watchCoordinator.markEchoSuccess(path);
+      invalidateGitHubContext(path, { reason: "fetch" });
       const session = activeSession();
       if (session?.path === path) await refresh(path);
     }
@@ -1491,8 +1493,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           },
           runOptions,
         );
+        const succeeded = report.results.filter((result) => result.status === "ok");
+        for (const result of succeeded) {
+          invalidateGitHubContext(result.path, { reason: kind });
+        }
         await mapItems(
-          report.results.filter((result) => result.status === "ok"),
+          succeeded,
           DEFAULT_FAN_OUT,
           (result) => refresh(result.path),
         );
@@ -1530,25 +1536,39 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
-      runMutating(
+    fetch: async (remote?: string, target?: MutationTarget | null) => {
+      let syncedPath: string | null = null;
+      const outcome = await runMutating(
         "fetch",
         remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
+        (path) => {
+          syncedPath = path;
+          return invokeFn("cmd_fetch", { repoPath: path, remote });
+        },
         { target },
-      ),
+      );
+      if (outcome.ok && syncedPath) invalidateGitHubContext(syncedPath, { reason: "fetch" });
+      return outcome;
+    },
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ) => {
+      let syncedPath: string | null = null;
+      const outcome = await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
+        (path) => {
+          syncedPath = path;
+          return invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase });
+        },
         { target },
-      ),
+      );
+      if (outcome.ok && syncedPath) invalidateGitHubContext(syncedPath, { reason: "pull" });
+      return outcome;
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1625,18 +1645,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      let syncedPath: string | null = null;
       const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
         runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
-          (path) =>
-            invokeFn("cmd_push", {
+          (path) => {
+            syncedPath = path;
+            return invokeFn("cmd_push", {
               repoPath: path,
               remote,
               branch,
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
-            }),
+            });
+          },
           {
             target: at,
             expected: allowSecrets
@@ -1645,6 +1668,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           },
         );
       const outcome = offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      if (outcome.ok && syncedPath) invalidateGitHubContext(syncedPath, { reason: "push" });
       if (!force && !outcome.ok && pushNonFastForward(outcome.cause)) {
         const resolved = refused ? resolveTarget(refused) : session;
         const branchName = branch ?? resolved?.currentBranch;

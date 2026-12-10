@@ -797,7 +797,9 @@ impl ForgeRegistry {
         // provider cursor is not exposed: the panel's load-more commands are
         // GitHub-only, and a GitLab page number or Bitbucket URL handed to
         // them would be misread.
-        let (prs_page, prs_error) = match provider.list_pull_requests_page(repo) {
+        let (prs_res, issues_res, pipelines_res) =
+            fetch_forge_sections_concurrently(provider, repo, caps.pipelines);
+        let (prs_page, prs_error) = match prs_res {
             Ok(page) => (page, None),
             Err(err) => {
                 let msg = err.into_message();
@@ -805,7 +807,7 @@ impl ForgeRegistry {
                 (ForgePage::empty(), Some(msg))
             }
         };
-        let (issues_page, issues_error) = match provider.list_issues_page(repo) {
+        let (issues_page, issues_error) = match issues_res {
             Ok(page) => (page, None),
             Err(err) => {
                 let msg = err.into_message();
@@ -813,17 +815,14 @@ impl ForgeRegistry {
                 (ForgePage::empty(), Some(msg))
             }
         };
-        let (runs_page, pipelines_error) = if caps.pipelines {
-            match provider.list_pipelines_page(repo) {
-                Ok(page) => (page, None),
-                Err(err) => {
-                    let msg = err.into_message();
-                    warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
-                    (ForgePage::empty(), Some(msg))
-                }
+        let (runs_page, pipelines_error) = match pipelines_res {
+            Some(Ok(page)) => (page, None),
+            Some(Err(err)) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
+                (ForgePage::empty(), Some(msg))
             }
-        } else {
-            (ForgePage::empty(), None)
+            None => (ForgePage::empty(), None),
         };
         let prs_truncated = prs_page.has_more;
         let prs_total_count = prs_page.total_count;
@@ -1388,9 +1387,57 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             warnings: Vec::new(),
         };
     }
+    load_forge_context_with_provider(provider, repo)
+}
+
+/// Results of the three listing sections fetched by [`fetch_forge_sections_concurrently`];
+/// the pipelines slot is `None` when the provider does not advertise pipelines.
+type ForgeSectionResults = (
+    Result<ForgePage<ForgePullRequest>, CommandError>,
+    Result<ForgePage<ForgeIssue>, CommandError>,
+    Option<Result<ForgePage<ForgePipelineRun>, CommandError>>,
+);
+
+/// Fans out pull request, issue, and (optionally) pipeline listings concurrently so a slow
+/// endpoint does not serialize the others. Each section keeps its own result, and a panicking
+/// worker becomes that section's error, so callers keep per-section error isolation and can
+/// still emit warnings in a deterministic order.
+fn fetch_forge_sections_concurrently(
+    provider: &dyn ForgeProvider,
+    repo: &ForgeRepoRef,
+    include_pipelines: bool,
+) -> ForgeSectionResults {
+    std::thread::scope(|scope| {
+        let prs = scope.spawn(|| provider.list_pull_requests_page(repo));
+        let issues = scope.spawn(|| provider.list_issues_page(repo));
+        let pipelines =
+            include_pipelines.then(|| scope.spawn(|| provider.list_pipelines_page(repo)));
+        (
+            prs.join()
+                .unwrap_or_else(|_| Err(CommandError::from("Forge pull requests worker panicked"))),
+            issues
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("Forge issues worker panicked"))),
+            pipelines.map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(CommandError::from("Forge pipelines worker panicked")))
+            }),
+        )
+    })
+}
+
+/// Builds a non-GitHub [`GitHubContext`] from `provider`, fetching the three sections
+/// concurrently while keeping per-section error isolation and deterministic warning order.
+fn load_forge_context_with_provider(
+    provider: &dyn ForgeProvider,
+    repo: &ForgeRepoRef,
+) -> GitHubContext {
+    let (prs_res, issues_res, pipelines_res) =
+        fetch_forge_sections_concurrently(provider, repo, true);
 
     let mut warnings = Vec::new();
-    let (prs_page, prs_error) = match provider.list_pull_requests_page(repo) {
+    let (prs_page, prs_error) = match prs_res {
         Ok(page) => (page, None),
         Err(err) => {
             let msg = err.into_message();
@@ -1398,7 +1445,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (ForgePage::empty(), Some(msg))
         }
     };
-    let (issues_page, issues_error) = match provider.list_issues_page(repo) {
+    let (issues_page, issues_error) = match issues_res {
         Ok(page) => (page, None),
         Err(err) => {
             let msg = err.into_message();
@@ -1406,7 +1453,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (ForgePage::empty(), Some(msg))
         }
     };
-    let (runs_page, runs_error) = match provider.list_pipelines_page(repo) {
+    let (runs_page, runs_error) = match pipelines_res.unwrap_or_else(|| Ok(ForgePage::empty())) {
         Ok(page) => (page, None),
         Err(err) => {
             let msg = err.into_message();
@@ -1890,6 +1937,156 @@ mod tests {
     #[test]
     fn the_forge_client_builds_on_the_relays_rustls_config() {
         forge_http_client().unwrap_or_else(|e| panic!("forge client must build: {e:?}"));
+        forge_http_client().unwrap_or_else(|e| panic!("forge client must reuse: {e:?}"));
+        let first = FORGE_HTTP_CLIENT
+            .get()
+            .expect("a built forge client is cached");
+        let second = FORGE_HTTP_CLIENT
+            .get()
+            .expect("a built forge client stays cached");
+        assert!(
+            std::ptr::eq(first, second),
+            "forge_http_client must reuse a single pooled reqwest::Client instance"
+        );
+    }
+
+    #[test]
+    fn load_non_github_forge_context_runs_concurrently_with_independent_error_isolation() {
+        struct ConcurrentStubProvider {
+            barrier: std::sync::Barrier,
+        }
+
+        impl ForgeProvider for ConcurrentStubProvider {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::GitLab
+            }
+
+            fn capabilities(&self) -> ForgeCapabilities {
+                ForgeCapabilities {
+                    pipelines: true,
+                    ..ForgeCapabilities::default()
+                }
+            }
+
+            fn list_pull_requests(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePullRequest>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePullRequest {
+                    number: 7,
+                    title: "Add pooling".to_string(),
+                    state: "opened".to_string(),
+                    head_ref: "feat/pool".to_string(),
+                    base_ref: "main".to_string(),
+                    url: "https://gitlab.com/acme/web/-/merge_requests/7".to_string(),
+                    is_draft: false,
+                    ci_status: "success".to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                    author: "alice".to_string(),
+                    review_decision: String::new(),
+                    first_review_at: String::new(),
+                }])
+            }
+
+            fn get_pull_request_detail(
+                &self,
+                _repo: &ForgeRepoRef,
+                _number: u64,
+            ) -> Result<PullRequestDetail, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+
+            fn get_pull_request_diff(
+                &self,
+                _repo: &ForgeRepoRef,
+                _number: u64,
+            ) -> Result<PullRequestDiff, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+
+            fn list_issues(&self, _repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
+                self.barrier.wait();
+                Err(CommandError::from("issues endpoint 503"))
+            }
+
+            fn list_pipelines(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePipelineRun>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePipelineRun {
+                    id: 99,
+                    name: "build".to_string(),
+                    status: "completed".to_string(),
+                    conclusion: "success".to_string(),
+                    branch: "main".to_string(),
+                    sha: "abcdef123456".to_string(),
+                    url: "https://gitlab.com/acme/web/-/pipelines/99".to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                }])
+            }
+
+            fn post_note(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _body: &str,
+            ) -> Result<ForgeNoteReceipt, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+
+            fn submit_review(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _verdict: PrReviewVerdict,
+                _body: &str,
+            ) -> Result<String, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+
+            fn merge_pull_request(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _method: PrMergeMethod,
+                _delete_branch: bool,
+                _head_oid: &str,
+            ) -> Result<String, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+
+            fn verify_auth(&self, _host: &str) -> Result<Option<String>, CommandError> {
+                Ok(None)
+            }
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "web".to_string(),
+            full_path: "acme/web".to_string(),
+        };
+        let provider = ConcurrentStubProvider {
+            barrier: std::sync::Barrier::new(3),
+        };
+        let ctx = load_forge_context_with_provider(&provider, &repo);
+        assert!(ctx.available, "partial failure must keep context available");
+        assert!(ctx.error.is_none());
+        assert_eq!(ctx.pull_requests.len(), 1);
+        assert!(ctx.prs_error.is_none());
+        assert!(ctx.issues.is_empty());
+        assert_eq!(ctx.issues_error.as_deref(), Some("issues endpoint 503"));
+        assert_eq!(ctx.workflow_runs.len(), 1);
+        assert!(ctx.runs_error.is_none());
+        assert_eq!(
+            ctx.warnings,
+            vec!["GitLab issues: issues endpoint 503".to_string()]
+        );
     }
 
     /// A forge URL that is not https is refused before any connection: a token header can

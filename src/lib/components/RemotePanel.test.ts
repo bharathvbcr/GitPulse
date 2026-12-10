@@ -162,4 +162,15 @@ describe("RemotePanel live-poll lifecycle contracts", () => {
     expect(driverAt, "the driver effect must be declared first").toBeLessThan(syncAt);
     expect(source).toContain("driver.dispose()");
   });
+
+  it("subscribes to repository context invalidations, refreshes only the visible repo, and resets livePoll after push", () => {
+    const subStart = source.indexOf("onGitHubContextInvalidated((event) => {");
+    expect(subStart).toBeGreaterThan(0);
+    const subEffect = source.slice(source.lastIndexOf("$effect(() => {", subStart), subStart + 350);
+    expect(subEffect).toContain('$interfaceStore.globalSurface !== "repository") return;');
+    expect(subEffect).toContain("if (event.repoPath !== repo) return;");
+    expect(subEffect).toContain("refreshQuietly(repo)");
+    expect(subEffect).toContain('event.reason === "push"');
+    expect(subEffect).toContain("livePoll?.reset()");
+  });
 });
