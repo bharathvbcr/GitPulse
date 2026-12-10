@@ -259,6 +259,7 @@ function expectedPushJobNames(yamlText: string): string[] {
 describe("ci shards contract", () => {
   const ci = read(".github/workflows/ci.yml");
   const coverage = read(".github/workflows/coverage.yml");
+  const e2eDesktop = read(".github/workflows/e2e-desktop.yml");
   const nextest = read("src-tauri/.config/nextest.toml");
 
   it("spells the shard count the same way everywhere across Linux, Windows, and macOS", () => {
@@ -276,9 +277,11 @@ describe("ci shards contract", () => {
     expect(archiveRuntimeProblems(sources, new Set(tracked), packed)).toEqual([]);
   });
 
-  it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml and coverage.yml", () => {
+  it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml, coverage.yml, and e2e-desktop.yml", () => {
+    expect(Object.keys(REQUIRED_WORKFLOW_JOBS).sort()).toEqual(["ci.yml", "coverage.yml", "e2e-desktop.yml"]);
     expect([...REQUIRED_WORKFLOW_JOBS["ci.yml"]].sort()).toEqual(expectedPushJobNames(ci));
     expect([...REQUIRED_WORKFLOW_JOBS["coverage.yml"]].sort()).toEqual(expectedPushJobNames(coverage));
+    expect([...REQUIRED_WORKFLOW_JOBS["e2e-desktop.yml"]].sort()).toEqual(expectedPushJobNames(e2eDesktop));
   });
 
   describe("the rules fail on the shapes they are for", () => {

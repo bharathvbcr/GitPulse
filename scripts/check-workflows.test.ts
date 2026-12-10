@@ -230,7 +230,7 @@ describe("check:workflows", () => {
   });
 
   it("caps uninstrumented cargo test threads so sidecar hello fixtures are not starved", () => {
-    for (const name of ["ci.yml", "release.yml"]) {
+    for (const name of ["ci.yml"]) {
       const source = readFileSync(
         fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
         "utf8",
@@ -317,7 +317,6 @@ describe("check:workflows", () => {
       "ci.yml": { jobs: ["rust-test-linux", "rust-test-windows", "rust-test-macos"], testStep: /- name: Rust (Unit & Integration Tests|Tests)/ },
       "coverage.yml": { jobs: ["coverage"], testStep: /- name: Generate Rust Coverage/ },
       "test-parallel.yml": { jobs: ["rust-parallel"], testStep: /cargo test --manifest-path/ },
-      "release.yml": { jobs: ["tests"], testStep: /- name: Rust Unit & Integration Tests/ },
     };
     for (const [file, { jobs, testStep }] of Object.entries(suites)) {
       const text = read(file);
@@ -1236,7 +1235,7 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
     it("reads the workflows the gate checks, from every call site", () => {
       const { workflows, sites } = trustedWorkflowNames(releaseState);
-      expect(workflows).toEqual(["ci.yml", "coverage.yml"]);
+      expect(workflows).toEqual(["ci.yml", "coverage.yml", "e2e-desktop.yml"]);
       expect(sites.length).toBeGreaterThanOrEqual(2);
       // The `ready` and `prepare` stages must trust the same workflows. If they
       // ever differ the guard judges the union, and this says so.
@@ -1250,6 +1249,8 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
     it("takes the union and fails closed on a call site it cannot read", () => {
       expect(trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);\nrequireSuccessfulPushRun('b.yml');").workflows).toEqual(["a.yml", "b.yml"]);
+      expect(trustedWorkflowNames("const REQUIRED_WORKFLOW_JOBS = Object.freeze({\n  'a.yml': ['Job A'],\n  'b.yml': ['Job B'],\n});\nfunction requireSuccessfulPushRun(w) {}\nfor (const w of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(w);").workflows).toEqual(["a.yml", "b.yml"]);
+      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nfor (const w of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(w);")).toThrow(/REQUIRED_WORKFLOW_JOBS/);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nrequireSuccessfulPushRun(name);")).toThrow(/call site/);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nlist.forEach(requireSuccessfulPushRun);")).toThrow(/call site/);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}")).toThrow(/no call site/);

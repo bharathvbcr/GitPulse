@@ -71,7 +71,8 @@ function fixture(change: {
   const residualQueue = [...(change.wipeResidualAssets ?? [])];
   let patched = false;
   let remainingUploadFailures = change.flakyUploads ?? 0;
-  const runIdToWorkflow = new Map<number, string>([[100, "ci.yml"], [101, "coverage.yml"]]);
+  const runIdToWorkflow = new Map<number, string>([[100, "ci.yml"], [101, "coverage.yml"], [102, "e2e-desktop.yml"]]);
+  const workflowToRunId = new Map<string, number>([["ci.yml", 100], ["coverage.yml", 101], ["e2e-desktop.yml", 102]]);
   const run: Runner = (program, args, input) => {
     calls.push([program, ...args]);
     if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? change.local ?? commit : change.remote ?? `${commit}\trefs/tags/${tag}\n`};
@@ -87,7 +88,7 @@ function fixture(change: {
     if (endpoint.includes("actions/workflows/")) {
       const wfMatch = /actions\/workflows\/([^/]+)\/runs/.exec(endpoint);
       const wf = wfMatch?.[1] ?? "ci.yml";
-      const runId = wf === "coverage.yml" ? 101 : 100;
+      const runId = workflowToRunId.get(wf) ?? 100;
       const runRecord = change.ci ? {id: runId, ...change.ci} : {id: runId, head_sha: commit, event: "push", status: "completed", conclusion: "success"};
       return respond({workflow_runs: [runRecord]});
     }
@@ -197,11 +198,11 @@ function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; ord
 }
 
 describe("remote release lifecycle", () => {
-  it("creates a draft only after successful CI and coverage for the pinned commit", () => {
+  it("creates a draft only after successful CI, coverage, and desktop E2E for the pinned commit", () => {
     const {run, calls} = fixture({release: null});
     expect(runReleaseStage(options, run).release_id).toBe("42");
     expect(calls.filter(call => call.includes("POST"))).toHaveLength(1);
-    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(2);
+    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(3);
   });
   it("drafts a beta tag as a GitHub pre-release and refuses a stable draft left for it", () => {
     // Publishing the draft must never make a beta the repository's Latest release.
@@ -517,12 +518,38 @@ describe("remote release lifecycle", () => {
     const overflow = fixture({release: null, ciJobPages: {"ci.yml": infinitePages}});
     expect(() => runReleaseStage({...options, stage: "ready"}, overflow.run)).toThrow(/job list was truncated/);
   });
-  it("ready checks CI without requiring the tag to already point here or mutating a draft", () => {
+  it("ready checks CI, coverage, and desktop E2E without requiring the tag to already point here or mutating a draft", () => {
     const {run, calls} = fixture();
     expect(runReleaseStage({...options, stage: "ready"}, run)).toEqual({release_id: "", commit, tag, stage: "ready"});
     expect(calls.some(call => call[0] === "git" && call.includes("ls-remote"))).toBe(false);
     expect(calls.some(call => call.includes("POST") || call.includes("PATCH") || call.includes("DELETE"))).toBe(false);
-    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(2);
+    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(3);
+  });
+  it.each(["ready", "prepare"] as const)("refuses missing, running, or failed e2e-desktop.yml push runs in %s", stage => {
+    const base = fixture({release: null});
+    const makeE2eRunner = (runs: unknown[]): Runner => (program, args, input) => {
+      if (program === "gh" && String(args[4] ?? "").includes("actions/workflows/e2e-desktop.yml/runs")) {
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n${JSON.stringify({workflow_runs: runs})}`};
+      }
+      return base.run(program, args, input);
+    };
+    expect(() => runReleaseStage({...options, stage}, makeE2eRunner([]))).toThrow(/e2e-desktop\.yml has no push run/);
+    expect(() => runReleaseStage({...options, stage}, makeE2eRunner([{id: 102, head_sha: commit, event: "push", status: "in_progress", conclusion: null}]))).toThrow(/e2e-desktop\.yml is still in_progress/);
+    expect(() => runReleaseStage({...options, stage}, makeE2eRunner([{id: 102, head_sha: commit, event: "push", status: "completed", conclusion: "failure"}]))).toThrow(/e2e-desktop\.yml .* concluded failure/);
+    expect(base.calls.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
+
+    // Missing or failed individual desktop E2E job even if run conclusion is success.
+    const missingLinux = defaultJobsFor("e2e-desktop.yml").filter(job => job.name !== "Desktop E2E & Native WebKitGTK (ubuntu-22.04, X11 + Wayland)");
+    const fixMissingLinux = fixture({release: null, ciJobs: {"e2e-desktop.yml": {jobs: missingLinux}}});
+    expect(() => runReleaseStage({...options, stage}, fixMissingLinux.run)).toThrow(/missing required job "Desktop E2E & Native WebKitGTK \(ubuntu-22\.04, X11 \+ Wayland\)"/);
+    expect(fixMissingLinux.calls.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
+
+    const failedWindows = defaultJobsFor("e2e-desktop.yml").map(job =>
+      job.name === "Desktop E2E & Native WebView2 (windows-latest)" ? {...job, conclusion: "failure"} : job
+    );
+    const fixFailedWindows = fixture({release: null, ciJobs: {"e2e-desktop.yml": {jobs: failedWindows}}});
+    expect(() => runReleaseStage({...options, stage}, fixFailedWindows.run)).toThrow(/required job "Desktop E2E & Native WebView2 \(windows-latest\)" did not succeed/);
+    expect(fixFailedWindows.calls.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
   });
   it("ready refuses before GitHub when the checkout is not the preflight commit", () => {
     const {run, calls} = fixture({local: "c".repeat(40)});
