@@ -59,7 +59,7 @@
   } from "../browser/browserSession";
   import {
     annotateSnapshotWithPicksBase64,
-    formatRichElementPrompt,
+    type ElementHandoffPayload,
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
@@ -71,7 +71,8 @@
     initialUrl,
     onUrl,
     onPageState,
-    onSendToAgent,
+    onSendElementHandoff,
+    onSendSnapshot,
   }: {
     tabId: string;
     /** This tab's pane is the one (or one of the split panes) on screen. */
@@ -84,8 +85,10 @@
     onUrl?: (url: string) => void;
     /** Emits page loading and error transitions for tab/pane header status. */
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
+    /** Routes a structured element pick handoff to an active Mavi thread or live terminal agent. */
+    onSendElementHandoff?: (payload: ElementHandoffPayload) => Promise<void> | void;
     /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
-    onSendToAgent?: (reference: string) => void;
+    onSendSnapshot?: (reference: string) => void;
   } = $props();
 
   let address = $state(lastAddress());
@@ -443,13 +446,13 @@
 
   /** Captures a native WKWebView PNG screenshot and attaches `@path` to the active agent. */
   async function snapshotToAgent() {
-    if (!opened || capturing || inspecting || !onSendToAgent) return;
+    if (!opened || capturing || inspecting || !onSendSnapshot) return;
     capturing = true;
     error = null;
     try {
       const pngPath = await browserIpc.snapshot(tabId);
       const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
-      onSendToAgent(`@${formattedPath} `);
+      onSendSnapshot(`@${formattedPath} `);
     } catch (cause) {
       if (!disposed) error = `Couldn't capture the snapshot: ${describeError(cause, "browser")}`;
     } finally {
@@ -531,16 +534,17 @@
     includeStyles: boolean;
   }) {
     const { picks, captureMode, note, includeStyles } = payload;
-    if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
+    if (!onSendElementHandoff || picks.length === 0 || !pickPreview) return;
     const snapshot = pickPreview;
     inspecting = true;
     error = null;
     try {
       let imagePath: string | null = null;
+      let encoded: string | null = null;
       let cropSaveError: string | null = null;
       if (captureMode !== "none") {
         imagePath = snapshot.path;
-        const encoded =
+        encoded =
           captureMode === "annotated" || picks.length > 1
             ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
@@ -556,17 +560,21 @@
           }
         }
       }
-      const prompt = formatRichElementPrompt(imagePath, picks, {
+      const handoffPayload: ElementHandoffPayload = {
+        picks,
         note,
+        captureMode,
+        imagePath,
+        imageBase64: encoded,
         includeStyles,
         includeAncestors: includeStyles,
-      });
+      };
       if (!disposed) {
         cancelPickElement();
         if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
-        if (prompt) onSendToAgent(prompt);
+        await onSendElementHandoff(handoffPayload);
       }
     } catch (cause) {
       if (!disposed) {
@@ -627,8 +635,8 @@
         aria-pressed={picking}
         title={picking
           ? "Cancel element picker (Esc)"
-          : onSendToAgent
-            ? "Inspect page elements or send them to the active agent"
+          : onSendElementHandoff
+            ? "Inspect page elements or send them to an active Mavi thread or terminal agent"
             : "Inspect page elements"}
         data-testid="browser-pick-element"
         disabled={capturing || inspecting}
@@ -637,7 +645,7 @@
         {#if inspecting}<LoaderCircle size={13} class="animate-spin" />{:else}<Crosshair size={13} />{/if}
       </button>
     {/if}
-    {#if onSendToAgent}
+    {#if onSendSnapshot}
       <button
         type="button"
         class="gp-icon-btn"
@@ -779,7 +787,7 @@
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
         onInspectPoint={inspectPickPoint}
-        onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
+        onConfirmSend={onSendElementHandoff ? confirmPickSend : undefined}
         onRefreshSnapshot={refreshPickSnapshot}
         onCancel={cancelPickElement}
       />

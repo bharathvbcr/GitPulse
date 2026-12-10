@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PASTE_END, PASTE_START, planPaste, stripPasteMarkers } from "./pasteGuard";
+import { PASTE_END, PASTE_START, planInsert, planPaste, stripPasteMarkers } from "./pasteGuard";
 
 describe("paste markers inside the clipboard", () => {
   it("removes an embedded terminator so the bracket cannot be closed early", () => {
@@ -45,5 +45,48 @@ describe("pastes that run before they are read", () => {
     expect(planPaste("a\tb 世界🚀é", false).question).toBeNull();
     const big = "世界🚀é".repeat(25000);
     expect(planPaste(big, false)).toEqual({ text: big, question: null });
+  });
+
+  it("asks about C1 control characters (0x80-0x9f) in planPaste", () => {
+    const plan = planPaste("echo \x9b31mred\x9d0;title", true);
+    expect(plan.question?.message).toContain("2 control characters");
+  });
+});
+
+describe("planInsert", () => {
+  it("refuses single-line and multi-line strings containing C0, DEL, or C1 control characters", () => {
+    const payloads = [
+      "hello\x00world",
+      "alert\x07now",
+      "escape\x1b[31mred",
+      "del\x7fchar",
+      "c1-pad\x80here",
+      "c1-csi\x9b31mred",
+      "c1-osc\x9d0;evil",
+      "c1-apc\x9fend",
+      "line1\nline2\x1b[0m",
+      "line1\nline2\x9b31m",
+      "line1\nline2\x7f",
+    ];
+    for (const payload of payloads) {
+      expect(planInsert(payload, { bracketed: true, shell: false }).kind).toBe("refuse");
+      expect(planInsert(payload, { bracketed: false, shell: true }).kind).toBe("refuse");
+    }
+  });
+
+  it("allows clean single-line text, tabs, and bracketed multi-line text", () => {
+    expect(planInsert("@/tmp/crop.png <browser-element>button</browser-element> ", { bracketed: false, shell: false })).toEqual({
+      kind: "input",
+      text: "@/tmp/crop.png <browser-element>button</browser-element> ",
+    });
+    expect(planInsert("a\tb", { bracketed: true, shell: true })).toEqual({
+      kind: "paste",
+      text: "a\tb",
+    });
+    expect(planInsert("line 1\nline 2", { bracketed: true, shell: false })).toEqual({
+      kind: "paste",
+      text: "line 1\nline 2",
+    });
+    expect(planInsert("line 1\nline 2", { bracketed: false, shell: false }).kind).toBe("refuse");
   });
 });

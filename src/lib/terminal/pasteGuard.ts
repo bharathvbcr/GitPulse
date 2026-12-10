@@ -15,8 +15,8 @@
 export const PASTE_START = "\x1b[200~";
 export const PASTE_END = "\x1b[201~";
 
-/** C0 controls and DEL, minus tab and the line endings a paste legitimately carries. */
-const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+/** C0 controls, DEL, and C1 controls, minus tab and the line endings a paste legitimately carries. */
+const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 
 export interface PastePlan {
   /** What to hand to `term.paste`. */
@@ -84,11 +84,11 @@ export type InsertPlan =
  */
 export function planInsert(raw: string, session: { bracketed: boolean; shell: boolean }): InsertPlan {
   const text = stripPasteMarkers(raw);
-  if (!/[\r\n]/.test(text)) {
-    return { kind: session.shell && session.bracketed ? "paste" : "input", text };
-  }
   if (text.match(CONTROL)) {
     return { kind: "refuse", reason: "The text holds control characters, which would act on the session instead of being typed into it." };
+  }
+  if (!/[\r\n]/.test(text)) {
+    return { kind: session.shell && session.bracketed ? "paste" : "input", text };
   }
   if (!session.bracketed) {
     return {

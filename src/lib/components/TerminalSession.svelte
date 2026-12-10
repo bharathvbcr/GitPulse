@@ -2661,7 +2661,9 @@
     }
     if (lifecycle) {
       if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
-      lifecycle.write(text);
+      const plan = planInsert(text, { bracketed: false, shell: launcher === "shell" });
+      if (plan.kind === "refuse") return plan.reason;
+      lifecycle.write(plan.text);
       return null;
     }
     return "That session is not ready for input yet.";

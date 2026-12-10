@@ -60,6 +60,42 @@ describe("pickRecipient", () => {
   it("matches a checkout by identity, not by spelling", () => {
     expect(pickRecipient([tab("a", "claude", "/work/repo/"), tab("b", "claude", wt)], { checkout: "/work/repo" })?.id).toBe("a");
   });
+
+  it("ranks same-checkout active Mavi > live Mavi > terminal agent > raw shell, while honouring sticky choice", () => {
+    const mavi = (id: string, checkout = main, extra: Partial<RecipientCandidate> = {}): RecipientCandidate => ({
+      id,
+      kind: "mavi",
+      launcher: "mavi",
+      checkout,
+      live: true,
+      visible: false,
+      threadKey: id.replace(/^mavi:/, ""),
+      ...extra,
+    });
+
+    const candidates = [
+      tab("s", "shell", main, { visible: true }),
+      tab("c", "claude", main, { visible: true }),
+      mavi("mavi:bg", main, { active: false, visible: false }),
+      mavi("mavi:active", main, { active: true, visible: true }),
+      mavi("mavi:other", wt, { active: true, visible: true }),
+    ];
+
+    expect(pickRecipient(candidates, { checkout: main })?.id).toBe("mavi:active");
+    expect(pickRecipient(candidates.filter((c) => c.id !== "mavi:active"), { checkout: main })?.id).toBe("mavi:bg");
+    expect(pickRecipient(candidates.filter((c) => c.kind !== "mavi"), { checkout: main })?.id).toBe("c");
+    expect(pickRecipient(candidates, { checkout: main, stickyId: "s" })?.id).toBe("s");
+    expect(pickRecipient(candidates, { checkout: main, stickyId: "c" })?.id).toBe("c");
+  });
+
+  it("excludes raw shell tabs from automatic fallback when excludeShellFallback is set unless explicitly chosen via stickyId", () => {
+    const onlyShells = [tab("s1", "shell", main, { visible: true }), tab("s2", "shell", wt)];
+    expect(pickRecipient(onlyShells, { checkout: main, excludeShellFallback: true })).toBeNull();
+    expect(pickRecipient(onlyShells, { checkout: main, stickyId: "s1", excludeShellFallback: true })?.id).toBe("s1");
+
+    const withAgent = [...onlyShells, tab("c", "claude", main)];
+    expect(pickRecipient(withAgent, { checkout: main, excludeShellFallback: true })?.id).toBe("c");
+  });
 });
 
 describe("recipientView and label", () => {
