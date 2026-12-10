@@ -78,7 +78,7 @@ pub struct PartyFailure {
 }
 
 impl PartyFailure {
-    fn other(reason: impl Into<String>) -> Self {
+    pub(crate) fn other(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
             stale: false,

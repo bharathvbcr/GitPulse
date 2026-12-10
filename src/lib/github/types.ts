@@ -202,6 +202,10 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Commit SHA at the tip of the PR head branch; empty when gh did not report it. */
+  head_oid?: string;
+  /** Commit SHA at the tip of the PR base branch; empty when gh did not report it. */
+  base_oid?: string;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */

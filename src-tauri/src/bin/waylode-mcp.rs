@@ -1061,6 +1061,11 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
+    waylode-mcp collisions --refs --base <ref> --head <ref> --peer <label>=<ref> ...
+                           [--repo <path>] [--format json|markdown] [--marker] [--compact]
+    waylode-mcp collisions --pr-check [--pr <number>] [--base <ref>] [--head <ref>]
+                           [--peer <label>=<ref> ...] [--repo <path>] [--format json|markdown]
+                           [--marker] [--compact] [--max-peers N]
 {TRUST_FORMS}
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
@@ -1109,6 +1114,7 @@ EXIT STATUS (call, read):
        done). The tool is stopped and its git children taken
        down; nothing is printed on stdout, and a write's outcome is unknown:
        read the state back before retrying
+    5  (collisions) symbol or merge collisions were detected
 
 Stdout carries only the answer; warnings go to stderr. A terminal tool
 (waylode_terminal_*) acts for the Waylode terminal it runs in
@@ -1371,7 +1377,7 @@ fn exit_reaping(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 /// The first arguments that select a one-shot command instead of serving.
-const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];
+const CLI_COMMANDS: [&str; 6] = ["tools", "describe", "call", "read", "trust", "collisions"];
 
 /// Exit statuses of the one-shot commands. Distinct, so a caller chaining
 /// `&&` never reads "could not look" as "looked and found nothing".
@@ -1389,6 +1395,8 @@ mod exit_status {
     /// No answer within the deadline. The tool was stopped, so a write's
     /// outcome is unknown.
     pub const TIMED_OUT: i32 = 4;
+    /// Ref-based collision check found one or more symbol or merge collisions.
+    pub const COLLISION: i32 = 5;
 }
 
 #[derive(Debug, PartialEq)]
@@ -1440,7 +1448,317 @@ fn run_one_shot(args: &[String]) -> i32 {
     waylode_lib::devmap::live::run_process_short_lived();
     match args.split_first() {
         Some((command, rest)) if command == "trust" => run_trust(rest),
+        Some((command, rest)) if command == "collisions" => run_collisions(rest),
         _ => run_command(args),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollisionOutputFormat {
+    Json,
+    Markdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollisionsArgs {
+    refs_mode: bool,
+    pr_check_mode: bool,
+    repo_path: Option<String>,
+    base: Option<String>,
+    head: Option<String>,
+    head_label: Option<String>,
+    pr_number: Option<u64>,
+    peers: Vec<(String, String)>,
+    format: CollisionOutputFormat,
+    marker: bool,
+    compact: bool,
+    max_peers: usize,
+}
+
+fn parse_collisions_args(args: &[String]) -> Result<CollisionsArgs, String> {
+    use waylode_lib::insights::ref_collisions::DEFAULT_MAX_PEERS;
+
+    let mut parsed = CollisionsArgs {
+        refs_mode: false,
+        pr_check_mode: false,
+        repo_path: None,
+        base: None,
+        head: None,
+        head_label: None,
+        pr_number: None,
+        peers: Vec::new(),
+        format: CollisionOutputFormat::Json,
+        marker: false,
+        compact: false,
+        max_peers: DEFAULT_MAX_PEERS,
+    };
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--refs" => parsed.refs_mode = true,
+            "--pr-check" => parsed.pr_check_mode = true,
+            "--marker" => parsed.marker = true,
+            "--compact" => parsed.compact = true,
+            "--repo" => {
+                let value = iter.next().ok_or("--repo requires a path")?;
+                parsed.repo_path = Some(value.clone());
+            }
+            "--base" => {
+                let value = iter.next().ok_or("--base requires a commit OID or ref")?;
+                parsed.base = Some(value.clone());
+            }
+            "--head" => {
+                let value = iter.next().ok_or("--head requires a commit OID or ref")?;
+                parsed.head = Some(value.clone());
+            }
+            "--head-label" => {
+                let value = iter.next().ok_or("--head-label requires a label")?;
+                parsed.head_label = Some(value.clone());
+            }
+            "--pr" => {
+                let value = iter.next().ok_or("--pr requires a pull request number")?;
+                let num = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("--pr must be a positive integer, got {value:?}"))?;
+                parsed.pr_number = Some(num);
+            }
+            "--peer" => {
+                let value = iter.next().ok_or("--peer requires <label>=<ref>")?;
+                let Some((label, oid)) = value.split_once('=') else {
+                    return Err(format!(
+                        "--peer must be in <label>=<ref> form, got {value:?}"
+                    ));
+                };
+                if label.trim().is_empty() || oid.trim().is_empty() {
+                    return Err(format!(
+                        "--peer label and ref must both be non-empty, got {value:?}"
+                    ));
+                }
+                parsed.peers.push((label.trim().to_string(), oid.trim().to_string()));
+            }
+            "--format" => {
+                let value = iter
+                    .next()
+                    .ok_or("--format requires `json` or `markdown`")?;
+                parsed.format = match value.as_str() {
+                    "json" => CollisionOutputFormat::Json,
+                    "markdown" | "md" => CollisionOutputFormat::Markdown,
+                    other => {
+                        return Err(format!(
+                            "--format must be `json` or `markdown`, got {other:?}"
+                        ))
+                    }
+                };
+            }
+            "--max-peers" => {
+                let value = iter
+                    .next()
+                    .ok_or("--max-peers requires a positive integer")?;
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--max-peers must be a positive integer, got {value:?}"))?;
+                if n == 0 {
+                    return Err("--max-peers must be at least 1".to_string());
+                }
+                parsed.max_peers = n;
+            }
+            other => return Err(format!("unknown option {other:?} for `collisions`")),
+        }
+    }
+
+    if !parsed.refs_mode && !parsed.pr_check_mode {
+        return Err("`collisions` requires either --refs or --pr-check".to_string());
+    }
+    if parsed.refs_mode && parsed.pr_check_mode {
+        return Err("`collisions` accepts either --refs or --pr-check, not both".to_string());
+    }
+    if parsed.refs_mode {
+        if parsed.base.is_none() {
+            return Err("`collisions --refs` requires --base <oid|ref>".to_string());
+        }
+        if parsed.head.is_none() {
+            return Err("`collisions --refs` requires --head <oid|ref>".to_string());
+        }
+    }
+    Ok(parsed)
+}
+
+fn execute_collisions(parsed: CollisionsArgs) -> CliOutput {
+    use waylode_lib::insights::ref_collisions::{
+        check_ref_collisions, render_markdown, RefCollisionRequest, RefPeer,
+    };
+
+    let repo_path = match parsed.repo_path {
+        Some(path) => {
+            let p = std::path::PathBuf::from(&path);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(p),
+                    Err(err) => {
+                        return CliOutput {
+                            code: exit_status::TOOL_ERROR,
+                            stdout: String::new(),
+                            stderr: format!("waylode-mcp: could not resolve --repo: {err}\n"),
+                        };
+                    }
+                }
+            };
+            abs.to_string_lossy().to_string()
+        }
+        None => match std::env::current_dir() {
+            Ok(cwd) => cwd.to_string_lossy().to_string(),
+            Err(err) => {
+                return CliOutput {
+                    code: exit_status::TOOL_ERROR,
+                    stdout: String::new(),
+                    stderr: format!("waylode-mcp: could not determine current directory: {err}\n"),
+                };
+            }
+        },
+    };
+
+    let head = parsed.head.unwrap_or_else(|| "HEAD".to_string());
+    let mut base = parsed.base;
+    let head_label = parsed.head_label.unwrap_or_else(|| {
+        if let Some(pr) = parsed.pr_number {
+            format!("PR #{pr}")
+        } else {
+            head.clone()
+        }
+    });
+
+    let mut peers: Vec<RefPeer> = parsed
+        .peers
+        .into_iter()
+        .map(|(label, oid)| RefPeer {
+            label,
+            oid,
+            base_oid: None,
+            number: None,
+            title: None,
+            url: None,
+        })
+        .collect();
+
+    if parsed.pr_check_mode && peers.is_empty() {
+        match waylode_lib::github::list_open_pull_requests(&repo_path) {
+            Ok((_remote, open_prs, _truncated)) => {
+                for pr in open_prs {
+                    if parsed.pr_number == Some(pr.number) {
+                        if base.is_none() && !pr.base_oid.is_empty() {
+                            base = Some(pr.base_oid.clone());
+                        }
+                        continue;
+                    }
+                    if pr.head_oid.is_empty() {
+                        continue;
+                    }
+                    peers.push(RefPeer {
+                        label: format!("PR #{}", pr.number),
+                        oid: pr.head_oid,
+                        base_oid: if pr.base_oid.is_empty() {
+                            None
+                        } else {
+                            Some(pr.base_oid)
+                        },
+                        number: Some(pr.number),
+                        title: Some(pr.title),
+                        url: Some(pr.url),
+                    });
+                }
+            }
+            Err(err) => {
+                return CliOutput {
+                    code: exit_status::TOOL_ERROR,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "waylode-mcp: failed to discover open PRs: {}\n",
+                        err.into_message()
+                    ),
+                };
+            }
+        }
+    }
+
+    let base_oid = base.unwrap_or_else(|| "origin/main".to_string());
+    let mut req = RefCollisionRequest::new(repo_path, base_oid, head, peers);
+    req.head_label = head_label;
+    req.max_peers = parsed.max_peers;
+
+    let report = check_ref_collisions(&req);
+    let stdout = match parsed.format {
+        CollisionOutputFormat::Json => {
+            let serialized = if parsed.compact {
+                serde_json::to_string(&report)
+            } else {
+                serde_json::to_string_pretty(&report)
+            };
+            match serialized {
+                Ok(mut s) => {
+                    s.push('\n');
+                    s
+                }
+                Err(err) => {
+                    return CliOutput {
+                        code: exit_status::TOOL_ERROR,
+                        stdout: String::new(),
+                        stderr: format!("waylode-mcp: failed to serialize collision report: {err}\n"),
+                    };
+                }
+            }
+        }
+        CollisionOutputFormat::Markdown => render_markdown(&report, parsed.marker),
+    };
+
+    let code = if report.has_collisions {
+        exit_status::COLLISION
+    } else if !report.ok {
+        if report.peers_checked > 0 {
+            exit_status::INCOMPLETE
+        } else {
+            exit_status::TOOL_ERROR
+        }
+    } else {
+        exit_status::OK
+    };
+
+    let stderr = if !report.ok && !report.error.is_empty() {
+        format!("waylode-mcp: {}\n", report.error)
+    } else {
+        String::new()
+    };
+
+    CliOutput {
+        code,
+        stdout,
+        stderr,
+    }
+}
+
+fn run_collisions(args: &[String]) -> i32 {
+    use std::io::Write;
+    let output = match parse_collisions_args(args) {
+        Ok(parsed) => execute_collisions(parsed),
+        Err(message) => CliOutput::usage(message),
+    };
+    let mut stdout = io::stdout().lock();
+    let wrote = stdout
+        .write_all(output.stdout.as_bytes())
+        .and_then(|()| stdout.flush());
+    drop(stdout);
+    if !output.stderr.is_empty() {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(output.stderr.as_bytes());
+    }
+    match wrote {
+        Ok(()) => output.code,
+        Err(error) => {
+            eprintln!("waylode-mcp: could not write the result to stdout: {error}");
+            exit_status::TOOL_ERROR.max(output.code)
+        }
     }
 }
 
@@ -3606,5 +3924,55 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn parse_collisions_args_accepts_refs_and_pr_check_and_rejects_invalid() {
+        let refs = parse_collisions_args(&[
+            "--refs".into(),
+            "--base".into(),
+            "abc123".into(),
+            "--head".into(),
+            "def456".into(),
+            "--peer".into(),
+            "PR #1=111222".into(),
+            "--format".into(),
+            "markdown".into(),
+            "--marker".into(),
+        ])
+        .unwrap();
+        assert!(refs.refs_mode);
+        assert!(!refs.pr_check_mode);
+        assert_eq!(refs.base.as_deref(), Some("abc123"));
+        assert_eq!(refs.head.as_deref(), Some("def456"));
+        assert_eq!(refs.peers, vec![("PR #1".into(), "111222".into())]);
+        assert_eq!(refs.format, CollisionOutputFormat::Markdown);
+        assert!(refs.marker);
+
+        let pr_check = parse_collisions_args(&[
+            "--pr-check".into(),
+            "--pr".into(),
+            "42".into(),
+            "--max-peers".into(),
+            "10".into(),
+        ])
+        .unwrap();
+        assert!(pr_check.pr_check_mode);
+        assert_eq!(pr_check.pr_number, Some(42));
+        assert_eq!(pr_check.max_peers, 10);
+
+        assert!(parse_collisions_args(&[]).is_err());
+        assert!(parse_collisions_args(&["--refs".into(), "--pr-check".into()]).is_err());
+        assert!(parse_collisions_args(&["--refs".into(), "--base".into(), "a".into()]).is_err());
+        assert!(parse_collisions_args(&[
+            "--refs".into(),
+            "--base".into(),
+            "a".into(),
+            "--head".into(),
+            "b".into(),
+            "--peer".into(),
+            "missing-equals".into(),
+        ])
+        .is_err());
     }
 }

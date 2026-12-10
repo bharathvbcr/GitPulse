@@ -1,0 +1,212 @@
+name: PR Collision Check
+
+on:
+  workflow_call:
+    inputs:
+      fail-on-collision:
+        description: "Fail the workflow job when symbol or merge collisions are detected"
+        required: false
+        type: boolean
+        default: false
+      comment-on-pr:
+        description: "Upsert a sticky PR comment with the collision report"
+        required: false
+        type: boolean
+        default: true
+      max-peers:
+        description: "Maximum number of concurrent open PRs to compare against"
+        required: false
+        type: number
+        default: 25
+      waylode-ref:
+        description: "Git ref of bharathvbcr/GitPulse used to build headless waylode-mcp"
+        required: false
+        type: string
+        default: main
+
+# Minimal permissions: read repo objects and upsert one sticky PR comment.
+# Fork PRs without write access degrade gracefully to logs + step summary.
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  collision-check:
+    name: Symbol & Merge Collision Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Check out the trusted base branch (never untrusted fork PR code).
+      - name: Checkout base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore cached waylode-mcp binary
+        id: cache-waylode
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-collision-check/bin
+          key: waylode-mcp-headless-${{ runner.os }}-${{ runner.arch }}-${{ inputs.waylode-ref }}
+
+      - name: Checkout Waylode source (for headless binary build)
+        if: ${{ steps.cache-waylode.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/GitPulse
+          ref: ${{ inputs.waylode-ref }}
+          path: .waylode-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        if: ${{ steps.cache-waylode.outputs.cache-hit != 'true' }}
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Build headless waylode-mcp binary
+        if: ${{ steps.cache-waylode.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/waylode-collision-check/bin"
+          cargo build \
+            --manifest-path .waylode-src/src-tauri/Cargo.toml \
+            --release \
+            --locked \
+            --no-default-features \
+            --bin waylode-mcp
+          cp .waylode-src/src-tauri/target/release/waylode-mcp "$HOME/.cache/waylode-collision-check/bin/waylode-mcp"
+          rm -rf .waylode-src
+
+      - name: Save cached waylode-mcp binary
+        if: ${{ steps.cache-waylode.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-collision-check/bin
+          key: waylode-mcp-headless-${{ runner.os }}-${{ runner.arch }}-${{ inputs.waylode-ref }}
+
+      - name: Fetch open PR refs and run collision check
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          MAX_PEERS: ${{ inputs.max-peers }}
+          FAIL_ON_COLLISION: ${{ inputs.fail-on-collision }}
+        run: |
+          set -euo pipefail
+          WAYLODE_BIN="$HOME/.cache/waylode-collision-check/bin/waylode-mcp"
+
+          if [ -z "$PR_NUMBER" ] || [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ]; then
+            echo "Not running in a pull_request event context; skipping collision check."
+            exit 0
+          fi
+
+          # Fetch the target PR's base and head commits without persisting credentials.
+          AUTH_HEADER="Authorization: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.extraHeader=$AUTH_HEADER" fetch --no-tags origin \
+            "$PR_BASE_SHA" \
+            "refs/pull/${PR_NUMBER}/head"
+
+          # Discover concurrent open PRs targeting the same repository.
+          OPEN_PRS_JSON="$(mktemp)"
+          gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --limit "$((MAX_PEERS + 1))" \
+            --json number,headRefOid,baseRefOid,title,url > "$OPEN_PRS_JSON"
+
+          PEER_ARGS=()
+          FETCH_REFS=()
+          while IFS=$'\t' read -r num oid; do
+            [ -z "$num" ] && continue
+            [ "$num" = "$PR_NUMBER" ] && continue
+            [ -z "$oid" ] && continue
+            FETCH_REFS+=("refs/pull/${num}/head:refs/waylode-peers/pr-${num}")
+            PEER_ARGS+=(--peer "PR #${num}=${oid}")
+          done < <(jq -r '.[] | "\(.number)\t\(.headRefOid)"' "$OPEN_PRS_JSON")
+
+          if [ "${#FETCH_REFS[@]}" -gt 0 ]; then
+            git -c "http.extraHeader=$AUTH_HEADER" fetch --no-tags --force origin "${FETCH_REFS[@]}" || true
+          fi
+
+          REPORT_MD="$RUNNER_TEMP/waylode-collision-report.md"
+          REPORT_JSON="$RUNNER_TEMP/waylode-collision-report.json"
+
+          set +e
+          "$WAYLODE_BIN" collisions \
+            --refs \
+            --repo "$GITHUB_WORKSPACE" \
+            --base "$PR_BASE_SHA" \
+            --head "$PR_HEAD_SHA" \
+            --head-label "PR #${PR_NUMBER}" \
+            --max-peers "$MAX_PEERS" \
+            --format markdown \
+            --marker \
+            "${PEER_ARGS[@]}" > "$REPORT_MD"
+          RC=$?
+          "$WAYLODE_BIN" collisions \
+            --refs \
+            --repo "$GITHUB_WORKSPACE" \
+            --base "$PR_BASE_SHA" \
+            --head "$PR_HEAD_SHA" \
+            --head-label "PR #${PR_NUMBER}" \
+            --max-peers "$MAX_PEERS" \
+            --format json \
+            "${PEER_ARGS[@]}" > "$REPORT_JSON"
+          set -e
+
+          cat "$REPORT_MD"
+          cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
+          echo "report_md=${REPORT_MD}" >> "$GITHUB_OUTPUT"
+
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 5 ] && [ "$RC" -ne 3 ]; then
+            echo "::error::waylode-mcp collisions failed with exit code ${RC}"
+            exit "$RC"
+          fi
+
+      - name: Upsert sticky PR comment
+        if: ${{ inputs.comment-on-pr && github.event.pull_request.number != '' && steps.check.outputs.report_md != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPORT_MD: ${{ steps.check.outputs.report_md }}
+        run: |
+          set -euo pipefail
+          MARKER="<!-- waylode-collision-check -->"
+          EXISTING_ID="$(
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+              --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 || true
+          )"
+
+          BODY_JSON="$(jq -Rs '{body: .}' < "$REPORT_MD")"
+
+          if [ -n "$EXISTING_ID" ]; then
+            if ! printf '%s' "$BODY_JSON" | gh api \
+              --method PATCH \
+              "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
+              --input - >/dev/null 2>&1; then
+              echo "::notice::Could not update PR comment (likely a fork PR without pull-requests: write). Report was written to job logs and step summary."
+            fi
+          else
+            if ! printf '%s' "$BODY_JSON" | gh api \
+              --method POST \
+              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --input - >/dev/null 2>&1; then
+              echo "::notice::Could not post PR comment (likely a fork PR without pull-requests: write). Report was written to job logs and step summary."
+            fi
+          fi
+
+      - name: Enforce collision gate
+        if: ${{ inputs.fail-on-collision && steps.check.outputs.exit_code == '5' }}
+        shell: bash
+        run: |
+          echo "::error::Symbol or merge collisions detected against open pull requests."
+          exit 5

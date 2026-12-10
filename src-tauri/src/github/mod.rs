@@ -64,6 +64,12 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Commit SHA at the tip of the PR head branch; empty when gh did not say.
+    #[serde(default)]
+    pub head_oid: String,
+    /// Commit SHA at the tip of the PR base branch; empty when gh did not say.
+    #[serde(default)]
+    pub base_oid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -728,6 +734,10 @@ struct GhPullRequest {
     head_ref_name: String,
     #[serde(rename = "baseRefName")]
     base_ref_name: String,
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
     url: String,
     #[serde(rename = "isDraft", default)]
     is_draft: bool,
@@ -1146,12 +1156,27 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,headRefOid,baseRefOid,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         None,
     )?;
     parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+/// Discovers the repository's GitHub remote and lists open pull requests via
+/// `gh`, including `headRefOid` and `baseRefOid` for ref-based collision checks.
+pub fn list_open_pull_requests(
+    repo_path: &str,
+) -> Result<(GitHubRepoRef, Vec<PullRequestInfo>, bool), CommandError> {
+    let remote = discover_github_remote(repo_path)?.ok_or_else(|| {
+        CommandError::from("No GitHub remote found for repository; pass --peer <label>=<oid> explicitly")
+    })?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let (prs, truncated) = list_pull_requests(&remote)?;
+    Ok((remote, prs, truncated))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1233,6 +1258,8 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            head_oid: pr.head_ref_oid,
+            base_oid: pr.base_ref_oid,
         })
         .collect();
     Ok((prs, truncated))
@@ -5718,6 +5745,43 @@ mod tests {
         assert!(!prs[1].is_cross_repository);
         assert!(!prs[2].is_cross_repository);
         assert_eq!(prs[2].head_owner, "");
+    }
+
+    #[test]
+    fn parse_pr_list_extracts_head_and_base_ref_oids() {
+        let head = "1111111111111111111111111111111111111111";
+        let base = "2222222222222222222222222222222222222222";
+        let payload = serde_json::json!([
+            {
+                "number": 10,
+                "title": "with oids",
+                "state": "OPEN",
+                "headRefName": "feat/a",
+                "baseRefName": "main",
+                "headRefOid": head,
+                "baseRefOid": base,
+                "url": "https://github.com/acme/repo/pull/10",
+                "isDraft": false,
+                "statusCheckRollup": []
+            },
+            {
+                "number": 11,
+                "title": "without oids",
+                "state": "OPEN",
+                "headRefName": "feat/b",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/repo/pull/11",
+                "isDraft": false,
+                "statusCheckRollup": []
+            }
+        ]);
+        let (prs, truncated) = parse_pr_list(payload.to_string().as_bytes(), 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].head_oid, head);
+        assert_eq!(prs[0].base_oid, base);
+        assert_eq!(prs[1].head_oid, "");
+        assert_eq!(prs[1].base_oid, "");
     }
 
     /// `gh --version` ran before every GitHub call, the live run poll
