@@ -19,6 +19,7 @@ import HarnessBadge from "./HarnessBadge.svelte";
 import CommitRow from "./CommitRow.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const srcRoot = join(here, "..", "..");
 const source = (path: string) => readFileSync(join(here, path), "utf8");
 
 function decodeHtmlEntities(text: string): string {
@@ -720,5 +721,25 @@ describe("form-control accessible-name contract", () => {
     "settings/ProfilesSettingsSection.svelte",
   ])("gives every <input> and <textarea> in %s a programmatic label", (file) => {
     assertEveryFormControlIsLabeled(file);
+  });
+});
+
+describe("list semantics contract", () => {
+  it('forbids role="status" or role="alert" on <ul>, <ol>, or <li> elements', () => {
+    const listTagPattern = /<(ul|ol|li)\b(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^}]*\})*>/gis;
+    const liveRolePattern = /\brole\s*=\s*(?:["'](?:status|alert)["']|\{\s*["'](?:status|alert)["']\s*\})/i;
+    const violations: string[] = [];
+
+    for (const file of collectSvelteFiles(srcRoot)) {
+      const text = readFileSync(file, "utf8");
+      for (const match of text.matchAll(listTagPattern)) {
+        if (liveRolePattern.test(match[0])) {
+          const line = text.slice(0, match.index ?? 0).split("\n").length;
+          violations.push(`${relative(srcRoot, file)}:${line}: ${match[0].replace(/\s+/g, " ")}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
   });
 });

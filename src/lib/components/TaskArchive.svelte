@@ -50,6 +50,7 @@
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import StatusNoticeList from "./StatusNoticeList.svelte";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createLiveLoader, liveOnScreen } from "../workbench/liveLoader";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -275,11 +276,11 @@
     {view === "archived" ? ARCHIVE_RULE : "Deleted tasks keep their history; Restore brings one back with its id, fields and archive state."}
   </p>
 
-  {#if parsed.problems.length}
-    <ul class="problems" role="status" aria-live="polite" data-testid="task-archive-query-problems">
-      {#each parsed.problems as problem}<li>{problem}</li>{/each}
-    </ul>
-  {/if}
+  <StatusNoticeList
+    items={parsed.problems}
+    listClass="problems"
+    testId="task-archive-query-problems"
+  />
   {#if error}<div role="alert">{error}</div>{/if}
   {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
@@ -360,7 +361,7 @@
      the whole of an over-tall panel is taken out of the row list and the
      action bar cannot be the part that goes off screen. */
   .archive > *{flex:0 0 auto}
-  .problems{margin:4px 0 0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .archive :global(.problems){margin:4px 0 0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   header,.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}
   header strong{display:flex;align-items:center;gap:6px;font-weight:600}
   p{margin:6px 0;color:rgb(var(--c-text-muted))}
