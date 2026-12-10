@@ -103,6 +103,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "Sessions and limits",
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
   },
+  { section: "agents", label: "Turn checkpoints", settings: ["turn-checkpoints"] },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },

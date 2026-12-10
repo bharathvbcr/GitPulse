@@ -523,6 +523,25 @@ pub async fn cmd_idle_memory_settings_save(
     .await
 }
 
+/// Whether agent turn checkpoints are recorded on turn boundaries, as stored.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists the agent turn-checkpoint toggle to `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// Whether this repository posts verification results to GitHub. Off until
 /// turned on; an unreadable setting is an error, never a yes.
 #[tauri::command(async)]
@@ -808,4 +827,48 @@ pub async fn cmd_cleaner_run(
 pub async fn cmd_cleaner_cancel() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {
     off_thread(|| crate::storage::hygiene::global::service()?.cancel()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_checkpoint_settings_commands_default_off_and_round_trip() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &path)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+
+        let initial =
+            tauri::async_runtime::block_on(cmd_turn_checkpoint_settings()).expect("read default");
+        assert!(
+            !initial.enabled,
+            "turn checkpoints must remain opt-in (off by default)"
+        );
+
+        let enabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: true },
+        ))
+        .expect("save enabled=true");
+        assert!(enabled.enabled);
+
+        let reread = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+            .expect("re-read enabled");
+        assert!(reread.enabled);
+
+        let raw = std::fs::read_to_string(&path).expect("tools.json written");
+        assert!(
+            raw.contains("\"turn_checkpoints\""),
+            "expected turn_checkpoints block in tools.json, got: {raw}"
+        );
+
+        let disabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: false },
+        ))
+        .expect("save enabled=false");
+        assert!(!disabled.enabled);
+    }
 }

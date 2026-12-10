@@ -7,14 +7,21 @@ const { invoke } = vi.hoisted(() => ({
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
+  buildRestoreConfirmMessage,
   diffTurnCheckpoint,
+  executeGuardedCheckpointRestore,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -132,5 +139,176 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("calls settings get/save commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+
+  it("detects dirty-worktree restore refusals without matching unrelated errors", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree became dirty before restore; pass force=true to overwrite",
+      ),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError(new Error("a merge is in progress"))).toBe(false);
+  });
+
+  it("builds restore confirmation copy with label, short hash, and omission warnings", () => {
+    const cleanMsg = buildRestoreConfirmMessage(sampleTurn(), "abcdef1");
+    expect(cleanMsg).toContain("Fix auth retry");
+    expect(cleanMsg).toContain("abcdef1");
+    expect(cleanMsg).not.toContain("checkpoint omissions");
+
+    const omittedMsg = buildRestoreConfirmMessage(
+      sampleTurn({ omissions: baseOmissions({ env_files: 2 }) }),
+      "abcdef1",
+    );
+    expect(omittedMsg).toContain("Warning — checkpoint omissions");
+    expect(omittedMsg).toContain("2 .env files excluded");
+
+    const wholesaleMsg = buildRestoreConfirmMessage(
+      sampleTurn({ omissions: baseOmissions({ wholesale: "cap_files" }) }),
+      "abcdef1",
+    );
+    expect(wholesaleMsg).toContain("Skipped untracked snapshot (cap_files)");
+  });
+
+  it("resolves pre-restore op snapshot and calls cmd_undo_op_snapshot", async () => {
+    invoke.mockReset();
+    invoke
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            seq: 9,
+            op_ref: "refs/gitpulse/ops/9",
+            snapshot_oid: "abc",
+            created_at: 1,
+            command: "turn_checkpoint.restore",
+            head_ref: "refs/heads/main",
+            head_oid: "111",
+            stash_oid: null,
+            refs: [{ refname: "refs/heads/main", oid: "111", current_oid: "111" }],
+          },
+        ],
+        total: 1,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({ policy: {}, output: { seq: 9 } });
+
+    await undoTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/ops/9", 9);
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 50 }],
+      [
+        "cmd_undo_op_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          plan: {
+            seq: 9,
+            expected_refs: [{ refname: "refs/heads/main", expected_oid: "111" }],
+            confirm_dirty: true,
+          },
+        },
+      ],
+    ]);
+
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({ entries: [], total: 0, truncated: false });
+    await expect(
+      undoTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/ops/99", 99),
+    ).rejects.toThrow("refs/gitpulse/ops/99");
+  });
+
+  it("handles cancel, non-dirty failure, retry failure, and undo failure in executeGuardedCheckpointRestore", async () => {
+    const sampleRestored: TurnCheckpointRestore = {
+      checkpoint_ref: "refs/gitpulse/turns/repo/turn-001",
+      commit: "abcdef123456",
+      tree: "123456abcdef",
+      branch: "refs/heads/main",
+      head_before: "111",
+      head_after: "111",
+      op_snapshot_ref: "refs/gitpulse/ops/2",
+      op_snapshot_seq: 2,
+      forced: false,
+    };
+
+    // 1. User cancels initial confirm.
+    const restoreCancel = vi.fn();
+    expect(
+      await executeGuardedCheckpointRestore("/tmp/repo", sampleTurn(), {
+        confirm: vi.fn().mockResolvedValue(false),
+        restore: restoreCancel,
+        notifySuccess: vi.fn(),
+        notifyInfo: vi.fn(),
+        notifyError: vi.fn(),
+        describeFailure: String,
+        shortCommit: (s) => s.slice(0, 7),
+      }),
+    ).toBeNull();
+    expect(restoreCancel).not.toHaveBeenCalled();
+
+    // 2. Non-dirty error notifies error without second confirm.
+    const notifyError = vi.fn();
+    const confirmNonDirty = vi.fn().mockResolvedValue(true);
+    expect(
+      await executeGuardedCheckpointRestore("/tmp/repo", sampleTurn(), {
+        confirm: confirmNonDirty,
+        restore: vi.fn().mockRejectedValue(new Error("rebase in progress")),
+        notifySuccess: vi.fn(),
+        notifyInfo: vi.fn(),
+        notifyError,
+        describeFailure: (e) => (e as Error).message,
+        shortCommit: (s) => s.slice(0, 7),
+      }),
+    ).toBeNull();
+    expect(confirmNonDirty).toHaveBeenCalledTimes(1);
+    expect(notifyError).toHaveBeenCalledWith("rebase in progress");
+
+    // 3. Force retry fails and notifies error.
+    const notifyRetryError = vi.fn();
+    expect(
+      await executeGuardedCheckpointRestore("/tmp/repo", sampleTurn(), {
+        confirm: vi.fn().mockResolvedValue(true),
+        restore: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("working tree has uncommitted changes; pass force=true"))
+          .mockRejectedValueOnce(new Error("policy denied")),
+        notifySuccess: vi.fn(),
+        notifyInfo: vi.fn(),
+        notifyError: notifyRetryError,
+        describeFailure: (e) => (e as Error).message,
+        shortCommit: (s) => s.slice(0, 7),
+      }),
+    ).toBeNull();
+    expect(notifyRetryError).toHaveBeenCalledWith("policy denied");
+
+    // 4. Undo failure notifies error and returns false so toast stays open.
+    let capturedOnClick: (() => Promise<boolean | void>) | undefined;
+    const notifyUndoError = vi.fn();
+    await executeGuardedCheckpointRestore("/tmp/repo", sampleTurn(), {
+      confirm: vi.fn().mockResolvedValue(true),
+      restore: vi.fn().mockResolvedValue(sampleRestored),
+      undo: vi.fn().mockRejectedValue(new Error("snapshot moved")),
+      notifySuccess: (_msg, action) => {
+        capturedOnClick = action.onClick;
+      },
+      notifyInfo: vi.fn(),
+      notifyError: notifyUndoError,
+      describeFailure: (e) => (e as Error).message,
+      shortCommit: (s) => s.slice(0, 7),
+    });
+    expect(await capturedOnClick?.()).toBe(false);
+    expect(notifyUndoError).toHaveBeenCalledWith("snapshot moved");
   });
 });

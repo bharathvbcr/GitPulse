@@ -58,6 +58,8 @@ describe("matchSettings", () => {
     expect(matchSettings("dependabot").settings).toContain("auto-github-alerts");
     // The title-bar label does not say "local model"; the keyword column does.
     expect(matchSettings("local model").settings).toContain("harness-badges");
+    expect(matchSettings("checkpoint").settings).toContain("turn-checkpoints");
+    expect(matchSettings("rewind").settings).toContain("turn-checkpoints");
   });
 
   it("is case-insensitive", () => {

@@ -121,3 +121,82 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }
+
+#[test]
+fn undo_op_snapshot_reverts_clean_and_dirty_turn_checkpoint_restores() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("tracked.txt"), "v1-committed\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "tracked.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    crate::test_support::trust_repo(repo);
+
+    // Capture a checkpoint with v2-checkpoint, then return to clean HEAD (v1-committed).
+    std::fs::write(repo.join("tracked.txt"), "v2-checkpoint\n").unwrap();
+    let repo_str = repo.to_str().unwrap().to_string();
+    let capture = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        &repo_str,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-undo"),
+            label: Some("turn undo"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let cp_ref = capture.ref_name.expect("checkpoint ref created");
+    crate::test_support::git_in(repo, &["checkout", "--", "tracked.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v1-committed\n"
+    );
+
+    // 1. Clean worktree restore -> undo restores v1-committed.
+    let restored_clean = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+        Some(false),
+    ))
+    .expect("clean restore");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v2-checkpoint\n"
+    );
+
+    let mut clean_undo_plan =
+        GitWriter::prepare_op_undo(&repo_str, restored_clean.op_snapshot_seq).expect("plan");
+    clean_undo_plan.confirm_dirty = true;
+    tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo_str.clone(), clean_undo_plan))
+        .expect("undo clean restore");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v1-committed\n"
+    );
+
+    // 2. Dirty worktree force restore -> undo restores dirty pre-restore content.
+    std::fs::write(repo.join("tracked.txt"), "v3-local-dirty\n").unwrap();
+    let restored_dirty = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo_str.clone(),
+        None,
+        cp_ref,
+        Some(true),
+    ))
+    .expect("dirty force restore");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v2-checkpoint\n"
+    );
+
+    let mut dirty_undo_plan =
+        GitWriter::prepare_op_undo(&repo_str, restored_dirty.op_snapshot_seq).expect("plan");
+    dirty_undo_plan.confirm_dirty = true;
+    tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo_str, dirty_undo_plan))
+        .expect("undo dirty restore");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v3-local-dirty\n"
+    );
+}
