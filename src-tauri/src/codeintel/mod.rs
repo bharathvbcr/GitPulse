@@ -3216,7 +3216,7 @@ pub fn explore_with(
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
-    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    let budget = token_budget.unwrap_or(devmap_query::Budget::EXPLORE);
     let limit = limit.unwrap_or(20) as usize;
     match engine.explore_filtered(
         query,

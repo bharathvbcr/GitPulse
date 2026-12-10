@@ -115,7 +115,7 @@ fn a_tool_response_never_exceeds_the_frame_around_the_boundary() {
                         "ok": true,
                         "items": Vec::from_fn(40, |_| element.repeat(len)),
                     });
-                    let result = complete_tool_result(modern, payload, room);
+                    let result = complete_tool_result(modern, None, payload, room);
                     let bytes = wire_bytes(id.clone(), result);
                     worst = worst.max(bytes);
                     assert!(

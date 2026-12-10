@@ -704,6 +704,33 @@
       }
     },
     {
+      "name": "devmap-wire-budget",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/devmap-wire-budget",
+        "commit": "c4edc4429d98677c7800053e700c50241121c79c"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.authors = [\"DevCouncil Team\"]",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "inlined [lints] from the workspace",
+        "dependencies.serde_json from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "c76f101c5c001d44ff3c200be17bf9da760b92085520e19ff13cfdd37620a4d7",
+        "src/lib.rs": "36381984c4ddd16a2c4589f7d4bf4d6afedd9709048efcfcad298c188ed498a8"
+      }
+    },
+    {
       "name": "markdev-highlight",
       "origin": {
         "repo": "markdev",

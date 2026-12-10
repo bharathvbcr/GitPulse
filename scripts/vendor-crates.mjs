@@ -266,6 +266,7 @@ export function sources(env = process.env, from = REPO) {
         "devmap-query",
         "devmap-resolve",
         "devmap-store",
+        "devmap-wire-budget",
       ],
       crateDir: (/** @type {string} */ name) => path.posix.join("rust", name),
       contracts: path.posix.join("backend", "contracts"),
