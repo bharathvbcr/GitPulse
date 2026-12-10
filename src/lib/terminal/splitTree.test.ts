@@ -19,8 +19,10 @@ import {
   swapPanes,
   visiblePaneIds,
   minimumSplitHeight,
+  minimumSplitWidth,
   MIN_PANE_HEIGHT_PX,
   MIN_PANE_WIDTH_PX,
+  MIN_SPLIT_PANE_WIDTH_PX,
   normalizeSplitGroups,
   remapSplitTree,
   upsertSplitGroup,
@@ -63,6 +65,33 @@ describe("minimumSplitHeight", () => {
     for (const box of Object.values(computeSplitLayout(root, "p1").panes)) {
       expect(box.height * total).toBeGreaterThanOrEqual(min - 1e-9);
     }
+  });
+});
+
+describe("minimumSplitWidth", () => {
+  const min = MIN_SPLIT_PANE_WIDTH_PX;
+
+  it("returns 0 when unsplit, zoomed, or vertically stacked only", () => {
+    expect(minimumSplitWidth(null, "p1")).toBe(0);
+    expect(minimumSplitWidth(null, null)).toBe(0);
+    const down = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(minimumSplitWidth(down, "p1")).toBe(0);
+    const right = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    expect(minimumSplitWidth(right, "p1", "p1")).toBe(0);
+  });
+
+  it("reserves minimum width per side-by-side pane and honours uneven ratios", () => {
+    const right = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    expect(minimumSplitWidth(right, "p1")).toBe(2 * min);
+
+    const uneven = splitPane(null, "p1", "p2", "row", "after", 0.25);
+    const total = minimumSplitWidth(uneven, "p1");
+    const boxes = computeSplitLayout(uneven, "p1").panes;
+    for (const id of ["p1", "p2"]) expect(boxes[id].width * total).toBeGreaterThanOrEqual(min - 1e-9);
+    expect(total).toBeCloseTo(min / 0.25);
+
+    const nested = splitPane(right, "p2", "p3", "col", "after", 0.5);
+    expect(minimumSplitWidth(nested, "p1")).toBe(2 * min);
   });
 });
 

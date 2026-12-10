@@ -67,11 +67,59 @@ export function nudgedPaneHeight(key: string, current: number, step: number): nu
   return null;
 }
 
+/**
+ * The width an ArrowLeft / ArrowRight asks for on a right-docked pane, or null
+ * for any other key. Left grows the pane, matching a drag leftward on its left edge.
+ */
+export function nudgedPaneWidth(key: string, current: number, step: number): number | null {
+  if (key === "ArrowLeft") return current + step;
+  if (key === "ArrowRight") return current - step;
+  return null;
+}
+
 export interface PaneDragHandlers {
   /** The clamped height the pointer is asking for; called per pointermove. */
   onHeight: (px: number) => void;
   /** The drag finished (pointerup or pointercancel); commit what was shown. */
   onEnd: () => void;
+}
+
+export interface PaneWidthDragHandlers {
+  /** The clamped width the pointer is asking for; called per pointermove. */
+  onWidth: (px: number) => void;
+  /** The drag finished (pointerup or pointercancel); commit what was shown. */
+  onEnd: () => void;
+}
+
+function startEdgeDrag(
+  event: PointerEvent,
+  startSize: number,
+  axis: "x" | "y",
+  bounds: PaneBounds,
+  onSize: (px: number) => void,
+  onEnd: () => void,
+): boolean {
+  if (event.button !== 0) return false;
+  event.preventDefault();
+  const startCoord = axis === "x" ? event.clientX : event.clientY;
+  const handle = event.currentTarget as HTMLElement;
+  handle.setPointerCapture(event.pointerId);
+
+  const move = (moveEvent: PointerEvent) => {
+    const coord = axis === "x" ? moveEvent.clientX : moveEvent.clientY;
+    onSize(clampPaneHeight(startSize + (startCoord - coord), bounds));
+  };
+  const end = () => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", end);
+    handle.removeEventListener("pointercancel", end);
+    handle.releasePointerCapture(event.pointerId);
+    onEnd();
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
+  return true;
 }
 
 /**
@@ -89,24 +137,20 @@ export function startPaneDrag(
   bounds: PaneBounds,
   handlers: PaneDragHandlers,
 ): boolean {
-  if (event.button !== 0) return false;
-  event.preventDefault();
-  const startY = event.clientY;
-  const handle = event.currentTarget as HTMLElement;
-  handle.setPointerCapture(event.pointerId);
+  return startEdgeDrag(event, startHeight, "y", bounds, handlers.onHeight, handlers.onEnd);
+}
 
-  const move = (moveEvent: PointerEvent) => {
-    handlers.onHeight(clampPaneHeight(startHeight + (startY - moveEvent.clientY), bounds));
-  };
-  const end = () => {
-    handle.removeEventListener("pointermove", move);
-    handle.removeEventListener("pointerup", end);
-    handle.removeEventListener("pointercancel", end);
-    handle.releasePointerCapture(event.pointerId);
-    handlers.onEnd();
-  };
-  handle.addEventListener("pointermove", move);
-  handle.addEventListener("pointerup", end);
-  handle.addEventListener("pointercancel", end);
-  return true;
+/**
+ * Begin dragging a right-docked pane's left-edge handle from a pointerdown.
+ *
+ * Dragging left grows the pane, so the horizontal delta is inverted (`startX - clientX`),
+ * clamped against `bounds` so release commits what was shown.
+ */
+export function startPaneWidthDrag(
+  event: PointerEvent,
+  startWidth: number,
+  bounds: PaneBounds,
+  handlers: PaneWidthDragHandlers,
+): boolean {
+  return startEdgeDrag(event, startWidth, "x", bounds, handlers.onWidth, handlers.onEnd);
 }

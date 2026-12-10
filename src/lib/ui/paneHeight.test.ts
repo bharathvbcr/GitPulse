@@ -4,7 +4,9 @@ import {
   clampPaneHeight,
   fitPaneHeight,
   nudgedPaneHeight,
+  nudgedPaneWidth,
   startPaneDrag,
+  startPaneWidthDrag,
   type PaneBounds,
 } from "./paneHeight";
 
@@ -122,6 +124,78 @@ describe("startPaneDrag", () => {
     fire(target, "pointerup");
     fire(target, "pointercancel");
     expect(handlers.onHeight).not.toHaveBeenCalled();
+    expect(handlers.onEnd).toHaveBeenCalledOnce();
+  });
+});
+
+describe("nudgedPaneWidth", () => {
+  it("grows on ArrowLeft, narrows on ArrowRight, and ignores other keys", () => {
+    expect(nudgedPaneWidth("ArrowLeft", 480, 24)).toBe(504);
+    expect(nudgedPaneWidth("ArrowRight", 480, 24)).toBe(456);
+    expect(nudgedPaneWidth("ArrowUp", 480, 24)).toBeNull();
+    expect(nudgedPaneWidth("Enter", 480, 24)).toBeNull();
+  });
+});
+
+describe("startPaneWidthDrag", () => {
+  function handle() {
+    const target = new EventTarget();
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    return Object.assign(target, { setPointerCapture, releasePointerCapture });
+  }
+  function pointerDown(target: EventTarget, init: { button?: number; clientX?: number } = {}) {
+    const preventDefault = vi.fn();
+    const event = { button: 0, clientX: 800, pointerId: 9, currentTarget: target, preventDefault, ...init };
+    return { event: event as unknown as PointerEvent, preventDefault };
+  }
+  function fire(target: EventTarget, type: string, clientX = 0) {
+    target.dispatchEvent(Object.assign(new Event(type), { clientX }));
+  }
+
+  it("ignores a non-primary button without capturing", () => {
+    const target = handle();
+    const { event, preventDefault } = pointerDown(target, { button: 2 });
+    const handlers = { onWidth: vi.fn(), onEnd: vi.fn() };
+    expect(startPaneWidthDrag(event, 300, BOUNDS, handlers)).toBe(false);
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(target.setPointerCapture).not.toHaveBeenCalled();
+    fire(target, "pointermove", 600);
+    expect(handlers.onWidth).not.toHaveBeenCalled();
+  });
+
+  it("captures the pointer and reports clamped widths, dragging left growing the dock", () => {
+    const target = handle();
+    const { event, preventDefault } = pointerDown(target, { clientX: 800 });
+    const handlers = { onWidth: vi.fn(), onEnd: vi.fn() };
+    expect(startPaneWidthDrag(event, 300, BOUNDS, handlers)).toBe(true);
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(target.setPointerCapture).toHaveBeenCalledWith(9);
+
+    fire(target, "pointermove", 720);
+    expect(handlers.onWidth).toHaveBeenLastCalledWith(380);
+    fire(target, "pointermove", 900);
+    expect(handlers.onWidth).toHaveBeenLastCalledWith(200);
+    fire(target, "pointermove", 0);
+    expect(handlers.onWidth).toHaveBeenLastCalledWith(500);
+    fire(target, "pointermove", 5_000);
+    expect(handlers.onWidth).toHaveBeenLastCalledWith(100);
+    expect(handlers.onEnd).not.toHaveBeenCalled();
+  });
+
+  it.each(["pointerup", "pointercancel"])("ends once on %s, releases capture and stops listening", (type) => {
+    const target = handle();
+    const { event } = pointerDown(target);
+    const handlers = { onWidth: vi.fn(), onEnd: vi.fn() };
+    startPaneWidthDrag(event, 300, BOUNDS, handlers);
+    fire(target, type);
+    expect(handlers.onEnd).toHaveBeenCalledOnce();
+    expect(target.releasePointerCapture).toHaveBeenCalledWith(9);
+    handlers.onWidth.mockClear();
+    fire(target, "pointermove", 0);
+    fire(target, "pointerup");
+    fire(target, "pointercancel");
+    expect(handlers.onWidth).not.toHaveBeenCalled();
     expect(handlers.onEnd).toHaveBeenCalledOnce();
   });
 });

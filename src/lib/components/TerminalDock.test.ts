@@ -4,7 +4,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
+  terminalDockCssHeight,
+  terminalDockCssWidth,
+} from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -166,6 +174,46 @@ describe("TerminalDock", () => {
     const keys = source.slice(stop);
     expect(keys).toContain("nudgedPaneHeight(event.key, currentHeight, TERMINAL_DOCK_RESIZE_STEP)");
     expect(keys).toContain("interfaceStore.setTerminalDockHeight(next)");
+  });
+
+  it("renders a vertical left-edge separator, left-side rounded corners, and CSS width when docked on the right", () => {
+    try {
+      interfaceStore.setTerminalDockPosition("right");
+      interfaceStore.setTerminalDockWidth(640);
+      const body = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(body).toContain('data-dock-position="right"');
+      expect(body).toContain("rounded-l-lg");
+      expect(body).not.toContain("rounded-t-lg");
+      expect(body).toContain('aria-orientation="vertical"');
+      expect(body).toContain("cursor-col-resize");
+      expect(body).not.toContain('aria-orientation="horizontal"');
+      expect(body).not.toContain("cursor-row-resize");
+      const tag = body.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
+      expect(tag).toContain(`width: ${terminalDockCssWidth(640)};`);
+
+      const expandedBody = render(TerminalDock, {
+        props: { open: true, expanded: true, onClose: () => {}, load: loader },
+      }).body;
+      const expandedTag = expandedBody.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
+      expect(expandedTag).toContain(`width: ${terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0)};`);
+    } finally {
+      interfaceStore.reset();
+    }
+  });
+
+  it("wires right-dock drag commit-on-release, ArrowLeft/ArrowRight nudges, and horizontal in-flight motion", () => {
+    expect(source).toContain("renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth)");
+    expect(source).toContain("startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {");
+    expect(source).toContain("onWidth: (px) => (dragWidth = px)");
+    expect(source).toContain("commitDragWidth();");
+    expect(source).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
+    expect(source).toContain("interfaceStore.setTerminalDockWidth(next)");
+    expect(source).toContain("dockedRight ? matrix.m41 : matrix.m42");
+    expect(source).toContain("dockedRight ? el.offsetWidth : el.offsetHeight");
+    expect(source).not.toContain("clamp(300px, 38vw, 720px)");
+    expect(TERMINAL_DOCK_DEFAULT_WIDTH).toBe(480);
   });
 });
 

@@ -513,6 +513,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // split pane's own min-height is never zeroed again.
     expect(source).toContain("minimumSplitHeight(splitRoot, activeId, zoomedPaneId)");
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
+    expect(source).toContain("minimumSplitWidth(splitRoot, activeId, zoomedPaneId)");
+    expect(source).toContain("style:min-width={paneCanvasMinWidth > 0 ? `${paneCanvasMinWidth}px` : undefined}");
     expect(source).not.toContain('.terminal-pane { min-height: 0; }');
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
     expect(source).toContain("repoPath={tab.checkout ?? repoPath}");

@@ -629,6 +629,44 @@ export function minimumSplitHeight(
 }
 
 /**
+ * The least width a side-by-side split pane is laid out at; a narrower right
+ * dock scrolls horizontally instead of collapsing splits to zero-column grids.
+ */
+export const MIN_SPLIT_PANE_WIDTH_PX = 240;
+
+/**
+ * The width the pane area must be for every visible side-by-side pane of
+ * `computeSplitLayout` to get at least `minPanePx`, or `0` when no horizontal
+ * split is visible (single pane, zoomed pane, or vertical-only stack).
+ *
+ * Returning `0` when unsplit keeps a narrow single-pane right dock (300px)
+ * free of a horizontal scrollbar and keeps `panesContainerEl.clientWidth`
+ * accurate for `insertChildSplitPane`.
+ */
+export function minimumSplitWidth(
+  root: SplitNode | null,
+  activeId: string | null,
+  zoomedPaneId: string | null = null,
+  minPanePx: number = MIN_SPLIT_PANE_WIDTH_PX,
+): number {
+  if (zoomApplies(root, activeId, zoomedPaneId) || !root || root.kind === "leaf") return 0;
+  const hasRowBranch = (node: SplitNode): boolean => {
+    if (node.kind === "leaf") return false;
+    return node.direction === "row" || hasRowBranch(node.a) || hasRowBranch(node.b);
+  };
+  if (!hasRowBranch(root)) return 0;
+  const need = (node: SplitNode): number => {
+    if (node.kind === "leaf") return minPanePx;
+    const a = need(node.a);
+    const b = need(node.b);
+    if (node.direction === "col") return Math.max(a, b);
+    const r = clampSplitRatio(node.ratio);
+    return Math.max(a / r, b / (1 - r));
+  };
+  return need(root);
+}
+
+/**
  * Spatial neighbor lookup (`⌘⌥←/→/↑/↓`) across arbitrary 2D split geometry.
  */
 export function adjacentPane(

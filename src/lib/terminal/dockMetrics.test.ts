@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
   TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
   TERMINAL_DOCK_MIN_HEIGHT,
+  TERMINAL_DOCK_MIN_VIEW_WIDTH,
+  TERMINAL_DOCK_MIN_WIDTH,
   clampTerminalDockHeight,
+  clampTerminalDockWidth,
   fitTerminalDockHeight,
+  fitTerminalDockWidth,
   renderedTerminalDockCssHeight,
+  renderedTerminalDockCssWidth,
   terminalDockCssHeight,
+  terminalDockCssWidth,
 } from "./dockMetrics";
 
 describe("clampTerminalDockHeight", () => {
@@ -118,5 +126,78 @@ describe("renderedTerminalDockCssHeight", () => {
     expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
     // A drag started from the expanded state is not what an expanded dock renders.
     expect(renderedTerminalDockCssHeight(true, 520, 300)).toBe(expanded);
+  });
+});
+
+describe("clampTerminalDockWidth", () => {
+  it("keeps an in-range width and snaps fractional pixels", () => {
+    expect(clampTerminalDockWidth(480)).toBe(480);
+    expect(clampTerminalDockWidth(520.4)).toBe(520);
+    expect(clampTerminalDockWidth(520.6)).toBe(521);
+  });
+
+  it("holds the width inside [300, 2400] and falls back on non-finite input", () => {
+    expect(clampTerminalDockWidth(120)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+    expect(clampTerminalDockWidth(10_000)).toBe(TERMINAL_DOCK_MAX_WIDTH);
+    expect(clampTerminalDockWidth(Number.NaN)).toBe(TERMINAL_DOCK_DEFAULT_WIDTH);
+    expect(clampTerminalDockWidth(Number.POSITIVE_INFINITY)).toBe(TERMINAL_DOCK_DEFAULT_WIDTH);
+  });
+});
+
+describe("fitTerminalDockWidth", () => {
+  it("reserves at least 320px for the main workspace view", () => {
+    expect(TERMINAL_DOCK_MIN_VIEW_WIDTH).toBe(320);
+    // On a 1040px workspace (1280px window minus 240px sidebar), widening to 720px fits cleanly.
+    expect(fitTerminalDockWidth(720, 1040)).toBe(720);
+    expect(fitTerminalDockWidth(900, 1040)).toBe(720);
+  });
+
+  it("keeps the dock grabbable when the workspace is narrower than both minimums", () => {
+    expect(fitTerminalDockWidth(500, 480)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+  });
+
+  it("returns the clamped request when the container is not yet measured", () => {
+    expect(fitTerminalDockWidth(600, 0)).toBe(600);
+    expect(fitTerminalDockWidth(10_000, 0)).toBe(TERMINAL_DOCK_MAX_WIDTH);
+  });
+});
+
+describe("terminalDockCssWidth", () => {
+  const evaluate = (css: string, container: number): number => {
+    const m = /^max\((\d+)px, min\((\d+)px, calc\(100% - (\d+)px\)\)\)$/.exec(css);
+    if (!m) throw new Error(`unexpected shape: ${css}`);
+    return Math.max(Number(m[1]), Math.min(Number(m[2]), container - Number(m[3])));
+  };
+
+  it("produces Chrome/Edge 111-compatible max/min/calc expressions", () => {
+    expect(terminalDockCssWidth(480)).toBe("max(300px, min(480px, calc(100% - 320px)))");
+    expect(terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0)).toBe(
+      `max(300px, min(${TERMINAL_DOCK_MAX_WIDTH}px, calc(100% - 0px)))`,
+    );
+  });
+
+  it("agrees with fitTerminalDockWidth wherever the container width is known", () => {
+    for (const requested of [180, 480, 720, 5000]) {
+      for (const container of [400, 620, 960, 1040, 1280, 2000]) {
+        for (const reserve of [0, TERMINAL_DOCK_MIN_VIEW_WIDTH]) {
+          expect(evaluate(terminalDockCssWidth(requested, reserve), container)).toBe(
+            fitTerminalDockWidth(requested, container, reserve),
+          );
+        }
+      }
+    }
+  });
+});
+
+describe("renderedTerminalDockCssWidth", () => {
+  it("renders the drag value while dragging and the stored value once released", () => {
+    expect(renderedTerminalDockCssWidth(false, 740, 480)).toBe(terminalDockCssWidth(740));
+    expect(renderedTerminalDockCssWidth(false, null, 740)).toBe(terminalDockCssWidth(740));
+  });
+
+  it("gives an expanded right dock the full workspace width with zero reserve", () => {
+    const expanded = renderedTerminalDockCssWidth(true, null, 480);
+    expect(expanded).toBe(terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0));
+    expect(renderedTerminalDockCssWidth(true, 600, 480)).toBe(expanded);
   });
 });

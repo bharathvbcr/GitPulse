@@ -204,6 +204,7 @@
     leafPaneIds,
     MAX_SPLIT_PANES,
     minimumSplitHeight,
+    minimumSplitWidth,
     movePaneToSplit,
     moveSplitGroupByStep,
     moveSplitGroupToStripEnd,
@@ -995,6 +996,8 @@
   const activeSplitSlot = $derived(activeId ? splitSlotByTabId[activeId] ?? null : null);
   /** The pane canvas's least height; below it the pane area scrolls (`minimumSplitHeight`). */
   const paneCanvasMinHeight = $derived(minimumSplitHeight(splitRoot, activeId, zoomedPaneId));
+  /** The pane canvas's least width for side-by-side splits; below it the pane area scrolls (`minimumSplitWidth`). */
+  const paneCanvasMinWidth = $derived(minimumSplitWidth(splitRoot, activeId, zoomedPaneId));
   const visibleFileTab = $derived(
     tabState.tabs.find(
       (tab) =>
@@ -7796,7 +7799,7 @@
       <!-- Pane boxes are fractions of this canvas, which is never shorter
            than every pane's minimum: a short dock scrolls its panes instead
            of squeezing a split to grids with no rows. Sash drags measure it. -->
-      <div bind:this={panesContainerEl} class="terminal-panes-canvas relative h-full" style:min-height={`${paneCanvasMinHeight}px`}>
+      <div bind:this={panesContainerEl} class="terminal-panes-canvas relative h-full" style:min-height={`${paneCanvasMinHeight}px`} style:min-width={paneCanvasMinWidth > 0 ? `${paneCanvasMinWidth}px` : undefined}>
       {#if !repoPath}
         <div class="h-full flex items-center justify-center text-textMuted text-xs">
           Open a repository to start a shell.
