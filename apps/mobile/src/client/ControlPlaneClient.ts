@@ -7,6 +7,7 @@ import {
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  parseControlPlaneEvent,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
@@ -147,6 +148,7 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private resyncCounter = 0;
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -248,10 +250,10 @@ export class ControlPlaneClient {
 
   requestInboxSnapshot(): void {
     this.setState({ resyncing: true });
+    this.resyncCounter += 1;
     this.sendControlFrame({
       type: "snapshot_resync_req",
-      after_epoch: this.state.hostEpoch,
-      after_seq: this.state.lastSeq,
+      request_id: `resync-${this.resyncCounter}-${this.now()}`,
     });
   }
 
@@ -275,7 +277,7 @@ export class ControlPlaneClient {
     if (!session) {
       throw new Error(`Session not found: ${req.session_key}`);
     }
-    if (session.harness === "antigravity" && session.fully_idle) {
+    if (session.harness === "agy" && session.fully_idle) {
       return {
         request_id: req.request_id,
         session_key: req.session_key,
@@ -339,7 +341,7 @@ export class ControlPlaneClient {
     }
     this.sendControlFrame({
       type: "steering_confirm_req",
-      ...req,
+      req,
     });
     const isQueued = req.expect_route === "queued_next_turn";
     return {
@@ -352,6 +354,16 @@ export class ControlPlaneClient {
         ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
         : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
     };
+  }
+
+  /** Records a Desktop-issued time-boxed PTY consent grant for a session. */
+  grantPtyConsent(grant: PtyConsentGrant): void {
+    this.setState({
+      ptyGrants: {
+        ...this.state.ptyGrants,
+        [grant.session_key]: grant,
+      },
+    });
   }
 
   /**
@@ -387,7 +399,7 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
     });
   }
@@ -395,11 +407,15 @@ export class ControlPlaneClient {
   async revokeDevice(deviceId: string): Promise<void> {
     if (this.options.transport.revokeDevice) {
       await this.options.transport.revokeDevice(deviceId);
+    } else if (this.options.transport.fetchJson) {
+      await this.options.transport.fetchJson<void>(
+        "DELETE",
+        `/v1/devices/${encodeURIComponent(deviceId)}`,
+      );
     } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+      throw new Error(
+        "Fail-closed: Cannot revoke device because transport supports neither revokeDevice nor signed REST fetchJson.",
+      );
     }
     this.setState({
       pairedDevices: this.state.pairedDevices.map((d) =>
@@ -415,39 +431,32 @@ export class ControlPlaneClient {
   }
 
   /** Exposed for deterministic unit tests and inbound decrypted event dispatch. */
-  applyEvent(event: ControlPlaneEvent): void {
+  applyEvent(rawEvent: ControlPlaneEvent): void {
+    const event = parseControlPlaneEvent(rawEvent);
     switch (event.type) {
       case "inbox_snapshot": {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
-          sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
-          ptyGrants: event.pty_grants
-            ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
-            : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
-            : this.state.pairedDevices,
+          sessions: event.sessions.map((s) => ({ ...s, host_id: event.host_id })),
+          openTickets: [...event.open_approvals],
         });
         break;
       }
 
       case "session_delta": {
+        const enriched: SessionSnapshot = { ...event.session, host_id: event.host_id };
         const existingIdx = this.state.sessions.findIndex(
-          (s) => s.session_key === event.session.session_key,
+          (s) => s.session_key === enriched.session_key,
         );
         const nextSessions = [...this.state.sessions];
         if (existingIdx >= 0) {
-          nextSessions[existingIdx] = event.session;
+          nextSessions[existingIdx] = enriched;
         } else {
-          nextSessions.push(event.session);
+          nextSessions.push(enriched);
         }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
           sessions: nextSessions,
         });
         break;
@@ -458,74 +467,39 @@ export class ControlPlaneClient {
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
           openTickets: [event.ticket, ...filtered],
         });
         break;
       }
 
       case "approval_resolved": {
-        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const { resolved } = event;
+        const remaining = this.state.openTickets.filter(
+          (t) => t.ticket_id !== resolved.ticket_id,
+        );
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
           openTickets: remaining,
         });
-        if (event.outcome === "not_applied") {
+        if (resolved.outcome === "not_applied") {
           this.pushBanner({
             severity: "warning",
             kind: "not_applied",
             title: "Decision Not Applied",
             message:
-              event.reason ??
-              `Ticket ${event.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-            ticket_id: event.ticket_id,
+              resolved.reason ??
+              `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
+            ticket_id: resolved.ticket_id,
           });
         }
         break;
       }
 
       case "steering_expired": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-        });
         this.pushBanner({
           severity: "warning",
           kind: "steering_expired",
           title: "Queued Steering Expired",
-          message: event.message,
-          session_key: event.session_key,
-        });
-        break;
-      }
-
-      case "pty_consent_granted": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: {
-            ...this.state.ptyGrants,
-            [event.grant.session_key]: event.grant,
-          },
-        });
-        break;
-      }
-
-      case "pty_consent_revoked": {
-        const nextGrants = { ...this.state.ptyGrants };
-        delete nextGrants[event.session_key];
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: nextGrants,
-        });
-        this.pushBanner({
-          severity: "info",
-          kind: "pty_locked",
-          title: "PTY Returned to Read-Only",
-          message: event.reason,
+          message: `Queued steering request ${event.request_id} expired at ${new Date(event.expired_at * 1000).toISOString()} without a new turn.`,
           session_key: event.session_key,
         });
         break;
@@ -533,7 +507,7 @@ export class ControlPlaneClient {
 
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+          listener(event.session_key, event.data_b64);
         }
         break;
       }
@@ -555,10 +529,10 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
+        const revokedSet = new Set(event.list.revoked_device_ids);
         if (revokedSet.has(this.options.deviceId)) {
           this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
+            `This device was revoked (SignedRevocationList v${event.list.version}).`,
           );
         } else {
           this.setState({
@@ -571,9 +545,12 @@ export class ControlPlaneClient {
       }
 
       case "approval_decide":
+      case "steering_preview_req":
       case "steering_preview_resp":
+      case "steering_confirm_req":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_input":
       case "ping":
       case "pong":
         break;
@@ -587,8 +564,12 @@ export class ControlPlaneClient {
     } catch {
       return;
     }
-    if (parsed && typeof parsed === "object" && "type" in parsed) {
-      this.applyEvent(parsed as ControlPlaneEvent);
+    try {
+      const validated = parseControlPlaneEvent(parsed);
+      this.applyEvent(validated);
+    } catch {
+      // Fail closed: reject inbound messages that do not conform to generated wire schemas.
+      return;
     }
   }
 
@@ -611,11 +592,12 @@ export class ControlPlaneClient {
     });
   }
 
-  private sendControlFrame(payload: Record<string, unknown>): void {
+  private sendControlFrame(payload: ControlPlaneEvent): void {
+    const validated = parseControlPlaneEvent(payload);
     if (!this.tunnel) {
       return;
     }
-    this.tunnel.sendEncryptedEvent(payload);
+    this.tunnel.sendEncryptedEvent(validated as unknown as Record<string, unknown>);
   }
 
   private scheduleReconnect(): void {

@@ -326,6 +326,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    trusted_mobile_certs: HashMap<String, DeviceCertificate>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,8 +336,21 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            trusted_mobile_certs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
+    }
+
+    /// Registers a paired mobile device certificate so the host tunnel loop can
+    /// accept inbound `GPTF` v1 `OuterFrame` Noise `IK` handshakes (`seq: 0`).
+    pub fn enroll_mobile_cert(&mut self, cert: DeviceCertificate) {
+        self.trusted_mobile_certs
+            .insert(cert.device_id.clone(), cert);
+    }
+
+    /// Returns true if an active Noise transport session exists for `device_id`.
+    pub fn has_session(&self, device_id: &str) -> bool {
+        self.sessions.contains_key(device_id)
     }
 
     pub fn host_device_id(&self) -> &str {
@@ -389,6 +403,77 @@ impl HostNoiseManager {
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
         Ok(msg2)
+    }
+
+    /// Accepts an inbound `GPTF` v1 [`OuterFrame`] carrying Noise `IK` handshake
+    /// `msg1` (`seq == 0`, `class == FrameClass::Control`) from an enrolled mobile
+    /// peer and returns the responder `msg2` wrapped in an `OuterFrame`.
+    pub fn accept_mobile_frame(
+        &mut self,
+        host_noise_static_x25519: &[u8; 32],
+        outer: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<OuterFrame, ProtocolError> {
+        if outer.v != GPTF_VERSION {
+            return Err(ProtocolError::Malformed(format!(
+                "unsupported GPTF version {}",
+                outer.v
+            )));
+        }
+        if outer.class != FrameClass::Control || outer.seq != 0 {
+            return Err(ProtocolError::Malformed(
+                "handshake OuterFrame must have class=control and seq=0".into(),
+            ));
+        }
+        if revocations.is_revoked(&outer.from_device) {
+            self.sessions.remove(&outer.from_device);
+            return Err(ProtocolError::Revoked(outer.from_device.clone()));
+        }
+        let expected_stream_id = self.stream_id();
+        if outer.stream_id != expected_stream_id {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "handshake stream_id mismatch: expected {expected_stream_id}, got {}",
+                outer.stream_id
+            )));
+        }
+        let cert = self
+            .trusted_mobile_certs
+            .get(&outer.from_device)
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::Noise(format!(
+                    "no enrolled DeviceCertificate for '{}'",
+                    outer.from_device
+                ))
+            })?;
+        let msg1 = base64::engine::general_purpose::STANDARD
+            .decode(outer.ciphertext_b64.trim())
+            .map_err(|e| ProtocolError::Malformed(format!("handshake ciphertext_b64: {e}")))?;
+        if msg1.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(ProtocolError::TooLarge(format!(
+                "handshake frame size {} exceeds {MAX_CONTROL_FRAME_BYTES}",
+                msg1.len()
+            )));
+        }
+        let msg2 = self.accept_mobile(
+            host_noise_static_x25519,
+            &cert,
+            revocations,
+            &msg1,
+            now_secs,
+        )?;
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{expected_stream_id}:hs2"),
+            stream_id: expected_stream_id,
+            seq: 0,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![outer.from_device.clone()],
+            ttl_sec: 30,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&msg2),
+        })
     }
 
     /// Drops any session whose device ID appears in `revocations`.
@@ -885,6 +970,41 @@ pub async fn run_host_tunnel_once(
                                     }
                                 }
                                 RelayWireMessage::Frame(outer) => {
+                                    // Noise IK handshake init arrives as a GPTF v1 OuterFrame
+                                    // with `class == Control` and `seq == 0` (transport seqs start at 1).
+                                    if outer.seq == 0 && outer.class == FrameClass::Control {
+                                        if let Ok(host_x_secret) = trust.host_noise_static_x25519() {
+                                            let hs_reply = {
+                                                let rev = revocations
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                let mut mgr = noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                mgr.accept_mobile_frame(
+                                                    &host_x_secret,
+                                                    &outer,
+                                                    &rev,
+                                                    now_unix_secs(),
+                                                )
+                                            };
+                                            if let Ok(hs_frame_2) = hs_reply {
+                                                if let Ok(reply_json) =
+                                                    serde_json::to_string(&hs_frame_2)
+                                                {
+                                                    if let Err(e) = ws_sink
+                                                        .send(Message::Text(reply_json.into()))
+                                                        .await
+                                                    {
+                                                        return TunnelSessionEnd::TransportError(
+                                                            format!("ws send hs2: {e}"),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     let opened = {
                                         let rev = revocations
                                             .lock()
@@ -1071,5 +1191,163 @@ mod tests {
             host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
             event
         );
+    }
+
+    #[tokio::test]
+    async fn run_host_tunnel_once_completes_outer_frame_noise_ik_handshake_and_resync() {
+        use crate::remote::revocations::InMemoryTrustAnchor;
+        use tokio::net::TcpListener;
+
+        let now = now_unix_secs();
+        let identity_seed = [0x12u8; 32];
+        let identity_pub = ed25519_public_from_secret(&identity_seed);
+        let host_ed_seed = [0x23u8; 32];
+        let host_x_secret = [0x34u8; 32];
+        let host_x_pub = x25519_public_from_secret(&host_x_secret);
+        let mob_ed_pub = ed25519_public_from_secret(&[0x45u8; 32]);
+        let mob_x_secret = [0x56u8; 32];
+        let mob_x_pub = x25519_public_from_secret(&mob_x_secret);
+
+        let mob_cert = issue_device_certificate(
+            &identity_seed,
+            "mob-ios-1",
+            DeviceKind::Mobile,
+            "iPhone",
+            &mob_ed_pub,
+            &mob_x_pub,
+            None,
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        let rev_list =
+            issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+        let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(300));
+        rev_cache.update(rev_list, now).unwrap();
+
+        let mut host_mgr = HostNoiseManager::new("host-mac-1", 7);
+        host_mgr.enroll_mobile_cert(mob_cert);
+        let expected_stream_id = host_mgr.stream_id();
+        let mgr_arc = Arc::new(Mutex::new(host_mgr));
+        let rev_arc = Arc::new(Mutex::new(rev_cache));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_tx_server = shutdown_tx.clone();
+        let stream_id_clone = expected_stream_id.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            let mut mob_hs = NoiseHandshake::new_initiator_pinned(
+                &mob_x_secret,
+                &host_x_pub,
+                &stream_id_clone,
+                7,
+            )
+            .unwrap();
+            let msg1 = mob_hs.write_message(&[]).unwrap();
+            let hs1 = OuterFrame {
+                v: GPTF_VERSION,
+                frame_id: format!("{stream_id_clone}:hs1"),
+                stream_id: stream_id_clone.clone(),
+                seq: 0,
+                from_device: "mob-ios-1".into(),
+                to_devices: vec!["host-mac-1".into()],
+                ttl_sec: 30,
+                class: FrameClass::Control,
+                ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&msg1),
+            };
+            ws.send(Message::Text(serde_json::to_string(&hs1).unwrap().into()))
+                .await
+                .unwrap();
+
+            // Receive hs2 OuterFrame from host tunnel loop
+            let hs2_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected hs2 text frame, got {other:?}"),
+            };
+            let hs2: OuterFrame = serde_json::from_str(&hs2_text).unwrap();
+            assert_eq!(hs2.v, GPTF_VERSION);
+            assert_eq!(hs2.seq, 0);
+            assert_eq!(hs2.class, FrameClass::Control);
+            assert_eq!(hs2.stream_id, stream_id_clone);
+            assert_eq!(hs2.from_device, "host-mac-1");
+            let msg2 = base64::engine::general_purpose::STANDARD
+                .decode(&hs2.ciphertext_b64)
+                .unwrap();
+            let _ = mob_hs.read_message(&msg2).unwrap();
+            let mut mob_session = mob_hs.into_transport().unwrap();
+
+            // Send encrypted snapshot_resync_req -> expect encrypted inbox_snapshot back
+            let req = ControlPlaneEvent::SnapshotResyncReq {
+                request_id: "resync-1".into(),
+            };
+            let ct = mob_session
+                .encrypt(&serde_json::to_vec(&req).unwrap())
+                .unwrap();
+            let seq = mob_session.send_seq();
+            let req_frame = OuterFrame {
+                v: GPTF_VERSION,
+                frame_id: format!("{stream_id_clone}:{seq}"),
+                stream_id: stream_id_clone.clone(),
+                seq,
+                from_device: "mob-ios-1".into(),
+                to_devices: vec!["host-mac-1".into()],
+                ttl_sec: 60,
+                class: FrameClass::Control,
+                ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&ct),
+            };
+            ws.send(Message::Text(
+                serde_json::to_string(&req_frame).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+
+            let snap_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected inbox_snapshot text frame, got {other:?}"),
+            };
+            let snap_frame: OuterFrame = serde_json::from_str(&snap_text).unwrap();
+            let snap_ct = base64::engine::general_purpose::STANDARD
+                .decode(&snap_frame.ciphertext_b64)
+                .unwrap();
+            let snap_plain = mob_session.decrypt(&snap_ct).unwrap();
+            let snap_event: ControlPlaneEvent = serde_json::from_slice(&snap_plain).unwrap();
+            assert!(matches!(
+                snap_event,
+                ControlPlaneEvent::InboxSnapshot { host_epoch: 7, .. }
+            ));
+
+            let _ = shutdown_tx_server.send(true);
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+        let snap = StaticInboxSnapshotProvider::default();
+        let params = HostTunnelParams {
+            relay_url: format!("ws://{addr}"),
+            host_device_id: "host-mac-1".into(),
+            state_dir: state_dir.path().to_path_buf(),
+            after_epoch: 7,
+            after_seq: 0,
+        };
+        let end = run_host_tunnel_once(
+            &params,
+            &trust,
+            &rev_arc,
+            &mgr_arc,
+            &snap,
+            None,
+            None,
+            shutdown_rx,
+        )
+        .await;
+        server_task.await.unwrap();
+        assert_eq!(end, TunnelSessionEnd::Shutdown);
+        assert!(mgr_arc.lock().unwrap().has_session("mob-ios-1"));
     }
 }

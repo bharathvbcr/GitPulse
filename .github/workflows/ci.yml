@@ -341,6 +341,13 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
+      # Generated TypeScript wire types and runtime validators in
+      # packages/waylode-core/src/protocol/generated/ must match
+      # src-tauri/crates/waylode-protocol/src/wire.rs byte-for-byte.
+      - name: Wire Schema Parity Check
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run check:wire-schemas
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
