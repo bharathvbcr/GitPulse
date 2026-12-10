@@ -203,6 +203,8 @@
     <ScrollCue target={scroller} axis="y" />
   </div>
 {:else}
+  <!-- Justified: when scrollerRole is supplied (e.g. role="tree"), the scroller
+       hosts composite keyboard navigation via tabindex and keydown handlers. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
   <div
     bind:this={scroller}

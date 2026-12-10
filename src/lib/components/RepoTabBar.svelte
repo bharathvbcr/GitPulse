@@ -1278,7 +1278,7 @@
 
   const activeRepoTabId = $derived($repoStore.activeTabId);
   const activeRepoTab = $derived(
-    $repoStore.openTabs.find((tab) => tab.id === activeRepoTabId) ?? null,
+    $openTabsStore.find((tab) => tab.id === activeRepoTabId) ?? null,
   );
   const activeRepoTabVisible = $derived(
     activeRepoTab
