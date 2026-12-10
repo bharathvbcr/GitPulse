@@ -61,6 +61,18 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["The log could not be read", "Could not save", "COULD NOT RUN"],
     miss: ["The log couldn't be read", "Couldn't save", "could nothing", "discourse could notably"],
   },
+  GitPulse: {
+    hit: ["GitPulse Health", "GitPulse's own scan", "Removes the GitPulse-owned binary", "[GitPulse: clipped]"],
+    miss: ["Waylode", "bharathvbcr/GitPulse", "https://github.com/bharathvbcr/GitPulse", "GitPulseTheme", "refs/gitpulse/ops"],
+  },
+  "Pure-ODB": {
+    hit: ["Pure-ODB conflict proposals", "pure-odb storage"],
+    miss: ["Conflict proposals", "Pure storage"],
+  },
+  ODB: {
+    hit: ["Build resolved ODB tree", "Resolved ODB tree"],
+    miss: ["Build resolved tree", "odb", "adobe"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -87,10 +99,13 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "GitPulse",
         "MANVI",
+        "ODB",
         "Options",
         "Oops",
         "Preferences",
+        "Pure-ODB",
         "attempt",
         "code graph",
         "codeintel",

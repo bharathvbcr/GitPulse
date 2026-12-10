@@ -23,6 +23,7 @@ export interface DestinationGuide {
   readonly view: ViewTab;
   readonly section: string | null;
   readonly title: string;
+  readonly subtitle?: string;
   readonly summary: string;
   readonly shortcut: string | null;
   readonly chips: readonly GuideChip[];
@@ -107,6 +108,7 @@ export function destinationGuide(
       view,
       section: null,
       title: registration.label,
+      ...(registration.subtitle ? { subtitle: registration.subtitle } : {}),
       summary: registration.summary,
       shortcut: viewAccelerator(view, os),
       chips: mapped.map((entry) => ({

@@ -348,9 +348,10 @@
               data-size="sm"
               disabled={sendingComments}
               data-testid="pr-send-review-comments-mavi"
+              title="Send review comments to Mavi (agent threads)"
               onclick={() => void sendPrCommentsToAgent("mavi")}
             >
-              Send to Mavi
+              Send to Mavi · Agent threads
             </button>
             <button
               type="button"

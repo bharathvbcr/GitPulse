@@ -586,13 +586,30 @@ describe("design-lint rule 14: banned UI terms", () => {
       "linked checkout": "linked checkout", ticket: "ticket", repo: "repo", project: "project", Preferences: "Preferences",
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
       is_fresh: "is_fresh", "snake_case identifier": "some_name", successfully: "successfully", Oops: "Oops",
-      "could not": "The log could not be read",
+      "could not": "The log could not be read", GitPulse: "GitPulse Health", "Pure-ODB": "Pure-ODB proposals",
+      ODB: "Build ODB tree",
     };
     for (const t of BANNED_UI_TERMS) {
       expect(samples[t.term], `a sample for ${t.term}`).toBeDefined();
       const messages = rule14(`<p>${samples[t.term]}</p>`).map((v) => v.message);
       expect(messages.some((m) => m.includes(`(${t.term})`)), t.term).toBe(true);
     }
+  });
+
+  it("scans Svelte <script> copy arrays via isTsCopy for GitPulse, Pure-ODB, and ODB leaks", () => {
+    const src = [
+      '<script lang="ts">',
+      '  const OPTIONS = [',
+      '    { value: "ops", label: "GitPulse ops", title: "Pure-ODB tree builder" },',
+      '    { value: "clean", label: "Waylode ops", title: "Saved merge suggestions" },',
+      "  ];",
+      '  const repoUrl = "https://github.com/bharathvbcr/GitPulse";',
+      '  const refPrefix = "refs/gitpulse/proposals/";',
+      "</script>",
+      "<p>Clean markup</p>",
+    ].join("\n");
+    const terms = rule14(src).map((v) => v.term);
+    expect(terms).toEqual(["GitPulse", "Pure-ODB", "ODB"]);
   });
 });
 

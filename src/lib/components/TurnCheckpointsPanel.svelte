@@ -277,7 +277,11 @@
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <History size={16} />
           <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          <span class="opacity-75">Agent turn snapshots appear here automatically after each turn.</span>
+          <details class="mt-1 text-micro">
+            <summary class="cursor-pointer hover:text-textPrimary">Technical details</summary>
+            <p class="mt-1 opacity-75">Stored under <code>refs/gitpulse/turns/</code>.</p>
+          </details>
         </div>
       {:else}
         {#each filtered as entry (entry.id)}

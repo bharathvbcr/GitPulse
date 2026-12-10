@@ -33,10 +33,28 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
     note: 'The Code → Map section keeps the label "Map". "DevMap" names the CLI only in Settings → Agents.',
   },
   {
+    concept: "The application",
+    say: "Waylode",
+    never: ["GitPulse"],
+    note: "Legacy product name GitPulse must not appear in user-facing copy, notices, or agent prompts.",
+  },
+  {
     concept: "The policy tool",
     say: "Manvi",
     never: ["MANVI"],
-    note: 'Written "Manvi policy" in sentences.',
+    note: 'Pair with the plain-language role subtitle "Policy checks" in headings and settings. Written "Manvi policy" in sentences.',
+  },
+  {
+    concept: "Agent conversation threads",
+    say: "Mavi",
+    never: [],
+    note: 'Pair with the plain-language role subtitle "Agent threads" in navigation, menus, and headings.',
+  },
+  {
+    concept: "Local commit-type classifier",
+    say: "Lappi",
+    never: [],
+    note: 'Pair with the plain-language role subtitle "Commit-type classifier" in settings and headings.',
   },
   {
     concept: "Waylode's own gate",
@@ -348,6 +366,24 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
     pattern: /\bcould not\b/i,
     use: "Couldn't",
     note: 'The error voice is the contraction: "Couldn\'t read this file", "The log couldn\'t be read". Wire and protocol strings, text compared against Rust, comments and fixture data that mirrors a backend message keep their words; the lint reads user-string positions only, and a deliberate exception goes in the config allow list with a reason.',
+  },
+  {
+    term: "GitPulse",
+    pattern: /(?<![/\w.])GitPulse(?![/\w.])/,
+    use: "Waylode",
+    note: "Case-sensitive legacy brand name. Skips GitHub repository slugs/URLs (bharathvbcr/GitPulse), paths, and camelCase identifiers (GitPulseTheme), while matching user-facing copy, hyphenated compounds (GitPulse-owned), and possessives (GitPulse's).",
+  },
+  {
+    term: "Pure-ODB",
+    pattern: /\bPure-ODB\b/i,
+    use: "Plain-language feature name (for example, Conflict proposals)",
+    note: "Internal Git object-database plumbing term; keep raw storage details inside a collapsed Technical details disclosure.",
+  },
+  {
+    term: "ODB",
+    pattern: /\bODB\b/,
+    use: "Plain-language storage term (for example, resolved tree)",
+    note: "Case-sensitive acronym for Git's object database; hide behind plain copy or Technical details.",
   },
 ];
 
