@@ -339,6 +339,23 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
     );
     picture.replaceWith(stand);
   }
+  for (const media of root.querySelectorAll("audio, video")) {
+    // Defense-in-depth: the Rust renderer disables `<audio>` and `<video>`
+    // emission, so any media tag reaching this pass is unexpected and replaced
+    // with a static placeholder before insertion into the webview DOM.
+    const isAudio = media.tagName.toLowerCase() === "audio";
+    const sourceSrc = media.querySelector("source")?.getAttribute("src") ?? "";
+    const rawSrc =
+      media.getAttribute("data-withheld-src") ??
+      media.getAttribute("src") ??
+      sourceSrc;
+    const stand = owner.createElement("span");
+    stand.className = "gp-md-missing-media";
+    stand.setAttribute("data-media-kind", isAudio ? "audio" : "video");
+    stand.textContent = mediaPlaceholderLabel(rawSrc, isAudio);
+    stand.setAttribute("title", "Inline media playback is disabled in repository Markdown.");
+    media.replaceWith(stand);
+  }
   for (const anchor of root.querySelectorAll("a[href]")) {
     if (anchor.hasAttribute("title")) continue;
     const action = resolveMarkdownLink(anchor.getAttribute("href") ?? "", note);
@@ -353,4 +370,16 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
     if (title) anchor.setAttribute("title", title);
   }
   return template.innerHTML;
+}
+
+/** Derives a short display label for a stripped `<audio>` or `<video>` element. */
+function mediaPlaceholderLabel(rawSrc: string, isAudio: boolean): string {
+  const trimmed = rawSrc.trim();
+  if (trimmed && trimmed !== "#") {
+    const cleanPath = trimmed.split(/[?#]/, 1)[0] ?? "";
+    const parts = cleanPath.split(/[/\\]/);
+    const filename = parts[parts.length - 1] ?? "";
+    if (filename) return filename;
+  }
+  return isAudio ? "Audio" : "Video";
 }

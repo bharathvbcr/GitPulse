@@ -302,8 +302,8 @@ describe("tauri config helpers", () => {
       const sources = (directive: string) => (csp[directive] ?? "").split(/\s+/).filter(Boolean);
       expect(sources("img-src")).toEqual(["'self'", "data:", "blob:", "https:"]);
       // A video wallpaper plays from an object URL this page minted; media
-      // never comes from the network or a file path.
-      expect(sources("media-src")).toEqual(["'self'", "blob:"]);
+      // never comes from app-origin paths, the network, or a file path.
+      expect(sources("media-src")).toEqual(["blob:"]);
       for (const [directive, value] of Object.entries(csp)) {
         if (directive === "img-src") continue;
         const tokens = value.split(/\s+/);

@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -204,6 +205,30 @@ describe("handleMarkdownClick", () => {
     await vi.waitFor(() => expect(failing.report).toHaveBeenCalledWith(expect.stringContaining("denied")));
   });
 
+  it("opens remote media link cards externally and refuses disallowed media schemes", () => {
+    const ctx = context();
+    const card = element(
+      {
+        class: "embed-link media-embed-link",
+        href: "https://cdn.example.com/demos/walkthrough.mp4",
+      },
+      ["a[href]"],
+    );
+    const click = event(card);
+    handleMarkdownClick(click, ctx);
+    expect(click.preventDefault).toHaveBeenCalled();
+    expect(ctx.openExternal).toHaveBeenCalledWith("https://cdn.example.com/demos/walkthrough.mp4");
+    expect(ctx.report).not.toHaveBeenCalled();
+
+    for (const disallowed of ["javascript:alert(1)//clip.mp4", "file:///tmp/secret.mp4", "//cdn.example.com/clip.mp4"]) {
+      const badCtx = context();
+      const badCard = element({ class: "embed-link media-embed-link", href: disallowed }, ["a[href]"]);
+      handleMarkdownClick(event(badCard), badCtx);
+      expect(badCtx.openExternal, disallowed).not.toHaveBeenCalled();
+      expect(badCtx.report, disallowed).toHaveBeenCalledWith(expect.stringContaining("Waylode opens"));
+    }
+  });
+
   it("scrolls to a fragment inside this note only, by its prefixed id", () => {
     const heading = element({ id: `${MARKDOWN_ID_PREFIX}tables` });
     const ctx = context({ container: container([element({ id: "tables" }), heading]) });
@@ -259,5 +284,166 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+describe("prepareRenderedMarkdown media stripping", () => {
+  interface FakeNode {
+    tagName: string;
+    className: string;
+    attrs: Record<string, string>;
+    textContent: string;
+    children: FakeNode[];
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    hasAttribute(name: string): boolean;
+    querySelector(selector: string): FakeNode | null;
+    replaceWith(replacement: FakeNode): void;
+  }
+
+  function createFakeMediaDoc(nodes: FakeNode[]): { doc: Document; getNodes: () => FakeNode[] } {
+    let current = [...nodes];
+    const makeNode = (tagName: string): FakeNode => {
+      const node: FakeNode = {
+        tagName: tagName.toUpperCase(),
+        className: "",
+        attrs: {},
+        textContent: "",
+        children: [],
+        getAttribute(name: string) {
+          return name === "class" ? this.className || null : (this.attrs[name] ?? null);
+        },
+        setAttribute(name: string, value: string) {
+          if (name === "class") this.className = value;
+          else this.attrs[name] = value;
+        },
+        hasAttribute(name: string) {
+          return name === "class" ? Boolean(this.className) : name in this.attrs;
+        },
+        querySelector(selector: string) {
+          return this.children.find((child) => child.tagName.toLowerCase() === selector.toLowerCase()) ?? null;
+        },
+        replaceWith(replacement: FakeNode) {
+          const idx = current.indexOf(this);
+          if (idx >= 0) current[idx] = replacement;
+        },
+      };
+      return node;
+    };
+
+    const serialize = (node: FakeNode): string => {
+      const tag = node.tagName.toLowerCase();
+      const attrPairs: string[] = [];
+      if (node.className) attrPairs.push(`class="${node.className}"`);
+      for (const [k, v] of Object.entries(node.attrs)) attrPairs.push(`${k}="${v}"`);
+      const attrs = attrPairs.length > 0 ? ` ${attrPairs.join(" ")}` : "";
+      return `<${tag}${attrs}>${node.textContent}</${tag}>`;
+    };
+
+    const doc = {
+      createElement(tag: string) {
+        if (tag === "template") {
+          return {
+            _html: "",
+            set innerHTML(val: string) {
+              this._html = val;
+            },
+            get innerHTML() {
+              return current.map(serialize).join("");
+            },
+            content: {
+              ownerDocument: doc,
+              querySelectorAll(selector: string) {
+                if (selector === "audio, video") {
+                  return current.filter((n) => n.tagName === "AUDIO" || n.tagName === "VIDEO");
+                }
+                if (selector === "a[href]") {
+                  return current.filter((n) => n.tagName === "A" && n.hasAttribute("href"));
+                }
+                return [];
+              },
+            },
+          };
+        }
+        return makeNode(tag);
+      },
+    } as unknown as Document;
+
+    return { doc, getNodes: () => current };
+  }
+
+  function makeMediaElement(
+    tagName: "audio" | "video" | "a",
+    attrs: Record<string, string>,
+    children: FakeNode[] = [],
+  ): FakeNode {
+    const node: FakeNode = {
+      tagName: tagName.toUpperCase(),
+      className: attrs.class ?? "",
+      attrs: Object.fromEntries(Object.entries(attrs).filter(([k]) => k !== "class")),
+      textContent: "",
+      children,
+      getAttribute(name: string) {
+        return name === "class" ? this.className || null : (this.attrs[name] ?? null);
+      },
+      setAttribute(name: string, value: string) {
+        if (name === "class") this.className = value;
+        else this.attrs[name] = value;
+      },
+      hasAttribute(name: string) {
+        return name === "class" ? Boolean(this.className) : name in this.attrs;
+      },
+      querySelector(selector: string) {
+        return this.children.find((child) => child.tagName.toLowerCase() === selector.toLowerCase()) ?? null;
+      },
+      replaceWith() {},
+    };
+    return node;
+  }
+
+  it("replaces stray audio and video elements with static gp-md-missing-media placeholders", () => {
+    const audio = makeMediaElement("audio", { src: "assets/podcast.mp3" });
+    const video = makeMediaElement("video", { src: "#", "data-withheld-src": "https://cdn.example.com/demo.mp4?v=1" });
+    const sourceChild = makeMediaElement("audio", { src: "nested/clip.webm" });
+    sourceChild.tagName = "SOURCE";
+    const sourcedVideo = makeMediaElement("video", {}, [sourceChild]);
+    const externalCard = makeMediaElement("a", {
+      class: "embed-link media-embed-link",
+      href: "https://cdn.example.com/walkthrough.mp4",
+    });
+
+    const { doc, getNodes } = createFakeMediaDoc([audio, video, sourcedVideo, externalCard]);
+    // Wire replaceWith to mutate the fake document's node list.
+    for (const node of [audio, video, sourcedVideo]) {
+      node.replaceWith = (replacement: FakeNode) => {
+        const list = getNodes();
+        const idx = list.indexOf(node);
+        if (idx >= 0) list[idx] = replacement;
+      };
+    }
+
+    const out = prepareRenderedMarkdown("<audio></audio><video></video>", note, doc);
+    expect(out.toLowerCase()).not.toContain("<audio");
+    expect(out.toLowerCase()).not.toContain("<video");
+
+    const nodes = getNodes();
+    expect(nodes[0].tagName).toBe("SPAN");
+    expect(nodes[0].className).toBe("gp-md-missing-media");
+    expect(nodes[0].textContent).toBe("podcast.mp3");
+    expect(nodes[0].getAttribute("data-media-kind")).toBe("audio");
+    expect(nodes[0].getAttribute("title")).toContain("Inline media playback is disabled");
+
+    expect(nodes[1].tagName).toBe("SPAN");
+    expect(nodes[1].className).toBe("gp-md-missing-media");
+    expect(nodes[1].textContent).toBe("demo.mp4");
+    expect(nodes[1].getAttribute("data-media-kind")).toBe("video");
+
+    expect(nodes[2].tagName).toBe("SPAN");
+    expect(nodes[2].className).toBe("gp-md-missing-media");
+    expect(nodes[2].textContent).toBe("clip.webm");
+
+    // External media link card stays intact and gets an external-open tooltip.
+    expect(nodes[3].tagName).toBe("A");
+    expect(nodes[3].getAttribute("title")).toBe("Open https://cdn.example.com/walkthrough.mp4 in your browser");
   });
 });
