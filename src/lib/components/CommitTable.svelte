@@ -88,14 +88,6 @@
   let hasActiveFilter = $derived(
     $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
   );
-  let paneState = $derived(
-    resolveHistoryPaneState({
-      isLoading: $graphStore.isLoading,
-      error: $graphStore.error,
-      rowCount: totalCommits,
-      hasActiveFilter,
-    }),
-  );
 
   function retryGraph() {
     const path = $repoStore.currentPath;
@@ -356,6 +348,14 @@
   let refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
 
   let totalCommits = $derived(filteredRows.length);
+  let paneState = $derived(
+    resolveHistoryPaneState({
+      isLoading: $graphStore.isLoading,
+      error: $graphStore.error,
+      rowCount: totalCommits,
+      hasActiveFilter,
+    }),
+  );
 
   /**
    * True when a reload for a NEW query, branch or scope failed: the rows on
