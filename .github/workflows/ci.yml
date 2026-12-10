@@ -1944,3 +1944,61 @@ jobs:
 
       - name: Design Lint Gate
         run: bun run design:gate
+
+  # Runs the shared black-box MCP stdio conformance runner from DevCouncil
+  # against the headless waylode-mcp binary (no Tauri/GTK/WebKit dependencies).
+  mcp-conformance:
+    name: MCP Stdio Conformance (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3-mcp-conformance" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          cache: false
+
+      - name: Build waylode-mcp (headless)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          touch dist/index.html
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+
+      - name: Run MCP stdio conformance against waylode-mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd third_party/DevCouncil/tools/mcp-conformance && GOWORK=off go build -o "${RUNNER_TEMP}/mcp-conformance" .)
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript third_party/DevCouncil/protocols/mcp/negotiation.v1.json \
+            -- src-tauri/target/debug/waylode-mcp
