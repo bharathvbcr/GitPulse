@@ -338,6 +338,8 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                 created_at: pr.created_on,
                 updated_at: pr.updated_on,
                 author,
+                review_decision: String::new(),
+                first_review_at: String::new(),
             }
         })
         .collect())

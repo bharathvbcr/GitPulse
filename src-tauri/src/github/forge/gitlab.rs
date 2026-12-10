@@ -136,6 +136,12 @@ struct GitLabUser {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitLabPipelineRef {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitLabMrRaw {
     iid: u64,
     #[serde(default)]
@@ -160,6 +166,18 @@ struct GitLabMrRaw {
     author: Option<GitLabUser>,
     #[serde(default)]
     detailed_merge_status: String,
+    #[serde(default)]
+    head_pipeline: Option<GitLabPipelineRef>,
+    #[serde(default)]
+    pipeline: Option<GitLabPipelineRef>,
+    #[serde(default)]
+    approved: Option<bool>,
+    #[serde(default)]
+    approvals_left: Option<u64>,
+    #[serde(default)]
+    approved_by: Vec<serde_json::Value>,
+    #[serde(default)]
+    blocking_discussions_resolved: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,18 +226,35 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
     Ok(raw
         .into_iter()
-        .map(|mr| ForgePullRequest {
-            number: mr.iid,
-            title: mr.title,
-            state: normalize_gitlab_mr_state(&mr.state),
-            head_ref: mr.source_branch,
-            base_ref: mr.target_branch,
-            url: mr.web_url,
-            is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
-            created_at: mr.created_at,
-            updated_at: mr.updated_at,
-            author: mr.author.map(|u| u.username).unwrap_or_default(),
+        .map(|mr| {
+            let pipeline_status = mr
+                .head_pipeline
+                .as_ref()
+                .or(mr.pipeline.as_ref())
+                .map(|p| p.status.as_str());
+            let ci_status = normalize_gitlab_ci_status(pipeline_status, &mr.detailed_merge_status);
+            let review_decision = normalize_gitlab_review_decision(
+                mr.approved,
+                mr.approvals_left,
+                !mr.approved_by.is_empty(),
+                mr.blocking_discussions_resolved,
+                &mr.detailed_merge_status,
+            );
+            ForgePullRequest {
+                number: mr.iid,
+                title: mr.title,
+                state: normalize_gitlab_mr_state(&mr.state),
+                head_ref: mr.source_branch,
+                base_ref: mr.target_branch,
+                url: mr.web_url,
+                is_draft: mr.draft || mr.work_in_progress,
+                ci_status,
+                created_at: mr.created_at,
+                updated_at: mr.updated_at,
+                author: mr.author.map(|u| u.username).unwrap_or_default(),
+                review_decision,
+                first_review_at: String::new(),
+            }
         })
         .collect())
 }
@@ -277,7 +312,7 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
     })
 }
 
-fn normalize_gitlab_mr_state(state: &str) -> String {
+pub(crate) fn normalize_gitlab_mr_state(state: &str) -> String {
     match state.to_ascii_lowercase().as_str() {
         "opened" => "OPEN".to_string(),
         "merged" => "MERGED".to_string(),
@@ -286,14 +321,76 @@ fn normalize_gitlab_mr_state(state: &str) -> String {
     }
 }
 
-fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
-    match status.to_ascii_lowercase().as_str() {
+/// Normalizes GitLab head pipeline status and `detailed_merge_status` into the
+/// shared Waylode `ci_status` vocabulary (`success`, `failure`, `pending`,
+/// `none`, `unknown`) consumed by `src/lib/work/projection.ts` and `GitHubPanel`.
+pub(crate) fn normalize_gitlab_ci_status(
+    pipeline_status: Option<&str>,
+    detailed_merge_status: &str,
+) -> String {
+    if let Some(raw) = pipeline_status {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "success" => return "success".to_string(),
+            "failed" => return "failure".to_string(),
+            "running"
+            | "pending"
+            | "created"
+            | "waiting_for_resource"
+            | "preparing"
+            | "scheduled"
+            | "manual" => return "pending".to_string(),
+            "canceled" | "cancelled" | "skipped" => return "unknown".to_string(),
+            "" => {}
+            _ => return "unknown".to_string(),
+        }
+    }
+
+    match detailed_merge_status.trim().to_ascii_lowercase().as_str() {
+        "ci_must_pass" => "failure".to_string(),
+        "ci_still_running" | "checking" | "unchecked" => "pending".to_string(),
+        "mergeable" => "success".to_string(),
+        "" => "none".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Normalizes GitLab approval and unresolved-discussion signals into the shared
+/// `review_decision` vocabulary (`APPROVED`, `CHANGES_REQUESTED`,
+/// `REVIEW_REQUIRED`, or `""`) consumed by `src/lib/work/projection.ts`.
+pub(crate) fn normalize_gitlab_review_decision(
+    approved: Option<bool>,
+    approvals_left: Option<u64>,
+    approved_by_non_empty: bool,
+    blocking_discussions_resolved: Option<bool>,
+    detailed_merge_status: &str,
+) -> String {
+    let status = detailed_merge_status.trim().to_ascii_lowercase();
+    if blocking_discussions_resolved == Some(false) || status == "discussions_not_resolved" {
+        return "CHANGES_REQUESTED".to_string();
+    }
+    if approved == Some(true)
+        || (approvals_left == Some(0) && approved_by_non_empty)
+        || (approved_by_non_empty && approvals_left.is_none() && status != "not_approved")
+    {
+        return "APPROVED".to_string();
+    }
+    if status == "not_approved" || approvals_left.is_some_and(|n| n > 0) {
+        return "REVIEW_REQUIRED".to_string();
+    }
+    String::new()
+}
+
+pub(crate) fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
+    match status.trim().to_ascii_lowercase().as_str() {
         "success" => ("completed", "success"),
         "failed" => ("completed", "failure"),
         "canceled" | "cancelled" => ("completed", "cancelled"),
         "skipped" => ("completed", "skipped"),
+        "manual" => ("completed", "action_required"),
         "running" => ("in_progress", ""),
-        "pending" | "created" | "waiting_for_resource" | "preparing" => ("queued", ""),
+        "pending" | "created" | "waiting_for_resource" | "preparing" | "scheduled" => {
+            ("queued", "")
+        }
         _ => ("completed", "neutral"),
     }
 }
@@ -351,6 +448,8 @@ mod tests {
         assert_eq!(mrs[0].state, "OPEN");
         assert!(mrs[0].is_draft);
         assert_eq!(mrs[0].author, "ada");
+        assert_eq!(mrs[0].ci_status, "pending");
+        assert_eq!(mrs[0].review_decision, "");
 
         let pipes_json = br#"[{
             "id": 99,
