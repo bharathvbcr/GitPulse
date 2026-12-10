@@ -25,7 +25,10 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added daemon-owned workspace, window, and pane tree RPCs (`CreateWindow`,
+/// `SplitPane`, `ClosePane`, `GetLayoutSnapshot`) and optional layout tree
+/// identifiers on `TerminalListing`.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -35,6 +38,33 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// Longest payload: one output message (`OUTPUT_CHUNK_BYTES`), one write's
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Flag bit on [`Request::Write`] marking automated/orchestrated input rather
+/// than human keystrokes.
+///
+/// Automated writes never steal PTY dimensions (`herdr-core#69`), never clear
+/// attention badges, and are ignored by `DraftGate` human-typing tracking.
+pub const AUTOMATIC_INPUT: u32 = 1 << 0;
+
+/// Connection role in multi-client `waylode-ptyd`.
+///
+/// - [`ClientRole::Controller`]: interactive desktop or primary controller; may
+///   resize PTYs, spawn/kill sessions, and type into them.
+/// - [`ClientRole::Observer`]: concurrent observer (e.g. mobile relay daemon or
+///   read-only CLI watcher); receives live PTY output and lifecycle frames
+///   without stealing PTY dimensions (`herdr-core#69`) or clearing attention
+///   badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 
 /// App → host. Every request gets exactly one reply.
 ///
@@ -46,20 +76,37 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`] peer.
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`]. Answered
+    /// with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
     Retire,
     Spawn {
-        request: SpawnRequest,
+        /// Boxed: the request has grown past what an enum variant beside the
+        /// small ones should carry inline.
+        request: Box<SpawnRequest>,
     },
-    /// The payload is the bytes to type.
+    /// The payload is the bytes to type. `flags` carries bitflags such as
+    /// [`AUTOMATIC_INPUT`] and is omitted on the wire when zero.
     Write {
         session: String,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        flags: u32,
     },
     Resize {
         session: String,
@@ -157,6 +204,45 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Creates a daemon-owned window inside `workspace_id` rooted at a single
+    /// leaf pane bound to `session_id`. Answered with [`WindowCreated`].
+    CreateWindow {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Splits `target_pane_id` inside `window_id` along `direction`, binding
+    /// the new sibling leaf pane to `session_id`. Answered with [`PaneSplit`].
+    SplitPane {
+        workspace_id: String,
+        window_id: String,
+        target_pane_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_pane_id: Option<String>,
+        session_id: String,
+        direction: SplitDirection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio_permille: Option<u16>,
+    },
+    /// Closes `pane_id` inside `window_id`, collapsing its parent split node
+    /// (or removing the window if it was the last pane). Answered with [`PaneClosed`].
+    ClosePane {
+        workspace_id: String,
+        window_id: String,
+        pane_id: String,
+    },
+    /// Returns the daemon-owned workspace, window, and pane tree snapshot
+    /// (optionally filtered to a single `workspace_id`). Answered with
+    /// [`LayoutSnapshot`].
+    GetLayoutSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -356,6 +442,96 @@ pub type Spawned = TerminalSpawned;
 /// What `context` answers.
 pub type Context = TerminalContext;
 
+/// Split axis for a daemon-owned binary pane tree node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    /// Side-by-side split (left | right).
+    Horizontal,
+    /// Stacked split (top / bottom).
+    Vertical,
+}
+
+/// Binary layout tree node owned by `waylode-ptyd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PaneNode {
+    Leaf {
+        pane_id: String,
+        session_id: String,
+    },
+    Split {
+        direction: SplitDirection,
+        /// Split proportion for `first` in permille (`100..=900`, default `500`).
+        ratio_permille: u16,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+/// A daemon-owned window containing a binary pane tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowLayout {
+    pub window_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub root: PaneNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pane_id: Option<String>,
+}
+
+/// A daemon-owned workspace containing one or more windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceLayout {
+    pub workspace_id: String,
+    pub layout_tree_id: String,
+    pub windows: Vec<WindowLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_id: Option<String>,
+}
+
+/// Answer to [`Request::GetLayoutSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    pub protocol: u32,
+    pub workspaces: Vec<WorkspaceLayout>,
+}
+
+/// Answer to [`Request::CreateWindow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowCreated {
+    pub workspace_id: String,
+    pub layout_tree_id: String,
+    pub window_id: String,
+    pub pane_id: String,
+    pub session_id: String,
+    pub window: WindowLayout,
+}
+
+/// Answer to [`Request::SplitPane`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSplit {
+    pub workspace_id: String,
+    pub layout_tree_id: String,
+    pub window_id: String,
+    pub pane_id: String,
+    pub session_id: String,
+    pub window: WindowLayout,
+}
+
+/// Answer to [`Request::ClosePane`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneClosed {
+    pub workspace_id: String,
+    pub window_id: String,
+    pub pane_id: String,
+    pub closed_session_id: String,
+    /// `None` when closing the last pane also removed the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowLayout>,
+}
+
 /// Writes one frame in a single `write_all`, so frames written by different
 /// threads under one lock never interleave.
 pub fn write_frame(
@@ -445,6 +621,7 @@ mod tests {
             id: 7,
             request: Request::Write {
                 session: "term-1-a".into(),
+                flags: 0,
             },
         };
         write_frame(&mut wire, &envelope, b"\x1b[A\xff").unwrap();
@@ -465,6 +642,64 @@ mod tests {
         assert_eq!(decode::<Envelope>(&header).unwrap().request, Request::List);
         assert!(payload.is_empty());
         assert!(read_frame(&mut input).unwrap().is_none(), "a clean end");
+    }
+
+    #[test]
+    fn write_flags_and_client_role_round_trip_without_breaking_v4_defaults() {
+        let human = serde_json::to_value(Envelope {
+            id: 3,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: 0,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            human,
+            serde_json::json!({"id": 3, "op": "write", "session": "term-1-a"})
+        );
+        let auto = serde_json::to_value(Envelope {
+            id: 4,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            auto,
+            serde_json::json!({"id": 4, "op": "write", "session": "term-1-a", "flags": AUTOMATIC_INPUT})
+        );
+        let decoded: Envelope = serde_json::from_value(auto).unwrap();
+        assert_eq!(
+            decoded.request,
+            Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            }
+        );
+
+        let peer = serde_json::to_value(Envelope {
+            id: 5,
+            request: Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            peer,
+            serde_json::json!({"id": 5, "op": "hello_peer", "protocol": PROTOCOL, "build": "1.0.0", "role": "observer"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Envelope>(peer).unwrap().request,
+            Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+            }
+        );
     }
 
     /// The two frames another version must still understand.
@@ -729,74 +964,156 @@ mod tests {
             ContainerRuntimeKind, EgressPolicy, IsolationPosture, IsolationSpawnSpec,
             ResourceLimits, SandboxOwner,
         };
-        use crate::terminal::Place;
 
-        let req_none = SpawnRequest {
-            session_id: "term-1-a".into(),
-            place: Place::Task { cwd: "/tmp".into() },
-            rows: 24,
-            cols: 80,
-            program: None,
-            args: None,
-            env: None,
-            run_id: None,
-            parent_session_id: None,
-            child_launcher: None,
-            child_title: None,
-            token_hash_hex: None,
-            isolation: None,
-        };
+        let req_none: SpawnRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "term-1-a",
+            "place": { "Task": { "cwd": "/tmp" } },
+            "rows": 24,
+            "cols": 80,
+            "program": null,
+            "args": null,
+            "env": null,
+            "run_id": null
+        }))
+        .unwrap();
         let wire_none = serde_json::to_value(Envelope {
             id: 1,
             request: Request::Spawn {
-                request: req_none.clone(),
+                request: Box::new(req_none.clone()),
             },
         })
         .unwrap();
         assert!(wire_none["request"].get("isolation").is_none());
         let back_none: Envelope = serde_json::from_value(wire_none).unwrap();
-        assert_eq!(back_none.request, Request::Spawn { request: req_none });
+        assert_eq!(
+            back_none.request,
+            Request::Spawn {
+                request: Box::new(req_none)
+            }
+        );
 
-        let req_iso = SpawnRequest {
-            session_id: "term-1-b".into(),
-            place: Place::Task { cwd: "/tmp".into() },
-            rows: 24,
-            cols: 80,
-            program: Some("grok".into()),
-            args: None,
-            env: None,
-            run_id: None,
-            parent_session_id: None,
-            child_launcher: None,
-            child_title: None,
-            token_hash_hex: None,
-            isolation: Some(IsolationSpawnSpec {
-                posture: IsolationPosture::Contained,
-                owner: SandboxOwner::WaylodeSeatbelt,
-                runtime: ContainerRuntimeKind::Auto,
-                egress: EgressPolicy::default(),
-                limits: ResourceLimits::default(),
-                repo_root: Some("/tmp".into()),
-                git_common_dir: None,
-                deny_read: vec!["~/.ssh".into()],
-                deny_write: vec!["/tmp/.git/hooks".into()],
-                allow_write: vec!["/tmp".into()],
-                claude_settings_json: None,
-                devcontainer_path: None,
-                lane_id: Some("lane-1".into()),
-                provider: Some("grok".into()),
-                egress_proxy_addr: Some("127.0.0.1:4444".into()),
-                degraded_reason: None,
-            }),
-        };
+        let mut req_iso: SpawnRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "term-1-b",
+            "place": { "Task": { "cwd": "/tmp" } },
+            "rows": 24,
+            "cols": 80,
+            "program": "grok",
+            "args": null,
+            "env": null,
+            "run_id": null
+        }))
+        .unwrap();
+        req_iso.isolation = Some(IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeSeatbelt,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy::default(),
+            limits: ResourceLimits::default(),
+            repo_root: Some("/tmp".into()),
+            git_common_dir: None,
+            deny_read: vec!["~/.ssh".into()],
+            deny_write: vec!["/tmp/.git/hooks".into()],
+            allow_write: vec!["/tmp".into()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-1".into()),
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some("127.0.0.1:4444".into()),
+            degraded_reason: None,
+        });
         let wire_iso = serde_json::to_string(&Envelope {
             id: 2,
             request: Request::Spawn {
-                request: req_iso.clone(),
+                request: Box::new(req_iso.clone()),
             },
         })
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
-        assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+        assert_eq!(
+            back_iso.request,
+            Request::Spawn {
+                request: Box::new(req_iso)
+            }
+        );
+    }
+
+    #[test]
+    fn protocol_seven_pane_tree_rpcs_and_layout_snapshot_round_trip() {
+        assert_eq!(PROTOCOL, 7);
+        let requests = [
+            Envelope {
+                id: 10,
+                request: Request::CreateWindow {
+                    workspace_id: "ws-1".into(),
+                    window_id: Some("win-1".into()),
+                    pane_id: Some("pane-1".into()),
+                    session_id: "term-1-a".into(),
+                    title: Some("Agent + Shell".into()),
+                },
+            },
+            Envelope {
+                id: 11,
+                request: Request::SplitPane {
+                    workspace_id: "ws-1".into(),
+                    window_id: "win-1".into(),
+                    target_pane_id: "pane-1".into(),
+                    new_pane_id: Some("pane-2".into()),
+                    session_id: "term-1-b".into(),
+                    direction: SplitDirection::Horizontal,
+                    ratio_permille: Some(600),
+                },
+            },
+            Envelope {
+                id: 12,
+                request: Request::ClosePane {
+                    workspace_id: "ws-1".into(),
+                    window_id: "win-1".into(),
+                    pane_id: "pane-2".into(),
+                },
+            },
+            Envelope {
+                id: 13,
+                request: Request::GetLayoutSnapshot {
+                    workspace_id: Some("ws-1".into()),
+                },
+            },
+        ];
+        for env in requests {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &env, b"").unwrap();
+            let (header, payload) = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+            assert!(payload.is_empty());
+            assert_eq!(decode::<Envelope>(&header).unwrap(), env);
+        }
+
+        let snapshot = LayoutSnapshot {
+            protocol: PROTOCOL,
+            workspaces: vec![WorkspaceLayout {
+                workspace_id: "ws-1".into(),
+                layout_tree_id: "tree-ws-1".into(),
+                active_window_id: Some("win-1".into()),
+                windows: vec![WindowLayout {
+                    window_id: "win-1".into(),
+                    workspace_id: "ws-1".into(),
+                    title: Some("Main".into()),
+                    active_pane_id: Some("pane-2".into()),
+                    root: PaneNode::Split {
+                        direction: SplitDirection::Horizontal,
+                        ratio_permille: 500,
+                        first: Box::new(PaneNode::Leaf {
+                            pane_id: "pane-1".into(),
+                            session_id: "term-1-a".into(),
+                        }),
+                        second: Box::new(PaneNode::Leaf {
+                            pane_id: "pane-2".into(),
+                            session_id: "term-1-b".into(),
+                        }),
+                    },
+                }],
+            }],
+        };
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let decoded: LayoutSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snapshot);
     }
 }

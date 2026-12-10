@@ -18,7 +18,6 @@ pub mod events;
 mod executor;
 mod flow;
 pub(crate) mod foreground;
-#[cfg(unix)]
 pub mod host;
 pub mod incident;
 #[cfg(unix)]
@@ -3934,6 +3933,18 @@ pub struct TerminalListing {
     /// older terminal host that does not report it: absent claims nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+    /// Daemon-owned workspace identifier when bound to a protocol 7 pane tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Daemon-owned window identifier when bound to a protocol 7 pane tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// Daemon-owned leaf pane identifier when bound to a protocol 7 pane tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    /// Daemon-owned layout tree identifier for reconstructing exact split topology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_tree_id: Option<String>,
 }
 
 /// Every session the terminal host (or non-Unix engine) still owns, live or
@@ -3998,6 +4009,10 @@ pub(in crate::terminal) fn engine_list_sessions(
                 quiet_ms: Some(clock_ms().saturating_sub(s.last_output_ms.load(Ordering::Relaxed))),
                 protected: false,
                 isolation: s.spawned.isolation.clone(),
+                workspace_id: None,
+                window_id: None,
+                pane_id: None,
+                layout_tree_id: None,
             }
         })
         .collect();

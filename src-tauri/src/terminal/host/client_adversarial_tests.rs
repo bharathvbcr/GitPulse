@@ -267,6 +267,10 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                             quiet_ms: None,
                             protected: false,
                             isolation: None,
+                            workspace_id: None,
+                            window_id: None,
+                            pane_id: None,
+                            layout_tree_id: None,
                         })
                         .collect();
                     Ok(serde_json::to_value(listed).unwrap())

@@ -202,6 +202,10 @@ fn serve(
                             quiet_ms: None,
                             protected: false,
                             isolation: None,
+                            workspace_id: None,
+                            window_id: None,
+                            pane_id: None,
+                            layout_tree_id: None,
                         })
                         .collect();
                     serde_json::to_value(sessions)
@@ -876,6 +880,10 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     quiet_ms: None,
                                     protected: false,
                                     isolation: None,
+                                    workspace_id: None,
+                                    window_id: None,
+                                    pane_id: None,
+                                    layout_tree_id: None,
                                 }])
                                 .unwrap(),
                             ),

@@ -11,11 +11,13 @@
 //! with a reason; when the first one's connection ends — it quit, crashed, or
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
+use super::layout::LayoutTreeStore;
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use super::windows_pipe::{self, TransportEndpoint};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -51,7 +53,7 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
-/// How `serve` was started.
+    /// How `serve` was started.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
@@ -60,6 +62,16 @@ pub struct ServeConfig {
     /// When set, counts every time the accept loop wakes, so a test can say
     /// what an idle host costs. The binary passes `None`.
     pub wakeups: Option<Arc<AtomicU64>>,
+}
+
+/// Resolves and validates the canonical `waylode-ptyd` transport endpoint for
+/// the current OS (`UnixSocket` on Unix, SDDL-hardened `WindowsNamedPipe` on
+/// Windows).
+pub fn resolve_serve_endpoint(dir: &std::path::Path) -> Result<TransportEndpoint, String> {
+    let user_identity = windows_pipe::resolve_current_user_identity()?;
+    let endpoint = TransportEndpoint::for_current_platform(dir, &user_identity, PROTOCOL)?;
+    endpoint.validate()?;
+    Ok(endpoint)
 }
 
 /// The longest a host with an app or sessions goes without looking at whether
@@ -383,6 +395,8 @@ struct Host {
     /// Test-only master holds (`Request::Hold`), released by `Release` or
     /// when the connection that took them ends.
     holds: Mutex<HashMap<String, engine::MasterHold>>,
+    /// Daemon-owned workspace, window, and binary pane tree layouts (protocol 7).
+    layouts: LayoutTreeStore,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
@@ -444,7 +458,7 @@ impl Host {
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
                 });
-                match engine::start_unobserved(&self.engine, request, self.sink(), events) {
+                match engine::start_unobserved(&self.engine, *request, self.sink(), events) {
                     Ok(started) => {
                         let (process, process_error) = match started.process {
                             Ok(process) => (Some(process), None),
@@ -492,7 +506,19 @@ impl Host {
             )),
             Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
-            Request::List => json(engine::list_sessions(&self.engine)?),
+            Request::List => {
+                let mut listed = engine::list_sessions(&self.engine)?;
+                let bindings = self.layouts.session_bindings();
+                for item in &mut listed {
+                    if let Some(binding) = bindings.get(&item.id) {
+                        item.workspace_id = Some(binding.workspace_id.clone());
+                        item.window_id = Some(binding.window_id.clone());
+                        item.pane_id = Some(binding.pane_id.clone());
+                        item.layout_tree_id = Some(binding.layout_tree_id.clone());
+                    }
+                }
+                json(listed)
+            }
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
             Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
                 &self.engine,
@@ -522,6 +548,44 @@ impl Host {
                 json(())
             }
             Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::CreateWindow {
+                workspace_id,
+                window_id,
+                pane_id,
+                session_id,
+                title,
+            } => json(self.layouts.create_window(
+                workspace_id,
+                window_id,
+                pane_id,
+                session_id,
+                title,
+            )?),
+            Request::SplitPane {
+                workspace_id,
+                window_id,
+                target_pane_id,
+                new_pane_id,
+                session_id,
+                direction,
+                ratio_permille,
+            } => json(self.layouts.split_pane(
+                &workspace_id,
+                &window_id,
+                &target_pane_id,
+                new_pane_id,
+                session_id,
+                direction,
+                ratio_permille,
+            )?),
+            Request::ClosePane {
+                workspace_id,
+                window_id,
+                pane_id,
+            } => json(self.layouts.close_pane(&workspace_id, &window_id, &pane_id)?),
+            Request::GetLayoutSnapshot { workspace_id } => {
+                json(self.layouts.snapshot(workspace_id.as_deref()))
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -548,6 +612,8 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
+            | Request::SetRole { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,10 +629,11 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
+            Request::SetRole { role } => conn.reply(id, json(role)),
             // Inline: a counter update under a short lock. Answered, so an
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
@@ -590,7 +657,7 @@ impl Host {
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
-            Request::Write { session } => {
+            Request::Write { session, .. } => {
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -697,6 +764,10 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::CreateWindow { .. } => "host_create_window",
+        Request::SplitPane { .. } => "host_split_pane",
+        Request::ClosePane { .. } => "host_close_pane",
+        Request::GetLayoutSnapshot { .. } => "host_layout_snapshot",
         Request::List => "host_list",
         _ => "host_control",
     }
@@ -770,7 +841,10 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         return false;
     };
     match request {
-        Request::Hello { protocol, build } => {
+        Request::Hello { protocol, build }
+        | Request::HelloPeer {
+            protocol, build, ..
+        } => {
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
@@ -905,7 +979,15 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     if recovered > 0 {
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
-    let socket = config.dir.join(super::socket_name(PROTOCOL));
+    let endpoint = resolve_serve_endpoint(&config.dir).unwrap_or_else(|_| {
+        TransportEndpoint::unix_socket(&config.dir, PROTOCOL)
+    });
+    let socket = match &endpoint {
+        TransportEndpoint::UnixSocket { path, .. } => path.clone(),
+        TransportEndpoint::WindowsNamedPipe { .. } => {
+            config.dir.join(super::socket_name(PROTOCOL))
+        }
+    };
     let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
         Ok(listener) => listener,
         Err(error) => {
@@ -926,6 +1008,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         receipts,
         transcripts,
         holds: Mutex::default(),
+        layouts: LayoutTreeStore::new(),
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
