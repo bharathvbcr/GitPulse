@@ -125,12 +125,9 @@ impl PlatformMenu {
     {
         let id = window.as_ptr() as u32;
 
-        if self.accel_group.is_none() {
-            self.accel_group = Some(gtk::AccelGroup::new());
-        }
-
-        // This is the first time this method has been called on this window
-        // so we need to create the menubar and its parent box
+        // Display-only menu shortcuts: do not attach a gtk::AccelGroup to the
+        // window so off-macOS keystrokes reach the webview (and focused
+        // terminals) instead of being intercepted by GTK before WebKit sees them.
         if let Entry::Vacant(e) = self.gtk_menubars.entry(id) {
             let menu_bar = gtk::MenuBar::new();
             e.insert(menu_bar);
@@ -143,10 +140,8 @@ impl PlatformMenu {
         // Construct the entries of the menubar
         let menu_bar = &self.gtk_menubars[&id];
 
-        window.add_accel_group(self.accel_group.as_ref().unwrap());
-
         for child in children {
-            let gtk_item = child.create_gtk(id, self.accel_group.as_ref(), true, true)?;
+            let gtk_item = child.create_gtk(id, None, true, true)?;
             menu_bar.append(&gtk_item);
             gtk_item.show();
         }
@@ -212,8 +207,10 @@ impl PlatformMenu {
 
         // Remove the [`gtk::Menubar`] from the widget tree
         unsafe { menu_bar.destroy() };
-        // Detach the accelerators from the window
-        window.remove_accel_group(self.accel_group.as_ref().unwrap());
+        // Detach any accelerator group if one was ever attached
+        if let Some(accel_group) = &self.accel_group {
+            window.remove_accel_group(accel_group);
+        }
         Ok(())
     }
 
@@ -385,13 +382,37 @@ impl PlatformMenuItem {
 
 /// Shared methods
 impl PlatformMenuItem {
+    /// Updates the visual shortcut hint on a GTK menu item's `AccelLabel`
+    /// without registering a live `gtk::AccelGroup` binding.
+    fn set_display_accelerator(item: &gtk::MenuItem, accel: Option<(gdk::ModifierType, u32)>) {
+        let label = item.child().and_then(|child| {
+            if let Ok(accel_label) = child.clone().downcast::<gtk::AccelLabel>() {
+                Some(accel_label)
+            } else if let Ok(box_container) = child.downcast::<gtk::Box>() {
+                box_container
+                    .children()
+                    .into_iter()
+                    .find_map(|c| c.downcast::<gtk::AccelLabel>().ok())
+            } else {
+                None
+            }
+        });
+        if let Some(accel_label) = label {
+            if let Some((mods, key)) = accel {
+                accel_label.set_accel(key, mods);
+            } else {
+                accel_label.set_accel(0, gdk::ModifierType::empty());
+            }
+        }
+    }
+
     fn register_accelerator(
         &mut self,
         args: &PlatformAttachArgs,
-        item: &impl IsA<gtk::Widget>,
-        menu_id: u32,
-        accel_group: Option<&gtk::AccelGroup>,
-        add_to_cache: bool,
+        item: &impl IsA<gtk::MenuItem>,
+        _menu_id: u32,
+        _accel_group: Option<&gtk::AccelGroup>,
+        _add_to_cache: bool,
     ) -> crate::Result<()> {
         self.gtk_accelerator = args
             .accelerator
@@ -399,21 +420,7 @@ impl PlatformMenuItem {
             .map(MenuAccelerator::to_gtk)
             .transpose()?;
 
-        if let (Some((mods, key)), Some(accel_group)) = (&self.gtk_accelerator, accel_group) {
-            item.add_accelerator(
-                "activate",
-                accel_group,
-                *key,
-                *mods,
-                gtk::AccelFlags::VISIBLE,
-            );
-        }
-
-        if add_to_cache {
-            if let Some(accel_group) = accel_group {
-                self.accel_groups.insert(menu_id, accel_group.clone());
-            }
-        }
+        Self::set_display_accelerator(item.as_ref(), self.gtk_accelerator);
 
         Ok(())
     }
@@ -470,22 +477,12 @@ impl PlatformMenuItem {
         _text: &str,
         accelerator: Option<&MenuAccelerator>,
     ) -> crate::Result<()> {
-        let prev_accel = self.gtk_accelerator;
         let new_accel = accelerator.map(MenuAccelerator::to_gtk).transpose()?;
         self.gtk_accelerator = new_accel;
 
-        for (parent_id, items) in self.gtk_menu_items.borrow().iter() {
-            let Some(accel_group) = self.accel_groups.get(parent_id) else {
-                continue;
-            };
+        for items in self.gtk_menu_items.borrow().values() {
             for i in items {
-                if let Some((mods, key)) = prev_accel {
-                    i.remove_accelerator(accel_group, key, mods);
-                }
-
-                if let Some((mods, key)) = new_accel {
-                    i.add_accelerator("activate", accel_group, key, mods, gtk::AccelFlags::VISIBLE)
-                }
+                Self::set_display_accelerator(i, new_accel);
             }
         }
 
@@ -876,30 +873,10 @@ impl PlatformMenuItem {
         } else if predefined_item_type.is_supported() {
             let item = make_item();
 
-            if matches!(
-                &predefined_item_type,
-                PredefinedMenuItemType::Copy
-                    | PredefinedMenuItemType::Cut
-                    | PredefinedMenuItemType::Paste
-                    | PredefinedMenuItemType::SelectAll
-            ) {
-                // These items do not need an accelerator as GTK automatically have them, but we
-                // need to set the accelerator label so that it is displayed in the menu.
-                // Registering one would also make the key sequence the item sends re-activate
-                // it, without end. `Undo` and `Redo` send none, so they are registered below.
-                let (mods, key) = predefined_item_type
-                    .accelerator()
-                    .unwrap()
-                    .to_gtk()
-                    .unwrap();
-                item.child()
-                    .unwrap()
-                    .downcast::<gtk::AccelLabel>()
-                    .unwrap()
-                    .set_accel(key, mods);
-            } else {
-                self.register_accelerator(args, &item, menu_id, accel_group, add_to_cache)?;
-            }
+            // Display-only accelerator hint via gtk::AccelLabel: never register
+            // live gtk::AccelGroup bindings for Copy/Cut/Paste/SelectAll/Undo/Redo
+            // so terminal Control chords reach the shell untouched.
+            self.register_accelerator(args, &item, menu_id, accel_group, add_to_cache)?;
 
             item.connect_activate(move |item| run_predefined(Some(item), &predefined_item_type));
             item

@@ -72,20 +72,23 @@ export function classifyShortcut(e: ShortcutKeyState, macOS = isMacOS()): Shortc
 /**
  * True when this key event must NOT be handled by the webview because the
  * native Tauri menu accelerator already performs the action.
+ *
+ * Only macOS registers live OS menu accelerators (`Cmd` chords do not conflict
+ * with shell `Ctrl` chords). On Windows and Linux, native menus render
+ * display-only shortcut hints and the webview owns all keyboard dispatch so
+ * focused terminals receive Control chords and terminal tab/find shortcuts
+ * without OS-level interception.
  */
 export function shouldSkipWebviewShortcut(
   event: ShortcutKeyState,
   tauri: boolean,
   macOS = isMacOS(),
 ): boolean {
-  if (!tauri) return false;
+  if (!tauri || !macOS) return false;
   const family = classifyShortcut(event, macOS);
   if (family === null || !NATIVE_OWNED_FAMILIES.has(family)) return false;
-  // Ctrl+Tab is Control everywhere. CmdOrCtrl resolves to Command on macOS
-  // and Control elsewhere; the other modifier remains a webview alias.
+  // Ctrl+Tab is Control everywhere; on macOS the native File menu still binds it.
   if (family === "cycleTabs") return true;
-  const nativeModifier = macOS
-    ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
+  const nativeModifier = event.metaKey && !event.ctrlKey;
   return nativeModifier && !event.altKey;
 }
