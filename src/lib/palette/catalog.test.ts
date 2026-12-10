@@ -484,3 +484,45 @@ describe("palette labels agree with the native menu", () => {
     expect(titleCased).toEqual([]);
   });
 });
+
+describe("layout, profiles, and Agent Focus palette commands", () => {
+  it("exposes Agent Focus, built-in presets, saved profiles, per-repo pinning, and geometry toggles", () => {
+    interfaceStore.reset();
+    const saved = {
+      id: "profile-compact-review",
+      name: "Compact Review",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      payload: {
+        sidebarSide: "right",
+        density: "compact",
+        diffLayout: "split",
+      },
+    };
+    interfaceStore.saveProfile(saved);
+
+    try {
+      const commands = buildCommands(ready(), () => {});
+      const ids = new Set(commands.map((c) => c.id));
+      expect(ids.has("focus:toggle")).toBe(true);
+      expect(ids.has("preset:apply:full-agentic")).toBe(true);
+      expect(ids.has("preset:apply:pure-git")).toBe(true);
+      expect(ids.has("preset:apply:minimal")).toBe(true);
+      expect(ids.has("preset:pin:pure-git")).toBe(true);
+      expect(ids.has(`profile:apply:${saved.id}`)).toBe(true);
+      expect(ids.has(`profile:pin:${saved.id}`)).toBe(true);
+      expect(ids.has("layout:sidebar-side")).toBe(true);
+      expect(ids.has("layout:sidebar-mode")).toBe(true);
+      expect(ids.has("layout:dock-position")).toBe(true);
+      expect(ids.has("layout:dock-mode")).toBe(true);
+      expect(ids.has("layout:density")).toBe(true);
+      expect(ids.has("layout:diff-layout")).toBe(true);
+
+      // Without an open repository, pinning commands explain why they are disabled.
+      const noRepoCommands = buildCommands(snapshot({ currentPath: null }), () => {});
+      expect(noRepoCommands.find((c) => c.id === "preset:pin:pure-git")?.disabledReason).toBe("Open a repository first.");
+      expect(noRepoCommands.find((c) => c.id === `profile:pin:${saved.id}`)?.disabledReason).toBe("Open a repository first.");
+    } finally {
+      interfaceStore.deleteProfile(saved.id);
+    }
+  });
+});

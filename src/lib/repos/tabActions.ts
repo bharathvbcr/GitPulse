@@ -54,6 +54,7 @@ import {
 import {
   activateTab as activateWorkspaceTab,
   arrangeTabs as arrangeWorkspaceTabs,
+  clearProfileFromTabs as clearWorkspaceProfileFromTabs,
   closeTab as closeWorkspaceTab,
   collapseAllGroups as collapseWorkspaceAllGroups,
   collapseInactiveGroups as collapseWorkspaceInactiveGroups,
@@ -72,6 +73,7 @@ import {
   setGroupColor as setWorkspaceGroupColor,
   setTabColor as setWorkspaceTabColor,
   setTabGroup as setWorkspaceTabGroup,
+  setTabProfile as setWorkspaceTabProfile,
   toggleGroupCollapsed as toggleWorkspaceGroupCollapsed,
   ungroupTabs as ungroupWorkspaceTabs,
   type TabRecord,
@@ -353,6 +355,7 @@ export function createTabActions(deps: TabActionsDeps) {
       pinned?: boolean;
       group?: string | null;
       color?: TabColor | null;
+      profileId?: string | null;
       keepEpoch?: boolean;
       skipHydrate?: boolean;
       deferTrust?: boolean;
@@ -444,6 +447,7 @@ export function createTabActions(deps: TabActionsDeps) {
       activate,
       ...(extras.group !== undefined ? { group: extras.group } : {}),
       ...(extras.color !== undefined ? { color: extras.color } : {}),
+      ...(extras.profileId !== undefined ? { profileId: extras.profileId } : {}),
     });
     if (!opened.ok) {
       deps.setWorkspaceError(openRefusalMessage(opened.reason));
@@ -837,6 +841,22 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.publish();
       deps.flushPersist();
     },
+    setTabProfile: (id: string, profileId: string | null) => {
+      const next = setWorkspaceTabProfile(deps.getInternal().workspace, id, profileId);
+      if (next === deps.getInternal().workspace) return;
+      deps.commitEdit();
+      deps.replaceWorkspace(next);
+      deps.publish();
+      deps.flushPersist();
+    },
+    clearProfileFromTabs: (profileId: string) => {
+      const next = clearWorkspaceProfileFromTabs(deps.getInternal().workspace, profileId);
+      if (next === deps.getInternal().workspace) return;
+      deps.commitEdit();
+      deps.replaceWorkspace(next);
+      deps.publish();
+      deps.flushPersist();
+    },
     setGroupColor: (groupName: string, color: TabColor | null) => {
       const next = setWorkspaceGroupColor(
         deps.getInternal().workspace,
@@ -1004,6 +1024,7 @@ export function createTabActions(deps: TabActionsDeps) {
               pinned: tab.pinned,
               group: tab.group ?? null,
               ...(tab.color ? { color: tab.color } : {}),
+              ...(tab.profileId ? { profileId: tab.profileId } : {}),
               restore: {
                 viewTab: tab.viewTab,
                 viewSections: tab.viewSections,

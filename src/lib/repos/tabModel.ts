@@ -36,6 +36,8 @@ export interface TabRecord {
   group?: string | null;
   /** Own color. Null means "none", which still inherits a group color when drawn. */
   color?: TabColor | null;
+  /** Pinned layout profile/preset id for this repository tab, or null when using global default. */
+  profileId?: string | null;
 }
 
 export interface WorkspaceTabs {
@@ -74,6 +76,9 @@ export function assertWorkspaceInvariants(ws: WorkspaceTabs, options: PathIdenti
     }
     if (tab.color != null && normalizeTabColor(tab.color) !== tab.color) {
       throw new Error(`tab ${tab.id} has invalid color`);
+    }
+    if (tab.profileId !== undefined && tab.profileId !== null && typeof tab.profileId !== "string") {
+      throw new Error(`tab ${tab.id} has invalid profileId type`);
     }
   }
   if (ws.activeId === null) {
@@ -212,11 +217,36 @@ function expandGroupForTab(ws: WorkspaceTabs, tabId: string | null): string[] {
   return revealTab(collapsed, ws.tabs.find((t) => t.id === tabId));
 }
 
+function interpretProfileEdit(raw: unknown): string | null | undefined {
+  if (raw == null || raw === "") return null;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 80) return undefined;
+  return trimmed;
+}
+
+function resolveProfileId(
+  current: string | null | undefined,
+  extra: unknown,
+  provided: boolean,
+): string | null {
+  const kept = typeof current === "string" && current.trim() ? current.trim() : null;
+  if (!provided) return kept;
+  const edited = interpretProfileEdit(extra);
+  return edited === undefined ? kept : edited;
+}
+
 export function openTab(
   ws: WorkspaceTabs,
   rawPath: string,
   options: PathIdentityOptions,
-  extras: { pinned?: boolean; activate?: boolean; group?: string | null; color?: TabColor | null } = {},
+  extras: {
+    pinned?: boolean;
+    activate?: boolean;
+    group?: string | null;
+    color?: TabColor | null;
+    profileId?: string | null;
+  } = {},
 ): OpenTabResult {
   const normalized = normalizeRepoPath(rawPath);
   if (!normalized) {
@@ -230,6 +260,7 @@ export function openTab(
       ? normalizeGroupName(extras.group)
       : (existing.group ?? null);
     const colorProvided = extras.color !== undefined;
+    const profileProvided = extras.profileId !== undefined;
     const tabs = ws.tabs.map((tab) =>
       tab.id === id
         ? {
@@ -238,6 +269,7 @@ export function openTab(
             pinned: extras.pinned ?? tab.pinned,
             group: tabGroup,
             color: resolveColor(tab.color, extras.color, colorProvided),
+            profileId: resolveProfileId(tab.profileId, extras.profileId, profileProvided),
           }
         : tab,
     );
@@ -269,6 +301,7 @@ export function openTab(
     pinned: extras.pinned === true,
     group: tabGroup,
     color: resolveColor(null, extras.color, extras.color !== undefined),
+    profileId: resolveProfileId(null, extras.profileId, extras.profileId !== undefined),
   };
   const tabs = [...ws.tabs, tab];
   const cleaned = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
@@ -479,6 +512,41 @@ export function setTabColor(ws: WorkspaceTabs, id: string, rawColor: unknown): W
   return {
     ...ws,
     tabs: ws.tabs.map((item) => (item.id === id ? { ...item, color } : item)),
+  };
+}
+
+/**
+ * Pins or clears a layout profile id on one repository tab.
+ * Passing null or "" clears the binding so the tab falls back to global default.
+ */
+export function setTabProfile(
+  ws: WorkspaceTabs,
+  id: string,
+  rawProfileId: unknown,
+): WorkspaceTabs {
+  const tab = ws.tabs.find((item) => item.id === id);
+  if (!tab) return ws;
+  const profileId = interpretProfileEdit(rawProfileId);
+  if (profileId === undefined) return ws;
+  const current = typeof tab.profileId === "string" && tab.profileId.trim() ? tab.profileId.trim() : null;
+  if (current === profileId) return ws;
+  return {
+    ...ws,
+    tabs: ws.tabs.map((item) => (item.id === id ? { ...item, profileId } : item)),
+  };
+}
+
+/**
+ * Clears any tab bindings referencing a deleted profile id so those tabs
+ * fall back cleanly to the global default layout.
+ */
+export function clearProfileFromTabs(ws: WorkspaceTabs, profileId: string): WorkspaceTabs {
+  const target = profileId.trim();
+  if (!target) return ws;
+  if (!ws.tabs.some((tab) => tab.profileId === target)) return ws;
+  return {
+    ...ws,
+    tabs: ws.tabs.map((tab) => (tab.profileId === target ? { ...tab, profileId: null } : tab)),
   };
 }
 

@@ -6,6 +6,7 @@ import { render } from "svelte/server";
 import LeaderHud from "./LeaderHud.svelte";
 import KeybindingsSettings from "./KeybindingsSettings.svelte";
 import ViewBar from "./ViewBar.svelte";
+import WorkspaceLayoutPopover from "./WorkspaceLayoutPopover.svelte";
 import { keymapStore } from "../stores/keymapStore";
 import { focusModeStore } from "../stores/focusModeStore";
 
@@ -34,9 +35,13 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(body).toContain('data-testid="config-import-apply"');
   });
 
-  it("renders Agent Focus toggle in ViewBar and wires LeaderHud + focusModeStore in App", () => {
+  it("renders Workspace Layout Switcher in ViewBar, Agent Focus toggle in popover, and wires LeaderHud + focusModeStore in App", () => {
     const { body } = render(ViewBar, { props: { conflictedCount: 0 } });
-    expect(body).toContain('data-testid="agent-focus-toggle"');
+    expect(body).toContain('data-testid="workspace-layout-switcher"');
+    const popover = render(WorkspaceLayoutPopover, {
+      props: { anchorEl: null, onClose: () => {} },
+    });
+    expect(popover.body).toContain('data-testid="agent-focus-toggle"');
     expect(appSource).toContain("<LeaderHud />");
     expect(appSource).toContain("focusModeStore.toggle()");
     focusModeStore.exit();

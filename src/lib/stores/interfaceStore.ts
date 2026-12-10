@@ -20,6 +20,15 @@ import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { isStatusBarMode, type StatusBarMode } from "../ui/statusBarMode";
 import {
+  DEFAULT_PANEL_MODES,
+  isPanelMode,
+  PANEL_MODE_STORAGE_KEY,
+  panelModes as panelModeStore,
+  parsePanelModes,
+  type PanelMode,
+  type PanelModes,
+} from "../ui/panelMode";
+import {
   isDiagnosticsButtonMode,
   type DiagnosticsButtonMode,
 } from "../ui/diagnosticsButton";
@@ -509,6 +518,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   sidebarSide: SidebarSide;
   /** Edge of the workspace the terminal dock attaches to when docked. */
   terminalDockPosition: TerminalDockPosition;
+  /** Whether the sidebar and terminal dock are docked or floating overlays. */
+  panelModes: PanelModes;
   /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
@@ -748,6 +759,7 @@ const DEFAULTS: InterfacePrefs = {
   hiddenSurfaces: [],
   sidebarSide: "left",
   terminalDockPosition: "bottom",
+  panelModes: { ...DEFAULT_PANEL_MODES },
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   keymapOverrides: {},
@@ -795,6 +807,7 @@ function freshDefaults(): InterfacePrefs {
     hiddenSections: [],
     viewOrder: [...VIEW_TABS],
     hiddenSurfaces: [],
+    panelModes: { ...DEFAULT_PANEL_MODES },
     statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
     keymapOverrides: {},
     savedProfiles: [],
@@ -854,6 +867,28 @@ function readLegacyDensity(): Density {
   }
 }
 
+function readLegacyPanelModes(): PanelModes {
+  try {
+    return parsePanelModes(window.localStorage.getItem(PANEL_MODE_STORAGE_KEY));
+  } catch {
+    return { ...DEFAULT_PANEL_MODES };
+  }
+}
+
+function sanitizePanelModes(value: unknown, fallback: PanelModes): PanelModes {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { ...fallback };
+  const record = value as Record<string, unknown>;
+  return {
+    sidebar: isPanelMode(record.sidebar) ? record.sidebar : fallback.sidebar,
+    dock: isPanelMode(record.dock) ? record.dock : fallback.dock,
+  };
+}
+
+function syncPanelModeStore(modes: PanelModes): void {
+  panelModeStore.set("sidebar", modes.sidebar);
+  panelModeStore.set("dock", modes.dock);
+}
+
 function readPrefs(): InterfacePrefs {
   preservedUnknownKeys = {};
   preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
@@ -861,8 +896,14 @@ function readPrefs(): InterfacePrefs {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
-    // density setting still has it under its own key.
-    if (!raw) return { ...freshDefaults(), density: readLegacyDensity() };
+    // density or panel-mode setting still has it under its own key.
+    if (!raw) {
+      return {
+        ...freshDefaults(),
+        density: readLegacyDensity(),
+        panelModes: readLegacyPanelModes(),
+      };
+    }
     const rawParsed: unknown = JSON.parse(raw);
     if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
       return freshDefaults();
@@ -1051,6 +1092,9 @@ function readPrefs(): InterfacePrefs {
       hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
+      panelModes: parsed.panelModes
+        ? sanitizePanelModes(parsed.panelModes, DEFAULT_PANEL_MODES)
+        : readLegacyPanelModes(),
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
       keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
@@ -1093,9 +1137,22 @@ function createInterfaceStore() {
   let current = readPrefs();
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
+  syncPanelModeStore(current.panelModes);
   const { subscribe, set } = writable<InterfacePrefs>(current);
   const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
+
+  panelModeStore.subscribe((modes) => {
+    if (
+      modes.sidebar === current.panelModes.sidebar &&
+      modes.dock === current.panelModes.dock
+    ) {
+      return;
+    }
+    current = { ...current, panelModes: { sidebar: modes.sidebar, dock: modes.dock } };
+    set(current);
+    pendingSave.schedule();
+  });
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
@@ -1104,6 +1161,7 @@ function createInterfaceStore() {
       current = refreshed;
       setSignalledAsksForReader(refreshed.bellAsksForReader);
       syncBrandLogoStore(refreshed.logoStyle, refreshed.logoPalette);
+      syncPanelModeStore(refreshed.panelModes);
       set(refreshed);
     });
   }
@@ -1114,6 +1172,7 @@ function createInterfaceStore() {
     persist(next);
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
+    syncPanelModeStore(next.panelModes);
     set(next);
   }
 
@@ -1138,6 +1197,7 @@ function createInterfaceStore() {
     current = { ...current, ...partial };
     setSignalledAsksForReader(current.bellAsksForReader);
     syncBrandLogoStore(current.logoStyle, current.logoPalette);
+    syncPanelModeStore(current.panelModes);
     set(current);
     pendingSave.schedule();
   }
@@ -1445,6 +1505,30 @@ function createInterfaceStore() {
       patch({ sidebarSide: sidebarSide === "right" ? "right" : "left" }),
     setTerminalDockPosition: (terminalDockPosition: TerminalDockPosition) =>
       patch({ terminalDockPosition: terminalDockPosition === "right" ? "right" : "bottom" }),
+    setPanelMode: (panel: keyof PanelModes, mode: PanelMode) =>
+      patch((prefs) => {
+        const nextMode: PanelMode = isPanelMode(mode) ? mode : DEFAULT_PANEL_MODES[panel];
+        if (prefs.panelModes[panel] === nextMode) return {};
+        return { panelModes: { ...prefs.panelModes, [panel]: nextMode } };
+      }),
+    togglePanelMode: (panel: keyof PanelModes) =>
+      patch((prefs) => ({
+        panelModes: {
+          ...prefs.panelModes,
+          [panel]: prefs.panelModes[panel] === "docked" ? "overlay" : "docked",
+        },
+      })),
+    setPanelModes: (modes: PanelModes) =>
+      patch((prefs) => {
+        const sanitized = sanitizePanelModes(modes, prefs.panelModes);
+        if (
+          sanitized.sidebar === prefs.panelModes.sidebar &&
+          sanitized.dock === prefs.panelModes.dock
+        ) {
+          return {};
+        }
+        return { panelModes: sanitized };
+      }),
     setZenMode: (zenMode: boolean) => patch({ zenMode }),
     toggleZenMode: () => patch((prefs) => ({ zenMode: !prefs.zenMode })),
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>

@@ -778,8 +778,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "profiles-presets",
     section: "profiles",
-    label: "Workspace presets",
-    keywords: "preset presets full agentic pure git minimal workspace profile apply",
+    label: "Workspace presets & saved profiles",
+    keywords: "preset presets saved profiles full agentic pure git minimal workspace profile apply pin repository layout density",
   },
   {
     id: "profiles-portable",

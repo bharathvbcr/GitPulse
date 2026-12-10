@@ -449,3 +449,26 @@ describe("pinned tabs in collapsed groups", () => {
     expect(openTab(ws, "/code/devtools/r1", opts).workspace.collapsedGroups).toEqual([]);
   });
 });
+
+describe("per-tab layout profile pinning", () => {
+  it("sets, updates, clears, and bulk-removes profileId while keeping workspace invariants", async () => {
+    const { setTabProfile, clearProfileFromTabs } = await import("./tabModel");
+    const a = mustOpen(emptyWorkspace(), "/repos/a");
+    const b = mustOpen(a.workspace, "/repos/b");
+
+    let ws = setTabProfile(b.workspace, a.id, "minimal");
+    ws = setTabProfile(ws, b.id, "minimal");
+    expect(ws.tabs.map((t) => t.profileId)).toEqual(["minimal", "minimal"]);
+    assertWorkspaceInvariants(ws, opts);
+
+    ws = setTabProfile(ws, a.id, "  ");
+    expect(ws.tabs.find((t) => t.id === a.id)?.profileId).toBe("minimal");
+
+    ws = setTabProfile(ws, a.id, null);
+    expect(ws.tabs.find((t) => t.id === a.id)?.profileId).toBeNull();
+
+    ws = clearProfileFromTabs(ws, "minimal");
+    expect(ws.tabs.every((t) => t.profileId === null)).toBe(true);
+    assertWorkspaceInvariants(ws, opts);
+  });
+});

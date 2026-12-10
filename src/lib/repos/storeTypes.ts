@@ -133,6 +133,8 @@ export interface OpenRepoTab {
   group?: string | null;
   /** Own color. Missing and null both inherit the group color, when the group has one. */
   color?: TabColor | null;
+  /** Pinned workspace layout profile/preset id, or null when using global default. */
+  profileId?: string | null;
   /**
    * Repository family: one key shared by every checkout of a repository
    * (see repos/repoFamily.ts). Null until resolved, or when unreadable.
@@ -359,6 +361,7 @@ export interface RepoSession {
 export interface RepoState {
   openTabs: OpenRepoTab[];
   activeTabId: string | null;
+  activeTabProfileId: string | null;
   recentRepos: string[];
   lastClosed: string[];
   collapsedGroups: string[];

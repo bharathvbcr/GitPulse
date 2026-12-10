@@ -464,4 +464,33 @@ describe("retired views", () => {
     expect(JSON.parse(storage.getItem(STORAGE_KEY_RECENT) ?? "[]")).toEqual(["/r/downgraded"]);
     warn.mockRestore();
   });
+
+  it("persists additive profileId per tab without bumping WORKSPACE_VERSION and coalesces by epoch", () => {
+    expect(WORKSPACE_VERSION).toBe(1);
+    const first = openTab(emptyWorkspace(), "/r/a", opts, { profileId: "pure-git" });
+    if (!first.ok) throw new Error("open");
+    const second = openTab(first.workspace, "/r/b", opts);
+    if (!second.ok) throw new Error("open");
+
+    const saved = workspaceToPersisted(second.workspace, {}, 4);
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, saved);
+
+    const loaded = loadPersistedWorkspace(storage, opts);
+    expect(loaded.version).toBe(1);
+    expect(loaded.tabs.map((tab) => tab.profileId ?? null)).toEqual(["pure-git", null]);
+
+    // Same-epoch write omitting profileId preserves the pinned profileId.
+    const forgotten = workspaceToPersisted(
+      { ...second.workspace, tabs: second.workspace.tabs.map((tab) => ({ ...tab, profileId: null })) },
+      {},
+      4,
+    );
+    const kept = coalescePersistedWorkspace(saved, forgotten, opts);
+    expect(kept.tabs.map((tab) => tab.profileId ?? null)).toEqual(["pure-git", null]);
+
+    // Higher-epoch write explicitly clearing profileId clears it.
+    const cleared = coalescePersistedWorkspace(saved, { ...forgotten, epoch: 5 }, opts);
+    expect(cleared.tabs.every((tab) => tab.profileId == null)).toBe(true);
+  });
 });

@@ -21,7 +21,7 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { Bot, FileDiff, Focus, LayoutTemplate, Pin, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
@@ -122,6 +122,69 @@
   });
 
   const dirty = $derived($repoStore.statuses.length);
+
+  const PRESET_NAMES: Readonly<Record<string, string>> = {
+    "full-agentic": "Full Agentic",
+    "pure-git": "Pure Git",
+    minimal: "Minimal",
+  };
+
+  let layoutMenuOpen = $state(false);
+  let layoutTriggerEl = $state<HTMLButtonElement | null>(null);
+  let LayoutPopover = $state<
+    (typeof import("./WorkspaceLayoutPopover.svelte"))["default"] | null
+  >(null);
+  let layoutPopoverRequested = false;
+
+  const pinnedProfileId = $derived($repoStore.activeTabProfileId);
+
+  function profileLabelFor(id: string | null | undefined): string | null {
+    if (!id) return null;
+    if (Object.hasOwn(PRESET_NAMES, id)) return PRESET_NAMES[id];
+    return $interfaceStore.savedProfiles.find((entry) => entry.id === id)?.name ?? null;
+  }
+
+  const pinnedProfileName = $derived(profileLabelFor(pinnedProfileId));
+
+  const activeLayoutLabel = $derived.by(() => {
+    if ($focusModeStore.active) return "Focus";
+    if (pinnedProfileName) return pinnedProfileName;
+    return profileLabelFor($interfaceStore.activeProfileId) ?? "Layout";
+  });
+
+  const layoutTooltip = $derived.by(() => {
+    const shortcut = shortcutTextLabel("⌘⇧Z", $hostPlatform.os);
+    if ($focusModeStore.active) {
+      return `Workspace layout · Agent Focus active (${shortcut})`;
+    }
+    if (pinnedProfileName) {
+      return `Workspace layout · Pinned: ${pinnedProfileName} (Agent Focus ${shortcut})`;
+    }
+    return `Workspace layout & presets · ${activeLayoutLabel} (Agent Focus ${shortcut})`;
+  });
+
+  function ensureLayoutPopoverLoaded() {
+    if (LayoutPopover || layoutPopoverRequested) return;
+    layoutPopoverRequested = true;
+    import("./WorkspaceLayoutPopover.svelte").then(
+      (module) => {
+        LayoutPopover = module.default;
+      },
+      (error: unknown) => {
+        layoutPopoverRequested = false;
+        diagnostics.error("viewbar:layout-popover", error);
+      },
+    );
+  }
+
+  function toggleLayoutMenu() {
+    if (layoutMenuOpen) {
+      layoutMenuOpen = false;
+      return;
+    }
+    layoutMenuOpen = true;
+    ensureLayoutPopoverLoaded();
+  }
 
   function openAgents() {
     setAgentsRepositoryScope(repoPath || null);
@@ -256,24 +319,35 @@
     {/if}
 
     <button
+      bind:this={layoutTriggerEl}
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
-      data-tone={$focusModeStore.active ? "accent" : "neutral"}
-      data-testid="agent-focus-toggle"
-      aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
-      aria-pressed={$focusModeStore.active}
-      title={$focusModeStore.active
-        ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
-      onclick={() => focusModeStore.toggle()}
+      data-tone={$focusModeStore.active || pinnedProfileName ? "accent" : "neutral"}
+      data-testid="workspace-layout-switcher"
+      aria-label={layoutTooltip}
+      aria-haspopup="dialog"
+      aria-expanded={layoutMenuOpen}
+      title={layoutTooltip}
+      onclick={toggleLayoutMenu}
     >
-      <Focus size={12} aria-hidden="true" />
+      {#if $focusModeStore.active}
+        <Focus size={12} aria-hidden="true" />
+      {:else}
+        <LayoutTemplate size={12} aria-hidden="true" />
+      {/if}
+      {#if pinnedProfileName && !$focusModeStore.active}
+        <Pin size={10} class="opacity-80" aria-hidden="true" />
+      {/if}
       <!-- Worded only from 1600px, with the view's own toolbar: below that the
            search field needs the width (its copy degrades to "Search" at
            1400px once a worded chip takes it), and the icon, aria-label and
-           tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+           tooltip still name the switcher. -->
+      <span class="hidden @min-[1600px]:inline max-w-28 truncate">{activeLayoutLabel}</span>
     </button>
+
+    {#if layoutMenuOpen && LayoutPopover}
+      <LayoutPopover anchorEl={layoutTriggerEl} onClose={() => (layoutMenuOpen = false)} />
+    {/if}
 
     <TerminalPill />
 

@@ -25,6 +25,7 @@ export function emptyProjected(): RepoState {
   return {
     openTabs: [],
     activeTabId: null,
+    activeTabProfileId: null,
     recentRepos: [],
     lastClosed: [],
     collapsedGroups: [],
@@ -257,6 +258,7 @@ function projectTab(
       pinned: tab.pinned,
       group: tab.group ?? null,
       color: normalizeTabColor(tab.color),
+      profileId: tab.profileId ?? null,
       family: family?.key ?? null,
       familyRoot: family?.root ?? null,
       isActive,
@@ -294,10 +296,14 @@ function projectRest(
   stagedCount: number,
 ): RepoState {
   const base = emptyProjected();
+  const activeTabRecord = internal.workspace.activeId
+    ? openTabs.find((tab) => tab.id === internal.workspace.activeId)
+    : undefined;
   return {
     ...base,
     openTabs,
     activeTabId: internal.workspace.activeId,
+    activeTabProfileId: activeTabRecord?.profileId ?? null,
     recentRepos: internal.workspace.recents,
     lastClosed: internal.workspace.lastClosed,
     collapsedGroups: internal.workspace.collapsedGroups ?? NONE,

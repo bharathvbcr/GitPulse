@@ -10,6 +10,7 @@ import { formatHex, parseHex } from "../ui/color/oklch";
 import { normalizeFamily } from "../ui/appearance/fonts";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
+import { isPanelMode } from "../ui/panelMode";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
@@ -41,6 +42,11 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
       hiddenViews: [],
       hiddenSections: [],
       hiddenSurfaces: [],
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "comfortable",
+      diffLayout: "split",
+      panelModes: { sidebar: "docked", dock: "docked" },
       statusBarMode: "full",
       showHarnessBadges: true,
       zenMode: false,
@@ -54,6 +60,11 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     disabledFeatures: ["view:mavi", "surface:agents"],
     prefsPatch: {
       hiddenViews: [],
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "comfortable",
+      diffLayout: "unified",
+      panelModes: { sidebar: "docked", dock: "overlay" },
       statusBarMode: "full",
       showHarnessBadges: false,
       activeProfileId: "pure-git",
@@ -73,6 +84,11 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     ],
     prefsPatch: {
       hiddenViews: [],
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "compact",
+      diffLayout: "unified",
+      panelModes: { sidebar: "overlay", dock: "overlay" },
       statusBarMode: "minimal",
       showHarnessBadges: false,
       activeProfileId: "minimal",
@@ -94,6 +110,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "statusBarWidgets",
   "sidebarSide",
   "terminalDockPosition",
+  "panelModes",
   "zenMode",
   "hiddenViews",
   "hiddenSections",
@@ -251,6 +268,18 @@ export function validateProfileImport(
         if (val === "bottom" || val === "right") patch.terminalDockPosition = val;
         else skippedFields.push(key);
         break;
+      case "panelModes":
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          const rec = val as Record<string, unknown>;
+          if (isPanelMode(rec.sidebar) && isPanelMode(rec.dock)) {
+            patch.panelModes = { sidebar: rec.sidebar, dock: rec.dock };
+          } else {
+            skippedFields.push(key);
+          }
+        } else {
+          skippedFields.push(key);
+        }
+        break;
       case "zenMode":
       case "reduceMotion":
       case "reduceTransparency":
@@ -379,6 +408,31 @@ export function buildSavedProfile(
 
 export function presetByProfileId(id: string): WorkspacePresetSpec | undefined {
   return WORKSPACE_PRESETS.find((p) => p.id === id);
+}
+
+/** Compact human-readable pills describing a profile's layout geometry. */
+export function describeProfileGeometry(patch: Partial<InterfacePrefs>): string[] {
+  const pills: string[] = [];
+  if (patch.density) {
+    pills.push(patch.density.charAt(0).toUpperCase() + patch.density.slice(1));
+  }
+  if (patch.sidebarSide || patch.panelModes?.sidebar) {
+    const side = patch.sidebarSide ?? "left";
+    const mode = patch.panelModes?.sidebar ?? "docked";
+    pills.push(`Sidebar ${side} (${mode})`);
+  }
+  if (patch.terminalDockPosition || patch.panelModes?.dock) {
+    const pos = patch.terminalDockPosition ?? "bottom";
+    const mode = patch.panelModes?.dock ?? "docked";
+    pills.push(`Dock ${pos} (${mode})`);
+  }
+  if (patch.diffLayout) {
+    pills.push(`${patch.diffLayout === "split" ? "Split" : "Unified"} diff`);
+  }
+  if (patch.statusBarMode) {
+    pills.push(`Status ${patch.statusBarMode}`);
+  }
+  return pills;
 }
 
 export const DEFAULT_VIEW_ORDER: readonly ViewTab[] = [...VIEW_TABS];
