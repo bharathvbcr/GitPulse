@@ -926,6 +926,14 @@ function announceRefusal(pulse: HostLoadPulse): void {
  * promise kept as "already listening" would leave the bar without pulses for
  * the rest of the run while looking attached.
  */
+let visibilityListenerAttached = false;
+
+function handleVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    void refreshHostLoad().catch(() => undefined);
+  }
+}
+
 export function startHostLoad(): void {
   if (listening || !isTauri()) return;
   const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(HOST_LOAD_PULSE_EVENT, (event) => {
@@ -940,6 +948,10 @@ export function startHostLoad(): void {
     return null;
   });
   listening = attempt;
+  if (typeof document !== "undefined" && !visibilityListenerAttached) {
+    visibilityListenerAttached = true;
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
   profileRetryNotBefore = Date.now() + PROFILE_RETRY_BASE_MS;
   void refreshHostLoad().catch(() => undefined);
 }
@@ -1295,6 +1307,10 @@ export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void 
 
 /** Test seam: resets the module state between tests. */
 export function resetHostLoadForTests(): void {
+  if (typeof document !== "undefined" && visibilityListenerAttached) {
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    visibilityListenerAttached = false;
+  }
   listening = null;
   refreshing = null;
   loadingLeaseStatus.full = null;

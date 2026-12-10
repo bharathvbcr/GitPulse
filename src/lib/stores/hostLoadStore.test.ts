@@ -1032,4 +1032,52 @@ describe("hostLoadStore", () => {
       expect(invoke).toHaveBeenCalledWith("cmd_host_load_cancel_queued_launch", { ticketId: "q-1" });
     });
   });
+
+  describe("visibility refresh", () => {
+    it("triggers refreshHostLoad when document becomes visible and ignores hidden", async () => {
+      const target = new EventTarget();
+      let visibilityState = "visible";
+      Object.defineProperty(target, "visibilityState", {
+        configurable: true,
+        get: () => visibilityState,
+      });
+      const fakeDocument = target as EventTarget & { readonly visibilityState: string };
+      const prevDocument = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = fakeDocument;
+      try {
+        vi.mocked(invoke).mockResolvedValue(status() as never);
+        startHostLoad();
+        await vi.waitFor(() => expect(get(hostLoadPulse)).not.toBeNull());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const callsAfterStart = vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+        expect(callsAfterStart).toBeGreaterThanOrEqual(1);
+
+        visibilityState = "hidden";
+        fakeDocument.dispatchEvent(new Event("visibilitychange"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const callsAfterHidden = vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+        expect(callsAfterHidden).toBe(callsAfterStart);
+
+        visibilityState = "visible";
+        fakeDocument.dispatchEvent(new Event("visibilitychange"));
+        await vi.waitFor(() => {
+          const count = vi
+            .mocked(invoke)
+            .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+          expect(count).toBe(callsAfterStart + 1);
+        });
+      } finally {
+        resetHostLoadForTests();
+        if (prevDocument === undefined) {
+          delete (globalThis as { document?: unknown }).document;
+        } else {
+          (globalThis as { document?: unknown }).document = prevDocument;
+        }
+      }
+    });
+  });
 });

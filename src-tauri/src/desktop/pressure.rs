@@ -16,13 +16,17 @@ use crate::sysload::relief_status::{
 };
 use crate::sysload::{Binding, Clock, Reading, Tier};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
-/// How often the status file and the verdict are read.
+/// How often the status file and the verdict are read while active.
 const POLL: Duration = Duration::from_secs(5);
+
+/// Stretched poll cadence while the main WebView is hibernated and the status
+/// item is calm (no severe verdict or paused builds).
+const HIBERNATED_POLL: Duration = Duration::from_secs(30);
 
 /// A cap resume older than this is history, not news: an app that starts
 /// after one has nothing to announce.
@@ -421,11 +425,18 @@ impl Poller {
 
 /// Stops the poller [`start`] began.
 #[derive(Clone, Debug)]
-pub struct PressureHandle(Arc<AtomicBool>);
+pub struct PressureHandle {
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
 
 impl PressureHandle {
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *gen = gen.wrapping_add(1);
+        cvar.notify_all();
     }
 }
 
@@ -443,63 +454,195 @@ fn apply_on_main(app: &AppHandle, pressure: HostPressure) -> Result<(), String> 
         .map_err(|_| "the main thread did not answer in time".to_string())?
 }
 
+/// Shared condvar-driven wait loop used by both [`start`] and [`bench_seam`].
+/// Parks with zero wakeups while `is_enabled` is false, stretches to
+/// `hibernated_poll` while `is_hibernated` is true and the surface is calm,
+/// and wakes immediately on `stop` or state changes notified via `wake`.
+fn run_pressure_loop(
+    stop: &AtomicBool,
+    wake: &(Mutex<u64>, Condvar),
+    poll: Duration,
+    hibernated_poll: Duration,
+    mut is_enabled: impl FnMut() -> bool,
+    mut is_hibernated: impl FnMut() -> bool,
+    mut on_poll: impl FnMut() -> bool,
+) {
+    let mut calm = true;
+    while !stop.load(Ordering::Acquire) {
+        if !is_enabled() {
+            let (lock, cvar) = wake;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !stop.load(Ordering::Acquire) && !is_enabled() {
+                guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
+            continue;
+        }
+        let was_hibernated_calm = is_hibernated() && calm;
+        let wait_for = if was_hibernated_calm {
+            hibernated_poll
+        } else {
+            poll
+        };
+        let deadline = Instant::now() + wait_for;
+        {
+            let (lock, cvar) = wake;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !stop.load(Ordering::Acquire) {
+                if !is_enabled() {
+                    break;
+                }
+                let now_hibernated_calm = is_hibernated() && calm;
+                if was_hibernated_calm && !now_hibernated_calm {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if !is_enabled() {
+            continue;
+        }
+        calm = on_poll();
+    }
+}
+
 /// Starts the service that keeps the status item and the banner current. It is
 /// restarted with backoff if it panics (so the status item is not left at its
 /// last state), carries its memory across the restart, and ends when the
 /// returned handle is stopped. It only reads.
 pub fn start(app: &AppHandle) -> Option<PressureHandle> {
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = PressureHandle(stop.clone());
+    let wake = crate::sysload::sampler::wake_signal_arc();
+    let handle = PressureHandle {
+        stop: stop.clone(),
+        wake: wake.clone(),
+    };
     let app = app.clone();
     let mut poller = Poller::default();
     let spawned = crate::supervisor::spawn_service("relief-surfaces", move || {
-        while !stop.load(Ordering::Acquire) {
-            // Slept in slices so a stop is heard within a second.
-            let mut waited = Duration::ZERO;
-            while waited < POLL && !stop.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(1));
-                waited += Duration::from_secs(1);
-            }
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            let outcome = match relief_status::default_dir() {
-                Some(dir) => relief_status::read_status(&dir),
-                None => ReliefOutcome::Unreadable {
-                    reason: "there is no per-user config directory (HOME unset)".into(),
-                },
-            };
-            poller.episode.terminate_at_cap = crate::tool_config::host_load_supervisor_terminate();
-            poller.step(
-                &outcome,
-                severity_now(),
-                relief_status::now_ms(),
-                &mut |pressure| apply_on_main(&app, pressure),
-                &mut |notice| {
-                    match crate::workbench::notifications::post_relief(
-                        &app,
-                        &notice.native_id(),
-                        notice.heading,
-                        &notice.body,
-                        notice.banner(),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            log::info!(target: "desktop", "pressure relief banner not shown: notifications are off for this profile")
+        run_pressure_loop(
+            &stop,
+            &wake,
+            POLL,
+            HIBERNATED_POLL,
+            || crate::tool_config::host_load_settings().enabled,
+            crate::sysload::is_app_hibernated,
+            || {
+                let outcome = match relief_status::default_dir() {
+                    Some(dir) => relief_status::read_status(&dir),
+                    None => ReliefOutcome::Unreadable {
+                        reason: "there is no per-user config directory (HOME unset)".into(),
+                    },
+                };
+                poller.episode.terminate_at_cap =
+                    crate::tool_config::host_load_supervisor_terminate();
+                poller.step(
+                    &outcome,
+                    severity_now(),
+                    relief_status::now_ms(),
+                    &mut |pressure| apply_on_main(&app, pressure),
+                    &mut |notice| {
+                        match crate::workbench::notifications::post_relief(
+                            &app,
+                            &notice.native_id(),
+                            notice.heading,
+                            &notice.body,
+                            notice.banner(),
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                log::info!(target: "desktop", "pressure relief banner not shown: notifications are off for this profile")
+                            }
+                            Err(error) => {
+                                log::warn!(target: "desktop", "pressure relief banner not posted: {error}")
+                            }
                         }
-                        Err(error) => {
-                            log::warn!(target: "desktop", "pressure relief banner not posted: {error}")
-                        }
-                    }
-                },
-            );
-        }
+                    },
+                );
+                !poller.shown.is_some_and(|p| p.needs_glance())
+            },
+        );
     });
     match spawned {
         Ok(_) => Some(handle),
         Err(error) => {
             log::warn!(target: "desktop", "pressure relief surfaces did not start: {error}");
             None
+        }
+    }
+}
+
+/// Benchmark and test seam running the production `relief-surfaces` condvar
+/// loop without requiring a GUI status item.
+pub mod bench_seam {
+    use super::*;
+    use std::path::PathBuf;
+
+    pub struct IdleLoop {
+        handle: PressureHandle,
+        polls: Arc<AtomicU64>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl IdleLoop {
+        /// Starts the `relief-surfaces` loop against `dir` with explicit
+        /// `enabled` and `hibernated` flags.
+        pub fn start(dir: PathBuf, enabled: bool, hibernated: bool) -> Result<Self, String> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let polls = Arc::new(AtomicU64::new(0));
+            let handle = PressureHandle {
+                stop: stop.clone(),
+                wake: wake.clone(),
+            };
+            let body_stop = stop.clone();
+            let body_wake = wake.clone();
+            let body_polls = polls.clone();
+            let thread = crate::supervisor::spawn_service("relief-surfaces", move || {
+                run_pressure_loop(
+                    &body_stop,
+                    &body_wake,
+                    POLL,
+                    HIBERNATED_POLL,
+                    || enabled,
+                    || hibernated,
+                    || {
+                        let _ = relief_status::read_status(&dir);
+                        let _ = crate::sysload::report(
+                            &dir.join(crate::sysload::SNAPSHOT_FILE_NAME),
+                            Clock::now(),
+                        );
+                        body_polls.fetch_add(1, Ordering::Relaxed);
+                        true
+                    },
+                );
+            })
+            .map_err(|e| format!("could not start relief-surfaces bench loop: {e}"))?;
+            Ok(Self {
+                handle,
+                polls,
+                thread: Some(thread),
+            })
+        }
+
+        pub fn polls(&self) -> u64 {
+            self.polls.load(Ordering::Relaxed)
+        }
+
+        pub fn stop(mut self) {
+            self.handle.stop();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -896,5 +1039,69 @@ mod tests {
         let b = cap_notice("");
         assert_ne!(a.native_id(), b.native_id());
         assert!(a.native_id().starts_with("gitpulse.relief."));
+    }
+
+    #[test]
+    fn pressure_loop_parks_when_disabled_and_stops_within_100ms() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let hibernated = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicU64::new(0));
+
+        let handle = PressureHandle {
+            stop: stop.clone(),
+            wake: wake.clone(),
+        };
+        let (b_stop, b_wake, b_enabled, b_hib, b_polls) = (
+            stop.clone(),
+            wake.clone(),
+            enabled.clone(),
+            hibernated.clone(),
+            polls.clone(),
+        );
+        let thread = std::thread::spawn(move || {
+            run_pressure_loop(
+                &b_stop,
+                &b_wake,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                move || b_enabled.load(Ordering::Acquire),
+                move || b_hib.load(Ordering::Acquire),
+                move || {
+                    b_polls.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+            );
+        });
+
+        // Disabled: zero polls.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        // Stop must wake the condvar immediately and join well within 100 ms.
+        let stop_start = Instant::now();
+        handle.stop();
+        thread.join().unwrap();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(100),
+            "PressureHandle::stop() took {:?}, expected < 100 ms",
+            stop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn pressure_loop_stretches_when_hibernated_and_wakes_immediately_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let looped = bench_seam::IdleLoop::start(dir.path().to_path_buf(), true, true).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(looped.polls(), 0, "hibernated loop should not poll early");
+        let stop_start = Instant::now();
+        looped.stop();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(100),
+            "bench_seam::IdleLoop::stop() took {:?}, expected < 100 ms",
+            stop_start.elapsed()
+        );
     }
 }
