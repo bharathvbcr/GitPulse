@@ -19,6 +19,24 @@
  * fails both, so the declared order cannot quietly stop being the real one.
  */
 
+/** The four domain tabs that group Health's diagnostic sections. */
+export type HealthDomainId = "security" | "dependencies" | "code-map" | "agent-host";
+
+export interface HealthDomainSpec {
+  id: HealthDomainId;
+  label: string;
+}
+
+export const DEFAULT_HEALTH_DOMAIN: HealthDomainId = "security";
+
+/** Domain tabs in rendered order. */
+export const HEALTH_DOMAINS: readonly HealthDomainSpec[] = Object.freeze([
+  { id: "security", label: "Security" },
+  { id: "dependencies", label: "Dependencies" },
+  { id: "code-map", label: "Code map" },
+  { id: "agent-host", label: "Agent & host" },
+]);
+
 export interface HealthSectionSpec {
   /** DOM id of the section, and the jump target of its summary chip. */
   id: string;
@@ -36,6 +54,11 @@ export interface HealthSectionSpec {
    * Short: it is read out before the section's contents.
    */
   summary: string;
+  /**
+   * Domain tab that owns this diagnostic section. Absent for pinned chrome
+   * rendered above the tab bar (`summary` and conditional `plan`).
+   */
+  group?: HealthDomainId;
 }
 
 // Width: the panel has no content measure of its own. It sits in `PageBody`
@@ -71,18 +94,21 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     label: "Vulnerabilities",
     heading: "Vulnerabilities",
     summary: "Known advisories against this repository's dependencies.",
+    group: "security",
   },
   {
     id: "dependabot",
     label: "Dependabot",
     heading: "GitHub Dependabot",
     summary: "Open Dependabot alerts fetched from GitHub.",
+    group: "security",
   },
   {
     id: "code-scanning",
     label: "Code scanning",
     heading: "GitHub Code Scanning",
     summary: "Open GitHub code scanning alerts.",
+    group: "security",
   },
   {
     // Secrets had a page of its own under Insights. It is a finding about
@@ -93,42 +119,49 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Working-tree secrets",
     summary:
       "Secrets matched in the working tree, located against Git. No secret values are shown.",
+    group: "security",
   },
   {
     id: "issues",
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
+    group: "dependencies",
   },
   {
     id: "outdated",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
+    group: "dependencies",
   },
   {
     id: "packages",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
+    group: "dependencies",
   },
   {
     id: "code-graph",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
+    group: "code-map",
   },
   {
     id: "dead-code",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
+    group: "code-map",
   },
   {
     id: "terminal-incidents",
     label: "Terminal incidents",
     heading: "Terminal incidents",
     summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
+    group: "agent-host",
   },
   {
     id: "host-load",
@@ -136,7 +169,9 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+    group: "agent-host",
+  },
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
@@ -156,4 +191,14 @@ export function healthSectionHeadingId(id: string): string {
 /** Catalog lookup. Returns null for an id the catalog does not carry. */
 export function healthSection(id: string): HealthSectionSpec | null {
   return HEALTH_SECTIONS.find((section) => section.id === id) ?? null;
+}
+
+/** Owning domain tab for a section id, or null for pinned/unknown sections. */
+export function healthSectionGroup(id: string): HealthDomainId | null {
+  return healthSection(id)?.group ?? null;
+}
+
+/** Cataloged diagnostic sections belonging to a domain tab, in rendered order. */
+export function healthSectionsInGroup(group: HealthDomainId): readonly HealthSectionSpec[] {
+  return HEALTH_SECTIONS.filter((section) => section.group === group);
 }

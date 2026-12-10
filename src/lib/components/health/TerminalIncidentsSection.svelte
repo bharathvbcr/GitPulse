@@ -22,6 +22,7 @@
     topLevelOffers,
     sessionLedgerStore,
     subscribeSessionLedger,
+    terminalIncidentCountStore,
     watchTerminalIncidents,
     type SessionLedgerOffer,
   } from "../../health/terminalIncidents";
@@ -33,6 +34,9 @@
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
   let incidents = $state<TerminalIncident[]>([]);
+  $effect(() => {
+    terminalIncidentCountStore.set(incidents.length);
+  });
   let loadError = $state<string | null>(null);
   let loaded = $state(false);
   let expanded = $state(false);

@@ -1,7 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
+import { writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { INCIDENT_EVENT, parseIncident, type TerminalIncident } from "../terminal/incident";
+
+/**
+ * Latest count of terminal incidents observed by TerminalIncidentsSection,
+ * shared so HealthPanel can reflect it on the Agent & host tab badge without
+ * changing TerminalIncidentsSection's zero-prop contract.
+ */
+export const terminalIncidentCountStore = writable(0);
 
 export {
   describeEndState,

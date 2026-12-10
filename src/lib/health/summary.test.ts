@@ -3,6 +3,7 @@ import {
   issueTone,
   severityTone,
   summarizeHealth,
+  summarizeHealthDomains,
   worstTone,
   type HealthSummaryInput,
   type HealthTone,
@@ -486,5 +487,86 @@ describe("summarizeHealth — every facet has a jump target", () => {
       if (f.tone === "clear") continue;
       expect(f.caveat, `facet ${f.id} is not clear and says nothing`).toBeTruthy();
     }
+  });
+});
+
+describe("summarizeHealthDomains — per-tab badges", () => {
+  it("returns all four domains as clear with zero findings on a clean scan", () => {
+    const input = cleanInput();
+    const summary = summarizeHealth(input);
+    const badges = summarizeHealthDomains(input, summary);
+    expect(badges).toEqual([
+      { id: "security", label: "Security", tone: "clear", count: 0, atLeast: false },
+      { id: "dependencies", label: "Dependencies", tone: "clear", count: 0, atLeast: false },
+      { id: "code-map", label: "Code map", tone: "clear", count: 0, atLeast: false },
+      { id: "agent-host", label: "Agent & host", tone: "clear", count: 0, atLeast: false },
+    ]);
+  });
+
+  it("propagates worstTone and observed finding counts per domain without hiding shortfalls", () => {
+    const input = cleanInput({
+      report: report({
+        audit: { info: 0, low: 0, moderate: 0, high: 2, critical: 0, total: 2 },
+        vulnerabilities: [{ severity: "high" } as never],
+        issues: [{ severity: "warning", code: "x", message: "warn" }],
+        outdated: [{ name: "svelte", current: "5.0.0", wanted: "5.1.0", latest: "5.1.0", dep_type: "dependencies", location: "/" }],
+      }),
+      dependabot: dependabot({ alerts: [{ severity: "low" } as never], truncated: true }),
+      codegraph: null,
+      deadCode: null,
+    });
+    const summary = summarizeHealth(input);
+    const badges = summarizeHealthDomains(input, summary, {
+      incidentCount: 1,
+      ledgerOfferCount: 2,
+      hostPressure: "warn",
+    });
+
+    expect(badges[0]).toEqual({
+      id: "security",
+      label: "Security",
+      tone: "critical",
+      count: 3,
+      atLeast: true,
+    });
+    expect(badges[1]).toEqual({
+      id: "dependencies",
+      label: "Dependencies",
+      tone: "warn",
+      count: 2,
+      atLeast: false,
+    });
+    expect(badges[2]).toEqual({
+      id: "code-map",
+      label: "Code map",
+      tone: "unknown",
+      count: 0,
+      atLeast: false,
+    });
+    expect(badges[3]).toEqual({
+      id: "agent-host",
+      label: "Agent & host",
+      tone: "warn",
+      count: 4,
+      atLeast: false,
+    });
+  });
+
+  it("marks agent-host critical when host pressure is critical or a ledger entry is unreadable", () => {
+    const input = cleanInput();
+    const summary = summarizeHealth(input);
+    const badges = summarizeHealthDomains(input, summary, {
+      ledgerOfferCount: 1,
+      ledgerUnreadableCount: 1,
+      hostPressure: "critical",
+      hostGovernorRefusing: true,
+    });
+    expect(badges[3]).toEqual({
+      id: "agent-host",
+      label: "Agent & host",
+      tone: "critical",
+      count: 3,
+      atLeast: false,
+    });
   });
 });

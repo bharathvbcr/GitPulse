@@ -6,6 +6,11 @@
     DependabotReport,
     CodeScanningReport,
   } from "../health/types";
+  import type { HealthDomainId } from "../health/sections";
+
+  // Preserves the active Health domain tab per repository across remounts and
+  // repository switches within the current session.
+  const activeDomainByRepo = new Map<string, HealthDomainId>();
 
   export interface DependabotFreshness {
     iso: string;
@@ -106,7 +111,29 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
-  import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    summarizeHealth,
+    summarizeHealthDomains,
+    type HealthDomainBadge,
+    type HealthSummary,
+    type HealthSummaryInput,
+    type HealthTone,
+  } from "../health/summary";
+  import {
+    DEFAULT_HEALTH_DOMAIN,
+    HEALTH_DOMAINS,
+    HEALTH_SECTIONS,
+    healthSectionGroup,
+  } from "../health/sections";
+  import {
+    focusTabAt,
+    handleTablistKeydown,
+    panelId,
+    tabId,
+    tabProps,
+  } from "../dom/tablist";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { sessionLedgerStore, terminalIncidentCountStore } from "../health/terminalIncidents";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -121,7 +148,7 @@
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
   import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
   import HostReliefSection from "./health/HostReliefSection.svelte";
-  import SecretsSection from "./health/SecretsSection.svelte";
+  import SecretsSection, { cachedSecretsReport } from "./health/SecretsSection.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
@@ -200,6 +227,35 @@
    */
   let actionError = $state<string | null>(null);
   let filter = $state<"all" | "direct">("all");
+  let activeDomain = $state<HealthDomainId>(DEFAULT_HEALTH_DOMAIN);
+  let domainTablistEl = $state<HTMLDivElement | null>(null);
+
+  function setActiveDomain(domain: HealthDomainId) {
+    activeDomain = domain;
+    const path = $currentRepoPath;
+    if (path) activeDomainByRepo.set(path, domain);
+  }
+
+  async function selectSectionForJump(id: string) {
+    const group = healthSectionGroup(id);
+    if (group && activeDomain !== group) {
+      setActiveDomain(group);
+      await tick();
+    }
+  }
+
+  function onDomainTabKeydown(event: KeyboardEvent) {
+    const currentIndex = HEALTH_DOMAINS.findIndex((d) => d.id === activeDomain);
+    const move = handleTablistKeydown(event.key, Math.max(0, currentIndex), HEALTH_DOMAINS.length);
+    if (!move) return;
+    event.preventDefault();
+    const target = HEALTH_DOMAINS[move.index];
+    if (!target) return;
+    setActiveDomain(target.id);
+    focusTabAt(domainTablistEl, move.index);
+  }
+
+  const DOMAIN_TAB_GROUP = "health-domain";
   /**
    * The Secrets section's scan, mirrored here for the verdict and the agent
    * prompt. The section owns the scan; Health only reads what it shows.
@@ -364,10 +420,10 @@
    * meant, which is how the header could truncate its own truncation notice
    * while the body printed a different one.
    */
-  let summary = $derived.by<HealthSummary | null>(() => {
+  let summaryInput = $derived.by<HealthSummaryInput | null>(() => {
     const current = report;
     if (!current) return null;
-    return summarizeHealth({
+    return {
       report: current,
       dependabot,
       codeScanning,
@@ -384,6 +440,29 @@
             }
           : null,
       secrets: secretsReport,
+    };
+  });
+
+  let summary = $derived.by<HealthSummary | null>(() =>
+    summaryInput ? summarizeHealth(summaryInput) : null,
+  );
+
+  let domainBadges = $derived.by<readonly HealthDomainBadge[]>(() => {
+    if (!summaryInput || !summary) return [];
+    const ledger = $sessionLedgerStore;
+    const host = $hostLoadStatus;
+    return summarizeHealthDomains(summaryInput, summary, {
+      incidentCount: $terminalIncidentCountStore,
+      ledgerOfferCount: ledger.offers.length,
+      ledgerUnreadableCount: ledger.offers.filter((offer) => offer.end_state === "unreadable").length,
+      ledgerReconcilePending: ledger.reconcile_pending === true,
+      hostPressure: host ? host.sensor.level : undefined,
+      hostGovernorRefusing: host ? !host.governor.verdict.admit : false,
+      hostDiskSevere: host?.governor.disk_fill?.tier === "severe",
+      hostSensorDead: host?.sensor.state === "dead",
+      hostProcsUnreadable: host?.procs ? !host.procs.ok : false,
+      hostMemguardWarn: host?.procs?.memguard?.warn === true,
+      hostProblemCount: host?.problems?.length ?? 0,
     });
   });
 
@@ -397,32 +476,21 @@
   }
 
   /**
-   * Section ids present in the DOM right now.
+   * Section ids reachable as jump targets across all four domain tabs.
    *
-   * The summary card's facet chips double as the page's navigation, and a
-   * chip that scrolls nowhere is worse than a chip that does not offer to.
-   * Every catalog section renders whenever there is a report — an explicit
-   * "not checked" beats the blank space that used to make "looked, found
-   * nothing" and "never looked" identical — so this is the report plus the
-   * two conditional sections.
+   * The summary card's facet chips activate the owning domain tab before
+   * scrolling and focusing the target section, so every cataloged section is
+   * reachable when a report is loaded (with `plan` conditional on a plan).
    */
   let renderedSections = $derived.by(() => {
     const ids = new Set<string>();
-    if (!report) return ids;
-    ids.add("summary");
-    if (plan || fixing) ids.add("plan");
-    for (const id of [
-      "vulnerabilities",
-      "dependabot",
-      "code-scanning",
-      "secrets",
-      "issues",
-      "outdated",
-      "packages",
-      "code-graph",
-      "dead-code",
-    ]) {
-      ids.add(id);
+    if (!shownReport) return ids;
+    for (const section of HEALTH_SECTIONS) {
+      if (section.id === "plan") {
+        if (plan || fixing) ids.add("plan");
+      } else {
+        ids.add(section.id);
+      }
     }
     return ids;
   });
@@ -1035,6 +1103,7 @@
       untrack(() => {
         agentNotice = null;
         scanned.path = "";
+        activeDomain = DEFAULT_HEALTH_DOMAIN;
         secretsReport = null;
         report = null;
         reportPath = null;
@@ -1064,6 +1133,8 @@
     untrack(() => {
       agentNotice = null;
       expandedLists = { ...COLLAPSED_LISTS };
+      activeDomain = activeDomainByRepo.get(path) ?? DEFAULT_HEALTH_DOMAIN;
+      secretsReport = cachedSecretsReport(path);
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
     // (the placeholder below only fires when there is no cached report).
@@ -1527,7 +1598,11 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard
+            {summary}
+            rendered={renderedSections}
+            onSelectSection={selectSectionForJump}
+          />
         </HealthSection>
       {/if}
       {@render githubFreshness()}
@@ -1685,6 +1760,59 @@
         </HealthSection>
       {/if}
 
+      <div
+        bind:this={domainTablistEl}
+        role="tablist"
+        aria-label="Health domains"
+        tabindex="-1"
+        class="gp-segmented flex-wrap w-full"
+        onkeydown={onDomainTabKeydown}
+      >
+        {#each domainBadges as domain (domain.id)}
+          {@const isActive = activeDomain === domain.id}
+          {@const props = tabProps(DOMAIN_TAB_GROUP, domain.id, isActive)}
+          {@const badgeText =
+            domain.count > 0
+              ? `${domain.count}${domain.atLeast ? "+" : ""}`
+              : domain.tone === "clear"
+                ? "0"
+                : `0 · ${toneLabel(domain.tone)}`}
+          <button
+            type="button"
+            role={props.role}
+            id={props.id}
+            aria-selected={props["aria-selected"]}
+            aria-controls={props["aria-controls"]}
+            tabindex={props.tabindex}
+            data-active={isActive ? "true" : "false"}
+            data-health-domain-tab={domain.id}
+            onclick={() => setActiveDomain(domain.id)}
+            class="gp-seg-btn inline-flex items-center gap-1.5"
+          >
+            <span>{domain.label}</span>
+            <span
+              class="gp-chip"
+              data-kind={domain.count === 0 && domain.tone !== "clear" ? "label" : "count"}
+              data-tone={roleTone(domain.tone)}
+              data-health-domain-badge={domain.id}
+              title={`${domain.label}: ${domain.count}${domain.atLeast ? "+" : ""} (${toneLabel(domain.tone)})`}
+            >
+              {badgeText}
+              <span class="sr-only"> — {toneLabel(domain.tone)}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+
+      <div
+        role="tabpanel"
+        id={panelId(DOMAIN_TAB_GROUP, activeDomain)}
+        aria-labelledby={tabId(DOMAIN_TAB_GROUP, activeDomain)}
+        data-health-domain-panel={activeDomain}
+        class="flex flex-col min-w-0"
+        style="gap: var(--gp-page-gap)"
+      >
+      {#if activeDomain === "security"}
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
@@ -1767,7 +1895,7 @@
 
       {@render githubSections()}
       {@render secretsSection()}
-
+      {:else if activeDomain === "dependencies"}
       <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
@@ -1923,7 +2051,7 @@
           />
         {/if}
       </HealthSection>
-
+      {:else if activeDomain === "code-map"}
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
            map, and this is the only thing that says which kind of quiet
@@ -2036,7 +2164,7 @@
           </div>
         {/if}
       </HealthSection>
-
+      {:else if activeDomain === "agent-host"}
       <TerminalIncidentsSection />
 
       <!-- Machine-wide, not this repository's: the same readings under every
@@ -2046,6 +2174,8 @@
         <HostLoadSection />
         <HostReliefSection />
       </HealthSection>
+      {/if}
+      </div>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}

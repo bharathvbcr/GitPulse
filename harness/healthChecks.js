@@ -29,7 +29,7 @@ import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/for
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, selectDomain, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -318,6 +318,7 @@ export async function runHealthChecks(ctx) {
     await rescan("findings");
 
     // ---- Dead code: each answer is told apart -----------------------------------
+    await selectDomain("code-map");
     const deadAnswer = over => () => ({ source_freshness: { fresh: true, generation_id: 12 }, available: true, reason: null, items: [], total: 0, shown: 0, truncated: false, rungs: { deterministic: 0, high: 0, speculative: 0, filtered_out: 0 }, ...over });
     knobs.dead = deadAnswer({ available: false, reason: "index is stale" });
     await rescan("findings");
@@ -338,6 +339,7 @@ export async function runHealthChecks(ctx) {
       return cells.includes(formatDeadCodeStatus({ is_exempt: true, exemption_reason: "public API" }))
         && cells.includes(formatDeadCodeStatus({ is_exempt: false, exemption_reason: null }));
     });
+    await selectDomain("security");
 
     // ---- Counts: observed totals, never the surviving rows ------------------------
     await rescan("huge");
@@ -348,18 +350,20 @@ export async function runHealthChecks(ctx) {
     check("a capped scan's direct count is a floor, never a total", () =>
       heading("vulnerabilities").includes(formatSectionCount({ shown: 134, total: 134, atLeast: true, qualifier: "direct" })), () => heading("vulnerabilities"));
     root.querySelector('[aria-label="Vulnerability scope"] button:nth-child(1)').click(); await tick();
+    await selectDomain("dependencies");
     check("the outdated heading counts the observed total", () => heading("outdated").includes(formatSectionCount({ shown: 400, total: 1200 })));
     await rescan("hostile");
     button("Copy report").click(); await until(() => copied.at(-1)?.includes("Repository: "));
     check("the copied report carries an incomplete dead-code walk", () => copied.at(-1).includes("170746 of 331397"));
     await rescan("findings");
     check("the outdated section is headed as npm-only", () => has(section("outdated").querySelector("h3"), "Outdated npm packages"));
-    check("the target census is worded by its owner in the vulnerabilities section", () =>
-      flat(section("vulnerabilities").querySelector('[data-testid="audit-coverage"]')) === `${formatAuditCoverage({ found: 2, audited: 1, unaudited: ["cargo:Cargo.lock"] })}.`);
     check("an ecosystem is a definition list that says how many artifacts it is not showing", () => {
       const entries = [...section("packages").querySelectorAll("dl dd ul li")].map(flat);
       return flat(section("packages").querySelector("dl dt")) === "cargo" && entries.length === 5 && entries[4] === "+32 more" && entries.every(entry => !entry.includes(","));
     });
+    await selectDomain("security");
+    check("the target census is worded by its owner in the vulnerabilities section", () =>
+      flat(section("vulnerabilities").querySelector('[data-testid="audit-coverage"]')) === `${formatAuditCoverage({ found: 2, audited: 1, unaudited: ["cargo:Cargo.lock"] })}.`);
     const failing = () => {
       const report = healthReport();
       return { ...report, scanners_ran: ["npm"], audit_complete: false, vulnerabilities: [], audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, unknown: 0, total: 0 },
@@ -561,7 +565,7 @@ export async function runHealthChecks(ctx) {
  * card's own timer makes, called here so a scenario does not wait four seconds.
  */
 export async function runHostLoadChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, tick, knobs, remount } = ctx;
+  const { check, root, section, selectDomain, has, flat, wait, until, tick, knobs, remount } = ctx;
   const DROP_TEXT = "dropped while the trace write was blocked or failing, so this history has gaps";
   const previous = () => root.querySelector('[data-testid="host-load-previous-boot"]');
   const card = () => section("host-load");
@@ -575,9 +579,13 @@ export async function runHostLoadChecks(ctx) {
   };
   const overflows = node => node.scrollWidth > node.clientWidth + 1;
   try {
-    await until(() => !!card());
-    // A calm host with no previous boot: nothing about a restart at all.
+    // Hydrate the calm host-load fixture before mounting the Agent & host tab
+    // so HostLoadSection's onMount refresh does not race against null knobs.
     await show({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
+    await selectDomain("agent-host");
+    await until(() => !!card());
+    await wait(80);
+    // A calm host with no previous boot: nothing about a restart at all.
     check("with no previous boot there is no 'Before the last restart' block", () =>
       !previous() && !has(card(), "Before the last restart"));
     check("with no previous boot and no drops the card shows no problem line", () =>
