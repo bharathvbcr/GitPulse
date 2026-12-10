@@ -112,6 +112,22 @@ body:
       render: text
 
   - type: checkboxes
+    id: bounty-eligibility
+    attributes:
+      label: Early-tester bounty program (optional)
+      description: |
+        Verified, reproducible bug reports can earn scoped Waylode Labs compute credits
+        (Manvi harness AWS Bedrock pool and sandboxed agent VMs only; zero cash payouts).
+        See the [Early-Tester Bounty Program rules](https://github.com/bharathvbcr/GitPulse/blob/main/CONTRIBUTING.md#early-tester-bounty-program).
+        **Never paste tokens, billing emails, or private account identifiers** — awards
+        bind automatically to your numeric GitHub account ID (`gh:<digits>`).
+      options:
+        - label: I would like this report considered for the Early-Tester Bounty Program (`bounty:t1-bug`).
+          required: false
+        - label: I understand awarded credits are strictly scoped to the Manvi Bedrock pool and sandboxed agent VMs under hard spend caps (no cash payouts).
+          required: false
+
+  - type: checkboxes
     id: checks
     attributes:
       label: Confirmation

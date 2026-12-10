@@ -43,6 +43,17 @@ Closes #
       explaining *why*, not just *what*.
 - [ ] No new dependency — or, if there is one, it is named below with justification.
 
+## Bounty claim (optional)
+
+<!-- Complete this section only if this PR resolves a `bounty:eligible` issue.
+     Do NOT paste API tokens, billing emails, or private account identifiers here;
+     awards bind automatically to your numeric GitHub account ID (`gh:<digits>`).
+     Rules: CONTRIBUTING.md#early-tester-bounty-program -->
+
+- [ ] This PR links a `bounty:eligible` issue above using `Closes #<number>`.
+- [ ] Every commit carries a DCO 1.1 `Signed-off-by:` trailer (`git commit -s`).
+- [ ] I understand awarded credits are strictly scoped to the Manvi harness AWS Bedrock pool and sandboxed agent VMs under hard spend caps, with zero cash payouts.
+
 ## Anything reviewers should look at closely?
 
 <!-- Trade-offs you made, alternatives you rejected, parts you are unsure about.

@@ -699,8 +699,52 @@ see [TRADEMARKS.md](TRADEMARKS.md).
 
 - **[docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md)** — a curated backlog of
   scoped, self-contained tasks with the files to touch and how to verify each one.
-- Issues labelled [`good first issue`](https://github.com/bharathvbcr/GitPulse/labels/good%20first%20issue)
-  and [`help wanted`](https://github.com/bharathvbcr/GitPulse/labels/help%20wanted).
+- Issues labelled [`good first issue`](https://github.com/bharathvbcr/GitPulse/labels/good%20first%20issue),
+  [`help wanted`](https://github.com/bharathvbcr/GitPulse/labels/help%20wanted),
+  and [`bounty:eligible`](https://github.com/bharathvbcr/GitPulse/labels/bounty%3Aeligible).
+
+### Early-Tester Bounty Program
+
+Early testers in the 50-user cohort can earn scoped Waylode Labs compute credits for
+verified bug reports and merged pull requests. Waylode's local-first Git core remains
+free with zero sign-in and zero network calls while signed out.
+
+#### Starter grants & bounty tiers
+
+| Label | Scope | Credit grant |
+| --- | --- | --- |
+| Early-tester cohort starter | Admitted 50-user cohort members | **$20** Manvi Bedrock pool + **$20** sandboxed agent VMs |
+| `bounty:t1-bug` | Verified, reproducible bug report with steps and diagnostics | Tier 1 compute credit grant |
+| `bounty:t2-fix` | Merged PR fixing a `bounty:eligible` issue or scoped task | Tier 2 compute credit grant |
+| `bounty:t3-feature` | Merged PR delivering a scoped `bounty:eligible` enhancement | Tier 3 compute credit grant |
+
+#### Credit scope & anti-abuse limits
+
+- **Strictly scoped compute only:** Awarded credits apply exclusively to the Manvi
+  harness AWS Bedrock pool and sandboxed agent VMs under hard spend caps. There are
+  **zero cash payouts**.
+- **Hard caps:** The Labs relay enforces a per-tester monthly award cap and a global
+  50-user cohort budget cap, failing closed when either cap is reached.
+- **No self-awards:** A maintainer cannot approve or award a bounty on their own issue
+  or pull request.
+- **Verification gates:** PR bounties require a linked `bounty:eligible` issue in
+  `Closes #`, green required CI checks, DCO 1.1 `Signed-off-by:` trailers on every
+  commit, and a maintainer approval.
+- **Idempotent & privacy-safe:** Never paste tokens, billing emails, or private account
+  identifiers into public issues or PRs. Awards bind automatically to your numeric
+  GitHub account ID (`gh:<digits>`) via GitHub Actions OIDC (`bounty-verify.yml`) using
+  a deterministic idempotency key (`github:bharathvbcr/GitPulse:<number>:<award_type>`).
+  Pending credits queue automatically until you sign in with GitHub in Waylode Desktop
+  (**Settings → Account & Cloud → Credits & Bounties**).
+
+#### Maintainer award workflow
+
+1. Reproduce a bug report (or review and merge a `bounty:eligible` PR).
+2. Apply the appropriate tier label (`bounty:t1-bug`, `bounty:t2-fix`, or `bounty:t3-feature`)
+   and comment `/bounty award`.
+3. `.github/workflows/bounty-verify.yml` verifies permissions, CI checks, DCO sign-off,
+   and non-self-approval, dispatches an OIDC-signed award to the Labs relay, and applies
+   `bounty:awarded`. Re-running `/bounty award` is a safe idempotent no-op.
 
 ### Recognition
 

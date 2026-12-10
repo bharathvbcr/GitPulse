@@ -12,3 +12,6 @@ contact_links:
   - name: Contributing guide
     url: https://github.com/bharathvbcr/GitPulse/blob/main/CONTRIBUTING.md
     about: Development setup, how to run the tests, and architecture orientation.
+  - name: Early-Tester Bounty Program
+    url: https://github.com/bharathvbcr/GitPulse/blob/main/CONTRIBUTING.md#early-tester-bounty-program
+    about: Earn scoped Manvi Bedrock and sandboxed VM credits for verified bug reports and bounty-eligible pull requests.

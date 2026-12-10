@@ -1,0 +1,423 @@
+name: Bounty Verify
+
+# Fail-closed verification and OIDC-authenticated award dispatch for Waylode's
+# Early-Tester Bounty Program.
+#
+# Modeled on `.github/workflows/labeler.yml`: this workflow NEVER checks out or
+# executes pull request or fork code while holding OIDC (`id-token: write`) or
+# repository write permissions. All PR metadata, commits, reviews, and check
+# runs are read strictly through the GitHub REST API.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [closed]
+
+# Fail closed: default token has read-only contents access.
+permissions:
+  contents: read
+
+jobs:
+  bounty-verify:
+    # Run only on maintainer `/bounty award` comments or merged pull requests.
+    if: >-
+      (github.event_name == 'issue_comment' &&
+        startsWith(github.event.comment.body, '/bounty award')) ||
+      (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.merged == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
+      checks: read
+    steps:
+      - name: Verify bounty eligibility and dispatch OIDC-signed relay award
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          WAYLODE_RELAY_URL: ${{ vars.WAYLODE_RELAY_URL || 'https://relay.waylode.dev' }}
+          EXPECTED_REPO: bharathvbcr/GitPulse
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+
+          const token = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const eventName = process.env.GITHUB_EVENT_NAME;
+          const eventPath = process.env.GITHUB_EVENT_PATH;
+          const relayUrl = (process.env.WAYLODE_RELAY_URL || "https://relay.waylode.dev").replace(/\/+$/, "");
+          const expectedRepo = process.env.EXPECTED_REPO || "bharathvbcr/GitPulse";
+
+          if (!token || !repo || !eventPath) {
+            throw new Error("Missing required GitHub Actions environment variables.");
+          }
+
+          // Pin award dispatch strictly to bharathvbcr/GitPulse.
+          if (repo !== expectedRepo) {
+            console.log(`Skipping bounty dispatch on non-canonical repository ${repo}.`);
+            process.exit(0);
+          }
+
+          if (!relayUrl.startsWith("https://")) {
+            throw new Error(`Refusing non-HTTPS relay URL: ${relayUrl}`);
+          }
+
+          const event = JSON.parse(fs.readFileSync(eventPath, "utf8"));
+
+          const TIER_LABELS = ["bounty:t1-bug", "bounty:t2-fix", "bounty:t3-feature"];
+          const MAINTAINER_PERMS = new Set(["admin", "maintain", "write"]);
+          const DCO_RE = /^Signed-off-by:\s+.+<[^>\s]+@[^>\s]+>\s*$/m;
+          const LINKED_ISSUE_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
+
+          async function ghJson(method, path, body) {
+            const res = await fetch(`https://api.github.com${path}`, {
+              method,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                ...(body ? { "Content-Type": "application/json" } : {}),
+              },
+              ...(body ? { body: JSON.stringify(body) } : {}),
+            });
+            const text = await res.text();
+            let parsed = null;
+            try {
+              parsed = text ? JSON.parse(text) : null;
+            } catch {
+              parsed = null;
+            }
+            if (!res.ok) {
+              throw new Error(`GitHub API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+            }
+            return parsed;
+          }
+
+          async function postComment(issueNumber, body) {
+            await ghJson("POST", `/repos/${repo}/issues/${issueNumber}/comments`, { body });
+          }
+
+          async function addLabel(issueNumber, label) {
+            await ghJson("POST", `/repos/${repo}/issues/${issueNumber}/labels`, { labels: [label] });
+          }
+
+          async function isMaintainer(username) {
+            if (!username) return false;
+            try {
+              const perm = await ghJson(
+                "GET",
+                `/repos/${repo}/collaborators/${encodeURIComponent(username)}/permission`,
+              );
+              return MAINTAINER_PERMS.has(perm?.permission);
+            } catch {
+              return false;
+            }
+          }
+
+          function formatAccountId(numericId) {
+            const digits = String(numericId ?? "");
+            if (!/^[0-9]{1,18}$/.test(digits)) {
+              throw new Error(`Invalid numeric GitHub account ID: ${digits}`);
+            }
+            return `gh:${digits}`;
+          }
+
+          function pickTierLabel(labels, requestedTier) {
+            if (requestedTier && TIER_LABELS.includes(requestedTier)) {
+              return requestedTier;
+            }
+            const names = new Set((labels || []).map((l) => (typeof l === "string" ? l : l.name)));
+            for (const tier of TIER_LABELS) {
+              if (names.has(tier)) return tier;
+            }
+            return null;
+          }
+
+          function extractLinkedIssues(text) {
+            const nums = new Set();
+            for (const match of String(text || "").matchAll(LINKED_ISSUE_RE)) {
+              nums.add(Number(match[1]));
+            }
+            return [...nums];
+          }
+
+          async function verifyPullRequest(pr, approverUser, failSilentIfIneligible) {
+            const reasons = [];
+            if (!pr.merged) {
+              reasons.push("Pull request must be merged before awarding a bounty.");
+            }
+
+            // Check linked issue for `bounty:eligible` or tier label.
+            const linkedNumbers = extractLinkedIssues(pr.body);
+            let linkedIssue = null;
+            let tier = pickTierLabel(pr.labels, null);
+            let eligible = (pr.labels || []).some((l) => l.name === "bounty:eligible");
+
+            for (const num of linkedNumbers) {
+              try {
+                const issue = await ghJson("GET", `/repos/${repo}/issues/${num}`);
+                const issueLabels = new Set((issue.labels || []).map((l) => l.name));
+                if (issueLabels.has("bounty:eligible") || TIER_LABELS.some((t) => issueLabels.has(t))) {
+                  linkedIssue = issue;
+                  eligible = true;
+                  if (!tier) tier = pickTierLabel(issue.labels, null);
+                  break;
+                }
+              } catch {
+                // Ignore non-existent issue references.
+              }
+            }
+
+            if (!eligible) {
+              if (failSilentIfIneligible) {
+                console.log(`PR #${pr.number} is not linked to a bounty:eligible issue; skipping.`);
+                return null;
+              }
+              reasons.push("PR must link a `bounty:eligible` issue via `Closes #<number>` (or carry `bounty:eligible`).");
+            }
+
+            // Verify DCO 1.1 Signed-off-by on every commit.
+            const commits = await ghJson("GET", `/repos/${repo}/pulls/${pr.number}/commits?per_page=100`);
+            const unsignedCommits = (commits || []).filter((c) => !DCO_RE.test(c?.commit?.message || ""));
+            if (!commits || commits.length === 0 || unsignedCommits.length > 0) {
+              reasons.push(
+                `DCO 1.1 sign-off missing on ${unsignedCommits.length || "one or more"} commit(s) (every commit requires a \`Signed-off-by:\` trailer).`,
+              );
+            }
+
+            // Verify CI check runs on the PR head SHA.
+            const checks = await ghJson(
+              "GET",
+              `/repos/${repo}/commits/${pr.head.sha}/check-runs?per_page=100`,
+            );
+            const relevantRuns = (checks?.check_runs || []).filter(
+              (run) => run.name !== "Verify bounty eligibility and dispatch OIDC-signed relay award" && run.name !== "bounty-verify",
+            );
+            const failedRuns = relevantRuns.filter(
+              (run) => run.status !== "completed" || !["success", "neutral", "skipped"].includes(run.conclusion),
+            );
+            if (relevantRuns.length === 0) {
+              reasons.push("No completed CI check runs found on the PR head commit.");
+            } else if (failedRuns.length > 0) {
+              const names = failedRuns.slice(0, 5).map((r) => `${r.name} (${r.conclusion || r.status})`).join(", ");
+              reasons.push(`Required CI checks have not all passed: ${names}.`);
+            }
+
+            // Verify at least one approving review from a maintainer who is not the PR author.
+            const reviews = await ghJson("GET", `/repos/${repo}/pulls/${pr.number}/reviews?per_page=100`);
+            const latestByUser = new Map();
+            for (const review of reviews || []) {
+              if (!review.user?.id || review.state === "COMMENTED") continue;
+              latestByUser.set(review.user.id, review);
+            }
+            let approvingMaintainer = null;
+            for (const review of latestByUser.values()) {
+              if (
+                review.state === "APPROVED" &&
+                review.user.id !== pr.user.id &&
+                (await isMaintainer(review.user.login))
+              ) {
+                approvingMaintainer = review.user;
+                break;
+              }
+            }
+            if (!approvingMaintainer) {
+              reasons.push("Requires at least one approving review from a maintainer other than the PR author.");
+            }
+
+            // Reject self-award.
+            const finalApprover = approverUser || approvingMaintainer;
+            if (finalApprover && finalApprover.id === pr.user.id) {
+              reasons.push("Self-awarding is prohibited: approving maintainer cannot match the PR author.");
+            }
+
+            if (reasons.length > 0) {
+              await postComment(
+                pr.number,
+                `### Bounty verification failed (fail-closed)\n\n${reasons.map((r) => `- ${r}`).join("\n")}\n\nNo credits were dispatched.`,
+              );
+              process.exit(1);
+            }
+
+            return {
+              targetType: "pull_request",
+              number: pr.number,
+              awardType: tier === "bounty:t3-feature" ? "pr_feature" : "pr_fix",
+              tier: tier || "bounty:t2-fix",
+              contributorId: pr.user.id,
+              approverId: finalApprover.id,
+              linkedIssueNumber: linkedIssue ? linkedIssue.number : null,
+            };
+          }
+
+          async function requestOidcToken(audience) {
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            if (!reqUrl || !reqToken) {
+              throw new Error("GitHub Actions OIDC token endpoint is unavailable (`id-token: write` required).");
+            }
+            const url = new URL(reqUrl);
+            url.searchParams.set("audience", audience);
+            const res = await fetch(url.toString(), {
+              method: "GET",
+              headers: {
+                Authorization: `Bearer ${reqToken}`,
+                Accept: "application/json",
+              },
+            });
+            if (!res.ok) {
+              throw new Error(`Failed to mint GitHub OIDC token (${res.status}): ${await res.text()}`);
+            }
+            const data = await res.json();
+            if (!data?.value) {
+              throw new Error("GitHub OIDC response did not contain a token value.");
+            }
+            return data.value;
+          }
+
+          async function dispatchAward(award) {
+            const accountId = formatAccountId(award.contributorId);
+            const approverAccountId = formatAccountId(award.approverId);
+            if (accountId === approverAccountId) {
+              throw new Error("Self-award rejected before relay dispatch.");
+            }
+
+            const idempotencyKey = `github:${repo}:${award.number}:${award.awardType}`;
+            const audience = new URL(relayUrl).origin;
+            const oidcJwt = await requestOidcToken(audience);
+
+            const res = await fetch(`${relayUrl}/v1/bounties/awards`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${oidcJwt}`,
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "Idempotency-Key": idempotencyKey,
+              },
+              body: JSON.stringify({
+                idempotency_key: idempotencyKey,
+                account_id: accountId,
+                approver_account_id: approverAccountId,
+                repository: repo,
+                target_type: award.targetType,
+                number: award.number,
+                award_type: award.awardType,
+                tier: award.tier,
+                linked_issue_number: award.linkedIssueNumber,
+              }),
+            });
+
+            const text = await res.text();
+            let reply = null;
+            try {
+              reply = text ? JSON.parse(text) : null;
+            } catch {
+              reply = null;
+            }
+
+            if (!res.ok) {
+              const reason = reply?.message || reply?.error || `HTTP ${res.status}`;
+              await postComment(
+                award.number,
+                `### Bounty dispatch refused by relay\n\n- Reason: \`${reason}\`\n- Idempotency key: \`${idempotencyKey}\`\n\nNo credits were added.`,
+              );
+              process.exit(1);
+            }
+
+            const isReplay = Boolean(reply?.idempotent_replay || reply?.status === "already_awarded");
+            await addLabel(award.number, "bounty:awarded");
+            if (award.linkedIssueNumber && award.linkedIssueNumber !== award.number) {
+              await addLabel(award.linkedIssueNumber, "bounty:awarded");
+            }
+
+            const summary = isReplay
+              ? `Idempotent no-op: bounty \`${idempotencyKey}\` was already recorded; no duplicate credits were issued.`
+              : `Awarded \`${award.tier}\` credits to \`${accountId}\` (idempotency key \`${idempotencyKey}\`).`;
+
+            await postComment(
+              award.number,
+              [
+                `### Waylode Bounty ${isReplay ? "Already Recorded" : "Awarded"}`,
+                "",
+                summary,
+                "",
+                "Credits are strictly scoped to the Manvi harness AWS Bedrock pool and sandboxed agent VMs under hard spend caps.",
+                "Sign in with GitHub in Waylode Desktop and open **Settings -> Account & Cloud -> Credits & Bounties** to view your balance and ledger.",
+              ].join("\n"),
+            );
+          }
+
+          (async () => {
+            if (eventName === "issue_comment") {
+              const comment = event.comment;
+              const issue = event.issue;
+              const actor = comment.user;
+              const parts = String(comment.body || "").trim().split(/\s+/);
+              const requestedTier = parts[2] || null;
+
+              if (!(await isMaintainer(actor?.login))) {
+                await postComment(
+                  issue.number,
+                  `### Bounty command refused\n\n@${actor?.login || "unknown"} does not have maintainer permissions on \`${repo}\`. Only repository maintainers can run \`/bounty award\`.`,
+                );
+                process.exit(1);
+              }
+
+              if (actor.id === issue.user.id) {
+                await postComment(
+                  issue.number,
+                  `### Bounty command refused\n\nSelf-awarding is prohibited: @${actor.login} cannot approve a bounty for their own issue or pull request.`,
+                );
+                process.exit(1);
+              }
+
+              let award;
+              if (issue.pull_request) {
+                const pr = await ghJson("GET", `/repos/${repo}/pulls/${issue.number}`);
+                award = await verifyPullRequest(pr, actor, false);
+                if (award && requestedTier && TIER_LABELS.includes(requestedTier)) {
+                  award.tier = requestedTier;
+                }
+              } else {
+                const tier = pickTierLabel(issue.labels, requestedTier);
+                if (!tier) {
+                  await postComment(
+                    issue.number,
+                    `### Bounty verification failed (fail-closed)\n\nAdd a bounty tier label (\`bounty:t1-bug\`, \`bounty:t2-fix\`, or \`bounty:t3-feature\`) or specify it as \`/bounty award bounty:t1-bug\` before awarding.`,
+                  );
+                  process.exit(1);
+                }
+                award = {
+                  targetType: "issue",
+                  number: issue.number,
+                  awardType: "issue_bug",
+                  tier,
+                  contributorId: issue.user.id,
+                  approverId: actor.id,
+                  linkedIssueNumber: issue.number,
+                };
+              }
+
+              if (award) {
+                await dispatchAward(award);
+              }
+            } else if (eventName === "pull_request_target") {
+              const pr = event.pull_request;
+              if (!pr?.merged) {
+                process.exit(0);
+              }
+              const award = await verifyPullRequest(pr, pr.merged_by || null, true);
+              if (award) {
+                await dispatchAward(award);
+              }
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF

@@ -1,9 +1,9 @@
 # GitPulse issue and pull-request labels.
 #
-# This file is the intended label set, kept in version control so it is
-# reviewable. It is NOT applied automatically — no workflow reads it today.
+# This file is the canonical label set, kept in version control so it is
+# reviewable and synced automatically to GitHub by `.github/workflows/sync-labels.yml`.
 #
-# To apply it by hand with the GitHub CLI:
+# To apply a label by hand with the GitHub CLI:
 #
 #   gh label create "good first issue" --color 7057ff \
 #     --description "Scoped, self-contained, and documented — a good entry point" --force
@@ -105,3 +105,28 @@
 - name: "wontfix"
   color: "ffffff"
   description: "Deliberately out of scope"
+
+# --- Bounty program -------------------------------------------------------
+- name: "bounty:eligible"
+  color: "0e8a16"
+  description: "Eligible for Waylode Early-Tester Bounty Program compute credits"
+
+- name: "bounty:t1-bug"
+  color: "1d76db"
+  description: "Tier 1 bounty — verified, reproducible bug report"
+
+- name: "bounty:t2-fix"
+  color: "5319e7"
+  description: "Tier 2 bounty — merged fix for a bounty:eligible issue"
+
+- name: "bounty:t3-feature"
+  color: "b60205"
+  description: "Tier 3 bounty — merged scoped enhancement for a bounty:eligible issue"
+
+- name: "bounty:verified"
+  color: "006b75"
+  description: "Maintainer reproduced or verified bounty claim prerequisites"
+
+- name: "bounty:awarded"
+  color: "fbca04"
+  description: "Scoped Manvi Bedrock / VM credits dispatched via Labs relay"
