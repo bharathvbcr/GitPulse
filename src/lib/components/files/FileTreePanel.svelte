@@ -43,11 +43,14 @@
   import { highlightMatches } from "../../branches/groupBranches";
   import {
     ancestorsOf,
-    buildFileTree,
-    flattenFileTree,
-    parentDirectoryRowIndex,
     type FileRow,
   } from "../../files/fileTree";
+  import { createFileTreeController } from "../../files/fileTreeController";
+  import {
+    CompactFileRows,
+    type SortOrder,
+    type StatusFilter,
+  } from "../../files/fileTreeProtocol";
   import {
     classifyExplorerPathInput,
     filterPathsByFileQuery,
@@ -80,7 +83,6 @@
     mergeListedAndStatusPaths,
     statusBadgeClass,
     statusBadgeLabel,
-    statusMatchesScope,
     statusPathKey,
     summarizeStatuses,
   } from "../../files/fileStatus";
@@ -165,9 +167,6 @@
   /** Left gutter before depth 0, and the width of one nesting level. */
   const INDENT_BASE = 6;
   const INDENT_STEP = 14;
-
-  type StatusFilter = "all" | "modified" | "staged" | "untracked" | "conflicted";
-  type SortOrder = "name-asc" | "name-desc" | "status" | "churn";
 
   // Replaced wholesale by each listing, never edited in place — a deep proxy
   // over tens of thousands of paths would buy nothing.
@@ -561,12 +560,20 @@
     }
   }
 
+  function currentListedPaths(): readonly string[] {
+    return mergeListedAndStatusPaths(
+      files,
+      effectiveStatuses.map((s) => s.path),
+    );
+  }
+
   function findExactListedFile(relativePath: string): string | null {
     if (!relativePath) return null;
-    if (listedPaths.includes(relativePath)) return relativePath;
+    const paths = currentListedPaths();
+    if (paths.includes(relativePath)) return relativePath;
     if (pathOpts.caseInsensitive) {
       const lower = relativePath.toLowerCase();
-      return listedPaths.find((candidate) => candidate.toLowerCase() === lower) ?? null;
+      return paths.find((candidate) => candidate.toLowerCase() === lower) ?? null;
     }
     return null;
   }
@@ -575,7 +582,7 @@
     const clean = relativePath.replace(/^\/+|\/+$/g, "");
     if (!clean) return null;
     const prefix = `${clean}/`;
-    const match = listedPaths.find((candidate) =>
+    const match = currentListedPaths().find((candidate) =>
       pathOpts.caseInsensitive
         ? candidate.toLowerCase().startsWith(prefix.toLowerCase())
         : candidate.startsWith(prefix),
@@ -617,12 +624,13 @@
         return;
       }
     }
-    if (selectedIndex >= 0 && selectedIndex < rows.length) {
-      rowAction(rows[selectedIndex]);
+    const activeRow = selectedIndex >= 0 && selectedIndex < treeRows.length ? treeRows.at(selectedIndex) : undefined;
+    if (activeRow) {
+      rowAction(activeRow);
       return;
     }
     const immediateQuery = parseFileQuery(query, effectiveRepoPath);
-    const immediateMatches = filterPathsByFileQuery(listedPaths, immediateQuery).paths;
+    const immediateMatches = filterPathsByFileQuery(currentListedPaths(), immediateQuery).paths;
     if (immediateMatches.length === 1) {
       if (pathIntent?.line != null) {
         requestReveal(immediateMatches[0], pathIntent.line, pathIntent.column);
@@ -630,27 +638,11 @@
       chooseFile(immediateMatches[0]);
       return;
     }
-    if (rows.length === 1) {
-      rowAction(rows[0]);
+    if (treeRows.length === 1) {
+      const onlyRow = treeRows.at(0);
+      if (onlyRow) rowAction(onlyRow);
     }
   }
-
-  // Available extensions in current repo for quick filter chips
-  let availableExts = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const file of files) {
-      const dot = file.lastIndexOf(".");
-      if (dot > 0 && dot < file.length - 1) {
-        const ext = file.slice(dot).toLowerCase();
-        counts.set(ext, (counts.get(ext) || 0) + 1);
-      }
-    }
-    return Array.from(counts.entries())
-      .filter(([_, count]) => count >= 2)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([ext]) => ext);
-  });
 
   /**
    * `force` is for a caller that knows the tree changed behind the store's
@@ -717,6 +709,7 @@
     return () => {
       inflight?.cancel();
       pathOpenGuard?.cancel();
+      treeController.dispose();
     };
   });
 
@@ -760,46 +753,50 @@
     });
   });
 
-  let listedPaths = $derived.by(() =>
-    mergeListedAndStatusPaths(
-      files,
-      effectiveStatuses.map((s) => s.path),
-    ),
-  );
-
   /**
-   * Filtering carries its own honesty flag: the path scan runs under a
-   * wall-clock budget, so a pathological pattern yields a PREFIX of the
-   * matches rather than freezing the window. A prefix rendered as if it were
-   * the whole answer is a tree that silently lies about what is in the
-   * repository, so the count and the caption both say when it happened.
+   * File tree pipeline state, computed off the main thread in a dedicated Web
+   * Worker (with an automatic synchronous fallback when `Worker` is unavailable).
+   * Only incremental patches are posted when inputs change, and compact
+   * typed-array buffers are transferred back so 100k-path updates never stall
+   * the UI thread.
    */
-  let filterResult = $derived.by(() => {
-    const scanned = filterPathsByFileQuery(listedPaths, parsedQuery);
-    let result = scanned.paths;
+  let treeRows = $state.raw<CompactFileRows>(CompactFileRows.empty());
+  let listedCount = $state(0);
+  let filteredCount = $state(0);
+  /** The scan hit its time budget; the listing below is a prefix. */
+  let filterTruncated = $state(false);
+  /** Drives the header's one fold control, which flips to Expand when true. */
+  let allCollapsed = $state(false);
+  /** Available extensions in current repo for quick filter chips. */
+  let availableExts = $state.raw<string[]>([]);
+  let workerPending = $state(false);
 
-    const pillScope =
-      statusFilter === "conflicted"
-        ? "conflict"
-        : statusFilter === "modified"
-          ? "modified"
-          : statusFilter;
-    const scope = parsedQuery.status !== "all" ? parsedQuery.status : pillScope;
-    if (scope !== "all") {
-      result = result.filter((p) => statusMatchesScope(statusMap.get(p), scope));
-    }
-
-    const ext = selectedExt ?? parsedQuery.ext;
-    if (ext) {
-      result = result.filter((p) => p.toLowerCase().endsWith(ext));
-    }
-
-    return { paths: result, truncated: scanned.truncated };
+  const treeController = createFileTreeController({
+    onResult(snapshot) {
+      treeRows = snapshot.rows;
+      listedCount = snapshot.listedCount;
+      filteredCount = snapshot.filteredCount;
+      filterTruncated = snapshot.filterTruncated;
+      allCollapsed = snapshot.allCollapsed;
+      availableExts = snapshot.availableExts;
+    },
+    onPendingChange(next) {
+      workerPending = next;
+    },
   });
 
-  let filteredPaths = $derived(filterResult.paths);
-  /** The scan hit its time budget; the listing below is a prefix. */
-  let filterTruncated = $derived(filterResult.truncated);
+  $effect(() => {
+    treeController.sync({
+      files,
+      statuses: effectiveStatuses,
+      rawQuery: debouncedQuery,
+      repoRoot: effectiveRepoPath,
+      statusFilter,
+      selectedExt,
+      collapsed,
+      sortOrder,
+    });
+  });
 
   let isFiltering = $derived(
     debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null
@@ -841,46 +838,9 @@
   // screen to explain it, so an applied filter forces the shelf open.
   let filtersOpen = $derived(filtersPinned || selectedExt !== null || sortOrder !== "name-asc");
 
-
-  // Flattened rows
-  // The tree depends only on the listing; a folder toggle re-flattens it
-  // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
-  let tree = $derived(buildFileTree(filteredPaths));
-  let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
-      isFiltering ? false : collapsed[dirPath] === true,
-    );
-    if (sortOrder === "name-asc") return flattened;
-    // Non-name sorts are flat file lists. Reset hierarchy metadata along with
-    // removing directory rows so ARIA level and ArrowLeft remain truthful.
-    const fileRows = flattened
-      .filter((row) => row.kind === "file")
-      .map((row) => ({ ...row, depth: 0 }));
-    if (sortOrder === "name-desc") {
-      return [...fileRows].reverse();
-    }
-    if (sortOrder === "status") {
-      return [...fileRows].sort((a, b) => {
-        const sA = statusMap.get(a.path)?.status_code || "zz";
-        const sB = statusMap.get(b.path)?.status_code || "zz";
-        return sA.localeCompare(sB);
-      });
-    }
-    if (sortOrder === "churn") {
-      return [...fileRows].sort((a, b) => {
-        const chA = (statusMap.get(a.path)?.additions || 0) + (statusMap.get(a.path)?.deletions || 0);
-        const chB = (statusMap.get(b.path)?.additions || 0) + (statusMap.get(b.path)?.deletions || 0);
-        return chB - chA;
-      });
-    }
-    return flattened;
-  });
-
-  /** Drives the header's one fold control, which flips to Expand when true. */
-  let allCollapsed = $derived.by(() => {
-    const dirs = rows.filter((row) => row.kind === "dir");
-    return dirs.length > 0 && dirs.every((row) => collapsed[row.path] === true);
-  });
+  let selectedRow = $derived(
+    selectedIndex >= 0 && selectedIndex < treeRows.length ? treeRows.at(selectedIndex) : undefined,
+  );
 
   function isCollapsed(dirPath: string): boolean {
     return collapsed[dirPath] === true;
@@ -896,8 +856,8 @@
 
   function collapseAll() {
     const next: Record<string, boolean> = {};
-    for (const row of rows) {
-      if (row.kind === "dir") next[row.path] = true;
+    for (const dirPath of treeRows.dirPaths()) {
+      next[dirPath] = true;
     }
     collapsed = next;
   }
@@ -950,7 +910,7 @@
   }
 
   function rowAction(row: FileRow) {
-    selectedIndex = rows.findIndex((candidate) => candidate.key === row.key);
+    selectedIndex = treeRows.findIndexByKey(row.key);
     if (row.kind === "dir") {
       toggle(row.path);
     } else {
@@ -985,7 +945,7 @@
   ) {
     event.preventDefault();
     event.stopPropagation();
-    selectedIndex = rows.findIndex((candidate) => candidate.key === row.key);
+    selectedIndex = treeRows.findIndexByKey(row.key);
     const eventAnchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const anchor = keyboardAnchor ?? eventAnchor;
     const rect = anchor?.getBoundingClientRect();
@@ -1066,16 +1026,16 @@
   }
 
   function moveTreeSelection(index: number) {
-    if (rows.length === 0) {
+    if (treeRows.length === 0) {
       selectedIndex = -1;
       return;
     }
-    selectedIndex = Math.max(0, Math.min(index, rows.length - 1));
+    selectedIndex = Math.max(0, Math.min(index, treeRows.length - 1));
     ensureVisible(selectedIndex);
   }
 
   function parentRowIndex(index: number): number {
-    return parentDirectoryRowIndex(rows, index);
+    return treeRows.parentDirectoryRowIndex(index);
   }
 
   async function copyPath(path: string) {
@@ -1103,12 +1063,13 @@
   ): Promise<string | null> {
     let typed = "";
     let refusal: string | undefined;
+    const existingPaths = withAncestors(currentListedPaths());
     for (;;) {
       const name = await askText({
         ...prompt,
         initialValue: typed,
         error: refusal,
-        validate: (value) => newPathProblem(value, parentDir, withAncestors(listedPaths)),
+        validate: (value) => newPathProblem(value, parentDir, existingPaths),
       });
       if (!name?.trim()) return null;
       if (repo !== $repoStore.currentPath) return null;
@@ -1305,10 +1266,10 @@
       !(e.target instanceof HTMLInputElement) &&
       (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) &&
       selectedIndex >= 0 &&
-      selectedIndex < rows.length
+      selectedIndex < treeRows.length
     ) {
-      const row = rows[selectedIndex];
-      openContextMenu(row, e, document.getElementById(treeItemId(row)));
+      const row = treeRows.at(selectedIndex);
+      if (row) openContextMenu(row, e, document.getElementById(treeItemId(row)));
       return;
     }
     if (e.key === "Escape") {
@@ -1339,28 +1300,32 @@
       moveTreeSelection(0);
     } else if (e.key === "End") {
       e.preventDefault();
-      moveTreeSelection(rows.length - 1);
+      moveTreeSelection(treeRows.length - 1);
     } else if (e.key === "Enter") {
-      if (selectedIndex >= 0 && selectedIndex < rows.length) {
+      if (selectedIndex >= 0 && selectedIndex < treeRows.length) {
         e.preventDefault();
-        rowAction(rows[selectedIndex]);
+        const row = treeRows.at(selectedIndex);
+        if (row) rowAction(row);
       }
     } else if (e.key === "ArrowRight") {
-      if (selectedIndex >= 0 && selectedIndex < rows.length) {
-        const row = rows[selectedIndex];
+      if (selectedIndex >= 0 && selectedIndex < treeRows.length) {
+        const row = treeRows.at(selectedIndex);
         e.preventDefault();
-        if (row.kind !== "dir") return;
+        if (!row || row.kind !== "dir") return;
         if (isCollapsed(row.path)) {
           toggle(row.path);
           return;
         }
         const childIndex = selectedIndex + 1;
-        if (rows[childIndex]?.depth === row.depth + 1) moveTreeSelection(childIndex);
+        if (childIndex < treeRows.length && treeRows.depthAt(childIndex) === row.depth + 1) {
+          moveTreeSelection(childIndex);
+        }
       }
     } else if (e.key === "ArrowLeft") {
-      if (selectedIndex >= 0 && selectedIndex < rows.length) {
-        const row = rows[selectedIndex];
+      if (selectedIndex >= 0 && selectedIndex < treeRows.length) {
+        const row = treeRows.at(selectedIndex);
         e.preventDefault();
+        if (!row) return;
         if (row.kind === "dir" && !isCollapsed(row.path)) {
           toggle(row.path);
           return;
@@ -1417,8 +1382,12 @@
 
   $effect(() => {
     const target = locatePath;
+    const currentRows = treeRows;
+    const pending = workerPending;
     if (!target) return;
-    const idx = rows.findIndex((row) => row.path === target);
+    const idx = currentRows.findIndexByPath(target);
+    // Keep the reveal armed while an async worker unfold/rebuild is in flight.
+    if (idx < 0 && pending) return;
     untrack(() => {
       if (idx < 0) {
         locatePath = null;
@@ -1451,9 +1420,9 @@
   });
 
   $effect(() => {
-    if (selectedIndex >= rows.length) {
+    if (selectedIndex >= treeRows.length) {
       untrack(() => {
-        selectedIndex = rows.length > 0 ? rows.length - 1 : -1;
+        selectedIndex = treeRows.length > 0 ? treeRows.length - 1 : -1;
       });
     }
   });
@@ -1489,11 +1458,11 @@
       <span
         class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
         title={filterTruncated
-          ? `At least ${filteredPaths.length} of ${listedPaths.length} files match — the filter stopped at its time budget, so this is a partial count`
-          : `${filteredPaths.length} of ${listedPaths.length} files shown`}
+          ? `At least ${filteredCount} of ${listedCount} files match — the filter stopped at its time budget, so this is a partial count`
+          : `${filteredCount} of ${listedCount} files shown`}
       >
-        {#if filterTruncated}≥{/if}{filteredPaths.length}{#if isFiltering}<span
-            class="text-faint">/{listedPaths.length}</span
+        {#if filterTruncated}≥{/if}{filteredCount}{#if isFiltering}<span
+            class="text-faint">/{listedCount}</span
           >{/if}
       </span>
     </div>
@@ -1844,12 +1813,10 @@
     class="flex-1 min-h-0 relative"
     role="tree"
     aria-label="Workspace files"
-    aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
-      ? treeItemId(rows[selectedIndex])
-      : undefined}
+    aria-activedescendant={selectedRow ? treeItemId(selectedRow) : undefined}
     tabindex="0"
     onfocus={() => {
-      if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
+      if (selectedIndex < 0 && treeRows.length > 0) selectedIndex = 0;
     }}
     onkeydown={handleKeydown}
   >
@@ -1863,7 +1830,7 @@
         <span class="text-textMuted">{errorMsg}</span>
         <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
       </div>
-    {:else if rows.length === 0}
+    {:else if treeRows.length === 0}
       {#if externalPathIntent}
         <EmptyState
           icon={FolderOpen}
@@ -1880,7 +1847,7 @@
     {:else}
       <div bind:this={containerEl} class="h-full">
         <VirtualList
-          items={rows}
+          itemCount={treeRows.length}
           rowHeight={ROW_HEIGHT}
           overscan={OVERSCAN}
           contentWidth
@@ -1888,10 +1855,11 @@
           scrollCue
           class="h-full"
         >
-          {#snippet row(r, index)}
+          {#snippet row(_, index)}
+            {@const r = treeRows.at(index)}
             {#if r}
               {@const isOpen = effectiveSelected === r.path}
-              {@const isCursor = rows[selectedIndex]?.key === r.key}
+              {@const isCursor = selectedIndex === index}
               {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
               {@const changeKind = classifyFileChange(status)}
               {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
@@ -1902,7 +1870,7 @@
                 draggable="true"
                 aria-selected={isOpen}
                 aria-level={r.depth + 1}
-                aria-setsize={rows.length}
+                aria-setsize={treeRows.length}
                 aria-posinset={index + 1}
                 aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
                 ondragstart={(e) => {
