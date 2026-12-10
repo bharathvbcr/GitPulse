@@ -432,7 +432,7 @@ describe("AgentInbox", () => {
     expect(html).toContain("Codex");
   });
 
-  it("renders Phone · Graft Mobile badge and 1-click Run session / Apply subtasks buttons for mobile threads", () => {
+  it("renders Phone · Waylode Mobile badge and 1-click Run session / Apply subtasks buttons for mobile threads", () => {
     const mobileKickoffThread: AgentInboxThread = {
       thread_key: "kickoff-claude-1",
       title: "Run Claude Managed Session",
@@ -486,7 +486,7 @@ describe("AgentInbox", () => {
     const kickoffHtml = render(AgentInbox, {
       props: { initialThreads: [mobileKickoffThread] },
     }).body;
-    expect(kickoffHtml).toContain("Phone · Graft Mobile");
+    expect(kickoffHtml).toContain("Phone · Waylode Mobile");
     expect(kickoffHtml).toContain('data-testid="mobile-origin-badge"');
     expect(kickoffHtml).toContain('data-testid="mobile-launch-session-btn"');
     expect(kickoffHtml).toContain("Run session");
@@ -524,7 +524,7 @@ describe("AgentInbox", () => {
     const breakdownHtml = render(AgentInbox, {
       props: { initialThreads: [mobileBreakdownThread] },
     }).body;
-    expect(breakdownHtml).toContain("Phone · Graft Mobile");
+    expect(breakdownHtml).toContain("Phone · Waylode Mobile");
     expect(breakdownHtml).toContain('data-testid="mobile-apply-subtasks-btn"');
     expect(breakdownHtml).toContain("Apply subtasks");
 
