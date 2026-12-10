@@ -62,6 +62,7 @@
     type HandoffSettings,
     type ModelOverride,
   } from "../workbench/taskHandoff";
+  import { dockCheckoutHolders, dockHoldersAsRuns } from "../workbench/dockWorktree";
   import { EFFORT_LEVELS, MAX_MODEL_ID_LEN } from "../terminal/agentDefaults";
   import type { OpenTabRef } from "../workbench/openMembership";
   import type { AgentProvider, RunKind } from "../workbench/vocabulary";
@@ -190,7 +191,14 @@
     }, CHECKOUT_IDENTITY_SETTLE_MS);
     return () => clearTimeout(timer);
   });
-  const holder = $derived(checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts));
+  const effectiveHolding = $derived.by(() => {
+    const dockRuns = dockHoldersAsRuns($dockCheckoutHolders, selected);
+    if (holding === null) return dockRuns.length > 0 ? dockRuns : null;
+    if (dockRuns.length === 0) return holding;
+    const seen = new Set(holding.map((r) => r.id));
+    return [...holding, ...dockRuns.filter((r) => !seen.has(r.id))];
+  });
+  const holder = $derived(checkoutHolder(effectiveHolding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts));
   const occupant = $derived(holder.kind === "held" ? holder.run : null);
   /**
    * A checkout that already has an agent can only take this one in a

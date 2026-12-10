@@ -113,6 +113,14 @@ export interface TerminalTab {
    * `taskLaunches.hostTabFor`). Absent means the panel's repository.
    */
   checkout?: string;
+  /** Backend Dock session id registered via `runs.prepare_dock_session`. */
+  dockSessionId?: string;
+  /** True when this tab is bound to a managed linked worktree (shows lifecycle bar). */
+  managedWorktree?: boolean;
+  /** Git branch name of this tab's managed worktree (e.g. `gitpulse/dock-claude-a1b2`). */
+  worktreeBranch?: string;
+  /** Base branch this tab's managed worktree was branched from (e.g. `main`). */
+  worktreeBaseBranch?: string;
   taskRunId?: string;
   /** Set when this tab picks an ended attempt's Claude Code conversation back up. */
   resume?: ResumeLaunch;
@@ -751,6 +759,10 @@ export function openCheckoutTab(
     name?: string | null;
     startDir?: string | null;
     initialPrompt?: string;
+    dockSessionId?: string;
+    managedWorktree?: boolean;
+    worktreeBranch?: string | null;
+    worktreeBaseBranch?: string | null;
   },
 ): { state: TabState; id: string | null } {
   const checkout = options.checkout.trim();
@@ -759,6 +771,10 @@ export function openCheckoutTab(
   }
   const tab = createTab(launcher, options.initialPrompt);
   tab.checkout = checkout;
+  if (options.dockSessionId) tab.dockSessionId = options.dockSessionId;
+  if (options.managedWorktree) tab.managedWorktree = true;
+  if (options.worktreeBranch) tab.worktreeBranch = options.worktreeBranch;
+  if (options.worktreeBaseBranch) tab.worktreeBaseBranch = options.worktreeBaseBranch;
   if (options.name) {
     const cleaned = cleanTabName(options.name, 120);
     if (cleaned) {
@@ -771,6 +787,32 @@ export function openCheckoutTab(
   return {
     state: { tabs: [...state.tabs, tab], activeId: tab.id },
     id: tab.id,
+  };
+}
+
+export function setTabDockSession(
+  state: TabState,
+  id: string,
+  meta: {
+    dockSessionId?: string;
+    managedWorktree?: boolean;
+    worktreeBranch?: string | null;
+    worktreeBaseBranch?: string | null;
+  },
+): TabState {
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) =>
+      tab.id === id
+        ? {
+            ...tab,
+            ...(meta.dockSessionId ? { dockSessionId: meta.dockSessionId } : {}),
+            ...(meta.managedWorktree !== undefined ? { managedWorktree: meta.managedWorktree } : {}),
+            ...(meta.worktreeBranch ? { worktreeBranch: meta.worktreeBranch } : {}),
+            ...(meta.worktreeBaseBranch ? { worktreeBaseBranch: meta.worktreeBaseBranch } : {}),
+          }
+        : tab,
+    ),
   };
 }
 

@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   DEFAULT_ISOLATION_POLICY,
+  DEFAULT_WORKTREE_ISOLATION_POLICY,
   auditDevcontainer,
+  effectiveWorktreeIsolation,
   isolationStore,
   loadEgressAuditLog,
   loadIsolationState,
@@ -13,6 +15,7 @@ import {
   setContainerRuntime,
   setEgressMode,
   setIsolationPosture,
+  setWorktreeIsolation,
 } from "./isolationStore";
 import type {
   BackendProbe,
@@ -232,5 +235,61 @@ describe("isolationStore", () => {
     invokeMock.mockResolvedValueOnce(logs);
     expect(await loadEgressAuditLog(25)).toEqual(logs);
     expect(get(isolationStore).egressLog).toEqual(logs);
+  });
+
+  it("tracks saved worktree isolation policy and clamps effective policy under enterprise floor", async () => {
+    expect(get(isolationStore).worktreeIsolation).toBe(DEFAULT_WORKTREE_ISOLATION_POLICY);
+    expect(effectiveWorktreeIsolation("main_checkout", null)).toBe("main_checkout");
+    expect(
+      effectiveWorktreeIsolation("main_checkout", {
+        min_posture: "contained",
+        mandatory_deny_read: [],
+        allowed_domains_cap: [],
+        allow_break_glass_devcontainer: false,
+      }),
+    ).toBe("isolate_when_busy");
+    expect(
+      effectiveWorktreeIsolation("main_checkout", {
+        min_posture: "container",
+        mandatory_deny_read: [],
+        allowed_domains_cap: [],
+        allow_break_glass_devcontainer: false,
+      }),
+    ).toBe("always_isolate");
+
+    setWorktreeIsolation("main_checkout");
+    expect(get(isolationStore).savedWorktreeIsolation).toBe("main_checkout");
+    expect(get(isolationStore).worktreeIsolation).toBe("main_checkout");
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "cmd_isolation_get_policy":
+          return { ...DEFAULT_ISOLATION_POLICY, posture: "container" };
+        case "cmd_isolation_enforce_floor":
+          return {
+            saved_policy: { ...DEFAULT_ISOLATION_POLICY, posture: "native" },
+            policy: { ...DEFAULT_ISOLATION_POLICY, posture: "container" },
+            violations: [],
+            floor: {
+              min_posture: "container",
+              mandatory_deny_read: [],
+              allowed_domains_cap: [],
+              allow_break_glass_devcontainer: false,
+            },
+            trust_level: "enterprise_enforced",
+            org_id: "acme",
+          } satisfies EnforcedIsolationPolicy;
+        case "cmd_isolation_probe_backends":
+          return [];
+        case "cmd_isolation_audit_devcontainer":
+          return null;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    await loadIsolationState("/tmp/repo");
+    expect(get(isolationStore).savedWorktreeIsolation).toBe("main_checkout");
+    expect(get(isolationStore).worktreeIsolation).toBe("always_isolate");
   });
 });

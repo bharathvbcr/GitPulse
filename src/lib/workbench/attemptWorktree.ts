@@ -32,6 +32,7 @@ import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import { plural } from "../format";
 import { isAttemptWorktree } from "./taskSessions";
+import { isManagedDockWorktreePath } from "./dockWorktree";
 import { runHoldsCheckout } from "./taskHandoff";
 import { listAllLiveRuns, type TaskRun } from "./client";
 import { liveRunIn } from "./liveRun";
@@ -41,6 +42,26 @@ import type { ProvenanceFreshness } from "../provenance/types";
 import { ATTEMPT_BRANCH_PREFIX, squashesByDefault } from "./attemptBranch";
 
 type AttemptRef = Pick<TaskRun, "id" | "cwd" | "state" | "expires_at">;
+
+/**
+ * A managed worktree reference shared by task-attempt worktrees and
+ * Terminal Dock agent worktrees.
+ */
+export interface ManagedWorktreeRef {
+  id: string;
+  cwd: string;
+  branch?: string | null;
+  baseBranch?: string | null;
+  managedWorktree?: boolean;
+}
+
+/** Live git status summary for an inline worktree lifecycle bar. */
+export interface WorktreeSummary {
+  branch: string | null;
+  baseBranch: string | null;
+  dirtyFiles: number | null;
+  head: string | null;
+}
 
 /** Which after-run actions an attempt's row offers right now. */
 export interface AttemptWorktreeOffer {
@@ -53,6 +74,20 @@ export interface AttemptWorktreeOffer {
 export function attemptWorktreeOffer(run: AttemptRef, clock: number): AttemptWorktreeOffer {
   if (runHoldsCheckout(run, clock)) return { review: false, ownWorktree: false };
   return { review: true, ownWorktree: isAttemptWorktree(run.cwd, run.id) };
+}
+
+/**
+ * Which lifecycle actions a managed Dock agent worktree offers right now.
+ * Plain shell tabs in the main checkout do not qualify as `ownWorktree`.
+ */
+export function dockWorktreeOffer(
+  ref: Pick<ManagedWorktreeRef, "id" | "cwd" | "managedWorktree">,
+): AttemptWorktreeOffer {
+  const own =
+    ref.managedWorktree === true ||
+    isManagedDockWorktreePath(ref.cwd) ||
+    (Boolean(ref.id) && isAttemptWorktree(ref.cwd, ref.id));
+  return { review: own, ownWorktree: own };
 }
 
 function options() {
@@ -149,6 +184,23 @@ export async function reviewAttemptUncommitted(run: Pick<TaskRun, "cwd">): Promi
 export async function attemptDirtyFiles(run: Pick<TaskRun, "cwd">): Promise<number | null> {
   const root = await mainCheckoutOf(run.cwd);
   return (await listingFor(root, run.cwd)).own.dirty_files;
+}
+
+/** Reads branch, base branch, head commit, and dirty file count for a managed worktree. */
+export async function readWorktreeSummary(cwd: string): Promise<WorktreeSummary> {
+  const root = await mainCheckoutOf(cwd);
+  const { main, own } = await listingFor(root, cwd);
+  return {
+    branch: own.branch,
+    baseBranch: main?.branch ?? null,
+    dirtyFiles: own.dirty_files,
+    head: own.head ?? null,
+  };
+}
+
+/** Opens a managed Dock worktree's uncommitted changes in the repository view. */
+export async function reviewDockWorktree(ref: Pick<ManagedWorktreeRef, "cwd">): Promise<void> {
+  await reviewAttemptUncommitted({ cwd: ref.cwd });
 }
 
 /** What opening an attempt's committed range left the repository view showing. */
@@ -312,9 +364,25 @@ async function askHowToMerge(question: { branch: string; target: string; detail:
  * showed is what the host holds the merge to.
  */
 export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedTip?: string } = {}): Promise<WorktreeActionResult> {
-  const root = await mainCheckoutOf(run.cwd);
+  return mergeWorktreeAtPath(run.cwd, options);
+}
+
+/**
+ * Merges a managed Dock agent worktree into the repository's main checkout
+ * branch and removes the worktree, reusing the exact same merge-and-teardown
+ * flow as task-attempt worktrees.
+ */
+export async function mergeDockWorktree(
+  ref: Pick<ManagedWorktreeRef, "cwd">,
+  options: { expectedTip?: string } = {},
+): Promise<WorktreeActionResult> {
+  return mergeWorktreeAtPath(ref.cwd, options);
+}
+
+async function mergeWorktreeAtPath(cwd: string, options: { expectedTip?: string } = {}): Promise<WorktreeActionResult> {
+  const root = await mainCheckoutOf(cwd);
   const known = await repoStore.targetForPath(root, { open: false });
-  const { main, own } = await listingFor(root, run.cwd);
+  const { main, own } = await listingFor(root, cwd);
   if (!own.branch) throw new Error("This worktree is not on a branch, so there is nothing to merge.");
   if (options.expectedTip !== undefined && own.head !== options.expectedTip) {
     throw new Error(`The worktree moved to ${own.head.slice(0, 8)} after ${options.expectedTip.slice(0, 12)} was approved, so it is not landed. Review the new commits.`);
@@ -324,14 +392,14 @@ export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedT
   const squash = await askHowToMerge({
     branch: own.branch,
     target,
-    detail: `${own.branch} into ${target} in ${root}, then removes the worktree at ${run.cwd} and its branch. ${changesClause(own.dirty_files)}`,
+    detail: `${own.branch} into ${target} in ${root}, then removes the worktree at ${cwd} and its branch. ${changesClause(own.dirty_files)}`,
     destructive: (own.dirty_files ?? 0) > 0,
   });
   if (squash === null) return null;
-  if (!(await repoStore.trustRepo(run.cwd))) return null;
+  if (!(await repoStore.trustRepo(cwd))) return null;
   const mutationTarget = await mainCheckoutTarget(root, known);
-  const merged = await mergeAndTeardown(mutationTarget, run.cwd, target, options.expectedTip ?? own.head, squash);
-  if (merged.worktree_removed) await closeStranded(run.cwd);
+  const merged = await mergeAndTeardown(mutationTarget, cwd, target, options.expectedTip ?? own.head, squash);
+  if (merged.worktree_removed) await closeStranded(cwd);
   const parts = [mergedSentence(merged, squash)];
   if (merged.worktree_removed && !merged.branch_deleted) parts.push(`The branch ${merged.merged_branch} was kept: ${merged.branch_error ?? "no reason was given"}`);
   if (merged.cleanup_error) parts.push(merged.cleanup_error);
@@ -654,23 +722,35 @@ export async function mergeVerifiedAttempt(run: AttemptRef, expectedHead: string
  * never forces the branch: one with commits nothing merged is kept and said.
  */
 export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeActionResult> {
-  const root = await mainCheckoutOf(run.cwd);
+  return discardWorktreeAtPath(run.cwd);
+}
+
+/**
+ * Discards a managed Dock agent worktree, requiring confirmation whenever the
+ * worktree contains uncommitted changes or unmerged commits.
+ */
+export async function discardDockWorktree(ref: Pick<ManagedWorktreeRef, "cwd">): Promise<WorktreeActionResult> {
+  return discardWorktreeAtPath(ref.cwd);
+}
+
+async function discardWorktreeAtPath(cwd: string): Promise<WorktreeActionResult> {
+  const root = await mainCheckoutOf(cwd);
   const known = await repoStore.targetForPath(root, { open: false });
-  const { own } = await listingFor(root, run.cwd);
+  const { own } = await listingFor(root, cwd);
   const dirty = own.dirty_files;
   const approved = await askConfirm({
     title: "Discard this worktree?",
-    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
+    message: `Removes the worktree at ${cwd}. ${changesClause(dirty)}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
     confirmLabel: dirty !== null && dirty > 0 ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
     destructive: true,
   });
   if (!approved) return null;
-  if (!(await repoStore.trustRepo(run.cwd))) return null;
+  if (!(await repoStore.trustRepo(cwd))) return null;
   const force = dirty !== null && dirty > 0;
   const mutationTarget = await mainCheckoutTarget(root, known);
-  const removed = await repoStore.removeWorktree(run.cwd, force, mutationTarget, true);
+  const removed = await repoStore.removeWorktree(cwd, force, mutationTarget, true);
   if (!removed.ok) throw failureOf(removed);
-  await closeStranded(run.cwd);
+  await closeStranded(cwd);
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
   if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
@@ -681,4 +761,47 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
     parts.push(`Its branch ${own.branch} was kept.`);
   }
   return { message: parts.join(" "), worktreeRemoved: true };
+}
+
+/**
+ * Prompts the user when closing a Dock tab bound to a managed worktree with
+ * uncommitted edits or unmerged commits, allowing them to keep, merge, or
+ * discard the worktree (or cancel closing the tab).
+ */
+export async function confirmCloseManagedWorktree(
+  ref: Pick<ManagedWorktreeRef, "cwd" | "branch" | "baseBranch">,
+): Promise<"keep" | "merge" | "discard" | "cancel"> {
+  let summary: WorktreeSummary;
+  try {
+    summary = await readWorktreeSummary(ref.cwd);
+  } catch {
+    return "keep";
+  }
+  const dirty = summary.dirtyFiles ?? 0;
+  if (dirty === 0) {
+    return "keep";
+  }
+  const branchLabel = summary.branch ?? ref.branch ?? "this worktree";
+  const targetLabel = summary.baseBranch ?? ref.baseBranch ?? "main";
+  const first = await askChoice({
+    title: "Keep, merge, or discard worktree?",
+    message: `Worktree ${branchLabel} has ${plural(dirty, "uncommitted file")}. Keep it on disk for later, or choose Merge / Discard.`,
+    confirmLabel: "Keep worktree",
+    alternateLabel: "Merge or Discard…",
+    cancelLabel: "Cancel",
+  });
+  if (first === null) return "cancel";
+  if (first === "confirm") return "keep";
+
+  const second = await askChoice({
+    title: `Merge or discard ${branchLabel}?`,
+    message: `Merge ${branchLabel} into ${targetLabel}, or permanently discard ${plural(dirty, "uncommitted file")} and remove the worktree.`,
+    confirmLabel: `Merge into ${targetLabel}`,
+    alternateLabel: `Discard ${plural(dirty, "file")}`,
+    cancelLabel: "Cancel",
+    destructive: true,
+  });
+  if (second === "confirm") return "merge";
+  if (second === "alternate") return "discard";
+  return "cancel";
 }

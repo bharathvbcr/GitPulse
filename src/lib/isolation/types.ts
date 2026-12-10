@@ -4,6 +4,8 @@
 
 export type IsolationPosture = "native" | "contained" | "container";
 
+export type WorktreeIsolationPolicy = "always_isolate" | "isolate_when_busy" | "main_checkout";
+
 export type FloorTrustLevel = "none" | "local_advisory" | "enterprise_enforced";
 
 export type SandboxOwner =

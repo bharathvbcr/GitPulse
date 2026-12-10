@@ -4,6 +4,21 @@
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
+  import WorktreeLifecycleBar from "./WorktreeLifecycleBar.svelte";
+  import {
+    displayWorktreeBranch,
+    isDockAgentLauncher,
+    isManagedDockWorktreePath,
+    prepareDockSession,
+    reconcileOrphanedDockWorktrees,
+    releaseDockSession,
+  } from "../workbench/dockWorktree";
+  import {
+    confirmCloseManagedWorktree,
+    discardDockWorktree,
+    mergeDockWorktree,
+  } from "../workbench/attemptWorktree";
+  import { formatError } from "../ui/formatError";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -256,6 +271,7 @@
     isHandoffCapableLauncher,
     openAttachedChildTab,
     openCheckoutTab,
+    setTabDockSession,
     openTab,
     sanitizeWorktreeSlug,
     tabFor,
@@ -2360,7 +2376,7 @@
     );
   }
 
-  function openAgentShellPairPreset() {
+  async function openAgentShellPairPreset() {
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
@@ -2373,12 +2389,17 @@
     }
     showShell();
     const dir = activeTab?.launcher === "shell" ? (activeTab.startDir ?? null) : null;
-    const afterAgent = openTab(tabState, agentKind);
-    const agentId = afterAgent.activeId;
-    const afterShell = openTab(afterAgent, "shell");
-    const shellId = afterShell.activeId;
-    if (!agentId || !shellId || agentId === shellId) return;
-    const nextState = dir ? setTabStartDir(afterShell, shellId, dir) : afterShell;
+    const agentId = await openDockAgentTab(agentKind);
+    if (!agentId) return;
+    const agentTab = tabState.tabs.find((t) => t.id === agentId);
+    const afterShell = agentTab?.checkout
+      ? openCheckoutTab(tabState, "shell", { checkout: agentTab.checkout, startDir: dir })
+      : { state: openTab(tabState, "shell"), id: null as string | null };
+    const shellId = afterShell.id ?? afterShell.state.activeId;
+    if (!shellId || agentId === shellId) return;
+    const nextState = !agentTab?.checkout && dir
+      ? setTabStartDir(afterShell.state, shellId, dir)
+      : afterShell.state;
     focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, agentId, shellId, "row", "after", 0.5);
@@ -2388,7 +2409,7 @@
     );
   }
 
-  function openAgentDiffPreset() {
+  async function openAgentDiffPreset() {
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
@@ -2400,10 +2421,14 @@
       return;
     }
     showShell();
-    const afterAgent = openTab(tabState, agentKind);
-    const agentId = afterAgent.activeId;
+    const agentId = await openDockAgentTab(agentKind);
     if (!agentId) return;
-    const afterFile = openFileTab(afterAgent, { reuseExisting: false, focus: false });
+    const agentTab = tabState.tabs.find((t) => t.id === agentId);
+    const afterFile = openFileTab(tabState, {
+      checkout: agentTab?.checkout,
+      reuseExisting: false,
+      focus: false,
+    });
     const fileId = afterFile.id;
     if (!fileId || fileId === agentId) return;
     focusTabStrip = false;
@@ -2416,7 +2441,7 @@
     );
   }
 
-  function openPairSplit() {
+  async function openPairSplit() {
     launcherMenuOpen = false;
     if (!repoPath) return;
     if (
@@ -2427,21 +2452,19 @@
       return;
     }
     showShell();
-    const afterFirst = openTab(tabState, "claude");
-    const firstId = afterFirst.activeId;
-    const afterSecond = openTab(afterFirst, "agy");
-    const secondId = afterSecond.activeId;
+    const firstId = await openDockAgentTab("claude");
+    const secondId = await openDockAgentTab("agy");
     if (!firstId || !secondId || firstId === secondId) return;
     focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, tree, { activePaneId: firstId }),
-      activateTab(afterSecond, firstId),
+      activateTab(tabState, firstId),
     );
   }
 
-  function openFullStackPreset() {
+  async function openFullStackPreset() {
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
@@ -2455,12 +2478,15 @@
       return;
     }
     showShell();
-    const afterAgent = openTab(tabState, agentKind);
-    const agentId = afterAgent.activeId;
-    const afterShell = openTab(afterAgent, "shell");
-    const shellId = afterShell.activeId;
-    if (!agentId || !shellId || agentId === shellId) return;
-    let nextState = afterShell;
+    const agentId = await openDockAgentTab(agentKind);
+    if (!agentId) return;
+    const agentTab = tabState.tabs.find((t) => t.id === agentId);
+    const afterShell = agentTab?.checkout
+      ? openCheckoutTab(tabState, "shell", { checkout: agentTab.checkout })
+      : { state: openTab(tabState, "shell"), id: null as string | null };
+    const shellId = afterShell.id ?? afterShell.state.activeId;
+    if (!shellId || agentId === shellId) return;
+    let nextState = afterShell.state;
     let tree = splitPane(null, agentId, shellId, "row", "after", 0.5);
     if (withBrowser) {
       const openedBrowser = openBrowserTab(nextState, undefined);
@@ -2562,6 +2588,8 @@
       const openedAgent = openCheckoutTab(tabState, agentKind, {
         checkout: checkoutPath,
         name: `${launcherLabel(agentKind)} · ${slug}`,
+        managedWorktree: true,
+        worktreeBranch: newBranch,
       });
       if (!openedAgent.id) {
         sessionError = capacityTitleFor(agentKind);
@@ -2870,10 +2898,100 @@
   }
 
   /**
+   * Opens a Dock agent tab routed through the Rust workbench worktree
+   * provisioner (`runs.prepare_dock_session`), respecting the configured
+   * `Worktree isolation` policy, enterprise floor, and checkout-holder locks.
+   */
+  async function openDockAgentTab(
+    launcher: SessionKind,
+    opts: {
+      initialPrompt?: string;
+      autoWake?: boolean;
+      resume?: ResumeLaunch;
+      customName?: string;
+      purpose?: "commit";
+      permissionMode?: PermissionMode;
+      forceWorktree?: boolean;
+    } = {},
+  ): Promise<string | null> {
+    const baseRepo = repoPath;
+    if (!baseRepo || !canCreateKind(launcher)) return null;
+    if (!isDockAgentLauncher(launcher) || opts.resume) {
+      return newTab(
+        launcher,
+        opts.initialPrompt,
+        opts.autoWake ?? false,
+        opts.resume,
+        opts.customName,
+        opts.purpose,
+        opts.permissionMode,
+      );
+    }
+    let prepared;
+    try {
+      prepared = await prepareDockSession({
+        provider: launcher,
+        repoPath: baseRepo,
+        forceWorktree: opts.forceWorktree,
+      });
+    } catch (cause) {
+      sessionError = `Couldn't prepare isolated worktree: ${formatError(cause)}`;
+      return null;
+    }
+    if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) {
+      void releaseDockSession({ id: prepared.id });
+      return null;
+    }
+    if (prepared.managed_worktree) {
+      focusTabStrip = false;
+      const branchLabel = displayWorktreeBranch(prepared.branch);
+      const opened = openCheckoutTab(tabState, launcher, {
+        checkout: prepared.cwd,
+        initialPrompt: opts.initialPrompt,
+        name: opts.customName ?? `${launcherLabel(launcher)} · ${branchLabel}`,
+        dockSessionId: prepared.id,
+        managedWorktree: true,
+        worktreeBranch: prepared.branch,
+        worktreeBaseBranch: prepared.base_branch,
+      });
+      if (!opened.id) {
+        void releaseDockSession({ id: prepared.id });
+        return null;
+      }
+      tabState = opened.state;
+      if (opts.autoWake) tabState = setTabAutoWake(tabState, opened.id, true);
+      if (opts.purpose) tabState = setTabPurpose(tabState, opened.id, opts.purpose);
+      if (opts.permissionMode) tabState = setTabPermissionMode(tabState, opened.id, opts.permissionMode);
+      return opened.id;
+    }
+    const createdId = newTab(
+      launcher,
+      opts.initialPrompt,
+      opts.autoWake ?? false,
+      opts.resume,
+      opts.customName,
+      opts.purpose,
+      opts.permissionMode,
+    );
+    if (!createdId) {
+      void releaseDockSession({ id: prepared.id });
+      return null;
+    }
+    tabState = setTabDockSession(tabState, createdId, {
+      dockSessionId: prepared.id,
+      managedWorktree: false,
+      worktreeBranch: prepared.branch,
+      worktreeBaseBranch: prepared.base_branch,
+    });
+    return createdId;
+  }
+
+  /**
    * A new tab from the toolbar, the chord, or a split. A shell opens where the
    * shell beside it is working, as every terminal does — but only inside this
    * repository, which is the only place a session may start. An agent CLI
-   * treats its working directory as the project root, so it keeps the root.
+   * routes through `openDockAgentTab` so worktree isolation policy and
+   * checkout-holder locks apply consistently.
    */
   async function openBeside(launcher: TabKind): Promise<boolean> {
     if (!repoPath || !canCreateKind(launcher)) return false;
@@ -2883,6 +3001,10 @@
       if (!opened.id) return false;
       tabState = opened.state;
       return true;
+    }
+    if (isDockAgentLauncher(launcher)) {
+      const createdId = await openDockAgentTab(launcher);
+      return Boolean(createdId);
     }
     const fromId = tabState.activeId;
     // An unreadable context offers no directory, so the tab starts at the root.
@@ -2953,6 +3075,17 @@
     if (closing.has(id)) return "declined";
     closing.add(id);
     try {
+      const targetTab = tabState.tabs.find((candidate) => candidate.id === id);
+      let worktreeDisposition: "keep" | "merge" | "discard" = "keep";
+      if (targetTab?.managedWorktree && targetTab.checkout) {
+        const answer = await confirmCloseManagedWorktree({
+          cwd: targetTab.checkout,
+          branch: targetTab.worktreeBranch,
+          baseBranch: targetTab.worktreeBaseBranch,
+        });
+        if (answer === "cancel") return "declined";
+        worktreeDisposition = answer;
+      }
       if (!(await confirmClose(id))) return "declined";
       // Close ends the process here, explicitly. Dropping the tab only
       // unmounts it, and an unmount keeps whatever is still running.
@@ -2975,6 +3108,22 @@
         }
         sessionError = describeError(error, "terminal");
         return "failed";
+      }
+      if (targetTab?.dockSessionId) {
+        await releaseDockSession({ id: targetTab.dockSessionId });
+      }
+      if (targetTab?.managedWorktree && targetTab.checkout && worktreeDisposition !== "keep") {
+        try {
+          if (worktreeDisposition === "merge") {
+            const res = await mergeDockWorktree({ cwd: targetTab.checkout });
+            if (res) toastStore.success(res.message);
+          } else if (worktreeDisposition === "discard") {
+            const res = await discardDockWorktree({ cwd: targetTab.checkout });
+            if (res) toastStore.info(res.message);
+          }
+        } catch (cause) {
+          toastStore.error(formatError(cause));
+        }
       }
       if (tabState.tabs.some((candidate) => candidate.id === id)) dropTab(id);
       return "closed";
@@ -3042,30 +3191,91 @@
         claimed.complete(err);
         return;
       }
-      const createdId = newTab(
-        claimed.launcher,
-        claimed.prompt,
-        claimed.autoWake === true,
-        claimed.resume,
-        claimed.name,
-        claimed.purpose,
-        claimed.permissionMode,
-      );
-      // Only a prompt-carrying launch is an AGENT session; a plain shell
-      // started from the palette must not appear in the agent list that
-      // Coverage's "View agent session" reads.
-      const agent = isPromptLauncher(claimed.launcher) ? claimed.launcher : null;
-      if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined)) terminalLaunchRequests.remember({
-        id: createdId, repoPath: claimed.repoPath, launcher: agent, status: "starting",
-        reveal() {
-          showShell();
-          selectTab(createdId);
-          void tick().then(() => revealTab(createdId));
-        },
-      });
-      claimed.complete(createdId ? undefined : capacityTitleFor(claimed.launcher));
+      void (async () => {
+        const createdId = await openDockAgentTab(claimed.launcher, {
+          initialPrompt: claimed.prompt,
+          autoWake: claimed.autoWake === true,
+          resume: claimed.resume,
+          customName: claimed.name,
+          purpose: claimed.purpose,
+          permissionMode: claimed.permissionMode,
+        });
+        // Only a prompt-carrying launch is an AGENT session; a plain shell
+        // started from the palette must not appear in the agent list that
+        // Coverage's "View agent session" reads.
+        const agent = isPromptLauncher(claimed.launcher) ? claimed.launcher : null;
+        if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined)) terminalLaunchRequests.remember({
+          id: createdId, repoPath: claimed.repoPath, launcher: agent, status: "starting",
+          reveal() {
+            showShell();
+            selectTab(createdId);
+            void tick().then(() => revealTab(createdId));
+          },
+        });
+        claimed.complete(createdId ? undefined : capacityTitleFor(claimed.launcher));
+      })();
     });
   });
+
+  // Reconcile orphaned managed Dock worktrees (`.gitpulse/worktrees/dock-*`)
+  // on startup once the Dock opens for a repository.
+  $effect(() => {
+    const here = repoPath;
+    if (!visible || !here) return;
+    const activeCheckouts = tabState.tabs
+      .map((t) => t.checkout)
+      .filter((c): c is string => Boolean(c));
+    untrack(() => {
+      void reconcileOrphanedDockWorktrees(here, activeCheckouts);
+    });
+  });
+
+  const activeManagedWorktree = $derived.by(() => {
+    if (mode !== "shell" || !activeTab || !activeTab.checkout) return null;
+    const isManaged =
+      activeTab.managedWorktree === true ||
+      isManagedDockWorktreePath(activeTab.checkout);
+    if (!isManaged) return null;
+    if (activeTab.launcher === "shell" && !activeTab.managedWorktree) return null;
+    return {
+      tabId: activeTab.id,
+      dockSessionId: activeTab.dockSessionId ?? null,
+      cwd: activeTab.checkout,
+      branch: activeTab.worktreeBranch ?? null,
+      baseBranch: activeTab.worktreeBaseBranch ?? null,
+    };
+  });
+
+  function openManagedWorktreeDiffSplit(tabId: string, checkoutPath: string) {
+    const openedFile = openFileTab(tabState, {
+      checkout: checkoutPath,
+      reuseExisting: false,
+      focus: false,
+    });
+    if (!openedFile.id || openedFile.id === tabId) return;
+    focusTabStrip = false;
+    zoomedPaneId = null;
+    startFollowing(openedFile.id);
+    const tree = splitPane(null, tabId, openedFile.id, "row", "after", 0.5);
+    applyGroupsAndCoLocate(
+      upsertSplitGroup(splitGroups, tree, { activePaneId: tabId }),
+      activateTab(openedFile.state, tabId),
+    );
+  }
+
+  async function finalizeRemovedWorktreeTab(tabId: string, dockSessionId: string | null) {
+    if (dockSessionId) {
+      await releaseDockSession({ id: dockSessionId });
+    }
+    try {
+      await sessions[tabId]?.close("tab_close");
+    } catch {
+      // Session may already have exited before removal.
+    }
+    if (tabState.tabs.some((candidate) => candidate.id === tabId)) {
+      dropTab(tabId);
+    }
+  }
 
   // Publishes the sessions text can go to, for the Send label in file viewers
   // outside this panel (`recipient.ts`). Liveness comes from `tabStatuses`,
@@ -3198,6 +3408,10 @@
    * that waits to be asked.
    */
   function dropTab(id: string, keepRequest = false) {
+    const droppedTab = tabState.tabs.find((candidate) => candidate.id === id);
+    if (droppedTab?.dockSessionId) {
+      void releaseDockSession({ id: droppedTab.dockSessionId });
+    }
     terminalLaunchRequests.forget(id);
     forgetEndedTail(id);
     scrollbackSnapshots.forget(id);
@@ -5712,7 +5926,7 @@
             onkeydown={handleTabKey}
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            {#if tab.managedWorktree}<span aria-hidden="true" data-testid="terminal-tab-worktree-dot" class="inline-block w-1.5 h-1.5 rounded-full bg-success mr-1.5 align-[1px]" title="Isolated worktree active"></span>{/if}<LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button
@@ -7694,6 +7908,16 @@
         {/if}
       </div>
     </div>
+
+    {#if activeManagedWorktree}
+      <WorktreeLifecycleBar
+        worktreePath={activeManagedWorktree.cwd}
+        branch={activeManagedWorktree.branch}
+        baseBranch={activeManagedWorktree.baseBranch}
+        onReviewDiff={() => openManagedWorktreeDiffSplit(activeManagedWorktree.tabId, activeManagedWorktree.cwd)}
+        onWorktreeRemoved={() => finalizeRemovedWorktreeTab(activeManagedWorktree.tabId, activeManagedWorktree.dockSessionId)}
+      />
+    {/if}
 
     <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
       {#if explorerSidebarOpen && repoPath}
