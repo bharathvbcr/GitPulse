@@ -1922,7 +1922,7 @@ pub fn dependencies_at_rung(
     at_rung_query(
         AtRungQuery {
             repo_path,
-            label: "file_path",
+            label: "target",
             query: file_path,
             token_budget,
             min_rung,
