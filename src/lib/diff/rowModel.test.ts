@@ -16,7 +16,7 @@ import {
   TONE_NONE,
   type SplitCodeRow,
 } from "./rowModel";
-import { annotateRange, parseUnifiedDiff } from "./wordDiff";
+import { annotateRange, parseUnifiedDiff } from "@waylode/core/diff";
 
 const diff = (...body: string[]) =>
   parseUnifiedDiff(

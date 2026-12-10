@@ -18,7 +18,7 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseUnifiedDiff, type AnnotatedDiffLine } from "./wordDiff";
+import { parseUnifiedDiff, type AnnotatedDiffLine } from "@waylode/core/diff";
 import {
   buildFilePatchForHunk,
   buildFilePatchFromLines,

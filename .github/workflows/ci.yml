@@ -187,6 +187,7 @@ jobs:
           bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
           bun --cwd packages/waylode-core test
+          bun x vitest run scripts/plane-parity-contract.test.ts
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         if: ${{ !cancelled() }}

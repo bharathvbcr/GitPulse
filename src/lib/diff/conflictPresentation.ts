@@ -1,4 +1,4 @@
-import { computeWordDiff, type DiffSegment } from "./wordDiff";
+import { computeWordDiff, type DiffSegment } from "@waylode/core/diff";
 
 export interface ConflictComparisonRow { ours: DiffSegment[]; theirs: DiffSegment[] }
 /** Highlight small blocks. Large blocks retain their complete text in a plain
