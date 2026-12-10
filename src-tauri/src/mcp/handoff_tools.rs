@@ -15,11 +15,10 @@ use crate::workbench::intake;
 use serde_json::{json, Value};
 use std::path::Path;
 
-fn gate(repo_path: &str, from_peer: &str) -> Result<(), String> {
-    crate::repository_trust::require(Path::new(repo_path)).map_err(CommandError::into_message)?;
-    crate::harness::guard_command(repo_path, &["git", "worktree", "list"])?;
-    agent_bus::require_agent_sender(from_peer).map_err(CommandError::into_message)?;
-    Ok(())
+fn gate(repo_path: &str, from_peer: &str) -> Result<a2a::VerifiedActor, String> {
+    let verified = a2a::require_trusted_caller(repo_path, from_peer)?;
+    agent_bus::require_agent_sender(verified.as_str()).map_err(CommandError::into_message)?;
+    Ok(verified)
 }
 
 fn repo_root_of(repo_path: &str) -> String {
@@ -101,8 +100,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         .map_err(CommandError::into_message)?;
     let agent = p.origin == MessageOrigin::Agent;
     if agent {
-        gate(&p.repo_path, &p.from_peer)?;
-        a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+        let _verified = gate(&p.repo_path, &p.from_peer)?;
     }
     let acceptance: Vec<String> = p
         .acceptance
@@ -357,8 +355,7 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
     open_repo(&a.repo_path)?;
     let id = required_text(&a.handoff_id, "handoff_id", action)?;
     let actor = actor_of(a, action)?;
-    agent_bus::require_agent_sender(&actor).map_err(CommandError::into_message)?;
-    a2a::require_caller_is(&a.repo_path, &actor)?;
+    let _verified = gate(&a.repo_path, &actor)?;
     let next = match action {
         "accept" => HandoffStatus::Accepted,
         "decline" => HandoffStatus::Declined,
@@ -489,8 +486,7 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
 /// record then moves to the status the result reports (a record already past it stays, and
 /// `record_note` says so); a verified done or a cancellation drops the snapshot ref.
 pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
-    gate(&p.repo_path, &p.from_peer)?;
-    a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+    let _verified = gate(&p.repo_path, &p.from_peer)?;
     handoff::validate_handoff_id(&p.handoff_id)?;
     let status = p.status;
     let envelope = ResultEnvelope {
