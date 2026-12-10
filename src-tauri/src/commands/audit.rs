@@ -361,13 +361,23 @@ pub async fn cmd_worktree_task(
 /// call is bounded by the catch-up budget however a phase stalls, and repeated
 /// calls inside a minute share one pass.
 #[tauri::command(async)]
-pub async fn cmd_catch_up(repo_path: String) -> Result<crate::ingest::CatchUp, IpcError> {
+pub async fn cmd_catch_up(
+    repo_path: String,
+    force: Option<bool>,
+) -> Result<crate::ingest::CatchUp, IpcError> {
+    let force = force.unwrap_or(false);
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
+        let repo_str = repo.to_string_lossy();
         // Resolving the repository's family happens inside the pass's budget,
-        // and a pass that finished moments ago answers for this one: the app
-        // asks on every repository change.
-        Ok(crate::ingest::catch_up_coalesced(&repo.to_string_lossy()))
+        // and a pass that finished moments ago answers for this one unless
+        // `force` is set (manual refresh), in which case an in-flight pass is
+        // still joined.
+        Ok(if force {
+            crate::ingest::catch_up_coalesced_forced(&repo_str)
+        } else {
+            crate::ingest::catch_up_coalesced(&repo_str)
+        })
     })
     .await
 }

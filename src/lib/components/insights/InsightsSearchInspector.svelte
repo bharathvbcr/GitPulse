@@ -9,6 +9,7 @@
     type McpInspectorSnapshot,
     type TranscriptFtsHit,
   } from "../../insights/searchInspector";
+  import { harnessStore } from "../../stores/harnessStore";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
@@ -20,6 +21,7 @@
   // FTS5 search state
   let query = $state("");
   let ftsLoading = $state(false);
+  let ftsRefreshing = $state(false);
   let ftsError = $state<string | null>(null);
   let hits = $state<TranscriptFtsHit[]>([]);
   let hasSearched = $state(false);
@@ -52,6 +54,34 @@
       ftsError = formatError(err);
     } finally {
       ftsLoading = false;
+    }
+  }
+
+  /**
+   * Runs a forced catch-up pass on demand so newly completed agent turns are
+   * indexed immediately without waiting for the 60-second coalescing interval.
+   */
+  async function handleFtsRefresh() {
+    const repo = $currentRepoPath;
+    if (!repo || ftsRefreshing) return;
+    ftsRefreshing = true;
+    ftsError = null;
+    try {
+      const summary = await harnessStore.catchUp(repo, true);
+      if ($currentRepoPath !== repo) return;
+      const errorText = summary?.error || (summary === null ? $harnessStore.catchUp?.error : "");
+      if (errorText) {
+        ftsError = errorText;
+      }
+      if (query.trim()) {
+        hits = await searchTranscriptFts(repo, query.trim(), 30);
+        hasSearched = true;
+      }
+    } catch (err) {
+      if ($currentRepoPath !== repo) return;
+      ftsError = formatError(err);
+    } finally {
+      ftsRefreshing = false;
     }
   }
 
@@ -112,11 +142,23 @@
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        disabled={ftsLoading || !$currentRepoPath || !query.trim()}
+        disabled={ftsLoading || ftsRefreshing || !$currentRepoPath || !query.trim()}
         data-testid="fts-search-btn"
       >
         <Search size={11} />
         <span>{ftsLoading ? "Searching…" : "Search"}</span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={ftsRefreshing || ftsLoading || !$currentRepoPath}
+        onclick={() => void handleFtsRefresh()}
+        title="Run a fresh catch-up pass to index recent agent sessions"
+        data-testid="fts-refresh-btn"
+      >
+        <RefreshCw size={11} class={ftsRefreshing ? "animate-spin" : ""} />
+        <span>{ftsRefreshing ? "Refreshing…" : "Refresh"}</span>
       </button>
     </form>
 

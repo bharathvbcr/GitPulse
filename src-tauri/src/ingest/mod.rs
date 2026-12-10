@@ -1963,14 +1963,26 @@ pub fn catch_up_into_bounded(
 /// pass on its own interval. The repository's address — a `git worktree list`
 /// and the sibling-ledger consolidation — is resolved inside the budget too.
 pub fn catch_up_coalesced(repo_path: &str) -> CatchUp {
-    catch_up_through(flight::gate(), repo_path)
+    catch_up_through_with_force(flight::gate(), repo_path, false)
 }
 
-/// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
-/// without waiting out the process-wide gate's intervals.
-fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
-    let repo = repo_path.to_string();
-    gate.run(repo_path, CATCH_UP_DEADLINE, move |budget, progress| {
+/// Like [`catch_up_coalesced`], but bypasses the completed-pass interval when
+/// no pass is currently running (for explicit user-initiated refreshes) while
+/// still joining any in-flight pass and respecting [`CATCH_UP_DEADLINE`].
+pub fn catch_up_coalesced_forced(repo_path: &str) -> CatchUp {
+    catch_up_through_with_force(flight::gate(), repo_path, true)
+}
+
+/// Schedules a bounded, coalesced catch-up pass asynchronously on a background
+/// worker without waiting for completion. Returns `true` when a new pass was
+/// started, or `false` when one is already in flight or inside the gate
+/// interval.
+pub fn trigger_catch_up_coalesced(repo_path: &str) -> bool {
+    trigger_catch_up_through(flight::gate(), repo_path)
+}
+
+fn catch_up_work(repo: String) -> impl FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static {
+    move |budget, progress| {
         progress.enter(Phase::Resolving);
         match ledger::bindings::repository_address(&repo) {
             Ok(address) => catch_up_with(&address.anchor, &address.worktree, budget, progress),
@@ -1979,7 +1991,31 @@ fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
                 ..CatchUp::default()
             },
         }
-    })
+    }
+}
+
+/// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
+/// without waiting out the process-wide gate's intervals.
+#[cfg_attr(not(test), allow(dead_code))]
+fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
+    catch_up_through_with_force(gate, repo_path, false)
+}
+
+fn catch_up_through_with_force(gate: &flight::Gate, repo_path: &str, force: bool) -> CatchUp {
+    let work = catch_up_work(repo_path.to_string());
+    if force {
+        gate.run_forced(repo_path, CATCH_UP_DEADLINE, work)
+    } else {
+        gate.run(repo_path, CATCH_UP_DEADLINE, work)
+    }
+}
+
+fn trigger_catch_up_through(gate: &flight::Gate, repo_path: &str) -> bool {
+    gate.trigger(
+        repo_path,
+        CATCH_UP_DEADLINE,
+        catch_up_work(repo_path.to_string()),
+    )
 }
 
 struct SerializeState {
