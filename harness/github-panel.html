@@ -199,6 +199,13 @@
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
+          checks: [], comments: [], reviews: [], requested_reviewers: [], discussion_truncated: false,
+        }),
+        cmd_github_run_failed_log: (a) => ({
+          run_id: a.runId,
+          log: `FAILED step in run #${a.runId}\nAssertionError: expected 1 to equal 2`,
+          truncated: false,
+          total_bytes: 68,
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
@@ -451,6 +458,15 @@
             text().includes("rerun queued by gh") && !text().includes("[object Object]") &&
             verdicts.length === verdictsBefore + 1 && verdicts.at(-1).verdict === null && verdicts.at(-1).repoPath === A);
           runExpander().click();
+          await settle();
+          check("failed workflow run logs are not fetched until requested", () => count("cmd_github_run_failed_log") === 0);
+          buttonLabelled("View failed log for run 7").click();
+          await until(() => text().includes("AssertionError: expected 1 to equal 2"));
+          check("clicking a failed workflow run log toggle loads and displays bounded failure logs inline", () =>
+            count("cmd_github_run_failed_log") === 1 &&
+            lastArgs("cmd_github_run_failed_log")?.runId === 7 &&
+            text().includes("FAILED step in run #7"));
+          buttonLabelled("Hide failed log for run 7").click();
           await settle();
           buttonLabelled("Cancel run release build").click();
           await until(() => text().includes("Cancellation requested for “release build”."));

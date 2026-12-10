@@ -211,6 +211,7 @@
     "allow-cmd-github-pr-diff",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
+    "allow-cmd-github-run-failed-log",
     "allow-cmd-github-runs",
     "allow-cmd-github-trigger-workflow",
     "allow-cmd-github-workflows",
