@@ -2033,6 +2033,79 @@
     ],
     "type": "object"
   },
+  "waylode_coverage_file": {
+    "additionalProperties": false,
+    "properties": {
+      "file_path": {
+        "description": "Repo-relative path to the source file to inspect (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "group_ranges": {
+        "description": "Compact consecutive zero-hit lines into [start, end] uncovered_ranges (default true)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "uncovered_only": {
+        "description": "When true (with group_ranges: false), include only zero-hit lines in lines (default false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo_path",
+      "file_path"
+    ],
+    "type": "object"
+  },
+  "waylode_coverage_report": {
+    "additionalProperties": false,
+    "properties": {
+      "include_plans": {
+        "description": "Include per-family toolchain status, suggested_commands, and setup_commands (default true)",
+        "type": "boolean"
+      },
+      "language": {
+        "description": "Optional case-insensitive language filter (e.g. 'Rust', 'TypeScript', 'Python') (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum number of file summaries to return (default 100, max 500)",
+        "maximum": 500,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "max_percentage": {
+        "description": "Optional upper bound on file coverage percentage (0..=100); keeps files with percentage <= max_percentage",
+        "maximum": 100.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "path_prefix": {
+        "description": "Optional repo-relative path prefix filter (e.g. 'src-tauri/src/mcp/') (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_delete_task": {
     "additionalProperties": false,
     "properties": {

@@ -1213,10 +1213,16 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // because it is Git reads plus one bounded plain file read (see
     // `stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names`).
     // Only it moved; its write sibling `waylode_stack_restack` stays refused.
+    // `waylode_coverage_report` and `waylode_coverage_file` wrap
+    // `CoverageScanner`, which reads build artifacts and runs toolchain version
+    // probes (`capture_command`) after `validate_repo` (`repository_trust::require`),
+    // so both require explicit repository trust rather than inert admission.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_coverage_file",
+        "waylode_coverage_report",
     ];
 
     let inert = repo();

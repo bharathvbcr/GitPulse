@@ -131,6 +131,11 @@ const FACETS: &[Facet] = &[
         title: "Change blast radius",
         description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
     },
+    Facet {
+        name: "coverage",
+        title: "Repository test coverage",
+        description: "Bounded local test-coverage summary: overall totals, per-language splits, artifact staleness counts, and toolchain setup/generation plans without per-file line arrays.",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -776,6 +781,37 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "blast" => Ok(json!(crate::codeintel::blast::blast_report(
             repo, None, None, None
         ))),
+        "coverage" => {
+            let report = crate::analyzer::coverage::CoverageScanner::scan(repo)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            let stale_files: usize = report
+                .artifacts
+                .iter()
+                .fold(0usize, |acc, a| acc.saturating_add(a.stale_files));
+            let unresolved_files: usize = report
+                .artifacts
+                .iter()
+                .fold(0usize, |acc, a| acc.saturating_add(a.unresolved_files));
+            let lines_past_eof: usize = report
+                .artifacts
+                .iter()
+                .fold(0usize, |acc, a| acc.saturating_add(a.lines_past_eof));
+            Ok(json!({
+                "repo_path": repo,
+                "overall": report.overall,
+                "languages": report.languages,
+                "artifacts": report.artifacts,
+                "stale_files": stale_files,
+                "unresolved_files": unresolved_files,
+                "lines_past_eof": lines_past_eof,
+                "families": report.families,
+                "files_total": report.files.len(),
+                "truncated": report.truncated,
+                "limit_notices": report.limit_notices,
+                "go_modules": report.go_modules,
+                "go_modules_partial": report.go_modules_partial,
+            }))
+        }
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")

@@ -132,10 +132,11 @@ Show the owner the plan again with the fix branches added.
 
 ## 5. Review and verify every branch
 
-**Review.** For every candidate branch, the review model reads the diff (`<merge-base>..<pinned sha>`) against the branch's card and brief, with `waylode_provenance` and `devmap_impact` on the changed symbols. Ask it for:
+**Review.** For every candidate branch, the review model reads the diff (`<merge-base>..<pinned sha>`) against the branch's card and brief, with `waylode_provenance` and `devmap_impact` on the changed symbols. It also calls `waylode_coverage_report` and `waylode_coverage_file` for touched source files (see `waylode:coverage`). Ask it for:
 - correctness bugs;
 - regressions;
 - tests that would not fail without the change;
+- stale coverage artifacts (`stale_files > 0`), truncated coverage scans (`truncated: true` / `limit_notices`), or uncovered changed files and uncovered line ranges;
 - edits to files another lane holds.
 
 Each finding is critical (step 4, then re-review) or not (a card in step 8).
