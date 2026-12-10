@@ -23,6 +23,8 @@
     Hash,
     RotateCcw,
     FileCode2,
+    SkipForward,
+    X,
   } from "@lucide/svelte";
   import { openPatchDrawer } from "../patches/types";
   import { copyText } from "../desktop/clipboard";
@@ -32,7 +34,7 @@
   import { filterStore } from "../stores/filterStore";
   import { formatFilterToken } from "../filter/queryTokens";
   import { createBranchAt, resetToCommit } from "../branches/commitActions";
-  import { openBisect } from "../bisect/bisectStore";
+  import { bisectMark, openBisect, type BisectVerdict } from "../bisect/bisectStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -43,6 +45,7 @@
   import type { RefItem } from "../graph/graphDecorations";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
+  import type { BisectRowBadge } from "../repos/bisect";
 
   let {
     row,
@@ -55,6 +58,8 @@
     onFocusRow,
     onBlurRow,
     suspect = null,
+    bisectBadges = [],
+    bisectActive = false,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -88,6 +93,10 @@
      * and window), and it goes when that answer does.
      */
     suspect?: SuspectMark | null;
+    /** Inline bisect window markers (`good`, `bad`, `skip`, `bisect HEAD`, `culprit`). */
+    bisectBadges?: BisectRowBadge[];
+    /** True when a `git bisect` session is active in this repository. */
+    bisectActive?: boolean;
   } = $props();
 
   let isCopied = $state(false);
@@ -187,6 +196,28 @@
     closeMenu();
     const outcome = await repoStore.checkoutDetached(row.id);
     reportFailure(outcome, "Couldn't check out the commit");
+  }
+
+  async function markBisectHere(verdict: BisectVerdict) {
+    closeMenu();
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath) return;
+    const outcome = await bisectMark(repoPath, verdict, row.id);
+    reportFailure(outcome, `Couldn't mark commit as ${verdict}`);
+  }
+
+  function bisectBadgeTone(kind: BisectRowBadge["kind"]): ChipTone {
+    switch (kind) {
+      case "good":
+        return "ok";
+      case "bad":
+      case "culprit":
+        return "danger";
+      case "skip":
+        return "warn";
+      case "bisect-head":
+        return "accent";
+    }
   }
 
   function filterByAuthor() {
@@ -316,6 +347,17 @@
     {#if suspect}
       <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
     {/if}
+
+    {#each bisectBadges as badge (badge.kind)}
+      <span
+        class="gp-chip shrink-0 font-mono font-semibold"
+        data-tone={bisectBadgeTone(badge.kind)}
+        data-bisect-badge={badge.kind}
+        title={badge.title}
+      >
+        {badge.label}
+      </span>
+    {/each}
 
     {#if row.is_merge}
       <span class="gp-chip shrink-0 font-medium" data-tone="accent">
@@ -551,5 +593,34 @@
       <Funnel size={12} class="text-textMuted" />
       <span>Filter by this author</span>
     </button>
+    {#if bisectActive}
+      <!-- Mark this row directly while a bisect is running; starting one
+           goes through the Bisect workspace ("Start bisect here" above). -->
+      <div class="gp-menu-sep" role="separator"></div>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("good")}
+      >
+        <Check size={12} class="text-ok" />
+        <span>Mark as good</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("bad")}
+      >
+        <X size={12} class="text-danger" />
+        <span>Mark as bad</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("skip")}
+      >
+        <SkipForward size={12} class="text-warn" />
+        <span>Skip commit</span>
+      </button>
+    {/if}
   </div>
 {/if}

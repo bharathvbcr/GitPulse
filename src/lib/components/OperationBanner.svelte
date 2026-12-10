@@ -19,10 +19,9 @@
   import { get } from "svelte/store";
   import { keyedList } from "../ui/eachKeys";
   import { describeFailureText } from "../ui/copy/describeFailure";
-  import { invoke } from "../ipc/invoke";
+  import { bisectMark } from "../bisect/bisectStore";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
-  import { runPassed, type TerminalRunResult } from "../terminal/runResult";
   import {
     actionConsequence,
     actionLabel,
@@ -38,19 +37,13 @@
   async function defaultRunBisect(verdict: BisectVerdict): Promise<{ ok: boolean; output?: string; error?: string }> {
     const repoPath = get(repoStore).currentPath;
     if (!repoPath) return { ok: false, error: "No repository is open." };
-    try {
-      const res = await invoke<TerminalRunResult>("cmd_terminal_run", {
-        repoPath,
-        args: ["git", "bisect", verdict],
-      });
-      if (!runPassed(res)) {
-        return { ok: false, error: (res.stderr_tail || res.stdout_tail || `git bisect ${verdict} failed`).trim() };
-      }
-      await repoStore.refresh(repoPath);
-      return { ok: true, output: (res.stdout_tail || res.stderr_tail || "").trim() };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    // The typed, policy-gated `cmd_bisect_mark` (via the Bisect workspace
+    // store) rather than a raw `git bisect` through the terminal runner.
+    const outcome = await bisectMark(repoPath, verdict);
+    if (!outcome.ok) {
+      return { ok: false, error: outcome.error ?? `git bisect ${verdict} failed` };
     }
+    return { ok: true, output: outcome.outcome?.output?.trim() };
   }
 
   // Named `operationState`, not `state`: a prop called `state` shadows the
@@ -62,7 +55,7 @@
     inConflictEditor = false,
     /** Injected in tests; defaults to the real store action. */
     run = (action: OperationAction) => repoStore.operationAction(action),
-    /** Injected in tests; defaults to running `git bisect <verdict>` via `cmd_terminal_run`. */
+    /** Injected in tests; defaults to the typed `cmd_bisect_mark` command. */
     runBisect = defaultRunBisect,
   }: {
     operationState: OperationState;

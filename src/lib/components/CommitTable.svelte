@@ -3,6 +3,7 @@
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { bisectBadgesForOperation } from "../repos/bisect";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
@@ -188,6 +189,9 @@
   let filteredRows = $derived($graphRowsStore);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
+  const operationStore = repoStore.operation;
+  let isBisectActive = $derived($operationStore.operation?.kind === "Bisect");
+  let bisectBadgesByCommit = $derived(bisectBadgesForOperation($operationStore.operation));
 
   /** Parents a row's stubs point at, so the spoken context can name them. */
   function missingParentsOf(row: VisualCommitRow): string[] {
@@ -1057,6 +1061,8 @@
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            bisectBadges={bisectBadgesByCommit.get(row.id) ?? []}
+            bisectActive={isBisectActive}
           />
         {/each}
       </div>
