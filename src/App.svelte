@@ -62,6 +62,7 @@
   } from "./lib/views/commitFilter";
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
+  import { createTerminalFocusBridge, type TerminalFocusBridge } from "./lib/keyboard/terminalFocus";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
@@ -321,6 +322,10 @@
   // used to open the dock over every other repository the user switched to,
   // and — because hosting a panel starts a shell — spawn a process in each.
   const terminalDockOpen = $derived($repoStore.terminalOpen);
+  let terminalFocusBridge: TerminalFocusBridge | null = null;
+  $effect(() => {
+    terminalFocusBridge?.setDockOpen(terminalDockOpen);
+  });
   // An expanded dock takes the whole column (`terminal/dockExpansion.ts`, so
   // the sidebar's Graph view can shrink it to show what a pick opened). The view keeps its box (no
   // display:none, which would replay the .gp-view entrance fade on restore and
@@ -1227,6 +1232,23 @@
       );
       track(nativeMenuState.subscribe((state) => sync.update(state)));
       track(() => sync.dispose());
+      if (!macos) {
+        const focusBridge = createTerminalFocusBridge({
+          doc: document,
+          win: window,
+          initialDockOpen: terminalDockOpen,
+          onChange: (focused) => {
+            void invoke<void>("cmd_set_terminal_focus", { focused }).catch((error) => {
+              diagnostics.warn("desktop:terminal-focus", error);
+            });
+          },
+        });
+        terminalFocusBridge = focusBridge;
+        track(() => {
+          focusBridge.dispose();
+          if (terminalFocusBridge === focusBridge) terminalFocusBridge = null;
+        });
+      }
     }
 
     async function focusAgentRequest(id: string) {

@@ -115,7 +115,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "Ctrl+`": "terminal.dock",
     "CmdOrCtrl+]": "agent.next",
     "CmdOrCtrl+[": "agent.prev",
-    "CmdOrCtrl+Shift+U": "agent.next_urgent",
+    "Alt+Shift+U": "agent.next_urgent",
     "CmdOrCtrl+Shift+A": "agents.open",
     "CmdOrCtrl+Shift+F": "fleet.open",
     "CmdOrCtrl+Shift+Z": "focus.toggle",

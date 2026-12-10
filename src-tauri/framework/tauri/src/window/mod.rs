@@ -1394,6 +1394,14 @@ tauri::Builder::default()
 
     let window = self.clone();
     let menu_ = menu.clone();
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let accelerators_suspended = self.manager.menu.accelerators_suspended.clone();
     self.run_on_main_thread(move || {
       #[cfg(windows)]
       if let Ok(hwnd) = window.hwnd() {
@@ -1415,6 +1423,11 @@ tauri::Builder::default()
         let _ = menu_
           .inner()
           .init_for_gtk_window(&gtk_window, Some(&gtk_box));
+        if accelerators_suspended.load(std::sync::atomic::Ordering::Acquire) {
+          let _ = menu_
+            .inner()
+            .suspend_accelerators_for_gtk_window(&gtk_window);
+        }
       }
     })?;
 
@@ -1490,6 +1503,60 @@ tauri::Builder::default()
         ))]
         if let Ok(gtk_window) = window.gtk_window() {
           let _ = menu_.inner().hide_for_gtk_window(&gtk_window);
+        }
+      })?;
+    }
+
+    Ok(())
+  }
+
+  /// Suspends native menu accelerator interception on this window (Linux GTK3).
+  ///
+  /// ## Platform-specific:
+  ///
+  /// - **macOS / Windows:** No-op (Windows suspends via the app-wide atomic flag in `msg_hook`).
+  pub fn suspend_menu_accelerators(&self) -> crate::Result<()> {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    if let Some(window_menu) = &*self.menu_lock() {
+      let window = self.clone();
+      let menu_ = window_menu.menu.clone();
+      self.run_on_main_thread(move || {
+        if let Ok(gtk_window) = window.gtk_window() {
+          let _ = menu_
+            .inner()
+            .suspend_accelerators_for_gtk_window(&gtk_window);
+        }
+      })?;
+    }
+
+    Ok(())
+  }
+
+  /// Resumes native menu accelerator interception on this window (Linux GTK3).
+  ///
+  /// ## Platform-specific:
+  ///
+  /// - **macOS / Windows:** No-op (Windows resumes via the app-wide atomic flag in `msg_hook`).
+  pub fn resume_menu_accelerators(&self) -> crate::Result<()> {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    if let Some(window_menu) = &*self.menu_lock() {
+      let window = self.clone();
+      let menu_ = window_menu.menu.clone();
+      self.run_on_main_thread(move || {
+        if let Ok(gtk_window) = window.gtk_window() {
+          let _ = menu_.inner().resume_accelerators_for_gtk_window(&gtk_window);
         }
       })?;
     }

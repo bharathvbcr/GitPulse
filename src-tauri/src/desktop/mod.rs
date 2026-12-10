@@ -33,6 +33,7 @@ pub use state::MenuState;
 pub use tray::build_tray_menu;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -59,6 +60,11 @@ pub struct DesktopState {
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
+    /// True while the integrated terminal holds DOM focus in the main webview.
+    /// Updated directly via atomic store (no `menu_state` lock) to minimize the
+    /// async IPC race window between DOM `focusin` and the next keystroke on
+    /// Windows/Linux.
+    terminal_focused: AtomicBool,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
 }
@@ -153,6 +159,14 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 }
 
 pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    // Losing OS focus on the main window must immediately restore native menu
+    // accelerators so a stale terminal-focus flag can never linger across
+    // window switches or missed DOM blur events.
+    if matches!(event, WindowEvent::Focused(false)) && window.label() == "main" {
+        if let Err(error) = set_terminal_focus(window.app_handle(), false) {
+            log::warn!(target: "desktop", "Could not resume native accelerators on blur: {error}");
+        }
+    }
     // A window that has just taken focus is on screen. (Losing focus says
     // nothing: the window may still be showing.)
     if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
@@ -167,6 +181,7 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
+        let _ = set_terminal_focus(app, false);
         if let Some(desktop) = app.try_state::<DesktopState>() {
             desktop.hibernation.set_main_ready(false);
             let lifecycle = desktop.hibernation.lifecycle();
@@ -215,6 +230,7 @@ fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
         return false;
     }
     let app = window.app_handle();
+    let _ = set_terminal_focus(app, false);
     if menu_state(app).show_status_icon && app.tray_by_id(tray::TRAY_ID).is_some() {
         match window.hide() {
             Ok(()) => {
@@ -328,6 +344,7 @@ pub fn handle_page_load<R: Runtime>(
     if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
         desktop.hibernation.set_main_ready(false);
     }
+    let _ = set_terminal_focus(webview.app_handle(), false);
     exit::disarm(webview.app_handle(), "the main window's page is reloading");
     let sessions = webview.state::<crate::terminal::TerminalSessions>();
     let detached = crate::terminal::detach_all(&sessions);
@@ -1801,6 +1818,41 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
     await_menu_outcome(receiver).await
 }
 
+/// Updates terminal focus state and suspends/resumes native menu accelerators
+/// on Windows and Linux without rebuilding the menu tree or taking `menu_state`
+/// locks.
+///
+/// Race-window note: DOM `focusin` in the webview and the async IPC invoke to
+/// Rust are not synchronous, so a keystroke typed in the same millisecond as
+/// focus enters the terminal could theoretically arrive before this command
+/// runs. Writing directly to the atomic flags without contending on
+/// `menu_state` keeps that window to a single lock-free IPC hop.
+///
+/// macOS is deliberately unchanged because macOS `Cmd` menu accelerators do
+/// not conflict with shell `Ctrl` input.
+pub fn set_terminal_focus<R: Runtime>(app: &AppHandle<R>, focused: bool) -> Result<(), String> {
+    if let Some(desktop) = app.try_state::<DesktopState>() {
+        desktop.terminal_focused.store(focused, Ordering::Release);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.set_menu_accelerators_suspended(focused)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Returns whether the renderer currently reports terminal focus.
+pub fn is_terminal_focused<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<DesktopState>()
+        .is_some_and(|desktop| desktop.terminal_focused.load(Ordering::Acquire))
+}
+
+#[tauri::command]
+pub fn cmd_set_terminal_focus(app: AppHandle, focused: bool) -> Result<(), String> {
+    set_terminal_focus(&app, focused)
+}
+
 #[tauri::command(async)]
 pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
     let mut pending = state
@@ -2818,5 +2870,49 @@ mod tests {
             &spawned.id,
             crate::terminal::KillOrigin::Unspecified,
         );
+    }
+
+    #[test]
+    fn terminal_focus_toggles_suspension_and_resets_on_main_blur_and_destroy() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let other =
+            WebviewWindowBuilder::new(&app, "popover", WebviewUrl::App("status.html".into()))
+                .build()
+                .unwrap();
+
+        assert!(!is_terminal_focused(app.handle()));
+        assert!(!app.are_menu_accelerators_suspended());
+
+        set_terminal_focus(app.handle(), true).expect("suspend on terminal focus");
+        assert!(is_terminal_focused(app.handle()));
+        if cfg!(target_os = "macos") {
+            assert!(!app.are_menu_accelerators_suspended());
+        } else {
+            assert!(app.are_menu_accelerators_suspended());
+        }
+
+        // Blurring a non-main window does not clear main's terminal focus.
+        handle_window_event(&other.as_ref().window(), &WindowEvent::Focused(false));
+        assert!(is_terminal_focused(app.handle()));
+
+        // Blurring the main window resets terminal focus and resumes accelerators.
+        handle_window_event(&main.as_ref().window(), &WindowEvent::Focused(false));
+        assert!(!is_terminal_focused(app.handle()));
+        assert!(!app.are_menu_accelerators_suspended());
+
+        // Destroying the main window also resets terminal focus safely.
+        set_terminal_focus(app.handle(), true).expect("re-suspend on terminal focus");
+        assert!(is_terminal_focused(app.handle()));
+        handle_window_event(&main.as_ref().window(), &WindowEvent::Destroyed);
+        assert!(!is_terminal_focused(app.handle()));
+        assert!(!app.are_menu_accelerators_suspended());
     }
 }

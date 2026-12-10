@@ -1191,6 +1191,59 @@ macro_rules! shared_app_impl {
         Ok(())
       }
 
+      /// Suspends or resumes native menu accelerator interception on Windows and Linux.
+      ///
+      /// Updates the atomic flag immediately (lock-free) so Windows `TranslateAcceleratorW`
+      /// stops intercepting keystrokes without waiting for the main thread, and on Linux
+      /// detaches/reattaches each window's `gtk::AccelGroup` while preserving menu labels.
+      ///
+      /// ## Platform-specific:
+      ///
+      /// - **macOS:** No-op.
+      #[cfg(desktop)]
+      pub fn set_menu_accelerators_suspended(&self, suspended: bool) -> crate::Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+          let previous = self
+            .manager
+            .menu
+            .accelerators_suspended
+            .swap(suspended, std::sync::atomic::Ordering::AcqRel);
+          #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+          ))]
+          if previous != suspended {
+            for window in self.manager.windows().values() {
+              if suspended {
+                window.suspend_menu_accelerators()?;
+              } else {
+                window.resume_menu_accelerators()?;
+              }
+            }
+          }
+          #[cfg(windows)]
+          let _ = previous;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = suspended;
+
+        Ok(())
+      }
+
+      /// Returns whether native menu accelerator interception is currently suspended.
+      #[cfg(desktop)]
+      pub fn are_menu_accelerators_suspended(&self) -> bool {
+        self
+          .manager
+          .menu
+          .accelerators_suspended
+          .load(std::sync::atomic::Ordering::Acquire)
+      }
+
       /// Shows the application, but does not automatically focus it.
       #[cfg(target_os = "macos")]
       pub fn show(&self) -> crate::Result<()> {
@@ -2552,7 +2605,11 @@ tauri::Builder::default()
       #[cfg(windows)]
       msg_hook: {
         let menus = manager.menu.menus.clone();
+        let accelerators_suspended = manager.menu.accelerators_suspended.clone();
         Some(Box::new(move |msg| {
+          if accelerators_suspended.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+          }
           use windows::Win32::UI::WindowsAndMessaging::{HACCEL, MSG, TranslateAcceleratorW};
           unsafe {
             let msg = msg as *const MSG;

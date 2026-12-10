@@ -41,7 +41,7 @@ describe("keymapStore (Primary, decoupled)", () => {
       action: "agent.prev",
     });
     expect(
-      keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true),
+      keymapStore.resolve(ev({ key: "U", code: "KeyU", altKey: true, shiftKey: true }), "global", true),
     ).toEqual({
       kind: "action",
       action: "agent.next_urgent",

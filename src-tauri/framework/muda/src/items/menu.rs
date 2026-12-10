@@ -496,6 +496,49 @@ impl Menu {
         self.platform.borrow().is_visible_on_gtk_window(window)
     }
 
+    /// Detaches this menu's `gtk::AccelGroup` from a [`gtk::Window`] while
+    /// keeping the menu bar and all menu labels intact.
+    #[cfg(all(
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ),
+        feature = "gtk3",
+        not(feature = "gtk4")
+    ))]
+    pub fn suspend_accelerators_for_gtk_window<W>(&self, window: &W) -> crate::Result<()>
+    where
+        W: gtk::prelude::IsA<gtk::Window>,
+    {
+        self.platform
+            .borrow_mut()
+            .suspend_accelerators_for_gtk_window(window)
+    }
+
+    /// Reattaches this menu's `gtk::AccelGroup` to a [`gtk::Window`].
+    #[cfg(all(
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ),
+        feature = "gtk3",
+        not(feature = "gtk4")
+    ))]
+    pub fn resume_accelerators_for_gtk_window<W>(&self, window: &W) -> crate::Result<()>
+    where
+        W: gtk::prelude::IsA<gtk::Window>,
+    {
+        self.platform
+            .borrow_mut()
+            .resume_accelerators_for_gtk_window(window)
+    }
+
     #[cfg(all(
         any(
             target_os = "linux",
