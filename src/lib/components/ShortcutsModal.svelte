@@ -286,6 +286,7 @@
       <input
         type="text"
         bind:value={filterQuery}
+        aria-label="Search keyboard shortcuts"
         placeholder="Search shortcuts…"
         class="gp-field pl-7! text-xs! w-44!" data-size="sm"
       />

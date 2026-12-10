@@ -19,7 +19,9 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { DEFAULT_MONO_STACK, fontStack, isFamilyInstalled, normalizeFamily } from "../../ui/appearance/fonts";
   import Checkbox from "../Checkbox.svelte";
+  import SettingRow from "../SettingRow.svelte";
   import SettingSegment from "../SettingSegment.svelte";
+  import Slider from "../Slider.svelte";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row, so a
@@ -117,21 +119,24 @@
         onselect={(pos) => interfaceStore.setTerminalDockPosition(pos)}
       />
     </div>
-    <div class="flex items-center justify-between gap-4">
-      <div>
-        <div class="text-xs font-medium text-textPrimary">Default new tab</div>
-        <p class="text-micro text-textMuted">Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.</p>
-      </div>
-      <select
-        class="gp-select text-xs"
-        value={$interfaceStore.terminalLauncher}
-        onchange={(e) => interfaceStore.setTerminalLauncher((e.currentTarget as HTMLSelectElement).value as any)}
-      >
-        {#each SESSION_TYPES as st (st.kind)}
-          <option value={st.kind}>{st.label}</option>
-        {/each}
-      </select>
-    </div>
+    <SettingRow
+      label="Default new tab"
+      description={`Session type started by + and ${shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.`}
+    >
+      {#snippet children({ id, describedBy })}
+        <select
+          {id}
+          aria-describedby={describedBy}
+          class="gp-select text-xs"
+          value={$interfaceStore.terminalLauncher}
+          onchange={(e) => interfaceStore.setTerminalLauncher((e.currentTarget as HTMLSelectElement).value as any)}
+        >
+          {#each SESSION_TYPES as st (st.kind)}
+            <option value={st.kind}>{st.label}</option>
+          {/each}
+        </select>
+      {/snippet}
+    </SettingRow>
   </section>
 {:else if part === "display"}
   <section class="gp-card p-4 flex flex-col gap-4">
@@ -335,49 +340,45 @@
 {:else if part === "type"}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Typography &amp; Buffer</h3>
-    <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
-        Terminal font size ({$interfaceStore.terminalFontSize}px)
-      </div>
-      <input
-        type="range"
-        min={TERMINAL_FONT_MIN}
-        max={TERMINAL_FONT_MAX}
-        step={1}
-        value={$interfaceStore.terminalFontSize}
-        oninput={(e) => interfaceStore.setTerminalFontSize(Number((e.currentTarget as HTMLInputElement).value))}
-      />
-    </div>
-    <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
-        Shell scrollback ({$interfaceStore.terminalScrollback} rows)
-      </div>
-      <input
-        type="number"
-        class="gp-field text-xs w-28"
-        data-size="sm"
-        min={TERMINAL_SCROLLBACK_MIN}
-        max={TERMINAL_SCROLLBACK_MAX}
-        placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
-        value={$interfaceStore.terminalScrollback}
-        onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
-      />
-    </div>
-    <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
-        Agent session scrollback ({$interfaceStore.terminalAgentScrollback} rows)
-      </div>
-      <input
-        type="number"
-        class="gp-field text-xs w-28"
-        data-size="sm"
-        min={TERMINAL_SCROLLBACK_MIN}
-        max={TERMINAL_SCROLLBACK_MAX}
-        placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
-        value={$interfaceStore.terminalAgentScrollback}
-        onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
-      />
-    </div>
+    <Slider
+      label="Terminal font size"
+      min={TERMINAL_FONT_MIN}
+      max={TERMINAL_FONT_MAX}
+      step={1}
+      value={$interfaceStore.terminalFontSize}
+      format={(n) => `${n}px`}
+      oninput={(next) => interfaceStore.setTerminalFontSize(next)}
+    />
+    <SettingRow label={`Shell scrollback (${$interfaceStore.terminalScrollback} rows)`}>
+      {#snippet children({ id })}
+        <input
+          {id}
+          type="number"
+          class="gp-field text-xs w-28"
+          data-size="sm"
+          min={TERMINAL_SCROLLBACK_MIN}
+          max={TERMINAL_SCROLLBACK_MAX}
+          placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
+          value={$interfaceStore.terminalScrollback}
+          onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+        />
+      {/snippet}
+    </SettingRow>
+    <SettingRow label={`Agent session scrollback (${$interfaceStore.terminalAgentScrollback} rows)`}>
+      {#snippet children({ id })}
+        <input
+          {id}
+          type="number"
+          class="gp-field text-xs w-28"
+          data-size="sm"
+          min={TERMINAL_SCROLLBACK_MIN}
+          max={TERMINAL_SCROLLBACK_MAX}
+          placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
+          value={$interfaceStore.terminalAgentScrollback}
+          onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+        />
+      {/snippet}
+    </SettingRow>
   </section>
 {:else}
   <section class="gp-card p-4 flex flex-col gap-2">

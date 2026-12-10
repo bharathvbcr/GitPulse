@@ -25,6 +25,7 @@
   } from "../settings/configPortability";
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
+  import FormField from "./FormField.svelte";
   import SettingSegment from "./SettingSegment.svelte";
 
   let {
@@ -232,6 +233,7 @@
                   type="text"
                   readonly
                   value="Press keys… (Esc cancels)"
+                  aria-label={`Record shortcut for ${entry.label}`}
                   class="gp-field w-44 text-center font-mono text-micro text-accent"
                   data-testid="keybindings-record-input"
                   onkeydown={(e) => handleRecordKeydown(e, activeScope, entry.id)}
@@ -307,12 +309,17 @@
         </div>
       </div>
 
-      <textarea
-        class="gp-field-multi w-full min-h-24 font-mono text-micro"
-        placeholder="Paste Waylode config JSON here to import…"
-        bind:value={importJsonText}
-        data-testid="config-import-textarea"
-      ></textarea>
+      <FormField label="Config JSON to import">
+        {#snippet children({ id })}
+          <textarea
+            {id}
+            class="gp-field-multi w-full min-h-24 font-mono text-micro"
+            placeholder="Paste Waylode config JSON here to import…"
+            bind:value={importJsonText}
+            data-testid="config-import-textarea"
+          ></textarea>
+        {/snippet}
+      </FormField>
 
       <div class="flex items-center gap-2 flex-wrap">
         <button

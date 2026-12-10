@@ -515,5 +515,64 @@ describe("aria-controls target-existence contract", () => {
 
     expect(violations).toEqual([]);
     expect([...PERMANENTLY_MOUNTED_ARIA_CONTROLS].filter((k) => !seenAllowlisted.has(k))).toEqual([]);
+describe("shared form primitives and accessible control labels", () => {
+  it("FormField enforces Named | Anonymous labeling with $props.id() and aria-describedby", () => {
+    const text = source("FormField.svelte");
+    expect(text).toContain("type Named = {");
+    expect(text).toContain("type Anonymous = {");
+    expect(text).toContain("const uid = $props.id();");
+    expect(text).toContain("for={fieldId}");
+    expect(text).toContain("id={descriptionId}");
+    expect(text).toContain('class="sr-only"');
+  });
+
+  it("SettingRow pairs a clickable <label for> and description with $props.id()", () => {
+    const text = source("SettingRow.svelte");
+    expect(text).toContain("const uid = $props.id();");
+    expect(text).toContain("for={rowId}");
+    expect(text).toContain("id={descriptionId}");
+  });
+
+  it("TerminalSettingsSection uses SettingRow and Slider with no raw range input", () => {
+    const text = source("settings/TerminalSettingsSection.svelte");
+    expect(text).toContain('import SettingRow from "../SettingRow.svelte";');
+    expect(text).toContain('import Slider from "../Slider.svelte";');
+    expect(text).toContain('<SettingRow\n      label="Default new tab"');
+    expect(text).toContain('<Slider\n      label="Terminal font size"');
+    expect(text).toContain("format={(n) => `${n}px`}");
+    expect(text).not.toContain('type="range"');
+  });
+
+  it("multi-field forms provide persistent visible labels through FormField", () => {
+    const worktrees = source("WorktreesPanel.svelte");
+    expect(worktrees).toContain('<FormField label="Worktree path">');
+    expect(worktrees).toContain('<FormField label="New branch"');
+    expect(worktrees).toContain('<FormField label="Start point"');
+    expect(worktrees).toContain('<FormField label="Sparse checkout paths">');
+
+    const profiles = source("settings/ProfilesSettingsSection.svelte");
+    expect(profiles).toContain('<FormField label="Profile name">');
+    expect(profiles).toContain('<FormField label="Exported profile JSON">');
+    expect(profiles).toContain('<FormField label="Import profile JSON">');
+
+    const claude = source("ManviClaudeModel.svelte");
+    expect(claude).toContain('import FormField from "./FormField.svelte";');
+    expect(claude).toContain("Anthropic API key");
+
+    const mods = source("settings/ModsSettingsSection.svelte");
+    expect(mods).toContain('<FormField label="Mod source"');
+
+    const keybindings = source("KeybindingsSettings.svelte");
+    expect(keybindings).toContain('<FormField label="Config JSON to import">');
+    expect(keybindings).toContain("aria-label={`Record shortcut for ${entry.label}`}");
+  });
+
+  it("compact single-field search, modal, task, and editor controls expose programmatic labels", () => {
+    expect(source("BranchList.svelte")).toContain('aria-label="Filter branches"');
+    expect(source("ShortcutsModal.svelte")).toContain('aria-label="Search keyboard shortcuts"');
+    expect(source("TaskRelations.svelte")).toContain('aria-label="New checklist item"');
+    expect(source("TaskRelations.svelte")).toContain('aria-label="Search tasks to link"');
+    expect(source("PromptModal.svelte")).toContain("aria-label={options.title}");
+    expect(source("files/CodeViewer.svelte")).toContain('aria-label={filePath ? `Edit ${filePath}` : "File editor"}');
   });
 });

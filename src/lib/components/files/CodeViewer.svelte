@@ -1210,6 +1210,7 @@
         oninput={onEditInput}
         disabled={isSaving}
         spellcheck="false"
+        aria-label={filePath ? `Edit ${filePath}` : "File editor"}
         class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
         style="font-size: {0.75 * (zoomPercent / 100)}rem;"
       ></textarea>

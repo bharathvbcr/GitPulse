@@ -125,6 +125,11 @@
         "src/lib/components/CommandPalette.svelte": 1,
         "src/lib/components/NativeNotificationBridgeView.svelte": 1
       }
+    },
+    "21": {
+      "name": "form-control-label",
+      "total": 0,
+      "files": {}
     }
   }
 }
