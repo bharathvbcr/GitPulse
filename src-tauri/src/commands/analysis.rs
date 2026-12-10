@@ -59,9 +59,49 @@ pub async fn cmd_get_pulse_snapshots(
     .await
 }
 
+type CoverageFlights = crate::singleflight::SingleFlight<
+    String,
+    Result<std::sync::Arc<crate::analyzer::coverage::CoverageScanSnapshot>, CommandError>,
+>;
+
+/// Concurrent fleet polling, panel refreshes, and per-file coverage clicks for
+/// the same repository share a single in-flight scan rather than repeating
+/// listing, hashing, and parsing work in parallel.
+fn coverage_flights() -> &'static CoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<CoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(CoverageFlights::default)
+}
+
+fn canonical_coverage_key(repo_path: &str) -> String {
+    std::fs::canonicalize(repo_path)
+        .unwrap_or_else(|_| std::path::PathBuf::from(repo_path))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn scan_coverage_once<F>(
+    flights: &CoverageFlights,
+    repo_path: &str,
+    scan: F,
+) -> Result<std::sync::Arc<crate::analyzer::coverage::CoverageScanSnapshot>, CommandError>
+where
+    F: FnOnce() -> Result<
+        std::sync::Arc<crate::analyzer::coverage::CoverageScanSnapshot>,
+        CommandError,
+    >,
+{
+    flights.run(canonical_coverage_key(repo_path), scan)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+    off_thread(move || {
+        let snapshot = scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan_snapshot(&repo_path, true)
+        })?;
+        CoverageScanner::into_full_report(&repo_path, &snapshot)
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -69,7 +109,18 @@ pub async fn cmd_get_file_coverage(
     repo_path: String,
     file_path: String,
 ) -> Result<FileCoverage, IpcError> {
-    off_thread(move || CoverageScanner::file_coverage(&repo_path, &file_path)).await
+    off_thread(move || {
+        let (_repo, rel) = CoverageScanner::validate_file_path(&repo_path, &file_path)?;
+        let snapshot = scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan_snapshot(&repo_path, false)
+        })?;
+        Ok(CoverageScanner::file_coverage_from_maps(
+            rel,
+            snapshot.report.truncated,
+            &snapshot.hit_maps,
+        ))
+    })
+    .await
 }
 
 type DepsFlights =
@@ -297,3 +348,7 @@ pub async fn cmd_hygiene_execute(
 #[cfg(test)]
 #[path = "analysis_deps_flight_tests.rs"]
 mod deps_flight_tests;
+
+#[cfg(test)]
+#[path = "analysis_coverage_flight_tests.rs"]
+mod coverage_flight_tests;

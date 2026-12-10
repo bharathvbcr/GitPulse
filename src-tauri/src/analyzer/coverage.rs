@@ -13,18 +13,18 @@ use crate::coverage_toolchain::{
 };
 use crate::deadline::ScanDeadline;
 use crate::engine::git_cli::{
-    git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
-    validate_repo,
+    git_text_partial, is_sandbox_symlink_escape, resolve_git_dir, sandbox_join,
+    sandbox_join_canonical, validate_repo,
 };
-use crate::engine::process::capture_command;
+use crate::engine::process::{capture_command, find_external_tool};
 use crate::fs_entry::BoundedRead;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type HitMap = BTreeMap<usize, u64>;
 type FileHitMaps = HashMap<String, HitMap>;
@@ -351,10 +351,23 @@ pub struct CoverageLanguageSplit {
 thread_local! {
     pub(crate) static SCAN_PARSE_COUNT: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    pub(crate) static CONTENT_PROBE_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static FAMILY_DETECT_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static FILL_COMMANDS_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static TOOL_PROBE_EXEC_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static TOOL_PROBE_SPAWN_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 static CACHE_SEQUENCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Test-only: freezes FIFO eviction while a cache-count assertion window is
 /// open. Parallel tests still insert entries, but cannot evict ours mid-test.
@@ -386,18 +399,106 @@ struct CacheKey {
     limits_tag: u64,
 }
 
+/// Racy-mtime window (2 seconds): an artifact whose mtime falls within this
+/// window of the cached scan time (or in the future due to clock skew) is
+/// re-verified with `content_probe` so equal-size rewrites inside the same
+/// coarse filesystem timestamp tick can never serve stale data.
+const RACY_MTIME_WINDOW_NANOS: u64 = 2_000_000_000;
+
+/// Short TTL for cached [`FamilyScan`] listings. `.git/index` metadata catches
+/// tracked changes immediately; this TTL bounds how long an untracked file
+/// addition can go unseen without spawning `git ls-files` on every click.
+const FAMILY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ArtifactFingerprint {
+    rel: String,
+    len: u64,
+    mtime_nanos: u64,
+    /// Bounded FNV-1a digest from [`content_probe`], populated whenever the
+    /// artifact was inside the racy-mtime window at scan time.
+    probe: Option<u64>,
+}
+
+struct ArtifactMeta {
+    rel: String,
+    len: u64,
+    mtime_nanos: u64,
+    is_file: bool,
+}
+
+fn system_time_nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+fn now_unix_nanos() -> u64 {
+    system_time_nanos(SystemTime::now())
+}
+
+fn meta_mtime_nanos(meta: &std::fs::Metadata) -> u64 {
+    meta.modified().map(system_time_nanos).unwrap_or(0)
+}
+
+/// True when `mtime_nanos` is too close to `scanned_at_nanos` (or in the
+/// future / unknown) to trust `(len, mtime)` alone without a content digest.
+fn is_racy_mtime(mtime_nanos: u64, scanned_at_nanos: u64) -> bool {
+    mtime_nanos == 0
+        || mtime_nanos >= scanned_at_nanos
+        || scanned_at_nanos.saturating_sub(mtime_nanos) <= RACY_MTIME_WINDOW_NANOS
+}
+
 struct CoverageCacheEntry {
-    fingerprint: Vec<(String, u64, u64, u64)>,
+    fingerprint: Vec<ArtifactFingerprint>,
+    scanned_at_nanos: u64,
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
+    go_modules_computed: bool,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<CacheKey, (CoverageCacheEntry, u64)>>,
 > = std::sync::OnceLock::new();
 
+#[derive(Clone, PartialEq, Eq)]
+struct GitIndexStamp {
+    meta: Option<(u64, u64)>,
+}
+
+struct FamilyCacheEntry {
+    index_stamp: GitIndexStamp,
+    cached_at: Instant,
+    scan: Arc<FamilyScan>,
+}
+
+static FAMILY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (FamilyCacheEntry, u64)>>,
+> = std::sync::OnceLock::new();
+
+static FAMILY_CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Monotonic insertion counter for FIFO eviction order.
 static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Internal scan mode: `Full` populates suggested commands and Go module
+/// discovery; `HitMapsOnly` serves `file_coverage` without CLI probes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Full,
+    HitMapsOnly,
+}
+
+/// Shared scan output returned through `SingleFlight` so concurrent
+/// `cmd_scan_coverage` and `cmd_get_file_coverage` calls share one scan.
+#[derive(Clone)]
+pub(crate) struct CoverageScanSnapshot {
+    pub(crate) report: CoverageReport,
+    pub(crate) hit_maps: Arc<FileHitMaps>,
+    /// True when `report.families` suggested commands and `report.go_modules`
+    /// have already been populated for this snapshot.
+    pub(crate) enriched: bool,
+}
 
 fn limits_tag(limits: &ScanLimits) -> u64 {
     // Stable across processes for identical limit values; only used to
@@ -429,6 +530,8 @@ fn limits_tag(limits: &ScanLimits) -> u64 {
 /// canonical target must stay inside the repository. That prevents a FIFO from
 /// blocking and prevents a symlink candidate from fingerprinting outside data.
 fn content_probe(repo: &Path, path: &Path, max_bytes: u64) -> u64 {
+    #[cfg(test)]
+    CONTENT_PROBE_COUNT.with(|c| c.set(c.get() + 1));
     let Ok(canon) = path.canonicalize() else {
         return 0;
     };
@@ -473,7 +576,12 @@ impl CoverageScanner {
             .map(|(report, _)| report)
     }
 
-    pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
+    /// Validates `repo_path` and `file_path` and normalizes `file_path` to a
+    /// repository-relative path before any scan or flight begins.
+    pub(crate) fn validate_file_path(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<(PathBuf, String), CommandError> {
         let repo = validate_repo(repo_path)?;
         // Lexical containment first: `../` and absolute paths stay errors.
         sandbox_join(&repo, file_path)?;
@@ -496,8 +604,16 @@ impl CoverageScanner {
         if rel.is_empty() {
             return Err("Invalid file path".into());
         }
-        let (report, maps) =
-            Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())?;
+        Ok((repo, rel))
+    }
+
+    /// Builds a [`FileCoverage`] response for an already-validated relative
+    /// path from a scanned hit-map snapshot.
+    pub(crate) fn file_coverage_from_maps(
+        rel: String,
+        truncated: bool,
+        maps: &FileHitMaps,
+    ) -> FileCoverage {
         // Exact key first. On case-insensitive filesystems (APFS default,
         // NTFS) a user-facing path can differ in case from the artifact's
         // recorded path; fall back to an ASCII-case-insensitive match so the
@@ -505,7 +621,7 @@ impl CoverageScanner {
         let lines_map = maps
             .get(&rel)
             .cloned()
-            .or_else(|| lookup_folded(&maps, &rel))
+            .or_else(|| lookup_folded(maps, &rel))
             .unwrap_or_default();
         let lang = LanguageDetector::detect_from_path(&rel);
         let totals = CoverageTotals::from_map(&lines_map);
@@ -517,7 +633,7 @@ impl CoverageScanner {
         if lines_truncated {
             lines.truncate(MAX_DETAIL_LINES);
         }
-        Ok(FileCoverage {
+        FileCoverage {
             path: rel,
             language: lang.name.to_string(),
             color_hex: lang.color_hex.to_string(),
@@ -526,9 +642,68 @@ impl CoverageScanner {
             // A truncated scan's merged map is a partial sample: absence of
             // this file means "unknown", not "uncovered", so flag every
             // detail served from such a scan.
-            truncated: report.truncated,
+            truncated,
             lines_truncated,
-        })
+        }
+    }
+
+    /// Runs a coverage scan under default audit limits for `SingleFlight`
+    /// callers, optionally skipping `fill_suggested_commands` and
+    /// `discover_go_modules` when `full` is false.
+    pub(crate) fn scan_snapshot(
+        repo_path: &str,
+        full: bool,
+    ) -> Result<Arc<CoverageScanSnapshot>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let mode = if full {
+            ScanMode::Full
+        } else {
+            ScanMode::HitMapsOnly
+        };
+        let (report, hit_maps) =
+            Self::scan_core(&repo, ScanLimits::default().with_audit_deadline(), mode)?;
+        Ok(Arc::new(CoverageScanSnapshot {
+            report,
+            hit_maps,
+            enriched: full,
+        }))
+    }
+
+    /// Ensures a shared snapshot has `suggested_commands` and `go_modules`
+    /// populated when a `cmd_scan_coverage` caller joins a flight led by
+    /// `cmd_get_file_coverage`.
+    pub(crate) fn into_full_report(
+        repo_path: &str,
+        snapshot: &CoverageScanSnapshot,
+    ) -> Result<CoverageReport, CommandError> {
+        let mut report = snapshot.report.clone();
+        if snapshot.enriched || report.families.is_empty() {
+            return Ok(report);
+        }
+        let repo = validate_repo(repo_path)?;
+        let detected = detect_families_cached(&repo)?;
+        fill_suggested_commands(
+            &repo,
+            &mut report.families,
+            CoverageCommandLayout::from_scan(&detected),
+        );
+        let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
+        if go_root_command_planned && report.families.iter().any(|f| f.family == "go") {
+            let (go_modules, go_modules_partial) = discover_go_modules(&repo);
+            report.go_modules = go_modules;
+            report.go_modules_partial = go_modules_partial;
+        }
+        Ok(report)
+    }
+
+    pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
+        let (repo, rel) = Self::validate_file_path(repo_path, file_path)?;
+        let (report, maps) = Self::scan_core(
+            &repo,
+            ScanLimits::default().with_audit_deadline(),
+            ScanMode::HitMapsOnly,
+        )?;
+        Ok(Self::file_coverage_from_maps(rel, report.truncated, &maps))
     }
 
     pub fn scan_with_limits(
@@ -536,8 +711,16 @@ impl CoverageScanner {
         limits: ScanLimits,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
         let repo = validate_repo(repo_path)?;
-        let mut detected = detect_families(&repo)?;
-        let mut families = std::mem::take(&mut detected.families);
+        Self::scan_core(&repo, limits, ScanMode::Full)
+    }
+
+    fn scan_core(
+        repo: &Path,
+        limits: ScanLimits,
+        mode: ScanMode,
+    ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
+        let detected = detect_families_cached(repo)?;
+        let mut families = detected.families.clone();
         if families.is_empty() {
             return Ok((
                 CoverageReport {
@@ -567,7 +750,7 @@ impl CoverageScanner {
                 &detected.jvm_dirs,
             );
             if extend_directory_candidates(
-                &repo,
+                repo,
                 &families,
                 &detected.cargo_dirs,
                 &detected.jvm_dirs,
@@ -594,10 +777,10 @@ impl CoverageScanner {
             }
         }
 
-        let mut fingerprint = Vec::new();
-        // Fingerprinting reads every present artifact once, so it is bounded
-        // by the deadline too. A fingerprint cut short matches nothing and is
-        // never stored.
+        // Metadata-first pass: collect (rel, len, mtime) without reading any
+        // artifact bytes yet. `content_probe` runs only when an artifact falls
+        // inside the 2-second racy-mtime window.
+        let mut meta_list: Vec<ArtifactMeta> = Vec::with_capacity(present.len());
         let mut fingerprint_complete = true;
         for cand in &present {
             if limits.deadline.is_some_and(|deadline| deadline.expired()) {
@@ -605,60 +788,119 @@ impl CoverageScanner {
                 break;
             }
             if let Ok(meta) = repo.join(&cand.rel).metadata() {
-                // Nanosecond precision where the FS provides it; coarse
-                // filesystems are covered by the content probe below.
-                let mtime = meta
-                    .modified()
-                    .map(|t| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos() as u64
-                    })
-                    .unwrap_or(0);
-                // Probe regular files only — opening a FIFO would block.
-                let probe = if meta.is_file() {
-                    content_probe(&repo, &repo.join(&cand.rel), limits.max_artifact_bytes)
-                } else {
-                    0
-                };
-                fingerprint.push((cand.rel.clone(), meta.len(), mtime, probe));
+                meta_list.push(ArtifactMeta {
+                    rel: cand.rel.clone(),
+                    len: meta.len(),
+                    mtime_nanos: meta_mtime_nanos(&meta),
+                    is_file: meta.is_file(),
+                });
             }
         }
 
         let key = CacheKey {
-            repo: repo.clone(),
+            repo: repo.to_path_buf(),
             limits_tag: limits_tag(&limits),
         };
         let cache = COVERAGE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
-        // Scope the lookup so the lock is released before the scan body runs:
-        // this same mutex is re-acquired to publish the result, and holding a
-        // std Mutex across that path deadlocks against itself.
-        let cache_hit = {
+        // Scope the lookup so the lock is released before any content_probe or
+        // scan body runs: this same mutex is re-acquired to publish the result.
+        let cached_snapshot = if fingerprint_complete && !meta_list.is_empty() {
             let guard = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.get(&key) {
-                Some((entry, _tick))
-                    if fingerprint_complete
-                        && entry.fingerprint == fingerprint
-                        && !fingerprint.is_empty() =>
-                {
-                    // The report is cloned (its suggestions are refreshed
-                    // below); the hit maps are shared, never copied.
-                    Some((entry.report.as_ref().clone(), Arc::clone(&entry.hit_maps)))
-                }
-                _ => None,
-            }
+            guard.get(&key).map(|(entry, _tick)| {
+                (
+                    entry.fingerprint.clone(),
+                    entry.scanned_at_nanos,
+                    Arc::clone(&entry.report),
+                    Arc::clone(&entry.hit_maps),
+                    entry.go_modules_computed,
+                )
+            })
+        } else {
+            None
         };
-        if let Some((mut report, maps)) = cache_hit {
-            // Suggestions read live manifests (package.json, Cargo.toml), not
-            // the artifact fingerprint, so a cache hit must still refresh them.
-            fill_suggested_commands(
-                &repo,
-                &mut report.families,
-                CoverageCommandLayout::from_scan(&detected),
-            );
-            return Ok((report, maps));
+
+        if let Some((cached_fp, cached_at_nanos, cached_report, cached_maps, go_modules_computed)) =
+            cached_snapshot
+        {
+            let metadata_matches = cached_fp.len() == meta_list.len()
+                && cached_fp.iter().zip(&meta_list).all(|(c, m)| {
+                    c.rel == m.rel && c.len == m.len && c.mtime_nanos == m.mtime_nanos
+                });
+            if metadata_matches {
+                let mut valid = true;
+                for (c, m) in cached_fp.iter().zip(&meta_list) {
+                    if !is_racy_mtime(m.mtime_nanos, cached_at_nanos) {
+                        continue;
+                    }
+                    if limits.deadline.is_some_and(|deadline| deadline.expired()) {
+                        fingerprint_complete = false;
+                        valid = false;
+                        break;
+                    }
+                    let probe = if m.is_file {
+                        content_probe(repo, &repo.join(&m.rel), limits.max_artifact_bytes)
+                    } else {
+                        0
+                    };
+                    if c.probe != Some(probe) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    if mode == ScanMode::HitMapsOnly {
+                        return Ok((cached_report.as_ref().clone(), cached_maps));
+                    }
+                    let mut report = cached_report.as_ref().clone();
+                    // Suggestions read live manifests (package.json, Cargo.toml), not
+                    // the artifact fingerprint, so a cache hit must still refresh them.
+                    fill_suggested_commands(
+                        repo,
+                        &mut report.families,
+                        CoverageCommandLayout::from_scan(&detected),
+                    );
+                    if !go_modules_computed {
+                        let go_root_command_planned =
+                            detected.go_work_at_root || detected.go_mod_dirs.is_empty();
+                        if go_root_command_planned
+                            && report.families.iter().any(|f| f.family == "go")
+                        {
+                            let (go_modules, go_modules_partial) = discover_go_modules(repo);
+                            report.go_modules = go_modules;
+                            report.go_modules_partial = go_modules_partial;
+                        }
+                    }
+                    return Ok((report, cached_maps));
+                }
+            }
+        }
+
+        let scanned_at_nanos = now_unix_nanos();
+        let mut fingerprint: Vec<ArtifactFingerprint> = Vec::with_capacity(meta_list.len());
+        if fingerprint_complete {
+            for m in &meta_list {
+                let probe = if is_racy_mtime(m.mtime_nanos, scanned_at_nanos) {
+                    if limits.deadline.is_some_and(|deadline| deadline.expired()) {
+                        fingerprint_complete = false;
+                        break;
+                    }
+                    Some(if m.is_file {
+                        content_probe(repo, &repo.join(&m.rel), limits.max_artifact_bytes)
+                    } else {
+                        0
+                    })
+                } else {
+                    None
+                };
+                fingerprint.push(ArtifactFingerprint {
+                    rel: m.rel.clone(),
+                    len: m.len,
+                    mtime_nanos: m.mtime_nanos,
+                    probe,
+                });
+            }
         }
 
         let mut artifacts = Vec::new();
@@ -694,7 +936,7 @@ impl CoverageScanner {
                 });
                 break;
             }
-            match read_artifact(&repo, &cand.rel, limits.max_artifact_bytes) {
+            match read_artifact(repo, &cand.rel, limits.max_artifact_bytes) {
                 ArtifactRead::Missing => continue,
                 ArtifactRead::Skipped { reason } => {
                     artifacts.push(CoverageArtifact::skipped(&cand, reason));
@@ -717,7 +959,7 @@ impl CoverageScanner {
                     let parsed = parse_artifact(
                         cand.format,
                         &text,
-                        &repo,
+                        repo,
                         module_dir_of(&cand.rel),
                         &mut artifact_budget,
                         &mut go_expansion_capped,
@@ -741,7 +983,7 @@ impl CoverageScanner {
                             // written, and lines past the end of what is on
                             // disk, before they can be merged by max.
                             let (map, stale_files, lines_past_eof) =
-                                drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                                drop_stale_and_out_of_range(repo, &cand.rel, map, &mut checks);
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -893,30 +1135,36 @@ impl CoverageScanner {
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
         family_list.sort_by(|a, b| a.family.cmp(&b.family));
-        fill_suggested_commands(
-            &repo,
-            &mut family_list,
-            CoverageCommandLayout::from_scan(&detected),
-        );
+        let (go_modules, go_modules_partial, go_modules_computed) = if mode == ScanMode::Full {
+            fill_suggested_commands(
+                repo,
+                &mut family_list,
+                CoverageCommandLayout::from_scan(&detected),
+            );
 
-        // Populated for exactly the repositories whose plan contains a
-        // root-level `go test ./...`, which is the command that can answer
-        // "directory prefix . does not contain main module":
-        //
-        //   - a root `go.work`, where that command is planned unconditionally
-        //     because a workspace root normally covers every used module; and
-        //   - no module directory in the listing, where it is the fallback.
-        //
-        // Keying this on an empty listing alone missed the first case
-        // entirely: a workspace plans the root command however many modules
-        // the listing found.
-        let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
-        let (go_modules, go_modules_partial) =
-            if go_root_command_planned && family_list.iter().any(|f| f.family == "go") {
-                discover_go_modules(&repo)
-            } else {
-                (Vec::new(), false)
-            };
+            // Populated for exactly the repositories whose plan contains a
+            // root-level `go test ./...`, which is the command that can answer
+            // "directory prefix . does not contain main module":
+            //
+            //   - a root `go.work`, where that command is planned unconditionally
+            //     because a workspace root normally covers every used module; and
+            //   - no module directory in the listing, where it is the fallback.
+            //
+            // Keying this on an empty listing alone missed the first case
+            // entirely: a workspace plans the root command however many modules
+            // the listing found.
+            let go_root_command_planned =
+                detected.go_work_at_root || detected.go_mod_dirs.is_empty();
+            let (mods, partial) =
+                if go_root_command_planned && family_list.iter().any(|f| f.family == "go") {
+                    discover_go_modules(repo)
+                } else {
+                    (Vec::new(), false)
+                };
+            (mods, partial, true)
+        } else {
+            (Vec::new(), false, false)
+        };
 
         let report = CoverageReport {
             families: family_list,
@@ -948,8 +1196,10 @@ impl CoverageScanner {
             (
                 CoverageCacheEntry {
                     fingerprint,
+                    scanned_at_nanos,
                     report: Arc::new(report.clone()),
                     hit_maps: Arc::clone(&merged),
+                    go_modules_computed,
                 },
                 tick,
             ),
@@ -1951,28 +2201,113 @@ fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
 }
 
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const TOOL_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+const TOOL_PROBE_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ToolProbeKey {
+    Program(String),
+    CargoLlvmCov,
+}
+
+static TOOL_PROBE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<ToolProbeKey, (bool, Instant)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn clear_tool_probe_cache() {
+    if let Some(cache) = TOOL_PROBE_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+fn cached_tool_probe<F>(key: ToolProbeKey, ttl: Duration, probe: F) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    let cache = TOOL_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((result, cached_at)) = guard.get(&key) {
+            if cached_at.elapsed() < ttl {
+                return *result;
+            }
+        }
+    }
+    #[cfg(test)]
+    TOOL_PROBE_EXEC_COUNT.with(|c| c.set(c.get() + 1));
+    let result = probe();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= TOOL_PROBE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        guard.retain(|_, (_, ts)| ts.elapsed() < ttl);
+        if guard.len() >= TOOL_PROBE_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+    }
+    guard.insert(key, (result, Instant::now()));
+    result
+}
 
 /// Version probe for the cargo-llvm-cov subcommand. A missing binary, a
 /// non-zero exit, or a timeout all mean "not ready" — never "generate
 /// succeeded". The scan itself still succeeds; setup is planned instead.
 fn cargo_llvm_cov_available() -> bool {
-    match capture_command(
-        "cargo",
-        &["llvm-cov", "--version"],
-        None,
-        TOOL_PROBE_TIMEOUT,
-        &[],
-    ) {
-        Ok(out) => out.success,
-        Err(_) => false,
-    }
+    cached_tool_probe(ToolProbeKey::CargoLlvmCov, TOOL_PROBE_CACHE_TTL, || {
+        if find_external_tool("cargo").is_none() {
+            return false;
+        }
+        #[cfg(test)]
+        TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(c.get() + 1));
+        match capture_command(
+            "cargo",
+            &["llvm-cov", "--version"],
+            None,
+            TOOL_PROBE_TIMEOUT,
+            &[],
+        ) {
+            Ok(out) => out.success,
+            Err(_) => false,
+        }
+    })
 }
 
 /// True when `program` can be spawned. A non-zero `--version` still counts:
 /// the binary exists. Spawn failure (os error 2) does not.
+///
+/// Bare names are checked against PATH + GUI fallback directories first so
+/// missing binaries never pay for two failed spawns (`--version` and `version`).
 fn program_on_path(program: &str) -> bool {
-    capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
-        || capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
+    cached_tool_probe(
+        ToolProbeKey::Program(program.to_string()),
+        TOOL_PROBE_CACHE_TTL,
+        || {
+            let is_bare = !program.contains('/') && !program.contains('\\');
+            if is_bare && find_external_tool(program).is_none() {
+                return false;
+            }
+            #[cfg(test)]
+            TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(c.get() + 1));
+            if capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok() {
+                return true;
+            }
+            #[cfg(test)]
+            TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(c.get() + 1));
+            capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
+        },
+    )
 }
 
 /// A toolchain version the repository pins for itself, and how to materialize it.
@@ -2695,6 +3030,8 @@ fn fill_suggested_commands(
     families: &mut [CoverageFamilyStatus],
     layout: CoverageCommandLayout<'_>,
 ) {
+    #[cfg(test)]
+    FILL_COMMANDS_COUNT.with(|c| c.set(c.get() + 1));
     let rust_present = family_present(families, "rust");
     let llvm_cov_ready = if rust_present {
         cargo_llvm_cov_available()
@@ -2720,7 +3057,8 @@ fn fill_suggested_commands(
         !family_present(families, "go") || program_on_path("go"),
     );
     let jvm = if family_present(families, "jvm") {
-        let mvn_needed = manifest_is_file(repo, "pom.xml");
+        let has_mvnw = manifest_is_file(repo, "mvnw") || manifest_is_file(repo, "mvnw.cmd");
+        let mvn_needed = manifest_is_file(repo, "pom.xml") && !has_mvnw;
         jvm_coverage_plan(repo, !mvn_needed || program_on_path("mvn"))
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
@@ -2748,11 +3086,16 @@ fn fill_suggested_commands(
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
-    let php = php_coverage_plan(
-        repo,
-        !family_present(families, "php") || program_on_path("php"),
-    );
-    let ruby = ruby_coverage_plan(repo);
+    let php = if family_present(families, "php") {
+        php_coverage_plan(repo, program_on_path("php"))
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
+    let ruby = if family_present(families, "ruby") {
+        ruby_coverage_plan(repo)
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
     let dart = if family_present(families, "dart") {
         dart_coverage_plan(
             repo,
@@ -2795,6 +3138,7 @@ fn fill_suggested_commands(
 /// Output of [`detect_families`]: seeded families, cargo/Go module dirs, and
 /// whether the `ls-files` listing was cut short (git's 64 MB cap or
 /// [`LISTING_ENTRY_CAP`] entries).
+#[derive(Clone)]
 struct FamilyScan {
     families: BTreeMap<String, CoverageFamilyStatus>,
     cargo_dirs: Vec<String>,
@@ -2810,6 +3154,66 @@ struct FamilyScan {
     listing_partial: bool,
 }
 
+fn git_index_stamp(repo: &Path) -> GitIndexStamp {
+    let meta = resolve_git_dir(repo)
+        .ok()
+        .and_then(|dir| std::fs::metadata(dir.join("index")).ok())
+        .map(|m| (m.len(), meta_mtime_nanos(&m)));
+    GitIndexStamp { meta }
+}
+
+/// Cached wrapper around [`detect_families`], validated by `.git/index`
+/// metadata and a short TTL ([`FAMILY_CACHE_TTL`]) so repeated file selections
+/// and overlapping panel refreshes avoid spawning `git ls-files`.
+fn detect_families_cached(repo: &Path) -> Result<Arc<FamilyScan>, CommandError> {
+    let stamp = git_index_stamp(repo);
+    let cache = FAMILY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((entry, _tick)) = guard.get(repo) {
+            if entry.index_stamp == stamp && entry.cached_at.elapsed() < FAMILY_CACHE_TTL {
+                return Ok(Arc::clone(&entry.scan));
+            }
+        }
+    }
+    let scan = Arc::new(detect_families(repo)?);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tick = FAMILY_CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    guard.insert(
+        repo.to_path_buf(),
+        (
+            FamilyCacheEntry {
+                index_stamp: stamp,
+                cached_at: Instant::now(),
+                scan: Arc::clone(&scan),
+            },
+            tick,
+        ),
+    );
+    let mut evictions = 0usize;
+    while guard.len() > CACHE_MAX_REPOS {
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                guard.remove(&k);
+                evictions += 1;
+            }
+            None => break,
+        }
+        if evictions > CACHE_MAX_REPOS * 2 {
+            break;
+        }
+    }
+    Ok(scan)
+}
+
 /// Returns the detected coverage families, every directory that holds a
 /// `Cargo.toml` or `go.mod` (repo root as `""`), whether a root `go.work`
 /// is present, and whether the `ls-files` listing was incomplete.
@@ -2820,6 +3224,8 @@ struct FamilyScan {
 /// partial flag through the report's `truncated` so the UI says "scan capped"
 /// rather than presenting a silently reduced view as complete.
 fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
+    #[cfg(test)]
+    FAMILY_DETECT_COUNT.with(|c| c.set(c.get() + 1));
     let (stdout, mut listing_partial) = git_text_partial(
         repo,
         &[
@@ -4415,7 +4821,6 @@ mod tests {
     use super::*;
     use crate::analyzer::language::LanguageInfo;
     use crate::procguard::LockedSpawn;
-    use std::process::Command;
     use tempfile::TempDir;
 
     /// Every bounded read of repository content goes through `read_capped`, so
@@ -7190,21 +7595,28 @@ src/main.go:4.1,4.8 1 0
         write(repo.path(), "src/lib.rs", "fn a() {}\n");
         let artifact = repo.path().join("lcov.info");
         std::fs::write(&artifact, "SF:src/lib.rs\nDA:1,1\nend_of_record\n").unwrap();
-        // The source must not be newer than the pinned report, or the report
-        // is (correctly) treated as stale and both scans read zero.
-        let _ = Command::new("touch")
-            .args(["-t", "202601010000"])
-            .arg(repo.path().join("src/lib.rs"))
-            .status_locked();
+        // Pin both scans' view of mtime to the current whole second (inside
+        // the 2-second racy-mtime window, matching a real coarse-mtime tick)
+        // and keep the source older so the report is not treated as stale.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let pinned = UNIX_EPOCH + Duration::from_secs(now_secs);
+        let source_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(60));
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("src/lib.rs"))
+            .unwrap()
+            .set_modified(source_mtime)
+            .unwrap();
         let stamp_mtimes = |path: &Path| {
-            // Pin both scans' view of mtime to a fixed coarse timestamp via
-            // touch -t (macOS + GNU coreutils compatible).
-            let status = Command::new("touch")
-                .args(["-t", "202601010000"])
-                .arg(path)
-                .status_locked()
-                .expect("touch -t available on test platform");
-            assert!(status.success());
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(pinned)
+                .unwrap();
         };
         stamp_mtimes(&artifact);
 
@@ -8151,7 +8563,9 @@ src/main.go:4.1,4.8 1 0
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::{git_repo, write};
+    use std::process::Command;
 
     fn parse(
         format: CoverageFormat,
@@ -8921,5 +9335,257 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+
+    #[test]
+    fn file_coverage_on_warm_repo_skips_suggested_commands_and_tool_probes() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _probe_lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _frozen = FreezeEvictionGuard::new();
+        clear_tool_probe_cache();
+
+        let repo = rust_repo_with_lcov(2);
+        let path = repo.path().to_str().unwrap();
+
+        // Warm the cache with one initial full scan.
+        let report = CoverageScanner::scan(path).expect("warm scan");
+        assert_eq!(report.files.len(), 2);
+
+        // Reset counters and call file_coverage on multiple files.
+        SCAN_PARSE_COUNT.with(|c| c.set(0));
+        FAMILY_DETECT_COUNT.with(|c| c.set(0));
+        FILL_COMMANDS_COUNT.with(|c| c.set(0));
+        TOOL_PROBE_EXEC_COUNT.with(|c| c.set(0));
+        TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(0));
+
+        let f1 = CoverageScanner::file_coverage(path, "src/f0.rs").expect("file 0");
+        let f2 = CoverageScanner::file_coverage(path, "src/f1.rs").expect("file 1");
+        assert_eq!(f1.lines.len(), 2);
+        assert_eq!(f2.lines.len(), 2);
+
+        assert_eq!(
+            SCAN_PARSE_COUNT.with(|c| c.get()),
+            0,
+            "no re-parse on warm repo"
+        );
+        assert_eq!(
+            FAMILY_DETECT_COUNT.with(|c| c.get()),
+            0,
+            "warm file_coverage must not respawn git ls-files"
+        );
+        assert_eq!(
+            FILL_COMMANDS_COUNT.with(|c| c.get()),
+            0,
+            "file_coverage must not invoke fill_suggested_commands"
+        );
+        assert_eq!(
+            TOOL_PROBE_EXEC_COUNT.with(|c| c.get()),
+            0,
+            "file_coverage must not invoke program_on_path or cargo_llvm_cov_available"
+        );
+        assert_eq!(
+            TOOL_PROBE_SPAWN_COUNT.with(|c| c.get()),
+            0,
+            "file_coverage must not spawn CLI tool probes"
+        );
+    }
+
+    #[test]
+    fn warm_scan_skips_content_probe_outside_racy_window_and_catches_rewrite_inside_window() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _frozen = FreezeEvictionGuard::new();
+
+        let repo = git_repo();
+        write(repo.path(), "src/lib.rs", "fn a() {}\n");
+        let artifact = repo.path().join("lcov.info");
+        std::fs::write(&artifact, "SF:src/lib.rs\nDA:1,1\nend_of_record\n").unwrap();
+
+        // Stamp both source and artifact well outside the 2-second racy-mtime window.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old_source = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(120));
+        let old_artifact = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(60));
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("src/lib.rs"))
+            .unwrap()
+            .set_modified(old_source)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&artifact)
+            .unwrap()
+            .set_modified(old_artifact)
+            .unwrap();
+
+        let path = repo.path().to_str().unwrap();
+        SCAN_PARSE_COUNT.with(|c| c.set(0));
+        CONTENT_PROBE_COUNT.with(|c| c.set(0));
+        let (first, _) = CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert_eq!(first.overall.lines_hit, 1);
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 1);
+
+        // Second scan on unchanged artifact older than 2s must skip content_probe.
+        CONTENT_PROBE_COUNT.with(|c| c.set(0));
+        let (second, _) = CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert_eq!(second.overall.lines_hit, 1);
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 1, "served from cache");
+        assert_eq!(
+            CONTENT_PROBE_COUNT.with(|c| c.get()),
+            0,
+            "unchanged artifact older than racy-mtime window must skip content_probe"
+        );
+
+        // Now rewrite the artifact with a timestamp inside the 2-second racy window.
+        let racy_ts = UNIX_EPOCH + Duration::from_secs(now_secs);
+        std::fs::write(&artifact, "SF:src/lib.rs\nDA:1,1\nend_of_record\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&artifact)
+            .unwrap()
+            .set_modified(racy_ts)
+            .unwrap();
+        let (racy_first, _) =
+            CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert_eq!(racy_first.overall.lines_hit, 1);
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 2);
+
+        // Equal-size rewrite pinned to the exact same racy mtime must be caught.
+        std::fs::write(&artifact, "SF:src/lib.rs\nDA:1,0\nend_of_record\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&artifact)
+            .unwrap()
+            .set_modified(racy_ts)
+            .unwrap();
+        CONTENT_PROBE_COUNT.with(|c| c.set(0));
+        let (racy_second, _) =
+            CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert!(
+            CONTENT_PROBE_COUNT.with(|c| c.get()) >= 1,
+            "racy artifact must run content_probe"
+        );
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 3);
+        assert_eq!(
+            racy_second.overall.lines_hit, 0,
+            "equal-size rewrite inside racy window must invalidate cache"
+        );
+    }
+
+    #[test]
+    fn family_scan_cache_reuses_listing_and_invalidates_on_git_index_change() {
+        let repo = git_repo();
+        write(repo.path(), "src/lib.rs", "fn a() {}\n");
+        let canon = repo.path().canonicalize().unwrap();
+
+        FAMILY_DETECT_COUNT.with(|c| c.set(0));
+        let first = detect_families_cached(&canon).expect("first detect");
+        assert_eq!(FAMILY_DETECT_COUNT.with(|c| c.get()), 1);
+        assert!(first.families.contains_key("rust"));
+
+        // Second call within TTL and unchanged .git/index hits cache.
+        let second = detect_families_cached(&canon).expect("cached detect");
+        assert_eq!(
+            FAMILY_DETECT_COUNT.with(|c| c.get()),
+            1,
+            "unchanged .git/index within TTL must reuse cached FamilyScan"
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Staging a new file updates .git/index and invalidates immediately.
+        write(repo.path(), "main.go", "package main\n");
+        let status = Command::new("git")
+            .args(["add", "main.go"])
+            .current_dir(repo.path())
+            .status_locked()
+            .expect("git add");
+        assert!(status.success());
+
+        let third = detect_families_cached(&canon).expect("detect after git add");
+        assert_eq!(
+            FAMILY_DETECT_COUNT.with(|c| c.get()),
+            2,
+            ".git/index change must invalidate FamilyScan cache"
+        );
+        assert!(third.families.contains_key("go"));
+    }
+
+    #[test]
+    fn fill_suggested_commands_gates_php_ruby_and_mvnw_and_caches_tool_probes() {
+        let _probe_lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_tool_probe_cache();
+
+        // 1. Missing binary does not spawn twice (0 spawns via PATH pre-check)
+        //    and is cached across consecutive calls.
+        let missing = "waylode-nonexistent-coverage-probe-binary-xyz";
+        TOOL_PROBE_EXEC_COUNT.with(|c| c.set(0));
+        TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(0));
+        assert!(!program_on_path(missing));
+        assert_eq!(TOOL_PROBE_EXEC_COUNT.with(|c| c.get()), 1);
+        assert_eq!(
+            TOOL_PROBE_SPAWN_COUNT.with(|c| c.get()),
+            0,
+            "missing binary must be rejected by PATH check before spawning"
+        );
+        assert!(!program_on_path(missing));
+        assert_eq!(
+            TOOL_PROBE_EXEC_COUNT.with(|c| c.get()),
+            1,
+            "second probe must hit TTL cache"
+        );
+
+        // 2. PHP and Ruby probes are skipped when those families are absent,
+        //    even when composer.json and Gemfile exist in the repo.
+        clear_tool_probe_cache();
+        let repo = git_repo();
+        write(repo.path(), "composer.json", "{}\n");
+        write(repo.path(), "Gemfile", "source 'https://rubygems.org'\n");
+        write(repo.path(), "pom.xml", "<project/>\n");
+        write(repo.path(), "mvnw", "#!/bin/sh\n");
+
+        let mut families = vec![CoverageFamilyStatus {
+            family: "jvm".into(),
+            languages: vec!["Java".into()],
+            color_hex: "#b07219".into(),
+            expected_formats: vec!["jacoco".into()],
+            expected_paths: vec![],
+            found: false,
+            suggested_commands: vec![],
+            setup_commands: vec![],
+            tool_ready: true,
+            tool_detail: String::new(),
+            duration_hint: String::new(),
+        }];
+        let layout = CoverageCommandLayout {
+            cargo_dirs: &[],
+            go_mod_dirs: &[],
+            go_work_at_root: false,
+            package_swift_dirs: &[],
+            has_python_tests: false,
+            has_pubspec: false,
+            has_dotnet_proj: false,
+        };
+
+        TOOL_PROBE_EXEC_COUNT.with(|c| c.set(0));
+        TOOL_PROBE_SPAWN_COUNT.with(|c| c.set(0));
+        fill_suggested_commands(repo.path(), &mut families, layout);
+        assert_eq!(
+            TOOL_PROBE_EXEC_COUNT.with(|c| c.get()),
+            0,
+            "jvm with mvnw and absent php/ruby families must run zero tool probes"
+        );
+        assert_eq!(
+            TOOL_PROBE_SPAWN_COUNT.with(|c| c.get()),
+            0,
+            "jvm with mvnw and absent php/ruby families must spawn zero processes"
+        );
+        assert_eq!(families[0].suggested_commands, vec!["./mvnw verify"]);
+        assert!(families[0].tool_ready);
     }
 }
