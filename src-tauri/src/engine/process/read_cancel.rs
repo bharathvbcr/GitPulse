@@ -118,15 +118,18 @@ pub(crate) struct CallerScope {
     class: super::Admission,
     cancel: Option<ReadCancel>,
     reuse: bool,
+    sandboxed_read: bool,
 }
 
 impl CallerScope {
-    /// The class, cancel flag and reuse consent in force on the calling thread.
+    /// The class, cancel flag, reuse consent, and sandboxed-read mode in force
+    /// on the calling thread.
     pub(crate) fn capture() -> Self {
         Self {
             class: super::current_admission(),
             cancel: current(),
             reuse: reuse_unchanged(),
+            sandboxed_read: crate::engine::git_cli::is_sandboxed_read(),
         }
     }
 
@@ -134,7 +137,11 @@ impl CallerScope {
     pub(crate) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
         let _cancellable = enter(self.cancel.as_ref());
         let _reuse = ReuseGuard::install(self.reuse);
-        super::with_admission(self.class, body)
+        if self.sandboxed_read {
+            crate::engine::git_cli::with_sandboxed_read(|| super::with_admission(self.class, body))
+        } else {
+            super::with_admission(self.class, body)
+        }
     }
 }
 

@@ -352,15 +352,26 @@ pub fn read_store(store: &Path, now_ms: u64, ttl_ms: u64, cap: usize) -> Result<
     })
 }
 
+/// Outcome of attempting to record an observed file claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedClaimOutcome {
+    /// The claim was appended to the repository's claim store.
+    Recorded,
+    /// The repository is not explicitly trusted, so no files were written
+    /// under `.git/gitpulse/`.
+    SkippedUntrusted,
+}
+
 /// Append one observed claim for an edit the hook is letting through. An
-/// untrusted repository records nothing.
+/// untrusted repository records nothing and returns
+/// [`ObservedClaimOutcome::SkippedUntrusted`].
 pub fn record_observed(
     worktree: &Path,
     session_id: &str,
     path: &str,
     cwd: &str,
     now_ms: u64,
-) -> Result<(), String> {
+) -> Result<ObservedClaimOutcome, String> {
     record_observed_with(worktree, session_id, path, cwd, now_ms, false)
 }
 
@@ -374,9 +385,9 @@ pub fn record_observed_with(
     cwd: &str,
     now_ms: u64,
     repair: bool,
-) -> Result<(), String> {
+) -> Result<ObservedClaimOutcome, String> {
     if !admitted(worktree)? {
-        return Ok(());
+        return Ok(ObservedClaimOutcome::SkippedUntrusted);
     }
     let common = git_common(worktree)?;
     let claim = FileClaim {
@@ -395,7 +406,8 @@ pub fn record_observed_with(
         DEFAULT_TTL_MS,
         now_ms,
         repair,
-    )
+    )?;
+    Ok(ObservedClaimOutcome::Recorded)
 }
 
 /// Declared claims for the paths a run said it would edit, in one locked
@@ -2008,14 +2020,17 @@ mod tests {
         crate::test_support::name_a_program(untrusted.path());
         let read = read_for_worktree(untrusted.path(), 1).unwrap();
         assert!(read.untrusted && read.rows.is_empty(), "{read:?}");
-        record_observed(untrusted.path(), "session-a", "a.rs", "/x", 1).unwrap();
+        let outcome = record_observed(untrusted.path(), "session-a", "a.rs", "/x", 1).unwrap();
+        assert_eq!(outcome, ObservedClaimOutcome::SkippedUntrusted);
         assert!(
             !untrusted.path().join(".git").join("gitpulse").exists(),
             "an untrusted repository's .git was written to"
         );
 
         let trusted = crate::test_support::git_repo();
-        record_observed(trusted.path(), "session-a", "a.rs", "/x", now_ms()).unwrap();
+        let recorded =
+            record_observed(trusted.path(), "session-a", "a.rs", "/x", now_ms()).unwrap();
+        assert_eq!(recorded, ObservedClaimOutcome::Recorded);
         let read = read_for_worktree(trusted.path(), now_ms()).unwrap();
         assert!(!read.untrusted && read.rows.len() == 1, "{read:?}");
     }

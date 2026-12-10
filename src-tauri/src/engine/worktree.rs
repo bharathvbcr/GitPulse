@@ -1436,7 +1436,11 @@ mod status_cell {
         not_before: Instant,
     ) -> Result<PorcelainRead, CommandError> {
         // The porcelain status read: one Git process, nothing else.
-        crate::repository_trust::require_git_safe(dir)?;
+        if crate::engine::git_cli::is_sandboxed_read() {
+            crate::repository_trust::require_sandboxed_read(dir)?;
+        } else {
+            crate::repository_trust::require_git_safe(dir)?;
+        }
         let key = key_for(dir);
         let cell = cell_for(&key);
         let reuse = read_cancel::reuse_unchanged();

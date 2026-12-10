@@ -98,37 +98,7 @@ fn help_names_the_unattended_grant_to_a_person_and_never_to_an_agent() {
     }
 }
 
-#[cfg(feature = "gui")]
-mod desktop_build {
-    use super::*;
-
-    #[test]
-    fn trust_points_at_the_app_and_exits_1_in_every_form() {
-        for args in [
-            &["trust", "--list"][..],
-            &["trust", "/some/repo"][..],
-            &["trust", "--yes", "/some/repo"][..],
-            &["trust"][..],
-        ] {
-            let out = mcp(args, &[]);
-            assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
-            let place = if cfg!(target_os = "macos") {
-                "Mac"
-            } else {
-                "computer"
-            };
-            assert!(
-                stderr(&out).contains(&format!("Waylode app on this {place}")),
-                "{}",
-                stderr(&out)
-            );
-            assert!(stdout(&out).is_empty());
-        }
-    }
-}
-
-#[cfg(not(feature = "gui"))]
-mod headless_build {
+mod trust_cli_all_builds {
     use super::*;
     use std::io::Write;
 
@@ -202,8 +172,15 @@ mod headless_build {
 
         let before = status_answer(&repo);
         assert!(before.contains("REPOSITORY_TRUST_REQUIRED"), "{before}");
-        assert!(before.contains("waylode-mcp trust"), "{before}");
-        assert!(!before.contains("in Waylode and trust it"), "{before}");
+        #[cfg(not(feature = "gui"))]
+        {
+            assert!(before.contains("waylode-mcp trust"), "{before}");
+            assert!(!before.contains("in Waylode and trust it"), "{before}");
+        }
+        #[cfg(feature = "gui")]
+        {
+            assert!(before.contains("in Waylode and trust it"), "{before}");
+        }
 
         // No terminal: the interactive form refuses and records nothing.
         let refused = mcp(&["trust", &repo], &[]);
@@ -257,5 +234,37 @@ mod headless_build {
         let revoked = mcp(&["trust", "--revoke", &repo], &[]);
         assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+mod headless_build {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn headless_refusal_names_cli_command_rather_than_desktop_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))
+            .unwrap()
+            .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+            .unwrap();
+        let repo = dir.path().to_str().unwrap().to_owned();
+        let out = mcp(
+            &["call", "waylode_status", &format!("repo_path={repo}")],
+            &[],
+        );
+        let answer = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(answer.contains("REPOSITORY_TRUST_REQUIRED"), "{answer}");
+        assert!(answer.contains("waylode-mcp trust"), "{answer}");
+        assert!(!answer.contains("in Waylode and trust it"), "{answer}");
     }
 }
