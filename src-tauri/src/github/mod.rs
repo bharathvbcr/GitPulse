@@ -10,6 +10,7 @@ pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
+pub mod review_sync;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -868,7 +869,7 @@ fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
 pub(crate) const MAX_GH_ERROR_BYTES: usize = 4 * 1024;
 
 /// Keeps the tail of an oversized error message, cut on a char boundary.
-fn bounded_error(message: String) -> String {
+pub(crate) fn bounded_error(message: String) -> String {
     if message.len() <= MAX_GH_ERROR_BYTES {
         return message;
     }
@@ -2226,7 +2227,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
@@ -2260,7 +2261,7 @@ fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
 /// The body rule every text payload sent to GitHub shares: at most 64 KiB,
 /// no bidi overrides, and no control characters other than the newlines and
 /// tabs markdown uses.
-fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
+pub(crate) fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     if body.len() > 64 * 1024 {
         return Err(format!("{subject} body exceeds the 64 KiB limit"));
     }

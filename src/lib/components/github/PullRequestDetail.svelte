@@ -22,7 +22,21 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    ReviewThreadFilter,
+  } from "../../github/types";
+  import {
+    countReviewItems,
+    filterReviewNavigatorItems,
+    reviewScopeKey as syncScopeKey,
+    reviewSyncStore,
+    type ReviewNavigatorItem,
+  } from "../../github/reviewSyncStore";
+  import { splitUnifiedPatch } from "../../diff/unifiedPatch";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -171,16 +185,44 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "review">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let reviewFilter = $state<ReviewThreadFilter>("all");
+  let focusedAnchorId = $state<string | null>(null);
+  let pendingSummary = $state("");
+  let pendingVerdict = $state<PrReviewVerdict>("comment");
+  let composerMode = $state<"github" | "agent">("github");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const syncKey = $derived(syncScopeKey(repoPath, number));
+  const reviewEntry = $derived($reviewSyncStore[syncKey] ?? null);
+  const reviewState = $derived(reviewEntry?.state ?? null);
+  const reviewSyncStatus = $derived(reviewEntry?.status ?? "idle");
+  const reviewCounts = $derived(countReviewItems(reviewState));
+  const navigatorItems = $derived(filterReviewNavigatorItems(reviewState, reviewFilter));
+  const diffFiles = $derived(diff ? splitUnifiedPatch(diff.patch) : []);
+  const groupedNavigator = $derived.by(() => {
+    const groups = new Map<string, ReviewNavigatorItem[]>();
+    for (const item of navigatorItems) {
+      const list = groups.get(item.path) ?? [];
+      list.push(item);
+      groups.set(item.path, list);
+    }
+    return [...groups.entries()];
+  });
+  const syncBusy = $derived(reviewSyncStatus === "syncing" || reviewSyncStatus === "loading");
+  const hasPendingReview = $derived(Boolean(reviewState?.pending_review?.id));
+
+  function basename(path: string): string {
+    const idx = path.lastIndexOf("/");
+    return idx >= 0 ? path.slice(idx + 1) : path;
+  }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -188,6 +230,62 @@
 
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  async function addGitHubDraft(input: {
+    path: string;
+    line: number;
+    side: "LEFT" | "RIGHT";
+    body: string;
+  }): Promise<boolean> {
+    const res = await reviewSyncStore.addDraftComment(repoPath, number, slug, detail, input);
+    if (res.ok) {
+      toastStore.success("Pending draft synced with GitHub.");
+    } else if (res.conflict) {
+      toastStore.warning("Pending review changed on GitHub; refreshed state and kept your draft text.");
+    }
+    return res.ok;
+  }
+
+  async function updateGitHubDraft(commentId: string, body: string): Promise<boolean> {
+    const res = await reviewSyncStore.updateDraftComment(repoPath, number, slug, detail, commentId, body);
+    if (res.ok) toastStore.success("Pending draft updated on GitHub.");
+    return res.ok;
+  }
+
+  async function deleteGitHubDraft(commentId: string): Promise<boolean> {
+    const res = await reviewSyncStore.deleteDraftComment(repoPath, number, slug, detail, commentId);
+    if (res.ok) toastStore.success("Pending draft deleted from GitHub.");
+    return res.ok;
+  }
+
+  async function replyToGitHubThread(threadId: string, body: string): Promise<boolean> {
+    const res = await reviewSyncStore.replyToThread(repoPath, number, slug, detail, threadId, body);
+    if (res.ok) toastStore.success("Reply posted to thread.");
+    return res.ok;
+  }
+
+  async function toggleResolveGitHubThread(threadId: string, resolve: boolean): Promise<boolean> {
+    const res = await reviewSyncStore.setThreadResolved(repoPath, number, slug, detail, threadId, resolve);
+    if (res.ok) toastStore.success(resolve ? "Thread resolved." : "Thread reopened.");
+    return res.ok;
+  }
+
+  async function submitPendingReview() {
+    if (syncBusy || !hasPendingReview) return;
+    const res = await reviewSyncStore.submitPendingReview(
+      repoPath,
+      number,
+      slug,
+      detail,
+      pendingVerdict,
+      pendingSummary,
+    );
+    if (res.ok) {
+      pendingSummary = "";
+      onChanged(res.message || "Pending review submitted.");
+      await load();
+    }
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
@@ -235,9 +333,10 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "files" | "review") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files" || tab === "review") void loadDiff();
+    if (tab === "review") void reviewSyncStore.load(repoPath, number);
   }
 
   $effect(() => {
@@ -248,6 +347,9 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    focusedAnchorId = null;
+    pendingSummary = "";
+    reviewFilter = "all";
     return () => {
       diffGuard?.cancel();
     };
@@ -255,7 +357,14 @@
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+    if (
+      (activeTab === "files" || activeTab === "review") &&
+      detail &&
+      loadedDiffKey !== "" &&
+      loadedDiffKey !== key &&
+      !diffLoading &&
+      !diffError
+    ) {
       void loadDiff();
     }
   });
@@ -316,8 +425,338 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "review"}
+        data-active={activeTab === "review" ? "true" : "false"}
+        data-testid="pr-review-tab"
+        onclick={() => selectTab("review")}
+      >
+        {#if macos && activeTab === "review"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span class="inline-flex items-center gap-1">
+          <span>Review</span>
+          {#if reviewCounts.unresolved + reviewCounts.pending > 0}
+            <span class="gp-chip" data-tone="accent" data-testid="pr-review-tab-badge">
+              {reviewCounts.unresolved + reviewCounts.pending}
+            </span>
+          {/if}
+        </span>
+      </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "review"}
+      <div class="space-y-2.5" data-testid="pr-review-workspace">
+        <!-- Sticky Pending Review Sync Bar -->
+        <div
+          class="sticky top-0 rounded-lg border border-border bg-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+          data-testid="pr-pending-review-bar"
+        >
+          <div class="flex flex-wrap items-center gap-2 text-micro">
+            {#if reviewSyncStatus === "syncing" || reviewSyncStatus === "loading"}
+              <span class="gp-chip" data-tone="accent" data-testid="pr-review-sync-badge">Syncing…</span>
+            {:else if reviewSyncStatus === "error"}
+              <span class="gp-chip" data-tone="danger" data-testid="pr-review-sync-badge">Sync error</span>
+            {:else if reviewSyncStatus === "conflict"}
+              <span class="gp-chip" data-tone="warn" data-testid="pr-review-sync-badge">Reconciled</span>
+            {:else if hasPendingReview}
+              <span class="gp-chip" data-tone="warn" data-testid="pr-review-sync-badge">Pending</span>
+            {:else}
+              <span class="gp-chip" data-tone="ok" data-testid="pr-review-sync-badge">Synced</span>
+            {/if}
+            <span class="text-textPrimary">
+              {#if hasPendingReview}
+                Pending review synced with GitHub
+              {:else}
+                Review threads synced with GitHub
+              {/if}
+              <span class="text-textMuted mx-1">·</span>
+              <span class="text-warn font-medium">
+                {reviewCounts.pending} {reviewCounts.pending === 1 ? "draft" : "drafts"}
+              </span>
+              <span class="text-textMuted mx-1">·</span>
+              <span class="text-textMuted">
+                {reviewCounts.unresolved} unresolved {reviewCounts.unresolved === 1 ? "thread" : "threads"}
+              </span>
+            </span>
+            {#if reviewSyncStatus === "error"}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="pr-review-retry-btn"
+                onclick={() => void reviewSyncStore.retryLastAction(repoPath, number)}
+              >
+                Try again
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={syncBusy}
+                onclick={() => void reviewSyncStore.load(repoPath, number, true)}
+              >
+                Refresh
+              </button>
+            {/if}
+          </div>
+
+          {#if open}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <input
+                type="text"
+                class="gp-field w-48 text-micro"
+                placeholder="Optional review summary…"
+                aria-label="Pending review summary"
+                bind:value={pendingSummary}
+                disabled={syncBusy || !hasPendingReview}
+              />
+              <select
+                class="gp-select text-micro"
+                aria-label="Pending review verdict"
+                bind:value={pendingVerdict}
+                disabled={syncBusy || !hasPendingReview}
+              >
+                <option value="comment">Comment</option>
+                <option value="approve">Approve</option>
+                <option value="request_changes">Request changes</option>
+              </select>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={syncBusy || !hasPendingReview}
+                data-testid="pr-submit-pending-review-btn"
+                onclick={() => void submitPendingReview()}
+              >
+                Submit pending review…
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        {#if reviewEntry?.error}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span class="min-w-0 flex-1">{reviewEntry.error}</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => void reviewSyncStore.retryLastAction(repoPath, number)}
+            >
+              Try again
+            </button>
+          </div>
+        {/if}
+
+        {#if reviewEntry?.conflictNotice}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status">
+            <span class="min-w-0 flex-1">{reviewEntry.conflictNotice}</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => void reviewSyncStore.load(repoPath, number, true)}
+            >
+              Refresh
+            </button>
+          </div>
+        {/if}
+
+        {#if (diffLoading && !diff) || (reviewSyncStatus === "loading" && !reviewState)}
+          <Skeleton variant="text" count={4} />
+        {:else if diffError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{diffError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+          </div>
+        {:else if diff}
+          <!-- Two-Pane Split Review Workspace -->
+          <div class="flex flex-col lg:flex-row gap-2.5 items-start">
+            <!-- Left Persistent Thread Navigator Sidebar -->
+            <aside
+              class="w-full lg:w-60 shrink-0 rounded-lg border border-border bg-surface p-2 space-y-2"
+              aria-label="Review thread navigator"
+              data-testid="pr-review-thread-navigator"
+            >
+              <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Filter review threads">
+                <button
+                  type="button"
+                  class="gp-btn text-micro"
+                  data-size="sm"
+                  data-variant={reviewFilter === "all" ? "primary" : "ghost"}
+                  onclick={() => (reviewFilter = "all")}
+                >
+                  All ({reviewCounts.all})
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn text-micro"
+                  data-size="sm"
+                  data-variant={reviewFilter === "unresolved" ? "primary" : "ghost"}
+                  onclick={() => (reviewFilter = "unresolved")}
+                >
+                  Unresolved ({reviewCounts.unresolved})
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn text-micro"
+                  data-size="sm"
+                  data-variant={reviewFilter === "pending" ? "primary" : "ghost"}
+                  onclick={() => (reviewFilter = "pending")}
+                >
+                  Pending ({reviewCounts.pending})
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn text-micro"
+                  data-size="sm"
+                  data-variant={reviewFilter === "outdated" ? "primary" : "ghost"}
+                  onclick={() => (reviewFilter = "outdated")}
+                >
+                  Outdated ({reviewCounts.outdated})
+                </button>
+              </div>
+
+              <div class="max-h-96 overflow-y-auto space-y-2">
+                {#if groupedNavigator.length === 0}
+                  <div class="px-2 py-2 text-micro text-textMuted">
+                    {#if reviewCounts.all === 0}
+                      No review threads or pending drafts yet. Click any diff line to start a draft.
+                    {:else}
+                      No items match this filter.
+                    {/if}
+                  </div>
+                {:else}
+                  {#each groupedNavigator as [path, items] (path)}
+                    <div class="space-y-1">
+                      <div class="px-1.5 text-micro font-mono text-textMuted truncate" title={path}>
+                        {path}
+                      </div>
+                      {#each items as item (item.anchorId)}
+                        <button
+                          type="button"
+                          class="w-full text-left rounded border {focusedAnchorId === item.anchorId
+                            ? 'border-accent/65 bg-accent/10'
+                            : 'border-border/65 bg-background/60'} px-2 py-1.5 hover:bg-background transition-colors space-y-0.5"
+                          data-testid="pr-review-nav-item"
+                          onclick={() => (focusedAnchorId = item.anchorId)}
+                        >
+                          <div class="flex items-center justify-between gap-1">
+                            <span class="font-mono text-micro text-textPrimary truncate">
+                              {basename(item.path)}{item.line ? `:${item.line}` : ""}
+                            </span>
+                            {#if item.kind === "pending"}
+                              <span class="gp-chip shrink-0" data-tone="warn">Pending draft</span>
+                            {:else if item.isOutdated}
+                              <span class="gp-chip shrink-0" data-tone="neutral">Outdated</span>
+                            {:else if item.isResolved}
+                              <span class="gp-chip shrink-0" data-tone="ok">Resolved</span>
+                            {:else}
+                              <span class="gp-chip shrink-0" data-tone="danger">Unresolved</span>
+                            {/if}
+                          </div>
+                          <div class="text-micro text-textMuted truncate">{item.preview}</div>
+                        </button>
+                      {/each}
+                    </div>
+                  {/each}
+                {/if}
+
+                {#if diffFiles.length > 0}
+                  <div class="pt-2 space-y-1">
+                    <div class="px-1.5 text-micro font-medium text-textMuted">Changed files ({diffFiles.length})</div>
+                    {#each diffFiles as file (file.path)}
+                      <button
+                        type="button"
+                        class="w-full flex items-center justify-between gap-1 rounded px-1.5 py-1 text-left font-mono text-micro text-textMuted hover:text-textPrimary hover:bg-background/60 transition-colors"
+                        onclick={() => (focusedAnchorId = `review-file-${file.path}`)}
+                      >
+                        <span class="truncate">{basename(file.path)}</span>
+                        <span class="shrink-0">
+                          <span class="text-ok">+{file.additions}</span>
+                          <span class="text-danger">−{file.deletions}</span>
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </aside>
+
+            <!-- Right Main Unified Diff Pane -->
+            <div class="flex-1 min-w-0 w-full space-y-2">
+              {#if prComments.length > 0}
+                <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro">
+                  <span class="gp-chip" data-tone="accent">
+                    {prComments.length} agent note{prComments.length === 1 ? "" : "s"} anchored
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={sendingComments}
+                    onclick={() => void sendPrCommentsToAgent("terminal")}
+                  >
+                    Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={sendingComments}
+                    onclick={() => void sendPrCommentsToAgent("mavi")}
+                  >
+                    Send to Mavi
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn ml-auto"
+                    data-variant="ghost"
+                    data-size="sm"
+                    onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+                  >
+                    Clear
+                  </button>
+                </div>
+              {/if}
+
+              <UnifiedPatchView
+                patch={diff.patch}
+                truncated={diff.truncated}
+                totalBytes={diff.total_bytes}
+                emptyMessage="No textual file changes in this pull request."
+                comments={prComments}
+                onAddComment={addPrComment}
+                onRemoveComment={removePrComment}
+                reviewThreads={reviewState?.threads ?? []}
+                pendingDrafts={reviewState?.pending_review?.drafts ?? []}
+                {focusedAnchorId}
+                {composerMode}
+                onComposerModeChange={(mode) => (composerMode = mode)}
+                onAddGitHubDraft={open ? addGitHubDraft : undefined}
+                onUpdateGitHubDraft={open ? updateGitHubDraft : undefined}
+                onDeleteGitHubDraft={open ? deleteGitHubDraft : undefined}
+                onReplyToThread={open ? replyToGitHubThread : undefined}
+                onToggleResolveThread={open ? toggleResolveGitHubThread : undefined}
+                {syncBusy}
+              />
+            </div>
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}

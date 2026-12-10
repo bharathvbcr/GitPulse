@@ -222,6 +222,40 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Loads published inline review threads and the viewer's active server-side
+/// `PENDING` review for pull request `number`. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_state(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::review_sync::PullRequestReviewState, IpcError> {
+    off_thread(move || crate::github::review_sync::fetch_pr_review_state(&repo_path, number)).await
+}
+
+/// Executes a pull-request review sync GraphQL mutation through the command
+/// gate and returns the refreshed server-side review state.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_sync_action(
+    repo_path: String,
+    action: crate::github::review_sync::ReviewSyncAction,
+) -> Result<Guarded<crate::github::review_sync::ReviewSyncState>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |repo: &str, argv: &[&str]| -> Result<(), String> {
+            let verdict = guard(repo, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output =
+            crate::github::review_sync::execute_review_sync_action(&repo_path, &action, &gate)?;
+        let policy = fold
+            .finish()
+            .ok_or_else(|| CommandError::plain("The review sync action judged no command."))?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

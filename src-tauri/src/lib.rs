@@ -833,6 +833,8 @@ pub fn run() {
             cmd_github_pr_view,
             cmd_github_pr_diff,
             cmd_github_pr_action,
+            cmd_github_pr_review_state,
+            cmd_github_pr_review_sync_action,
             cmd_github_workflows,
             cmd_firebase_status,
             cmd_firebase_backends,

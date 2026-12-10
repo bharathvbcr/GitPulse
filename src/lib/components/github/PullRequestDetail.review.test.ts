@@ -83,5 +83,69 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-review-tab"');
+    expect(prSource).toContain('data-testid="pr-pending-review-bar"');
+    expect(prSource).toContain('data-testid="pr-review-thread-navigator"');
+    expect(prSource).toContain('data-testid="pr-submit-pending-review-btn"');
+  });
+
+  it("renders published GitHub review threads and synced Pending draft cards inline in UnifiedPatchView", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        reviewThreads: [
+          {
+            id: "PRRT_1",
+            path: "src/auth.ts",
+            line: 11,
+            original_line: 11,
+            start_line: null,
+            diff_side: "RIGHT",
+            is_resolved: false,
+            is_outdated: false,
+            is_collapsed: false,
+            comments: [
+              {
+                id: "PRRC_1",
+                database_id: 101,
+                author: "maya-patel",
+                body: "Should we return a typed error here?",
+                created_at: "2026-12-09T18:00:00Z",
+                updated_at: "2026-12-09T18:00:00Z",
+                is_pending: false,
+                url: "",
+              },
+            ],
+          },
+        ],
+        pendingDrafts: [
+          {
+            comment_id: "PRRC_DRAFT_1",
+            thread_id: "PRRT_DRAFT",
+            path: "src/auth.ts",
+            line: 12,
+            start_line: null,
+            diff_side: "RIGHT",
+            body: "Add unit test for invalid auth token.",
+            created_at: "2026-12-09T19:00:00Z",
+            updated_at: "2026-12-09T19:00:00Z",
+          },
+        ],
+        onAddComment: () => {},
+        onAddGitHubDraft: async () => true,
+        onUpdateGitHubDraft: async () => true,
+        onDeleteGitHubDraft: async () => true,
+        onReplyToThread: async () => true,
+        onToggleResolveThread: async () => true,
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-github-thread"');
+    expect(body).toContain("maya-patel");
+    expect(body).toContain("Should we return a typed error here?");
+    expect(body).toContain("Resolve thread");
+    expect(body).toContain('data-testid="unified-pending-draft"');
+    expect(body).toContain("Synced with github.com");
+    expect(body).toContain("Add unit test for invalid auth token.");
   });
 });
